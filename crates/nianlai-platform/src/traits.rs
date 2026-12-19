@@ -1,0 +1,147 @@
+//! Cross-platform trait boundaries implemented by OS backends.
+
+use std::path::{Path, PathBuf};
+
+use nianlai_ext_sdk::{FileEntry, NianlaiError, Result, is_windows_reserved_name};
+use raw_window_handle::HasWindowHandle;
+
+use crate::types::PhysRect;
+
+/// Resolves OS-standard base directories without appending product names.
+pub trait AppDirsBackend: Send + Sync {
+    /// Returns the user-scoped base data directory (e.g. `%LOCALAPPDATA%` on Windows).
+    fn user_data_base_dir(&self) -> Option<PathBuf>;
+
+    /// Returns the machine-scoped base data directory (e.g. `%ProgramData%` on Windows).
+    fn machine_data_base_dir(&self) -> Option<PathBuf>;
+
+    /// Returns default user directories to seed file indexing on first run.
+    fn default_index_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// Low-level window positioning, z-order, DPI, and process-memory hooks.
+pub trait PlatformWindowShim {
+    /// Extracts a platform-native window handle integer (HWND on Windows).
+    fn extract_hwnd(window: &impl HasWindowHandle) -> Option<isize>;
+
+    /// Returns `(is_topmost, is_toolwindow)` extended style flags for `hwnd`.
+    fn read_ex_style_flags(hwnd: isize) -> (bool, bool);
+
+    /// Moves and resizes `hwnd` in physical pixels without activating it.
+    fn set_window_bounds_phys(hwnd: isize, rect: PhysRect, ensure_topmost: bool) -> bool;
+
+    /// Returns the outer window rectangle in physical pixels.
+    fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect>;
+
+    /// Shows and focuses the window without injecting synthetic modifier keystrokes.
+    fn force_foreground(hwnd: isize) -> bool;
+
+    /// Hides the window.
+    fn hide_window(hwnd: isize);
+
+    /// Returns the effective DPI for `hwnd`, defaulting to `96`.
+    fn dpi_for_window(hwnd: isize) -> u32;
+
+    /// Returns `(work_area, effective_dpi)` for the monitor nearest `hwnd`.
+    fn monitor_work_area_and_dpi_for_hwnd(hwnd: isize) -> (PhysRect, u32);
+
+    /// Returns `(work_area, effective_dpi)` for the monitor nearest physical point `(x, y)`.
+    fn monitor_work_area_and_dpi_for_point(x: i32, y: i32) -> (PhysRect, u32);
+
+    /// Returns the primary monitor work area in physical pixels.
+    fn primary_work_area() -> PhysRect;
+
+    /// Returns the current process working set size in MiB, if supported.
+    fn working_set_mb() -> Option<f64>;
+}
+
+/// Shell-level file operations and installed application discovery.
+pub trait FileOpsBackend: Send + Sync {
+    /// Opens `path` with the OS default handler.
+    fn open_path(&self, path: &Path) -> Result<()>;
+
+    /// Opens the system file manager with `path` selected.
+    fn reveal_in_explorer(&self, path: &Path) -> Result<()>;
+
+    /// Moves `path` to the OS recycle bin / trash.
+    fn move_to_trash(&self, path: &Path) -> Result<()>;
+
+    /// Renames `path` within its parent directory to `new_name` and returns the new path.
+    fn rename_path(&self, path: &Path, new_name: &str) -> Result<PathBuf>;
+
+    /// Discovers user-launchable installed applications.
+    fn discover_installed_apps(&self) -> Vec<FileEntry>;
+}
+
+/// Extracts OS thumbnails as PNG bytes.
+pub trait ThumbnailProvider: Send + Sync {
+    /// Returns PNG-encoded thumbnail bytes capped at `size_px`, or `Ok(None)` if unavailable.
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>>;
+}
+
+/// Drop-guard holding an OS single-instance lock scoped to a normalized data root path.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    _inner: crate::windows::WindowsSingleInstance,
+    #[cfg(target_os = "macos")]
+    _inner: crate::macos::MacosSingleInstance,
+    #[cfg(target_os = "linux")]
+    _inner: crate::linux::LinuxSingleInstance,
+}
+
+impl SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    pub(crate) fn new(inner: crate::windows::WindowsSingleInstance) -> Self {
+        Self { _inner: inner }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new(inner: crate::macos::MacosSingleInstance) -> Self {
+        Self { _inner: inner }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new(inner: crate::linux::LinuxSingleInstance) -> Self {
+        Self { _inner: inner }
+    }
+}
+
+/// Validates a target filename passed to [`FileOpsBackend::rename_path`].
+///
+/// Permits spaces and Unicode names while rejecting empty strings, `.`/`..`,
+/// path separators, `:`, Windows-illegal characters, control characters,
+/// trailing dots/spaces, and Windows reserved device names.
+pub(crate) fn validate_new_file_name(new_name: &str) -> Result<&str> {
+    if new_name.is_empty() || new_name.trim().is_empty() {
+        return Err(NianlaiError::InvalidInput(
+            "new file name cannot be empty".into(),
+        ));
+    }
+    if new_name == "." || new_name == ".." {
+        return Err(NianlaiError::InvalidInput(format!(
+            "new file name cannot be '.' or '..': {new_name:?}"
+        )));
+    }
+    if new_name.ends_with('.') || new_name.ends_with(' ') {
+        return Err(NianlaiError::InvalidInput(format!(
+            "new file name cannot end with '.' or space: {new_name:?}"
+        )));
+    }
+    for ch in new_name.chars() {
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        {
+            return Err(NianlaiError::InvalidInput(format!(
+                "new file name contains forbidden character {ch:?}: {new_name:?}"
+            )));
+        }
+    }
+    if is_windows_reserved_name(new_name) {
+        return Err(NianlaiError::InvalidInput(format!(
+            "new file name uses Windows reserved device name: {new_name:?}"
+        )));
+    }
+    Ok(new_name)
+}

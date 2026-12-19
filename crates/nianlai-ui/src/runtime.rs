@@ -1,0 +1,1248 @@
+//! Shared UI runtime services, window coordinator, and smoke-test driver.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Pixels,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    open_window, px, size,
+};
+use nianlai_core::{
+    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN,
+    CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus,
+    ExtensionManager, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT,
+    ThemeId,
+};
+use nianlai_ext_sdk::{FileEntry, HotkeySpec, StorageBucket};
+use nianlai_index::{
+    ExclusionConfig, ExclusionRule, FallbackIndexEngine, RuleDiff, preset_rule_packs,
+};
+use nianlai_platform::{
+    AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
+    PlatformWindowShim as _, compute_search_rects, compute_tray_popover_rect,
+};
+use nianlai_store::{AppStorage, ExclusionRuleRecord};
+use parking_lot::RwLock;
+
+use crate::assets::apply_theme_with_typography;
+use crate::format::{
+    exclusion_rule_kind_from_str, exclusion_rule_kind_to_str, physical_to_logical_bounds,
+};
+use crate::search_window::SearchView;
+use crate::settings_window::SettingsView;
+use crate::tray_popover::{POPOVER_HEIGHT_DP, POPOVER_WIDTH_DP, TrayPopoverView};
+
+const TRAY_BLUR_DEBOUNCE: Duration = Duration::from_millis(150);
+const SETTINGS_WIDTH_DP: f32 = 920.0;
+const SETTINGS_HEIGHT_DP: f32 = 620.0;
+const SETTINGS_MIN_WIDTH_DP: f32 = 760.0;
+const SETTINGS_MIN_HEIGHT_DP: f32 = 520.0;
+const EXCLUSIONS_SEEDED_KEY: &str = "exclusions_seeded";
+
+/// Active tab inside [`SettingsView`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Indexing,
+    Hotkeys,
+    Appearance,
+    Modules,
+    About,
+}
+
+const ALL_SETTINGS_TABS: &[SettingsTab] = &[
+    SettingsTab::General,
+    SettingsTab::Indexing,
+    SettingsTab::Hotkeys,
+    SettingsTab::Appearance,
+    SettingsTab::Modules,
+    SettingsTab::About,
+];
+
+impl SettingsTab {
+    /// Returns the Chinese navigation label for this tab.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::General => "通用",
+            Self::Indexing => "快搜与索引",
+            Self::Hotkeys => "快捷键",
+            Self::Appearance => "外观",
+            Self::Modules => "功能",
+            Self::About => "关于",
+        }
+    }
+
+    /// Returns all settings tabs in navigation order.
+    pub fn all() -> &'static [SettingsTab] {
+        ALL_SETTINGS_TABS
+    }
+}
+
+/// Display mode of the single-instance search window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    Quick,
+    Full,
+}
+
+/// Runtime dependencies injected from `apps/nianlai-app` into the UI layer.
+pub struct AppServices {
+    pub storage: Arc<dyn AppStorage>,
+    pub ext_manager: Arc<RwLock<ExtensionManager>>,
+    pub index_engine: Arc<FallbackIndexEngine>,
+    pub settings: RwLock<AppSettings>,
+    pub file_ops: Arc<dyn FileOpsBackend>,
+    pub autolaunch: Option<Arc<AutoLaunchBackend>>,
+    pub hotkeys: Option<Rc<GlobalHotkeyBackend>>,
+    pub events: EventBus,
+}
+
+fn exclusion_rules_to_records(rules: &[ExclusionRule]) -> Vec<ExclusionRuleRecord> {
+    let now = chrono::Utc::now().timestamp_millis();
+    rules
+        .iter()
+        .enumerate()
+        .map(|(idx, rule)| ExclusionRuleRecord {
+            id: rule.id.clone(),
+            kind: exclusion_rule_kind_to_str(rule.kind).to_owned(),
+            pattern: rule.pattern.clone(),
+            enabled: rule.enabled,
+            source_pack: rule.source_pack.clone(),
+            created_at: now + idx as i64,
+        })
+        .collect()
+}
+
+/// Seeds built-in preset exclusion packs once on a fresh database.
+///
+/// Once `"exclusions_seeded"` is recorded as `true`, subsequent startups never re-seed
+/// even if the user intentionally deleted every exclusion rule.
+pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool> {
+    let already_seeded = storage
+        .db()
+        .get_app_setting(EXCLUSIONS_SEEDED_KEY)?
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if already_seeded {
+        return Ok(false);
+    }
+    let existing = storage.db().list_exclusion_rules()?;
+    let seeded = existing.is_empty();
+    if seeded {
+        let records = exclusion_rules_to_records(&preset_rule_packs());
+        storage.db().replace_exclusion_rules(&records)?;
+    }
+    storage
+        .db()
+        .set_app_setting(EXCLUSIONS_SEEDED_KEY, &serde_json::json!(true))?;
+    Ok(seeded)
+}
+
+/// Loads the persisted [`ExclusionConfig`] from SQLite rows and [`AppSettings`].
+pub fn load_exclusion_config(storage: &dyn AppStorage, settings: &AppSettings) -> ExclusionConfig {
+    let rows = storage.db().list_exclusion_rules().unwrap_or_else(|err| {
+        tracing::warn!(error = %err, "failed to load exclusion rules; using empty list");
+        Vec::new()
+    });
+    let rules = rows
+        .into_iter()
+        .map(|row| ExclusionRule {
+            id: row.id,
+            kind: exclusion_rule_kind_from_str(&row.kind),
+            pattern: row.pattern,
+            enabled: row.enabled,
+            source_pack: row.source_pack,
+        })
+        .collect();
+    ExclusionConfig {
+        rules,
+        exclude_hidden: settings.exclude_hidden,
+        exclude_system: settings.exclude_system,
+        max_file_size_bytes: settings.max_file_size_bytes,
+    }
+}
+
+pub(crate) fn select_display_id<T: Copy>(
+    displays: &[(T, Bounds<Pixels>, Bounds<Pixels>)],
+    target_logical: Bounds<Pixels>,
+) -> Option<T> {
+    let center = target_logical.center();
+    let dist_sq = |bounds: &Bounds<Pixels>| -> f32 {
+        let dc = bounds.center();
+        let dx = f32::from(center.x - dc.x);
+        let dy = f32::from(center.y - dc.y);
+        dx * dx + dy * dy
+    };
+
+    displays
+        .iter()
+        .filter(|(_, visible, full)| visible.contains(&center) || full.contains(&center))
+        .min_by(|a, b| dist_sq(&a.2).total_cmp(&dist_sq(&b.2)))
+        .or_else(|| {
+            displays
+                .iter()
+                .min_by(|a, b| dist_sq(&a.2).total_cmp(&dist_sq(&b.2)))
+        })
+        .map(|(id, _, _)| *id)
+}
+
+fn find_display_for_rect(target_phys: PhysRect, target_dpi: u32, cx: &App) -> Option<DisplayId> {
+    let target_logical = physical_to_logical_bounds(target_phys, target_dpi);
+    let displays: Vec<(DisplayId, Bounds<Pixels>, Bounds<Pixels>)> = cx
+        .displays()
+        .into_iter()
+        .map(|d| (d.id(), d.visible_bounds(), d.bounds()))
+        .collect();
+    select_display_id(&displays, target_logical).or_else(|| cx.primary_display().map(|d| d.id()))
+}
+
+struct UiControllerInner {
+    search_window: Option<(AnyWindowHandle, Entity<SearchView>)>,
+    search_opening: bool,
+    pending_force_mode: Option<SearchMode>,
+    settings_window: Option<(AnyWindowHandle, Entity<SettingsView>)>,
+    settings_opening: bool,
+    tray_popover: Option<(AnyWindowHandle, Entity<TrayPopoverView>)>,
+    tray_opening: bool,
+    last_popover_blur: Option<Instant>,
+    registered_os_hotkeys: HashMap<u32, HotkeySpec>,
+    hotkey_capture_active: bool,
+    smoke_mode: bool,
+}
+
+/// Single-threaded GPUI coordinator owning window handles and high-level UI actions.
+#[derive(Clone)]
+pub struct UiController {
+    services: Rc<AppServices>,
+    inner: Rc<RefCell<UiControllerInner>>,
+}
+
+impl UiController {
+    /// Creates a new UI controller backed by `services`.
+    pub fn new(services: Rc<AppServices>, smoke_mode: bool) -> Self {
+        Self {
+            services,
+            inner: Rc::new(RefCell::new(UiControllerInner {
+                search_window: None,
+                search_opening: false,
+                pending_force_mode: None,
+                settings_window: None,
+                settings_opening: false,
+                tray_popover: None,
+                tray_opening: false,
+                last_popover_blur: None,
+                registered_os_hotkeys: HashMap::new(),
+                hotkey_capture_active: false,
+                smoke_mode,
+            })),
+        }
+    }
+
+    /// Returns a reference to the injected application services.
+    pub fn services(&self) -> &Rc<AppServices> {
+        &self.services
+    }
+
+    /// Returns `true` when running inside automated `--smoke-test` mode.
+    pub fn smoke_mode(&self) -> bool {
+        self.inner.borrow().smoke_mode
+    }
+
+    /// Opens the search window if absent, shows it if hidden, or toggles/switches its mode.
+    pub fn open_or_toggle_search(
+        &self,
+        toggle_if_visible: bool,
+        force_mode: Option<SearchMode>,
+        cx: &mut App,
+    ) {
+        let existing = self.inner.borrow().search_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let updated = win_handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    if !this.is_visible() {
+                        this.show(window, cx);
+                        if let Some(mode) = force_mode {
+                            this.animate_to_mode(mode, window, cx);
+                        }
+                    } else if let Some(mode) = force_mode {
+                        this.animate_to_mode(mode, window, cx);
+                    } else if toggle_if_visible {
+                        this.toggle_mode(window, cx);
+                    }
+                });
+            });
+            if updated.is_ok() {
+                return;
+            }
+            self.inner.borrow_mut().search_window = None;
+        }
+
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.search_opening {
+                if let Some(mode) = force_mode {
+                    inner.pending_force_mode = Some(mode);
+                }
+                return;
+            }
+            inner.search_opening = true;
+            inner.pending_force_mode = force_mode;
+        }
+
+        let t0 = Instant::now();
+        let allow_blur_hide = !self.smoke_mode();
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
+        let (quick, _) = compute_search_rects(work, dpi);
+        let logical_bounds = physical_to_logical_bounds(quick, dpi);
+
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            focus: true,
+            show: true,
+            display_id: find_display_for_rect(quick, dpi, cx),
+            window_background: WindowBackgroundAppearance::Opaque,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+            ..Default::default()
+        };
+
+        let controller = self.clone();
+        cx.spawn(async move |cx| {
+            let task = cx.update(|cx| {
+                let ctrl_for_view = controller.clone();
+                open_window(options, cx, move |window, cx| {
+                    cx.new(|cx| SearchView::new(ctrl_for_view, window, cx, allow_blur_hide))
+                })
+            });
+            let opened = task.await;
+            let Ok((win_handle, view)) = opened else {
+                let mut inner = controller.inner.borrow_mut();
+                inner.search_opening = false;
+                inner.pending_force_mode = None;
+                tracing::error!("failed to open SearchWindow");
+                return;
+            };
+            let final_mode = {
+                let mut inner = controller.inner.borrow_mut();
+                inner.search_opening = false;
+                inner.search_window = Some((win_handle, view.clone()));
+                inner.pending_force_mode.take()
+            };
+            let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            tracing::info!(
+                cold_ms = format_args!("{cold_ms:.2}"),
+                dpi,
+                target = ?quick,
+                "SearchWindow cold open completed"
+            );
+            if let Some(mode) = final_mode {
+                cx.update(|cx| {
+                    let _ = win_handle.update(cx, |_, window, cx| {
+                        view.update(cx, |this, cx| this.animate_to_mode(mode, window, cx));
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Hides the warm search window without destroying it.
+    pub fn hide_search(&self, reason: &str, cx: &mut App) {
+        let existing = self.inner.borrow().search_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.hide(reason, cx);
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    /// Opens the settings window (or focuses the existing one) on `tab`.
+    pub fn open_settings(&self, tab: SettingsTab, cx: &mut App) {
+        let existing = self.inner.borrow().settings_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let mut hwnd_to_focus = None;
+            let updated = win_handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.set_tab(tab, cx);
+                });
+                hwnd_to_focus = PlatformWindow::extract_hwnd(window);
+            });
+            if updated.is_ok() {
+                if let Some(hwnd) = hwnd_to_focus {
+                    cx.spawn(async move |_| {
+                        PlatformWindow::force_foreground(hwnd);
+                    })
+                    .detach();
+                }
+                return;
+            }
+            self.inner.borrow_mut().settings_window = None;
+        }
+
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.settings_opening {
+                return;
+            }
+            inner.settings_opening = true;
+        }
+
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
+        let w = ((SETTINGS_WIDTH_DP * dpi as f32 / 96.0).round() as i32).min((work.w - 48).max(320));
+        let h =
+            ((SETTINGS_HEIGHT_DP * dpi as f32 / 96.0).round() as i32).min((work.h - 48).max(240));
+        let target = PhysRect {
+            x: work.x + (work.w - w) / 2,
+            y: work.y + (work.h - h) / 2,
+            w,
+            h,
+        };
+        let logical_bounds = physical_to_logical_bounds(target, dpi);
+        let min_w = SETTINGS_MIN_WIDTH_DP.min(f32::from(logical_bounds.size.width));
+        let min_h = SETTINGS_MIN_HEIGHT_DP.min(f32::from(logical_bounds.size.height));
+
+        let options = WindowOptions {
+            kind: WindowKind::Normal,
+            titlebar: Some(TitlebarOptions {
+                title: Some("拈来 · 设置".into()),
+                ..Default::default()
+            }),
+            focus: true,
+            show: true,
+            display_id: find_display_for_rect(target, dpi, cx),
+            window_background: WindowBackgroundAppearance::Opaque,
+            is_movable: true,
+            is_resizable: true,
+            is_minimizable: true,
+            window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+            window_min_size: Some(size(px(min_w), px(min_h))),
+            ..Default::default()
+        };
+
+        let controller = self.clone();
+        cx.spawn(async move |cx| {
+            let task = cx.update(|cx| {
+                let ctrl_for_view = controller.clone();
+                open_window(options, cx, move |window, cx| {
+                    cx.new(|cx| SettingsView::new(ctrl_for_view, tab, window, cx))
+                })
+            });
+            let opened = task.await;
+            let Ok((win_handle, view)) = opened else {
+                controller.inner.borrow_mut().settings_opening = false;
+                tracing::error!("failed to open SettingsWindow");
+                return;
+            };
+            let mut inner = controller.inner.borrow_mut();
+            inner.settings_opening = false;
+            inner.settings_window = Some((win_handle, view));
+            tracing::info!(?tab, dpi, "SettingsWindow opened");
+        })
+        .detach();
+    }
+
+    /// Closes the settings window if it is currently open.
+    pub fn close_settings(&self, cx: &mut App) {
+        self.end_hotkey_capture();
+        let existing = self.inner.borrow_mut().settings_window.take();
+        if let Some((win_handle, _)) = existing {
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    /// Clears the tracked settings window handle after the window closes itself.
+    pub(crate) fn clear_settings_handle(&self) {
+        self.end_hotkey_capture();
+        self.inner.borrow_mut().settings_window = None;
+    }
+
+    /// Toggles the frameless tray popover anchored near `icon_rect` with 150ms blur debounce.
+    pub fn toggle_tray_popover(&self, icon_rect: Option<PhysRect>, cx: &mut App) {
+        let existing = self.inner.borrow().tray_popover.clone();
+        if let Some((win_handle, _)) = existing {
+            let closed = win_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+            self.inner.borrow_mut().tray_popover = None;
+            if closed.is_ok() {
+                tracing::debug!("TrayPopover toggled closed");
+                return;
+            }
+        }
+
+        if let Some(blurred_at) = self.inner.borrow().last_popover_blur
+            && blurred_at.elapsed() < TRAY_BLUR_DEBOUNCE
+        {
+            tracing::debug!(
+                elapsed_ms = blurred_at.elapsed().as_secs_f64() * 1000.0,
+                "TrayClick ignored by 150ms blur debounce"
+            );
+            return;
+        }
+
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.tray_opening {
+                return;
+            }
+            inner.tray_opening = true;
+        }
+
+        let allow_blur_close = !self.smoke_mode();
+        let (work, dpi) = if let Some(icon) = icon_rect.filter(|r| r.w > 0 && r.h > 0) {
+            PlatformWindow::monitor_work_area_and_dpi_for_point(
+                icon.x + icon.w / 2,
+                icon.y + icon.h / 2,
+            )
+        } else {
+            PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0)
+        };
+        let target_phys = compute_tray_popover_rect(
+            icon_rect,
+            work,
+            dpi,
+            POPOVER_WIDTH_DP,
+            POPOVER_HEIGHT_DP,
+        );
+        let logical_bounds = physical_to_logical_bounds(target_phys, dpi);
+
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            focus: true,
+            show: true,
+            display_id: find_display_for_rect(target_phys, dpi, cx),
+            window_background: WindowBackgroundAppearance::Opaque,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_bounds: Some(WindowBounds::Windowed(logical_bounds)),
+            ..Default::default()
+        };
+
+        let controller = self.clone();
+        cx.spawn(async move |cx| {
+            let task = cx.update(|cx| {
+                let ctrl_for_view = controller.clone();
+                open_window(options, cx, move |window, cx| {
+                    cx.new(|cx| {
+                        TrayPopoverView::new(ctrl_for_view, icon_rect, allow_blur_close, window, cx)
+                    })
+                })
+            });
+            let opened = task.await;
+            let Ok((win_handle, view)) = opened else {
+                controller.inner.borrow_mut().tray_opening = false;
+                tracing::error!("failed to open TrayPopover");
+                return;
+            };
+            let mut inner = controller.inner.borrow_mut();
+            inner.tray_opening = false;
+            inner.tray_popover = Some((win_handle, view));
+        })
+        .detach();
+    }
+
+    /// Closes the tray popover if it is currently open.
+    pub fn close_tray_popover(&self, cx: &mut App) {
+        let existing = self.inner.borrow_mut().tray_popover.take();
+        if let Some((win_handle, _)) = existing {
+            let _ = win_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    /// Records tray popover closure and optional blur timestamp for click debouncing.
+    pub(crate) fn on_popover_closed(&self, blurred_at: Option<Instant>) {
+        let mut inner = self.inner.borrow_mut();
+        if blurred_at.is_some() {
+            inner.last_popover_blur = blurred_at;
+        }
+        inner.tray_popover = None;
+    }
+
+    /// Switches the active theme live while preserving user typography settings.
+    pub fn set_theme(&self, theme_id: ThemeId, cx: &mut App) -> Result<()> {
+        let (font_family, effective_px) = {
+            let settings = self.services.settings.read();
+            (
+                settings.font_family.clone(),
+                settings.effective_font_size_px(),
+            )
+        };
+        apply_theme_with_typography(theme_id, font_family.as_deref(), effective_px, cx)?;
+        {
+            let mut settings = self.services.settings.write();
+            settings.theme = theme_id;
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services
+            .events
+            .publish(&CoreEvent::ThemeChanged(theme_id));
+        Ok(())
+    }
+
+    /// Updates UI font family, base font size, and UI scale live and persists them.
+    pub fn set_typography(
+        &self,
+        font_family: Option<String>,
+        font_size: u16,
+        ui_scale_percent: u16,
+        cx: &mut App,
+    ) -> Result<()> {
+        let clean_family = font_family
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let clamped_size = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        let clamped_scale = ui_scale_percent.clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+        let (theme, effective_px) = {
+            let mut settings = self.services.settings.write();
+            let mut next = settings.clone();
+            next.font_family = clean_family.clone();
+            next.font_size = clamped_size;
+            next.ui_scale_percent = clamped_scale;
+            next.save(self.services.storage.as_ref())?;
+            let out = (next.theme, next.effective_font_size_px());
+            *settings = next;
+            out
+        };
+        apply_theme_with_typography(theme, clean_family.as_deref(), effective_px, cx)?;
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        self.notify_appearance_changed(cx);
+        Ok(())
+    }
+
+    /// Updates index pause state and persists it to [`AppSettings`].
+    pub fn set_index_paused(&self, paused: bool, cx: &mut App) -> Result<()> {
+        self.services.index_engine.set_paused(paused);
+        {
+            let mut settings = self.services.settings.write();
+            settings.index_paused = paused;
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services.events.publish(&CoreEvent::IndexStatusChanged);
+        self.notify_index_status_changed(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Updates OS auto-launch registration and persists it to [`AppSettings`].
+    pub fn set_auto_launch(&self, enabled: bool, cx: &mut App) -> Result<()> {
+        let Some(autolaunch) = &self.services.autolaunch else {
+            return Err(anyhow!("当前环境不支持开机自启配置"));
+        };
+        autolaunch.set_enabled(enabled)?;
+        {
+            let mut settings = self.services.settings.write();
+            settings.auto_launch = enabled;
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Persists exclusion rules to SQLite and [`AppSettings`], then applies them incrementally.
+    pub fn save_exclusions(&self, config: ExclusionConfig, cx: &mut App) -> Result<RuleDiff> {
+        let diff = self
+            .services
+            .index_engine
+            .apply_exclusion_config(config.clone())?;
+
+        let records = exclusion_rules_to_records(&config.rules);
+        self.services
+            .storage
+            .db()
+            .replace_exclusion_rules(&records)?;
+
+        {
+            let mut settings = self.services.settings.write();
+            settings.exclude_hidden = config.exclude_hidden;
+            settings.exclude_system = config.exclude_system;
+            settings.max_file_size_bytes = config.max_file_size_bytes;
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services.events.publish(&CoreEvent::IndexStatusChanged);
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
+        Ok(diff)
+    }
+
+    /// Persists index root directories and restarts background scanning.
+    pub fn save_index_roots(&self, roots: Vec<String>, cx: &mut App) -> Result<()> {
+        let cleaned: Vec<String> = roots
+            .into_iter()
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .collect();
+        {
+            let mut settings = self.services.settings.write();
+            settings.index_roots = cleaned.clone();
+            settings.save(self.services.storage.as_ref())?;
+        }
+        let path_roots: Vec<PathBuf> = cleaned.into_iter().map(PathBuf::from).collect();
+        self.services.index_engine.start_full_scan(path_roots);
+        self.services.events.publish(&CoreEvent::IndexStatusChanged);
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Enables or disables an extension, persists `disabled_extensions`, and syncs OS hotkeys.
+    pub fn set_extension_enabled(&self, ext_id: &str, enabled: bool, cx: &mut App) -> Result<()> {
+        self.services
+            .ext_manager
+            .write()
+            .set_enabled(ext_id, enabled)?;
+        {
+            let mut settings = self.services.settings.write();
+            if enabled {
+                settings.disabled_extensions.remove(ext_id);
+            } else {
+                settings.disabled_extensions.insert(ext_id.to_owned());
+            }
+            settings.save(self.services.storage.as_ref())?;
+        }
+        let failures = self.sync_os_hotkeys();
+        if !failures.is_empty() {
+            tracing::warn!(?failures, "some global hotkeys failed to sync after toggle");
+        }
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Rebinds a hotkey with conflict detection and OS registration rollback.
+    pub fn rebind_hotkey(&self, binding_id: &str, new_spec: HotkeySpec, cx: &mut App) -> Result<()> {
+        let backend = self
+            .services
+            .hotkeys
+            .clone()
+            .ok_or_else(|| anyhow!("全局快捷键服务未初始化"))?;
+
+        let inner = self.inner.clone();
+        let rebind_res = {
+            let mut mgr = self.services.ext_manager.write();
+            mgr.hotkeys_mut().rebind(
+                binding_id,
+                new_spec.clone(),
+                |spec| {
+                    let os_id = backend.register(spec)?;
+                    inner
+                        .borrow_mut()
+                        .registered_os_hotkeys
+                        .insert(os_id, spec.clone());
+                    Ok(os_id)
+                },
+                |os_id| {
+                    let prev = inner.borrow_mut().registered_os_hotkeys.remove(&os_id);
+                    if let Some(prev_spec) = prev
+                        && let Err(err) = backend.unregister(&prev_spec)
+                    {
+                        tracing::warn!(
+                            os_id,
+                            hotkey = %prev_spec.display(),
+                            error = %err,
+                            "failed to unregister OS hotkey"
+                        );
+                    }
+                },
+            )
+        };
+        rebind_res.map_err(|err| anyhow!("{err}"))?;
+
+        self.services
+            .ext_manager
+            .write()
+            .set_hotkey_override(binding_id, new_spec.clone());
+
+        {
+            let mut settings = self.services.settings.write();
+            settings
+                .hotkey_overrides
+                .insert(binding_id.to_owned(), new_spec.clone());
+            if binding_id == CMD_SEARCH_TOGGLE {
+                settings.quick_search_hotkey = new_spec;
+            }
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services.events.publish(&CoreEvent::HotkeysChanged);
+        self.notify_hotkeys_changed(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Synchronizes all active hotkey bindings and drains deferred unregistrations.
+    pub fn sync_os_hotkeys(&self) -> Vec<(String, String)> {
+        let Some(backend) = self.services.hotkeys.clone() else {
+            return Vec::new();
+        };
+        let inner = self.inner.clone();
+        let failures = {
+            let mut mgr = self.services.ext_manager.write();
+            mgr.hotkeys_mut().sync_os_hotkeys(
+                |spec| {
+                    let os_id = backend.register(spec)?;
+                    inner
+                        .borrow_mut()
+                        .registered_os_hotkeys
+                        .insert(os_id, spec.clone());
+                    Ok(os_id)
+                },
+                |os_id| {
+                    let prev = inner.borrow_mut().registered_os_hotkeys.remove(&os_id);
+                    if let Some(prev_spec) = prev
+                        && let Err(err) = backend.unregister(&prev_spec)
+                    {
+                        tracing::warn!(
+                            os_id,
+                            hotkey = %prev_spec.display(),
+                            error = %err,
+                            "failed to unregister stale OS hotkey"
+                        );
+                    }
+                },
+            )
+        };
+        failures
+            .into_iter()
+            .map(|(id, err)| (id, err.to_string()))
+            .collect()
+    }
+
+    /// Temporarily releases all OS-registered hotkeys while recording a new shortcut.
+    ///
+    /// Idempotent if called while capture mode is already active.
+    pub fn begin_hotkey_capture(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.hotkey_capture_active {
+                return;
+            }
+            inner.hotkey_capture_active = true;
+        }
+        let os_ids = self
+            .services
+            .ext_manager
+            .write()
+            .hotkeys_mut()
+            .suspend_os_hotkeys();
+        if let Some(backend) = self.services.hotkeys.clone() {
+            let specs: Vec<HotkeySpec> = {
+                let mut inner = self.inner.borrow_mut();
+                let mut collected = Vec::with_capacity(os_ids.len());
+                for os_id in os_ids {
+                    if let Some(spec) = inner.registered_os_hotkeys.remove(&os_id) {
+                        collected.push(spec);
+                    }
+                }
+                for (_, spec) in inner.registered_os_hotkeys.drain() {
+                    collected.push(spec);
+                }
+                collected
+            };
+            for spec in specs {
+                if let Err(err) = backend.unregister(&spec) {
+                    tracing::warn!(
+                        hotkey = %spec.display(),
+                        error = %err,
+                        "failed to unregister OS hotkey while entering capture mode"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Exits hotkey capture mode and re-registers all suspended global hotkeys.
+    ///
+    /// Idempotent if capture mode is not active.
+    pub fn end_hotkey_capture(&self) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.hotkey_capture_active {
+                return;
+            }
+            inner.hotkey_capture_active = false;
+        }
+        let failures = self.sync_os_hotkeys();
+        if !failures.is_empty() {
+            tracing::warn!(
+                ?failures,
+                "some global hotkeys failed to restore after capture mode"
+            );
+        }
+    }
+
+    /// Routes a pressed OS hotkey ID to its registered command.
+    pub fn handle_os_hotkey(&self, os_id: u32, cx: &mut App) {
+        if self.inner.borrow().hotkey_capture_active {
+            tracing::debug!(os_id, "global hotkey ignored during hotkey capture");
+            return;
+        }
+        let target = self
+            .services
+            .ext_manager
+            .read()
+            .hotkeys()
+            .lookup_command_by_os_id(os_id);
+        if let Some((binding_id, cmd_id)) = target {
+            tracing::debug!(os_id, binding_id, cmd_id, "global hotkey triggered");
+            if let Err(err) = self.execute_command(&cmd_id, None, cx) {
+                tracing::warn!(cmd_id, error = %err, "hotkey command failed");
+            }
+        } else {
+            tracing::debug!(os_id, "unmapped global hotkey event ignored");
+        }
+    }
+
+    /// Executes a core or extension-provided file context-menu action on `entry`.
+    ///
+    /// Win32 Shell operations (`open_path`, `reveal_in_explorer`, `move_to_trash`) run on
+    /// background threads so nested modal/DDE message loops never re-enter GPUI's borrows.
+    pub fn execute_file_action(
+        &self,
+        action_id: &str,
+        entry: &FileEntry,
+        cx: &mut App,
+    ) -> Result<()> {
+        match action_id {
+            CMD_FILE_OPEN => {
+                let file_ops = Arc::clone(&self.services.file_ops);
+                let storage = Arc::clone(&self.services.storage);
+                let path = PathBuf::from(&entry.path);
+                let path_str = entry.path.clone();
+                let name = entry.name.clone();
+                let category_label = entry.category.label();
+                std::thread::Builder::new()
+                    .name("nianlai-shell-open".into())
+                    .spawn(move || match file_ops.open_path(&path) {
+                        Ok(()) => {
+                            if let Err(err) =
+                                storage.db().record_mru_open(&path_str, &name, category_label)
+                            {
+                                tracing::warn!(error = %err, "failed to record MRU open");
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(path = %path_str, error = %err, "failed to open path");
+                        }
+                    })
+                    .with_context(|| format!("无法启动打开线程：{}", entry.name))?;
+                self.hide_search("open_item", cx);
+                Ok(())
+            }
+            CMD_FILE_REVEAL => {
+                let file_ops = Arc::clone(&self.services.file_ops);
+                let path = PathBuf::from(&entry.path);
+                let path_str = entry.path.clone();
+                std::thread::Builder::new()
+                    .name("nianlai-shell-reveal".into())
+                    .spawn(move || {
+                        if let Err(err) = file_ops.reveal_in_explorer(&path) {
+                            tracing::error!(
+                                path = %path_str,
+                                error = %err,
+                                "failed to reveal path in explorer"
+                            );
+                        }
+                    })
+                    .with_context(|| format!("无法启动定位线程：{}", entry.name))?;
+                Ok(())
+            }
+            CMD_FILE_COPY_PATH => {
+                cx.write_to_clipboard(ClipboardItem::new_string(entry.path.clone()));
+                Ok(())
+            }
+            CMD_FILE_DELETE => {
+                let file_ops = Arc::clone(&self.services.file_ops);
+                let path = PathBuf::from(&entry.path);
+                let path_str = entry.path.clone();
+                let (done_tx, done_rx) = async_channel::bounded::<bool>(1);
+                std::thread::Builder::new()
+                    .name("nianlai-shell-trash".into())
+                    .spawn(move || match file_ops.move_to_trash(&path) {
+                        Ok(()) => {
+                            let _ = done_tx.try_send(true);
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                path = %path_str,
+                                error = %err,
+                                "failed to move path to trash"
+                            );
+                            let _ = done_tx.try_send(false);
+                        }
+                    })
+                    .with_context(|| format!("无法启动回收站线程：{}", entry.name))?;
+                let controller = self.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(true) = done_rx.recv().await {
+                        cx.update(|cx| controller.notify_search_refresh(cx));
+                    }
+                })
+                .detach();
+                Ok(())
+            }
+            other => self
+                .services
+                .ext_manager
+                .read()
+                .execute_command(other, Some(&entry.path))
+                .map_err(|err| anyhow!("{err}")),
+        }
+    }
+
+    /// Renames `entry` to `new_name` within its parent directory.
+    pub fn rename_file(&self, entry: &FileEntry, new_name: &str, cx: &mut App) -> Result<PathBuf> {
+        let new_path = self
+            .services
+            .file_ops
+            .rename_path(Path::new(&entry.path), new_name)
+            .with_context(|| format!("重命名失败：{} -> {new_name}", entry.name))?;
+        self.notify_search_refresh(cx);
+        Ok(new_path)
+    }
+
+    /// Clears rebuildable `Cache` and `Temp` storage buckets and returns reclaimed byte count.
+    pub fn clear_rebuildable_cache(&self, cx: &mut App) -> Result<u64> {
+        let cache = self.services.storage.clear_bucket(StorageBucket::Cache)?;
+        let temp = self.services.storage.clear_bucket(StorageBucket::Temp)?;
+        cx.refresh_windows();
+        Ok(cache + temp)
+    }
+
+    /// Opens the resolved physical storage root directory in the OS file manager on a background thread.
+    pub fn open_data_dir(&self) -> Result<()> {
+        let root = self.services.storage.info().root_dir.clone();
+        let file_ops = Arc::clone(&self.services.file_ops);
+        let root_for_ctx = root.clone();
+        std::thread::Builder::new()
+            .name("nianlai-shell-open-dir".into())
+            .spawn(move || {
+                if let Err(err) = file_ops.open_path(&root) {
+                    tracing::error!(
+                        path = %root.display(),
+                        error = %err,
+                        "failed to open data directory"
+                    );
+                }
+            })
+            .with_context(|| format!("无法打开数据目录：{}", root_for_ctx.display()))?;
+        Ok(())
+    }
+
+    /// Dispatches a core command directly or delegates extension commands to [`ExtensionManager`].
+    pub fn execute_command(
+        &self,
+        cmd_id: &str,
+        payload: Option<&str>,
+        cx: &mut App,
+    ) -> Result<()> {
+        match cmd_id {
+            CMD_SEARCH_TOGGLE => {
+                self.open_or_toggle_search(true, None, cx);
+                Ok(())
+            }
+            CMD_SEARCH_FULL => {
+                self.open_or_toggle_search(false, Some(SearchMode::Full), cx);
+                Ok(())
+            }
+            CMD_SETTINGS_OPEN => {
+                self.open_settings(SettingsTab::General, cx);
+                Ok(())
+            }
+            CMD_APP_QUIT => {
+                self.quit(cx);
+                Ok(())
+            }
+            other => self
+                .services
+                .ext_manager
+                .read()
+                .execute_command(other, payload)
+                .map_err(|err| anyhow!("{err}")),
+        }
+    }
+
+    /// Unregisters OS hotkeys, stops background indexing, and terminates the application.
+    pub fn quit(&self, cx: &mut App) {
+        self.inner.borrow_mut().hotkey_capture_active = false;
+        if let Some(backend) = self.services.hotkeys.clone() {
+            let specs: Vec<HotkeySpec> = self
+                .inner
+                .borrow_mut()
+                .registered_os_hotkeys
+                .drain()
+                .map(|(_, spec)| spec)
+                .collect();
+            for spec in specs {
+                if let Err(err) = backend.unregister(&spec) {
+                    tracing::warn!(
+                        hotkey = %spec.display(),
+                        error = %err,
+                        "failed to unregister hotkey on quit"
+                    );
+                }
+            }
+        }
+        self.services.index_engine.stop();
+        cx.quit();
+    }
+
+    /// Notifies any open search, settings, or tray popover view to refresh live index stats.
+    pub fn notify_index_status_changed(&self, cx: &mut App) {
+        let (search_win, settings_win, tray_win) = {
+            let inner = self.inner.borrow();
+            (
+                inner.search_window.clone(),
+                inner.settings_window.clone(),
+                inner.tray_popover.clone(),
+            )
+        };
+        if let Some((win_handle, view)) = search_win {
+            let _ = win_handle.update(cx, |_, window, cx| {
+                view.update(cx, |this, cx| this.refresh_index_status(window, cx));
+            });
+        }
+        if let Some((win_handle, view)) = settings_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_index_status(cx));
+            });
+        }
+        if let Some((win_handle, view)) = tray_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_index_status(cx));
+            });
+        }
+    }
+
+    fn notify_appearance_changed(&self, cx: &mut App) {
+        let existing = self.inner.borrow().search_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_appearance(cx));
+            });
+        }
+        cx.refresh_windows();
+    }
+
+    fn notify_search_refresh(&self, cx: &mut App) {
+        let existing = self.inner.borrow().search_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_search(cx));
+            });
+        }
+    }
+
+    fn notify_hotkeys_changed(&self, cx: &mut App) {
+        let (search_win, tray_win) = {
+            let inner = self.inner.borrow();
+            (inner.search_window.clone(), inner.tray_popover.clone())
+        };
+        if let Some((win_handle, view)) = search_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_hotkeys(cx));
+            });
+        }
+        if let Some((win_handle, view)) = tray_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_hotkeys(cx));
+            });
+        }
+    }
+}
+
+/// Runs the automated Phase 1 end-to-end UI smoke sequence for `--smoke-test`.
+pub fn run_smoke_sequence(controller: UiController, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let timer = |ms: u64| cx.background_executor().timer(Duration::from_millis(ms));
+        tracing::info!("SMOKE: idle baseline (0 visible windows)");
+
+        // Step 0: Verify QuitMode::Explicit keeps the app alive after sole window closes.
+        timer(250).await;
+        tracing::info!("SMOKE: step 0 - open and close sole TrayPopover (must stay alive)");
+        let work = PlatformWindow::primary_work_area();
+        let fake_icon = PhysRect {
+            x: work.x + work.w - 140,
+            y: work.y + work.h + 4,
+            w: 24,
+            h: 24,
+        };
+        cx.update(|cx| controller.toggle_tray_popover(Some(fake_icon), cx));
+        timer(300).await;
+        cx.update(|cx| controller.close_tray_popover(cx));
+        timer(250).await;
+        tracing::info!("SMOKE: step 0 passed - app remained alive after closing sole window");
+
+        // Step 1: Cold open SearchWindow.
+        tracing::info!("SMOKE: step 1 - cold open SearchWindow");
+        cx.update(|cx| controller.open_or_toggle_search(false, None, cx));
+        timer(600).await;
+
+        // Step 2: Animate Quick -> Full (280ms).
+        tracing::info!("SMOKE: step 2 - animate Quick -> Full (280ms)");
+        cx.update(|cx| controller.open_or_toggle_search(true, None, cx));
+        timer(700).await;
+
+        // Step 3: Theme switch Teal -> Dark -> Teal while Full Search is open.
+        tracing::info!("SMOKE: step 3 - theme switch Teal -> Dark -> Teal in Full mode");
+        cx.update(|cx| {
+            if let Err(err) = controller.set_theme(ThemeId::Dark, cx) {
+                tracing::error!(error = %err, "SMOKE: failed to switch to Dark theme");
+            }
+        });
+        timer(350).await;
+        cx.update(|cx| {
+            if let Err(err) = controller.set_theme(ThemeId::Teal, cx) {
+                tracing::error!(error = %err, "SMOKE: failed to switch back to Teal theme");
+            }
+        });
+        timer(300).await;
+
+        // Step 4: Animate Full -> Quick (280ms).
+        tracing::info!("SMOKE: step 4 - animate Full -> Quick (280ms)");
+        cx.update(|cx| controller.open_or_toggle_search(true, None, cx));
+        timer(700).await;
+
+        // Step 5: Open SettingsWindow and walk through all 6 tabs.
+        tracing::info!("SMOKE: step 5 - open SettingsWindow and cycle all 6 tabs");
+        cx.update(|cx| controller.open_settings(SettingsTab::General, cx));
+        timer(350).await;
+        for &tab in SettingsTab::all().iter().skip(1) {
+            cx.update(|cx| controller.open_settings(tab, cx));
+            timer(200).await;
+        }
+        cx.update(|cx| controller.close_settings(cx));
+        timer(250).await;
+
+        // Step 6: Open & close TrayPopover.
+        tracing::info!("SMOKE: step 6 - open & close TrayPopover");
+        cx.update(|cx| controller.toggle_tray_popover(Some(fake_icon), cx));
+        timer(400).await;
+        cx.update(|cx| controller.close_tray_popover(cx));
+        timer(250).await;
+
+        // Step 7: Quit cleanly.
+        tracing::info!("SMOKE: step 7 - smoke sequence complete; quitting cleanly");
+        cx.update(|cx| controller.quit(cx));
+    })
+    .detach();
+}

@@ -1,0 +1,20 @@
+[package]
+name = "nianlai-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianlai-ext-sdk.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+globset.workspace = true
+notify.workspace = true
+ib-pinyin.workspace = true
+nucleo-matcher.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

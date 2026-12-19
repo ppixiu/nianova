@@ -1,0 +1,866 @@
+//! Compact parent-id arena storing indexed directories, files, and app entries.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{MAIN_SEPARATOR, Path};
+
+use nianlai_ext_sdk::{FileCategory, FileEntry};
+use serde::{Deserialize, Serialize};
+
+use crate::exclusion::{ExclusionMatcher, normalize_dir_key, normalize_path_for_match};
+
+/// Sentinel parent ID indicating a root directory node.
+pub const NO_PARENT: u32 = u32::MAX;
+
+/// Entry name contains at least one CJK ideograph.
+pub const FLAG_HAS_CJK: u8 = 1 << 0;
+/// Entry carries the hidden attribute (or dotfile on Unix).
+pub const FLAG_HIDDEN: u8 = 1 << 1;
+/// Entry carries the system attribute.
+pub const FLAG_SYSTEM: u8 = 1 << 2;
+/// Entry represents a directory/folder.
+pub const FLAG_IS_DIR: u8 = 1 << 3;
+
+/// Active indexing mode displayed in the search footer and settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexMode {
+    ServiceConnected,
+    FallbackDirIndex,
+    Paused,
+}
+
+impl IndexMode {
+    /// Human-readable Chinese label for UI display.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ServiceConnected => "索引服务模式",
+            Self::FallbackDirIndex => "目录索引模式",
+            Self::Paused => "已暂停",
+        }
+    }
+}
+
+/// Snapshot of live index status and counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub mode: IndexMode,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub last_updated_ts: i64,
+    pub is_paused: bool,
+    pub is_scanning: bool,
+}
+
+/// Per-category match counts computed before applying the selected category filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCounts {
+    pub all: usize,
+    pub app: usize,
+    pub document: usize,
+    pub image: usize,
+    pub video: usize,
+    pub audio: usize,
+    pub code: usize,
+    pub archive: usize,
+    pub folder: usize,
+    pub other: usize,
+}
+
+impl CategoryCounts {
+    /// Returns the count for `category`.
+    pub fn get(&self, category: FileCategory) -> usize {
+        match category {
+            FileCategory::All => self.all,
+            FileCategory::App => self.app,
+            FileCategory::Document => self.document,
+            FileCategory::Image => self.image,
+            FileCategory::Video => self.video,
+            FileCategory::Audio => self.audio,
+            FileCategory::Code => self.code,
+            FileCategory::Archive => self.archive,
+            FileCategory::Folder => self.folder,
+            FileCategory::Other => self.other,
+        }
+    }
+
+    /// Increments the total count and the bucket corresponding to `category`.
+    pub fn inc(&mut self, category: FileCategory) {
+        self.all += 1;
+        match category {
+            FileCategory::All => {}
+            FileCategory::App => self.app += 1,
+            FileCategory::Document => self.document += 1,
+            FileCategory::Image => self.image += 1,
+            FileCategory::Video => self.video += 1,
+            FileCategory::Audio => self.audio += 1,
+            FileCategory::Code => self.code += 1,
+            FileCategory::Archive => self.archive += 1,
+            FileCategory::Folder => self.folder += 1,
+            FileCategory::Other => self.other += 1,
+        }
+    }
+
+    /// Adds counts from `other` into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.all += other.all;
+        self.app += other.app;
+        self.document += other.document;
+        self.image += other.image;
+        self.video += other.video;
+        self.audio += other.audio;
+        self.code += other.code;
+        self.archive += other.archive;
+        self.folder += other.folder;
+        self.other += other.other;
+    }
+}
+
+/// Compact directory tree node referencing a segment inside [`IndexStore`]'s string pool.
+#[derive(Clone, Copy, Debug)]
+pub struct DirNode {
+    pub parent: u32,
+    pub name_off: u32,
+    pub name_len: u16,
+    pub flags: u8,
+    pub alive: bool,
+}
+
+/// Compact file (or folder) entry referencing segments inside [`IndexStore`]'s string pool.
+#[derive(Clone, Copy, Debug)]
+pub struct FileNode {
+    pub id: u64,
+    pub parent: u32,
+    pub name_off: u32,
+    pub name_len: u16,
+    pub ext_off: u32,
+    pub ext_len: u16,
+    pub category: FileCategory,
+    pub size_bytes: u64,
+    pub modified_ts: i64,
+    pub flags: u8,
+    pub alive: bool,
+}
+
+/// Compact parent-id arena holding indexed directories, files, and launcher apps.
+pub struct IndexStore {
+    pool: String,
+    dirs: Vec<DirNode>,
+    files: Vec<FileNode>,
+    dir_map: HashMap<String, u32>,
+    ext_intern: HashMap<String, (u32, u16)>,
+    apps: Vec<FileEntry>,
+    next_id: u64,
+    alive_dirs: usize,
+    alive_files: usize,
+}
+
+impl Default for IndexStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IndexStore {
+    /// Creates an empty index store.
+    pub fn new() -> Self {
+        Self {
+            pool: String::new(),
+            dirs: Vec::new(),
+            files: Vec::new(),
+            dir_map: HashMap::new(),
+            ext_intern: HashMap::new(),
+            apps: Vec::new(),
+            next_id: 1,
+            alive_dirs: 0,
+            alive_files: 0,
+        }
+    }
+
+    /// Removes all directories, files, and apps from the store.
+    pub fn clear(&mut self) {
+        self.pool.clear();
+        self.dirs.clear();
+        self.files.clear();
+        self.dir_map.clear();
+        self.ext_intern.clear();
+        self.apps.clear();
+        self.next_id = 1;
+        self.alive_dirs = 0;
+        self.alive_files = 0;
+    }
+
+    /// Replaces the launcher app entries, deduplicating by normalized path.
+    pub fn replace_apps(&mut self, apps: Vec<FileEntry>) {
+        let mut seen = HashSet::with_capacity(apps.len());
+        let mut deduped = Vec::with_capacity(apps.len());
+        for mut app in apps {
+            let key = normalize_dir_key(&app.path);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            if app.id == 0 {
+                app.id = self.alloc_id();
+            }
+            deduped.push(app);
+        }
+        self.apps = deduped;
+    }
+
+    /// Returns a cloned list of registered launcher app entries.
+    pub fn apps(&self) -> Vec<FileEntry> {
+        self.apps.clone()
+    }
+
+    /// Inserts (or revives) a directory node and returns its arena ID.
+    pub fn insert_dir(&mut self, parent: u32, name: &str, is_hidden: bool, is_system: bool) -> u32 {
+        let full_path = self.materialize_path(parent, name);
+        let key = normalize_dir_key(&full_path);
+        let flags = build_flags(name, is_hidden, is_system, true);
+
+        if let Some(&existing_id) = self.dir_map.get(&key) {
+            let node = &mut self.dirs[existing_id as usize];
+            if !node.alive {
+                node.alive = true;
+                self.alive_dirs += 1;
+            }
+            node.flags = flags;
+            return existing_id;
+        }
+
+        let (name_off, name_len) = self.intern_raw(name);
+        let id = self.dirs.len() as u32;
+        self.dirs.push(DirNode {
+            parent,
+            name_off,
+            name_len,
+            flags,
+            alive: true,
+        });
+        self.dir_map.insert(key, id);
+        self.alive_dirs += 1;
+        id
+    }
+
+    /// Inserts a file (or folder if `category == FileCategory::Folder`) node and returns its ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_file(
+        &mut self,
+        parent: u32,
+        name: &str,
+        ext: &str,
+        category: FileCategory,
+        size_bytes: u64,
+        modified_ts: i64,
+        is_hidden: bool,
+        is_system: bool,
+    ) -> u64 {
+        let id = self.alloc_id();
+        let is_dir = category == FileCategory::Folder;
+        let (name_off, name_len) = self.intern_raw(name);
+        let (ext_off, ext_len) = self.intern_ext(ext);
+        let flags = build_flags(name, is_hidden, is_system, is_dir);
+        self.files.push(FileNode {
+            id,
+            parent,
+            name_off,
+            name_len,
+            ext_off,
+            ext_len,
+            category,
+            size_bytes,
+            modified_ts,
+            flags,
+            alive: true,
+        });
+        self.alive_files += 1;
+        id
+    }
+
+    /// Inserts or updates a file or directory entry by path.
+    pub fn upsert_entry(&mut self, entry: &FileEntry) {
+        let parent_str = if entry.parent_dir.is_empty() {
+            Path::new(&entry.path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            entry.parent_dir.clone()
+        };
+
+        let parent_id = if parent_str.is_empty() {
+            NO_PARENT
+        } else {
+            self.ensure_dir_chain(Path::new(&parent_str))
+        };
+
+        if entry.is_dir {
+            self.insert_dir(parent_id, &entry.name, entry.is_hidden, entry.is_system);
+        }
+
+        let flags = build_flags(&entry.name, entry.is_hidden, entry.is_system, entry.is_dir);
+        let ext = if entry.is_dir { "" } else { entry.extension.as_str() };
+        let category = if entry.is_dir {
+            FileCategory::Folder
+        } else {
+            entry.category
+        };
+
+        if let Some(idx) = self.find_file_index(parent_id, &entry.name, entry.is_dir) {
+            let (ext_off, ext_len) = self.intern_ext(ext);
+            let node = &mut self.files[idx];
+            if !node.alive {
+                node.alive = true;
+                self.alive_files += 1;
+            }
+            node.ext_off = ext_off;
+            node.ext_len = ext_len;
+            node.category = category;
+            node.size_bytes = entry.size_bytes;
+            node.modified_ts = entry.modified_ts;
+            node.flags = flags;
+            return;
+        }
+
+        self.insert_file(
+            parent_id,
+            &entry.name,
+            ext,
+            category,
+            entry.size_bytes,
+            entry.modified_ts,
+            entry.is_hidden,
+            entry.is_system,
+        );
+    }
+
+    /// Marks the file or directory subtree at `path` as dead.
+    pub fn remove_path(&mut self, path: &Path) {
+        let key = normalize_path_for_match(path);
+        if let Some(&dir_id) = self.dir_map.get(&key) {
+            self.remove_dir_subtree(dir_id);
+            return;
+        }
+
+        let Some(name) = path.file_name().map(|s| s.to_string_lossy()) else {
+            return;
+        };
+        let parent_id = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                let pkey = normalize_path_for_match(parent);
+                match self.dir_map.get(&pkey) {
+                    Some(&id) => id,
+                    None => return,
+                }
+            }
+            _ => NO_PARENT,
+        };
+
+        for node in &mut self.files {
+            if node.alive
+                && node.parent == parent_id
+                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name.as_ref())
+            {
+                node.alive = false;
+                self.alive_files -= 1;
+            }
+        }
+    }
+
+    /// Prunes all indexed entries matching `matcher` in memory without scanning disk.
+    ///
+    /// Returns the number of alive file/folder entries removed.
+    pub fn prune(&mut self, matcher: &ExclusionMatcher) -> usize {
+        let dir_count = self.dirs.len();
+        let mut dir_excluded = vec![false; dir_count];
+        let mut dir_paths: Vec<Option<String>> = vec![None; dir_count];
+
+        for i in 0..dir_count {
+            let dir = self.dirs[i];
+            if !dir.alive {
+                continue;
+            }
+            let name = slice_str(&self.pool, dir.name_off, dir.name_len);
+            let full = self.materialize_dir(i as u32);
+            let is_hidden = (dir.flags & FLAG_HIDDEN) != 0;
+            let is_system = (dir.flags & FLAG_SYSTEM) != 0;
+            let excluded = if dir.parent == NO_PARENT {
+                matcher.should_exclude_root_dir(Path::new(&full), name)
+            } else {
+                matcher.should_exclude_dir(Path::new(&full), name, is_hidden, is_system)
+            };
+            if excluded {
+                dir_excluded[i] = true;
+            } else {
+                dir_paths[i] = Some(full);
+            }
+        }
+
+        // Propagate exclusion from parents to descendants (handles revived slots out of order).
+        loop {
+            let mut changed = false;
+            for i in 0..dir_count {
+                if dir_excluded[i] || !self.dirs[i].alive {
+                    continue;
+                }
+                let p = self.dirs[i].parent;
+                if p != NO_PARENT && dir_excluded[p as usize] {
+                    dir_excluded[i] = true;
+                    dir_paths[i] = None;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (i, &excluded) in dir_excluded.iter().enumerate() {
+            if excluded && self.dirs[i].alive {
+                self.dirs[i].alive = false;
+                self.alive_dirs -= 1;
+            }
+        }
+
+        let mut pruned_files = 0usize;
+        let mut scratch = String::new();
+        for node in &mut self.files {
+            if !node.alive {
+                continue;
+            }
+            let excluded = if node.parent != NO_PARENT && dir_excluded[node.parent as usize] {
+                true
+            } else {
+                let name = slice_str(&self.pool, node.name_off, node.name_len);
+                let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+                let is_hidden = (node.flags & FLAG_HIDDEN) != 0;
+                let is_system = (node.flags & FLAG_SYSTEM) != 0;
+
+                scratch.clear();
+                if node.parent != NO_PARENT
+                    && let Some(dir_path) = dir_paths[node.parent as usize].as_deref()
+                {
+                    join_into(&mut scratch, dir_path, name);
+                } else {
+                    scratch.push_str(name);
+                }
+                let full_path = Path::new(&scratch);
+                if is_dir {
+                    if node.parent == NO_PARENT {
+                        matcher.should_exclude_root_dir(full_path, name)
+                    } else {
+                        matcher.should_exclude_dir(full_path, name, is_hidden, is_system)
+                    }
+                } else {
+                    let ext = slice_str(&self.pool, node.ext_off, node.ext_len);
+                    matcher.should_exclude_leaf_file(
+                        full_path,
+                        name,
+                        ext,
+                        node.size_bytes,
+                        is_hidden,
+                        is_system,
+                    )
+                }
+            };
+
+            if excluded {
+                node.alive = false;
+                self.alive_files -= 1;
+                pruned_files += 1;
+            }
+        }
+
+        pruned_files
+    }
+
+    /// Materializes a [`FileEntry`] for the file node at `idx`.
+    pub fn materialize_entry(&self, idx: usize) -> FileEntry {
+        let node = self.files[idx];
+        let name = self.pool_str(node.name_off, node.name_len).to_owned();
+        let ext = self.pool_str(node.ext_off, node.ext_len).to_owned();
+        let parent_dir = if node.parent == NO_PARENT {
+            String::new()
+        } else {
+            self.materialize_dir(node.parent)
+        };
+        let path = self.materialize_path(node.parent, &name);
+        FileEntry {
+            id: node.id,
+            name,
+            path,
+            parent_dir,
+            extension: ext,
+            category: node.category,
+            size_bytes: node.size_bytes,
+            modified_ts: node.modified_ts,
+            is_dir: (node.flags & FLAG_IS_DIR) != 0,
+            is_hidden: (node.flags & FLAG_HIDDEN) != 0,
+            is_system: (node.flags & FLAG_SYSTEM) != 0,
+        }
+    }
+
+    /// Reconstructs the full path for `name` under `parent`.
+    pub fn materialize_path(&self, parent: u32, name: &str) -> String {
+        if parent == NO_PARENT {
+            return name.to_owned();
+        }
+        let dir_path = self.materialize_dir(parent);
+        let mut out = String::with_capacity(dir_path.len() + 1 + name.len());
+        join_into(&mut out, &dir_path, name);
+        out
+    }
+
+    /// Reconstructs the full path of directory `dir_id`.
+    pub fn materialize_dir(&self, dir_id: u32) -> String {
+        let mut segments = Vec::new();
+        let mut cur = dir_id;
+        while cur != NO_PARENT {
+            let dir = &self.dirs[cur as usize];
+            segments.push(self.pool_str(dir.name_off, dir.name_len));
+            cur = dir.parent;
+        }
+        let mut out = String::new();
+        for seg in segments.into_iter().rev() {
+            if out.is_empty() {
+                out.push_str(seg);
+            } else {
+                append_segment(&mut out, seg);
+            }
+        }
+        out
+    }
+
+    /// Returns the number of alive file (and folder) entries in the arena.
+    pub fn len(&self) -> usize {
+        self.alive_files
+    }
+
+    /// Returns `true` when there are no alive file entries.
+    pub fn is_empty(&self) -> bool {
+        self.alive_files == 0
+    }
+
+    /// Returns the number of alive directory nodes in the arena.
+    pub fn dir_count(&self) -> usize {
+        self.alive_dirs
+    }
+
+    /// Estimates heap memory used by the arena buffers (excluding app entries).
+    pub fn estimated_bytes(&self) -> usize {
+        self.pool.capacity()
+            + self.dirs.capacity() * std::mem::size_of::<DirNode>()
+            + self.files.capacity() * std::mem::size_of::<FileNode>()
+            + self
+                .dir_map
+                .keys()
+                .map(|k| k.capacity() + std::mem::size_of::<(String, u32)>())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn files(&self) -> &[FileNode] {
+        &self.files
+    }
+
+    pub(crate) fn dirs(&self) -> &[DirNode] {
+        &self.dirs
+    }
+
+    pub(crate) fn apps_slice(&self) -> &[FileEntry] {
+        &self.apps
+    }
+
+    pub(crate) fn pool_str(&self, off: u32, len: u16) -> &str {
+        slice_str(&self.pool, off, len)
+    }
+
+    pub(crate) fn dir_id_by_path(&self, normalized_dir_key: &str) -> Option<u32> {
+        self.dir_map.get(normalized_dir_key).copied()
+    }
+
+    /// Ensures every directory along `dir_path` exists in the arena and returns its ID.
+    pub(crate) fn ensure_dir_chain(&mut self, dir_path: &Path) -> u32 {
+        let key = normalize_path_for_match(dir_path);
+        if let Some(&id) = self.dir_map.get(&key) {
+            let mut cur = id;
+            while cur != NO_PARENT {
+                let node = &mut self.dirs[cur as usize];
+                if !node.alive {
+                    node.alive = true;
+                    self.alive_dirs += 1;
+                }
+                cur = node.parent;
+            }
+            return id;
+        }
+
+        let mut ancestors: Vec<&Path> = dir_path
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        ancestors.reverse();
+
+        let mut parent = NO_PARENT;
+        for anc in ancestors {
+            let seg = if anc.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+                anc.to_string_lossy()
+            } else {
+                anc.file_name()
+                    .map(|s| s.to_string_lossy())
+                    .unwrap_or_else(|| anc.to_string_lossy())
+            };
+            parent = self.insert_dir(parent, seg.as_ref(), false, false);
+        }
+        parent
+    }
+
+    /// Builds a transient lookup of alive file nodes to make targeted rescans O(N + M).
+    pub(crate) fn alive_file_key_map(&self) -> HashMap<(u32, String, bool), usize> {
+        let mut map = HashMap::with_capacity(self.alive_files);
+        for (idx, node) in self.files.iter().enumerate() {
+            if node.alive {
+                let name = self.pool_str(node.name_off, node.name_len);
+                let is_dir = (node.flags & FLAG_IS_DIR) != 0;
+                map.insert((node.parent, key_name(name), is_dir), idx);
+            }
+        }
+        map
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_file_with_index(
+        &mut self,
+        parent: u32,
+        name: &str,
+        ext: &str,
+        category: FileCategory,
+        size_bytes: u64,
+        modified_ts: i64,
+        is_hidden: bool,
+        is_system: bool,
+    ) -> usize {
+        self.insert_file(
+            parent,
+            name,
+            ext,
+            category,
+            size_bytes,
+            modified_ts,
+            is_hidden,
+            is_system,
+        );
+        self.files.len() - 1
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_file_node(
+        &mut self,
+        idx: usize,
+        ext: &str,
+        category: FileCategory,
+        size_bytes: u64,
+        modified_ts: i64,
+        is_hidden: bool,
+        is_system: bool,
+    ) {
+        let name = self.pool_str(self.files[idx].name_off, self.files[idx].name_len);
+        let is_dir = (self.files[idx].flags & FLAG_IS_DIR) != 0;
+        let flags = build_flags(name, is_hidden, is_system, is_dir);
+        let (ext_off, ext_len) = self.intern_ext(ext);
+        let node = &mut self.files[idx];
+        node.ext_off = ext_off;
+        node.ext_len = ext_len;
+        node.category = category;
+        node.size_bytes = size_bytes;
+        node.modified_ts = modified_ts;
+        node.flags = flags;
+    }
+
+    fn remove_dir_subtree(&mut self, root_dir_id: u32) {
+        let dir_count = self.dirs.len();
+        let mut removed = vec![false; dir_count];
+        let root_parent = self.dirs[root_dir_id as usize].parent;
+        let root_name_off = self.dirs[root_dir_id as usize].name_off;
+        let root_name_len = self.dirs[root_dir_id as usize].name_len;
+        removed[root_dir_id as usize] = true;
+
+        loop {
+            let mut changed = false;
+            for (i, dir) in self.dirs.iter().enumerate() {
+                if removed[i] || !dir.alive {
+                    continue;
+                }
+                if dir.parent != NO_PARENT && removed[dir.parent as usize] {
+                    removed[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for (i, &dead) in removed.iter().enumerate() {
+            if dead && self.dirs[i].alive {
+                self.dirs[i].alive = false;
+                self.alive_dirs -= 1;
+            }
+        }
+
+        let root_name = slice_str(&self.pool, root_name_off, root_name_len);
+        for node in &mut self.files {
+            if !node.alive {
+                continue;
+            }
+            let in_subtree = node.parent != NO_PARENT && removed[node.parent as usize];
+            let is_root_folder_entry = (node.flags & FLAG_IS_DIR) != 0
+                && node.parent == root_parent
+                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), root_name);
+            if in_subtree || is_root_folder_entry {
+                node.alive = false;
+                self.alive_files -= 1;
+            }
+        }
+    }
+
+    fn find_file_index(&self, parent: u32, name: &str, is_dir: bool) -> Option<usize> {
+        self.files.iter().position(|node| {
+            node.parent == parent
+                && ((node.flags & FLAG_IS_DIR) != 0) == is_dir
+                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn intern_raw(&mut self, s: &str) -> (u32, u16) {
+        let truncated = truncate_utf8_bytes(s, u16::MAX as usize);
+        let Ok(off) = u32::try_from(self.pool.len()) else {
+            tracing::warn!(
+                pool_len = self.pool.len(),
+                "string pool offset exceeded u32::MAX; dropping entry text"
+            );
+            return (0, 0);
+        };
+        if off.checked_add(truncated.len() as u32).is_none() {
+            tracing::warn!(
+                pool_len = self.pool.len(),
+                text_len = truncated.len(),
+                "string pool offset overflowed u32::MAX; dropping entry text"
+            );
+            return (0, 0);
+        }
+        self.pool.push_str(truncated);
+        (off, truncated.len() as u16)
+    }
+
+    fn intern_ext(&mut self, ext: &str) -> (u32, u16) {
+        let norm = ext.trim().trim_start_matches('.');
+        if norm.is_empty() {
+            return (0, 0);
+        }
+        if let Some(&loc) = self.ext_intern.get(norm) {
+            return loc;
+        }
+        let loc = self.intern_raw(norm);
+        self.ext_intern.insert(norm.to_owned(), loc);
+        loc
+    }
+}
+
+/// Returns `true` if `s` contains any CJK unified ideograph.
+pub fn has_cjk(s: &str) -> bool {
+    if s.is_ascii() {
+        return false;
+    }
+    s.chars().any(is_cjk_char)
+}
+
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3007}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2A6DF}'
+            | '\u{2A700}'..='\u{2B73F}'
+            | '\u{2B740}'..='\u{2B81F}'
+            | '\u{2B820}'..='\u{2CEAF}'
+            | '\u{2CEB0}'..='\u{2EBEF}'
+            | '\u{30000}'..='\u{3134F}'
+    )
+}
+
+fn build_flags(name: &str, is_hidden: bool, is_system: bool, is_dir: bool) -> u8 {
+    let mut flags = 0u8;
+    if has_cjk(name) {
+        flags |= FLAG_HAS_CJK;
+    }
+    if is_hidden {
+        flags |= FLAG_HIDDEN;
+    }
+    if is_system {
+        flags |= FLAG_SYSTEM;
+    }
+    if is_dir {
+        flags |= FLAG_IS_DIR;
+    }
+    flags
+}
+
+#[inline]
+fn slice_str(pool: &str, off: u32, len: u16) -> &str {
+    let start = off as usize;
+    let end = start + len as usize;
+    &pool[start..end]
+}
+
+fn join_into(out: &mut String, dir_path: &str, name: &str) {
+    out.push_str(dir_path);
+    append_segment(out, name);
+}
+
+fn append_segment(out: &mut String, seg: &str) {
+    if !out.ends_with('/') && !out.ends_with('\\') {
+        out.push(MAIN_SEPARATOR);
+    }
+    out.push_str(seg);
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn names_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(crate) fn key_name(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_owned()
+    }
+}

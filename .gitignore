@@ -2,3 +2,6 @@ dist/
 target/
 .codegraph/
 docs/
+tasks/
+poc/
+AGENTS.md

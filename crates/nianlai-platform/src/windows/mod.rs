@@ -1,0 +1,839 @@
+//! Windows implementations of Nianlai platform traits.
+
+use std::collections::HashSet;
+use std::ffi::{OsString, c_void};
+use std::fs;
+use std::mem::size_of;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::ptr;
+use std::slice;
+use std::time::UNIX_EPOCH;
+
+use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE, POINT,
+    RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, MoveFileExW};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
+};
+use windows_sys::Win32::System::WindowsProgramming::{
+    DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+    DRIVE_UNKNOWN,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows_sys::Win32::UI::Shell::{
+    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW,
+    ILFree, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+
+use crate::traits::{
+    AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
+    validate_new_file_name,
+};
+use crate::types::PhysRect;
+
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const MAX_APP_SCAN_DEPTH: usize = 4;
+
+fn as_hwnd(hwnd: isize) -> *mut c_void {
+    hwnd as *mut c_void
+}
+
+fn to_wide_null(s: &str) -> Result<Vec<u16>> {
+    if s.contains('\0') {
+        return Err(NianlaiError::InvalidInput(format!(
+            "string contains embedded NUL: {s:?}"
+        )));
+    }
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    wide.push(0);
+    Ok(wide)
+}
+
+fn path_to_wide_null(path: &Path) -> Result<Vec<u16>> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(NianlaiError::InvalidInput(format!(
+            "path contains embedded NUL: {}",
+            path.display()
+        )));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn known_folder_program_data() -> Option<PathBuf> {
+    let mut path_ptr: windows_sys::core::PWSTR = ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path_ptr)
+    };
+    if path_ptr.is_null() {
+        return None;
+    }
+    let result = if hr == 0 {
+        let mut len = 0usize;
+        // SAFETY: SHGetKnownFolderPath guarantees a NUL-terminated UTF-16 buffer on S_OK.
+        unsafe {
+            while *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let wide = slice::from_raw_parts(path_ptr, len);
+            Some(PathBuf::from(OsString::from_wide(wide)))
+        }
+    } else {
+        None
+    };
+    unsafe {
+        CoTaskMemFree(path_ptr.cast());
+    }
+    result
+}
+
+/// Windows implementation of [`AppDirsBackend`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsAppDirs;
+
+impl AppDirsBackend for WindowsAppDirs {
+    fn user_data_base_dir(&self) -> Option<PathBuf> {
+        dirs::data_local_dir()
+    }
+
+    fn machine_data_base_dir(&self) -> Option<PathBuf> {
+        known_folder_program_data().or_else(|| {
+            std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+    }
+
+    fn default_index_roots(&self) -> Vec<PathBuf> {
+        dedup_existing_dirs([dirs::desktop_dir(), dirs::document_dir(), dirs::download_dir()])
+    }
+}
+
+fn dedup_existing_dirs(candidates: impl IntoIterator<Item = Option<PathBuf>>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut roots = Vec::new();
+    for dir in candidates.into_iter().flatten() {
+        if dir.is_dir() && seen.insert(normalize_data_root(&dir)) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+fn bring_to_top_no_resize(hwnd: isize) {
+    unsafe {
+        let _ = SetWindowPos(
+            as_hwnd(hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+}
+
+fn monitor_work_and_dpi(monitor: *mut c_void) -> (PhysRect, u32) {
+    if monitor.is_null() {
+        return (WindowsWindowShim::primary_work_area(), 96);
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    let work = if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+        let r = info.rcWork;
+        PhysRect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        }
+    } else {
+        WindowsWindowShim::primary_work_area()
+    };
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let dpi =
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            96
+        };
+    (work, dpi)
+}
+
+/// Windows implementation of [`PlatformWindowShim`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsWindowShim;
+
+impl PlatformWindowShim for WindowsWindowShim {
+    fn extract_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    fn read_ex_style_flags(hwnd: isize) -> (bool, bool) {
+        let style = unsafe { GetWindowLongPtrW(as_hwnd(hwnd), GWL_EXSTYLE) } as u32;
+        let topmost = (style & WS_EX_TOPMOST) != 0;
+        let toolwindow = (style & WS_EX_TOOLWINDOW) != 0;
+        (topmost, toolwindow)
+    }
+
+    fn set_window_bounds_phys(hwnd: isize, rect: PhysRect, ensure_topmost: bool) -> bool {
+        let insert_after = if ensure_topmost {
+            HWND_TOPMOST
+        } else {
+            ptr::null_mut()
+        };
+        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let ok = unsafe {
+            SetWindowPos(
+                as_hwnd(hwnd),
+                insert_after,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                flags,
+            )
+        };
+        ok != 0
+    }
+
+    fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect> {
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(as_hwnd(hwnd), &mut r) } == 0 {
+            return None;
+        }
+        Some(PhysRect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        })
+    }
+
+    /// Shows and focuses a utility window without injecting a synthetic `VK_MENU` keystroke.
+    fn force_foreground(hwnd: isize) -> bool {
+        let target = as_hwnd(hwnd);
+        unsafe {
+            ShowWindow(target, SW_SHOW);
+            bring_to_top_no_resize(hwnd);
+
+            if SetForegroundWindow(target) != 0 {
+                SetFocus(target);
+                return true;
+            }
+
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && fg != target {
+                let fg_tid = GetWindowThreadProcessId(fg, ptr::null_mut());
+                let my_tid = GetCurrentThreadId();
+                if fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0 {
+                    let ok = SetForegroundWindow(target) != 0;
+                    SetFocus(target);
+                    AttachThreadInput(my_tid, fg_tid, 0);
+                    return ok;
+                }
+            }
+            SetFocus(target);
+            GetForegroundWindow() == target
+        }
+    }
+
+    fn hide_window(hwnd: isize) {
+        unsafe {
+            ShowWindow(as_hwnd(hwnd), SW_HIDE);
+        }
+    }
+
+    fn dpi_for_window(hwnd: isize) -> u32 {
+        let dpi = unsafe { GetDpiForWindow(as_hwnd(hwnd)) };
+        if dpi == 0 { 96 } else { dpi }
+    }
+
+    fn monitor_work_area_and_dpi_for_hwnd(hwnd: isize) -> (PhysRect, u32) {
+        let monitor = unsafe { MonitorFromWindow(as_hwnd(hwnd), MONITOR_DEFAULTTONEAREST) };
+        monitor_work_and_dpi(monitor)
+    }
+
+    fn monitor_work_area_and_dpi_for_point(x: i32, y: i32) -> (PhysRect, u32) {
+        let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        monitor_work_and_dpi(monitor)
+    }
+
+    fn primary_work_area() -> PhysRect {
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut r as *mut RECT).cast(), 0);
+        }
+        PhysRect {
+            x: r.left,
+            y: r.top,
+            w: r.right - r.left,
+            h: r.bottom - r.top,
+        }
+    }
+
+    fn working_set_mb() -> Option<f64> {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            PageFaultCount: 0,
+            PeakWorkingSetSize: 0,
+            WorkingSetSize: 0,
+            QuotaPeakPagedPoolUsage: 0,
+            QuotaPagedPoolUsage: 0,
+            QuotaPeakNonPagedPoolUsage: 0,
+            QuotaNonPagedPoolUsage: 0,
+            PagefileUsage: 0,
+            PeakPagefileUsage: 0,
+        };
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Windows implementation of [`FileOpsBackend`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsFileOps;
+
+impl FileOpsBackend for WindowsFileOps {
+    fn open_path(&self, path: &Path) -> Result<()> {
+        let op = to_wide_null("open")?;
+        let file = path_to_wide_null(path)?;
+        let ret = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(NianlaiError::Platform(format!(
+                "ShellExecuteW failed for {} with code {ret}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn reveal_in_explorer(&self, path: &Path) -> Result<()> {
+        let _com = ComInitGuard::init_sta()?;
+        let wide = path_to_wide_null(path)?;
+        let pidl = PidlGuard(unsafe { ILCreateFromPathW(wide.as_ptr()) });
+        if pidl.0.is_null() {
+            return Err(NianlaiError::Platform(format!(
+                "ILCreateFromPathW failed for {}",
+                path.display()
+            )));
+        }
+        // Passing cidl = 0 with a fully qualified item PIDL opens the parent folder
+        // and selects that item, handling commas, spaces, Unicode, and long paths.
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl.0, 0, ptr::null(), 0) };
+        if hr < 0 {
+            return Err(NianlaiError::Platform(format!(
+                "SHOpenFolderAndSelectItems failed for {} with HRESULT {hr:#x}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Moves `path` to the Windows Recycle Bin.
+    ///
+    /// Rejects relative paths, drive roots, and any volume where `GetDriveTypeW` does not
+    /// return `DRIVE_FIXED` (such as removable, network, or optical drives), because the
+    /// Windows shell permanently deletes items on those volumes instead of recycling them.
+    /// Omits `FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI` and sets `FOF_WANTNUKEWARNING`
+    /// so Windows never silently deletes permanently when the Recycle Bin is unavailable or full.
+    fn move_to_trash(&self, path: &Path) -> Result<()> {
+        let root = drive_root_for_path(path)?;
+        let root_wide = to_wide_null(&root)?;
+        let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        if drive_type != DRIVE_FIXED {
+            return Err(NianlaiError::Platform(format!(
+                "refusing to move {} to trash: volume {root} is {} (type {drive_type}), not a fixed drive",
+                path.display(),
+                drive_type_label(drive_type)
+            )));
+        }
+
+        let mut from = path_to_wide_null(path)?;
+        // SHFileOperationW requires a double-NUL terminated list of paths.
+        from.push(0);
+
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: ptr::null_mut(),
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            pTo: ptr::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16,
+            fAnyOperationsAborted: 0,
+            hNameMappings: ptr::null_mut(),
+            lpszProgressTitle: ptr::null(),
+        };
+
+        let ret = unsafe { SHFileOperationW(&mut op) };
+        if ret != 0 {
+            return Err(NianlaiError::Platform(format!(
+                "SHFileOperationW failed for {} with code {ret:#x}",
+                path.display()
+            )));
+        }
+        if op.fAnyOperationsAborted != 0 {
+            return Err(NianlaiError::Platform(format!(
+                "move to trash was aborted for {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn rename_path(&self, path: &Path, new_name: &str) -> Result<PathBuf> {
+        let valid = validate_new_file_name(new_name)?;
+        let parent = path.parent().ok_or_else(|| {
+            NianlaiError::InvalidInput(format!("path has no parent directory: {}", path.display()))
+        })?;
+        let target = parent.join(valid);
+        let src_w = path_to_wide_null(path)?;
+        let dst_w = path_to_wide_null(&target)?;
+        // Flags = 0 intentionally omits MOVEFILE_REPLACE_EXISTING so renaming onto an
+        // existing file fails atomically instead of silently overwriting it.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS {
+                return Err(NianlaiError::Conflict(format!(
+                    "target already exists: {}",
+                    target.display()
+                )));
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32).into());
+        }
+        Ok(target)
+    }
+
+    fn discover_installed_apps(&self) -> Vec<FileEntry> {
+        let mut roots = Vec::with_capacity(2);
+        if let Some(roaming) = dirs::data_dir() {
+            roots.push(
+                roaming
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+        if let Some(program_data) = WindowsAppDirs.machine_data_base_dir() {
+            roots.push(
+                program_data
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+
+        let mut seen_stems = HashSet::new();
+        let mut entries = Vec::new();
+        for root in roots {
+            scan_start_menu_dir(&root, 0, &mut seen_stems, &mut entries);
+        }
+
+        entries.sort_by_key(|a| a.name.to_lowercase());
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            entry.id = (idx as u64) + 1;
+        }
+        entries
+    }
+}
+
+fn scan_start_menu_dir(
+    dir: &Path,
+    depth: usize,
+    seen_stems: &mut HashSet<String>,
+    out: &mut Vec<FileEntry>,
+) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for item in read_dir.flatten() {
+        let path = item.path();
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if depth < MAX_APP_SCAN_DEPTH {
+                scan_start_menu_dir(&path, depth + 1, seen_stems, out);
+            }
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let Some(ext_os) = path.extension() else {
+            continue;
+        };
+        let ext = ext_os.to_string_lossy().to_ascii_lowercase();
+        if !matches!(ext.as_str(), "lnk" | "url" | "exe") {
+            continue;
+        }
+
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.file_name().to_string_lossy().into_owned());
+        let stem_lower = stem.to_lowercase();
+        if stem_lower.contains("uninstall") || stem_lower.contains("卸载") {
+            continue;
+        }
+        if !seen_stems.insert(stem_lower) {
+            continue;
+        }
+
+        let meta = item.metadata().ok();
+        let (size_bytes, modified_ts, is_hidden, is_system) = meta.map_or((0, 0, false, false), |m| {
+            let attrs = m.file_attributes();
+            let modified_ts = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            (
+                m.len(),
+                modified_ts,
+                (attrs & FILE_ATTRIBUTE_HIDDEN) != 0,
+                (attrs & FILE_ATTRIBUTE_SYSTEM) != 0,
+            )
+        });
+
+        let parent_dir = path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        out.push(FileEntry {
+            id: 0,
+            name: stem,
+            path: path.to_string_lossy().into_owned(),
+            parent_dir,
+            extension: ext,
+            category: FileCategory::App,
+            size_bytes,
+            modified_ts,
+            is_dir: false,
+            is_hidden,
+            is_system,
+        });
+    }
+}
+
+/// Phase 1 stub implementation of [`ThumbnailProvider`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowsThumbnailProvider;
+
+impl ThumbnailProvider for WindowsThumbnailProvider {
+    fn thumbnail_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+/// Holds a named Windows mutex scoped to a normalized data root path.
+pub(crate) struct WindowsSingleInstance {
+    handle: isize,
+}
+
+impl Drop for WindowsSingleInstance {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                CloseHandle(self.handle as HANDLE);
+            }
+        }
+    }
+}
+
+/// Acquires a session-local single-instance mutex keyed by `data_root`.
+///
+/// Returns `Ok(None)` when another instance already owns the mutex for the same
+/// normalized data root.
+pub fn try_acquire_single_instance(data_root: &Path) -> Result<Option<SingleInstanceGuard>> {
+    let normalized = normalize_data_root(data_root);
+    let hash = fnv1a_64(normalized.as_bytes());
+    let mutex_name = format!("Local\\Nianlai.SingleInstance.{hash:016x}");
+    let wide_name = to_wide_null(&mutex_name)?;
+
+    let handle = unsafe { CreateMutexW(ptr::null(), 0, wide_name.as_ptr()) };
+    let last_err = unsafe { GetLastError() };
+    if handle.is_null() {
+        return Err(NianlaiError::Platform(format!(
+            "CreateMutexW failed for {mutex_name}: error {last_err}"
+        )));
+    }
+    if last_err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+
+    Ok(Some(SingleInstanceGuard::new(WindowsSingleInstance {
+        handle: handle as isize,
+    })))
+}
+
+fn normalize_data_root(data_root: &Path) -> String {
+    let raw = if let Ok(canon) = fs::canonicalize(data_root) {
+        canon
+    } else {
+        let abs = if data_root.is_absolute() {
+            data_root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(data_root))
+                .unwrap_or_else(|_| data_root.to_path_buf())
+        };
+        let mut cleaned = PathBuf::new();
+        for comp in abs.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    cleaned.pop();
+                }
+                other => cleaned.push(other.as_os_str()),
+            }
+        }
+        cleaned
+    };
+
+    let mut s = raw.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+struct ComInitGuard {
+    uninit: bool,
+}
+
+impl ComInitGuard {
+    fn init_sta() -> Result<Self> {
+        let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self { uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self { uninit: false })
+        } else {
+            Err(NianlaiError::Platform(format!(
+                "CoInitializeEx failed with HRESULT {hr:#x}"
+            )))
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct PidlGuard(*mut ITEMIDLIST);
+
+impl Drop for PidlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ILFree(self.0) };
+        }
+    }
+}
+
+fn drive_root_for_path(path: &Path) -> Result<String> {
+    if !path.is_absolute() {
+        return Err(NianlaiError::InvalidInput(format!(
+            "move_to_trash requires an absolute path: {}",
+            path.display()
+        )));
+    }
+    if path.parent().is_none() {
+        return Err(NianlaiError::InvalidInput(format!(
+            "move_to_trash refuses to delete a drive root: {}",
+            path.display()
+        )));
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(NianlaiError::InvalidInput(format!(
+            "path has no Windows drive or share prefix: {}",
+            path.display()
+        )));
+    };
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Ok(format!("{}:\\", drive as char)),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Ok(format!(
+            "\\\\{}\\{}\\",
+            server.to_string_lossy(),
+            share.to_string_lossy()
+        )),
+        _ => Err(NianlaiError::InvalidInput(format!(
+            "unsupported path prefix for move_to_trash: {}",
+            path.display()
+        ))),
+    }
+}
+
+fn drive_type_label(drive_type: u32) -> &'static str {
+    match drive_type {
+        DRIVE_UNKNOWN => "unknown",
+        DRIVE_NO_ROOT_DIR => "invalid root",
+        DRIVE_REMOVABLE => "removable",
+        DRIVE_REMOTE => "network",
+        DRIVE_CDROM => "optical",
+        DRIVE_RAMDISK => "ramdisk",
+        _ => "non-fixed",
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_start_menu_filters_dedups_and_bounds_depth() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Alpha.lnk"), b"").unwrap();
+        fs::write(root.join("alpha.exe"), b"").unwrap(); // dup stem (case-insensitive)
+        fs::write(root.join("Beta.url"), b"").unwrap();
+        fs::write(root.join("Readme.txt"), b"").unwrap();
+        fs::write(root.join("Uninstall Alpha.lnk"), b"").unwrap();
+        fs::write(root.join("卸载 Beta.lnk"), b"").unwrap();
+
+        let d1 = root.join("d1");
+        let d2 = d1.join("d2");
+        let d3 = d2.join("d3");
+        let d4 = d3.join("d4");
+        let d5 = d4.join("d5");
+        fs::create_dir_all(&d5).unwrap();
+        fs::write(d4.join("AtLimit.exe"), b"").unwrap();
+        fs::write(d5.join("TooDeep.exe"), b"").unwrap();
+
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        scan_start_menu_dir(root, 0, &mut seen, &mut entries);
+
+        let mut names: Vec<String> = entries.iter().map(|e| e.name.to_lowercase()).collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["alpha", "atlimit", "beta"]);
+        assert!(entries.iter().all(|e| e.category == FileCategory::App));
+    }
+
+    #[test]
+    fn normalize_data_root_handles_case_slashes_and_extended_prefix() {
+        let a = normalize_data_root(Path::new(r"\\?\C:\Users\Test\Data\"));
+        let b = normalize_data_root(Path::new(r"c:/users/test/data"));
+        let c = normalize_data_root(Path::new(r"C:\Users\Test\foo\..\Data"));
+        assert_eq!(a, r"c:\users\test\data");
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn dedup_existing_dirs_filters_missing_and_case_duplicates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let a = tmp.path().join("Docs");
+        let a_upper = PathBuf::from(a.to_string_lossy().to_uppercase());
+        let b = tmp.path().join("Downloads");
+        let missing = tmp.path().join("DoesNotExist");
+        let file = tmp.path().join("not_a_dir.txt");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(&file, b"x").unwrap();
+
+        let result = dedup_existing_dirs([Some(a.clone()), Some(a_upper), Some(missing), Some(file), Some(b.clone()), None]);
+        assert_eq!(result, vec![a, b]);
+    }
+}
