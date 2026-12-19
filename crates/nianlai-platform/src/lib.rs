@@ -2,9 +2,11 @@
 
 pub mod autolaunch;
 pub mod hotkey;
+pub mod ipc;
 pub mod traits;
 pub mod tray;
 pub mod types;
+pub mod usn;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -17,6 +19,10 @@ pub mod linux;
 
 pub use autolaunch::AutoLaunchBackend;
 pub use hotkey::{GlobalHotkeyBackend, hotkey_spec_to_native};
+pub use ipc::{
+    PlatformIpcListener, PlatformIpcStream, build_pipe_sddl, current_user_sid_string,
+    validate_pipe_name, validate_sid_string,
+};
 pub use traits::{
     AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
 };
@@ -24,6 +30,12 @@ pub use tray::TrayBackend;
 pub use types::{
     HotkeyEvent, LogicalRect, PhysRect, TrayEvent, TrayMouseButton, compute_search_rects,
     compute_tray_popover_rect, dp_to_px, phys_to_logical,
+};
+pub use usn::{
+    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent, UsnSnapshot,
+    UsnUnavailableReason, UsnVolumeEntry, parse_usn_record_v2_buffer, read_ntfs_usn_changes,
+    snapshot_ntfs_volume, usn_record_to_event,
 };
 
 #[cfg(target_os = "windows")]

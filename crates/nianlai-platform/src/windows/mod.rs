@@ -1,5 +1,8 @@
 //! Windows implementations of Nianlai platform traits.
 
+pub mod ipc;
+pub mod usn;
+
 use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
 use std::fs;
@@ -14,8 +17,8 @@ use std::time::UNIX_EPOCH;
 use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE, POINT,
-    RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -61,7 +64,7 @@ fn as_hwnd(hwnd: isize) -> *mut c_void {
     hwnd as *mut c_void
 }
 
-fn to_wide_null(s: &str) -> Result<Vec<u16>> {
+pub(crate) fn to_wide_null(s: &str) -> Result<Vec<u16>> {
     if s.contains('\0') {
         return Err(NianlaiError::InvalidInput(format!(
             "string contains embedded NUL: {s:?}"
@@ -70,6 +73,36 @@ fn to_wide_null(s: &str) -> Result<Vec<u16>> {
     let mut wide: Vec<u16> = s.encode_utf16().collect();
     wide.push(0);
     Ok(wide)
+}
+
+/// RAII guard for an exclusively owned Win32 kernel object `HANDLE`.
+pub(crate) struct OwnedHandle(HANDLE);
+
+// SAFETY: Win32 kernel handles for pipes, volumes, and process tokens are
+// safe to move across threads when uniquely owned; dropping closes the handle once.
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    pub(crate) fn from_raw(raw: HANDLE) -> Option<Self> {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: `OwnedHandle` exclusively owns a valid non-null, non-INVALID_HANDLE_VALUE handle.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
 }
 
 fn path_to_wide_null(path: &Path) -> Result<Vec<u16>> {

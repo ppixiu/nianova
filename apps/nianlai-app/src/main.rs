@@ -18,7 +18,7 @@ use nianlai_core::{
     CoreCommandCallback, CoreEvent, EventBus, ExtensionManager,
 };
 use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, StorageBucket};
-use nianlai_index::FallbackIndexEngine;
+use nianlai_index::{DEFAULT_PIPE_NAME, HybridIndexEngine};
 use nianlai_platform::{
     AppDirsBackend, AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, HotkeyEvent,
     PlatformAppDirs, PlatformFileOps, TrayBackend, TrayEvent, TrayMouseButton,
@@ -271,8 +271,12 @@ fn run(cli: CliArgs) -> Result<()> {
         tracing::warn!(error = %err, "failed to seed preset exclusion rules");
     }
     let exclusion_config = load_exclusion_config(storage.as_ref(), &settings);
-    let index_engine =
-        Arc::new(FallbackIndexEngine::new(exclusion_config).map_err(|err| anyhow!("{err}"))?);
+    // Portable mode does not auto-install/register `nianlai-indexd`, yet still attempts
+    // to connect and falls back automatically per `docs/architecture.md` §5.9.1.
+    let index_engine = Arc::new(
+        HybridIndexEngine::new(exclusion_config, Some(DEFAULT_PIPE_NAME.to_owned()))
+            .map_err(|err| anyhow!("{err}"))?,
+    );
     index_engine.set_paused(settings.index_paused);
 
     let events = EventBus::new();

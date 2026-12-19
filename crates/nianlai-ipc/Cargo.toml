@@ -1,0 +1,11 @@
+[package]
+name = "nianlai-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianlai-ext-sdk.workspace = true
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true

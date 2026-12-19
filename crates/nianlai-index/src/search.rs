@@ -86,7 +86,7 @@ impl TopK {
     fn new(limit: usize) -> Self {
         Self {
             limit,
-            heap: BinaryHeap::with_capacity(limit.saturating_add(1)),
+            heap: BinaryHeap::with_capacity(limit.min(1_024).saturating_add(1)),
         }
     }
 
@@ -180,13 +180,31 @@ impl SearchEngine {
         cancel_gen: &AtomicU64,
         my_gen: u64,
     ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
-        if cancel_gen.load(AtomicOrdering::Relaxed) != my_gen {
+        self.search_with_scores(store, query, category, limit, mru_boost, cancel_gen, my_gen)
+            .map(|(items, counts)| (items.into_iter().map(|(item, _)| item).collect(), counts))
+    }
+
+    /// Searches `store` and returns `((top_item, score) list, category_counts)`, or `None` if superseded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_scores(
+        &self,
+        store: &IndexStore,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        mru_boost: &HashMap<String, i64>,
+        latest_gen: &AtomicU64,
+        my_gen: u64,
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
+        if latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
             return None;
         }
 
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return self.search_empty(store, category, limit, mru_boost, cancel_gen, my_gen);
+            return self.search_empty_with_scores(
+                store, category, limit, mru_boost, latest_gen, my_gen,
+            );
         }
 
         let query_lower = trimmed.to_lowercase();
@@ -225,7 +243,7 @@ impl SearchEngine {
             query_is_ascii,
             query_has_cjk,
             pinyin_matcher.as_ref(),
-            cancel_gen,
+            latest_gen,
             my_gen,
         )?;
 
@@ -239,7 +257,7 @@ impl SearchEngine {
                 || (ChunkAcc::new(limit), Matcher::new(Config::DEFAULT.match_paths()), Vec::<char>::new()),
                 |(mut local, mut nucleo, mut char_buf), (chunk_idx, chunk)| {
                     if cancelled.load(AtomicOrdering::Relaxed)
-                        || cancel_gen.load(AtomicOrdering::Relaxed) != my_gen
+                        || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
                     {
                         cancelled.store(true, AtomicOrdering::Relaxed);
                         return (local, nucleo, char_buf);
@@ -326,7 +344,7 @@ impl SearchEngine {
             .reduce(|| ChunkAcc::new(limit), ChunkAcc::merge);
 
         if cancelled.load(AtomicOrdering::Relaxed)
-            || cancel_gen.load(AtomicOrdering::Relaxed) != my_gen
+            || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
         {
             return None;
         }
@@ -372,19 +390,19 @@ impl SearchEngine {
             }
         }
 
-        let items = materialize_ranked(store, acc.top.into_sorted_vec());
+        let items = materialize_ranked_with_scores(store, acc.top.into_sorted_vec());
         Some((items, acc.counts))
     }
 
-    fn search_empty(
+    fn search_empty_with_scores(
         &self,
         store: &IndexStore,
         category: FileCategory,
         limit: usize,
         mru_boost: &HashMap<String, i64>,
-        cancel_gen: &AtomicU64,
+        latest_gen: &AtomicU64,
         my_gen: u64,
-    ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
         let mut counts = CategoryCounts::default();
         let mut top = TopK::new(limit);
         let apps = store.apps_slice();
@@ -411,7 +429,7 @@ impl SearchEngine {
             if !boost_by_dir.is_empty() {
                 for (idx, node) in store.files().iter().enumerate() {
                     if idx % CANCEL_CHECK_INTERVAL == 0
-                        && cancel_gen.load(AtomicOrdering::Relaxed) != my_gen
+                        && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
                     {
                         return None;
                     }
@@ -451,58 +469,65 @@ impl SearchEngine {
             }
         }
 
-        if cancel_gen.load(AtomicOrdering::Relaxed) != my_gen {
+        if latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
             return None;
         }
-        Some((materialize_ranked(store, top.into_sorted_vec()), counts))
+        Some((materialize_ranked_with_scores(store, top.into_sorted_vec()), counts))
     }
 }
 
-fn materialize_ranked(store: &IndexStore, ranked: Vec<Ranked>) -> Vec<SearchResultItem> {
+fn materialize_ranked_with_scores(
+    store: &IndexStore,
+    ranked: Vec<Ranked>,
+) -> Vec<(SearchResultItem, i64)> {
     let apps = store.apps_slice();
     ranked
         .into_iter()
-        .map(|item| match item.source {
-            CandidateRef::File(idx) => {
-                let entry = store.materialize_entry(idx);
-                let kind_label = entry.category.label().to_owned();
-                let subtitle = entry.parent_dir.clone();
-                let title = entry.name.clone();
-                let id = format!("file:{}", entry.path);
-                SearchResultItem {
-                    id,
-                    title,
-                    subtitle,
-                    kind_label,
-                    icon_key: None,
-                    file_entry: Some(entry),
-                    command_id: None,
-                    payload: None,
-                    score: item.score,
-                    is_top_row: false,
-                    source_name: "文件索引".to_owned(),
+        .map(|item| {
+            let score = item.score;
+            let result = match item.source {
+                CandidateRef::File(idx) => {
+                    let entry = store.materialize_entry(idx);
+                    let kind_label = entry.category.label().to_owned();
+                    let subtitle = entry.parent_dir.clone();
+                    let title = entry.name.clone();
+                    let id = format!("file:{}", entry.path);
+                    SearchResultItem {
+                        id,
+                        title,
+                        subtitle,
+                        kind_label,
+                        icon_key: None,
+                        file_entry: Some(entry),
+                        command_id: None,
+                        payload: None,
+                        score,
+                        is_top_row: false,
+                        source_name: "文件索引".to_owned(),
+                    }
                 }
-            }
-            CandidateRef::App(idx) => {
-                let entry: FileEntry = apps[idx].clone();
-                let kind_label = entry.category.label().to_owned();
-                let subtitle = entry.parent_dir.clone();
-                let title = entry.name.clone();
-                let id = format!("app:{}", entry.path);
-                SearchResultItem {
-                    id,
-                    title,
-                    subtitle,
-                    kind_label,
-                    icon_key: None,
-                    file_entry: Some(entry),
-                    command_id: None,
-                    payload: None,
-                    score: item.score,
-                    is_top_row: false,
-                    source_name: "应用".to_owned(),
+                CandidateRef::App(idx) => {
+                    let entry: FileEntry = apps[idx].clone();
+                    let kind_label = entry.category.label().to_owned();
+                    let subtitle = entry.parent_dir.clone();
+                    let title = entry.name.clone();
+                    let id = format!("app:{}", entry.path);
+                    SearchResultItem {
+                        id,
+                        title,
+                        subtitle,
+                        kind_label,
+                        icon_key: None,
+                        file_entry: Some(entry),
+                        command_id: None,
+                        payload: None,
+                        score,
+                        is_top_row: false,
+                        source_name: "应用".to_owned(),
+                    }
                 }
-            }
+            };
+            (result, score)
         })
         .collect()
 }
@@ -798,5 +823,26 @@ mod tests {
         top.push(ranked(25, "best.txt"));
         let names: Vec<String> = top.into_sorted_vec().into_iter().map(|r| r.name).collect();
         assert_eq!(names, vec!["best.txt", "alpha.txt"]);
+    }
+
+    #[test]
+    fn top_k_huge_limit_does_not_oom_or_panic() {
+        let mut top = TopK::new(usize::MAX);
+        top.push(ranked(10, "a.txt"));
+        top.push(ranked(20, "b.txt"));
+        assert!(top.heap.capacity() <= 1_025);
+        assert_eq!(top.into_sorted_vec().len(), 2);
+
+        let mut store = IndexStore::new();
+        let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
+        store.insert_file(root, "sample.txt", "txt", FileCategory::Document, 10, 1, false, false);
+        let engine = SearchEngine::new();
+        let cancel = AtomicU64::new(1);
+        let mru = HashMap::new();
+        let (hits, counts) = engine
+            .search_with_scores(&store, "sample", FileCategory::All, usize::MAX, &mru, &cancel, 1)
+            .unwrap();
+        assert_eq!(counts.all, 1);
+        assert_eq!(hits.len(), 1);
     }
 }

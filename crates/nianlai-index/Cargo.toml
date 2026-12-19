@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 nianlai-ext-sdk.workspace = true
+nianlai-ipc.workspace = true
+nianlai-platform.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

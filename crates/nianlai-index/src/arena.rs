@@ -1,7 +1,7 @@
 //! Compact parent-id arena storing indexed directories, files, and app entries.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use nianlai_ext_sdk::{FileCategory, FileEntry};
 use serde::{Deserialize, Serialize};
@@ -146,6 +146,7 @@ pub struct IndexStore {
     dirs: Vec<DirNode>,
     files: Vec<FileNode>,
     dir_map: HashMap<String, u32>,
+    explicit_root_keys: HashSet<String>,
     ext_intern: HashMap<String, (u32, u16)>,
     apps: Vec<FileEntry>,
     next_id: u64,
@@ -167,6 +168,7 @@ impl IndexStore {
             dirs: Vec::new(),
             files: Vec::new(),
             dir_map: HashMap::new(),
+            explicit_root_keys: HashSet::new(),
             ext_intern: HashMap::new(),
             apps: Vec::new(),
             next_id: 1,
@@ -181,11 +183,28 @@ impl IndexStore {
         self.dirs.clear();
         self.files.clear();
         self.dir_map.clear();
+        self.explicit_root_keys.clear();
         self.ext_intern.clear();
         self.apps.clear();
         self.next_id = 1;
         self.alive_dirs = 0;
         self.alive_files = 0;
+    }
+
+    /// Replaces the set of explicitly configured root directories preserved during pruning.
+    pub fn set_explicit_roots(&mut self, roots: &[PathBuf]) {
+        self.explicit_root_keys.clear();
+        for root in roots {
+            self.add_explicit_root(root);
+        }
+    }
+
+    /// Registers an explicitly configured root directory preserved against hidden/system pruning.
+    pub fn add_explicit_root(&mut self, path: &Path) {
+        let key = normalize_path_for_match(path);
+        if !key.is_empty() {
+            self.explicit_root_keys.insert(key);
+        }
     }
 
     /// Replaces the launcher app entries, deduplicating by normalized path.
@@ -382,7 +401,10 @@ impl IndexStore {
             let full = self.materialize_dir(i as u32);
             let is_hidden = (dir.flags & FLAG_HIDDEN) != 0;
             let is_system = (dir.flags & FLAG_SYSTEM) != 0;
-            let excluded = if dir.parent == NO_PARENT {
+            let is_root = dir.parent == NO_PARENT
+                || (!self.explicit_root_keys.is_empty()
+                    && self.explicit_root_keys.contains(&normalize_dir_key(&full)));
+            let excluded = if is_root {
                 matcher.should_exclude_root_dir(Path::new(&full), name)
             } else {
                 matcher.should_exclude_dir(Path::new(&full), name, is_hidden, is_system)
@@ -444,7 +466,10 @@ impl IndexStore {
                 }
                 let full_path = Path::new(&scratch);
                 if is_dir {
-                    if node.parent == NO_PARENT {
+                    let is_root = node.parent == NO_PARENT
+                        || (!self.explicit_root_keys.is_empty()
+                            && self.explicit_root_keys.contains(&normalize_dir_key(&scratch)));
+                    if is_root {
                         matcher.should_exclude_root_dir(full_path, name)
                     } else {
                         matcher.should_exclude_dir(full_path, name, is_hidden, is_system)

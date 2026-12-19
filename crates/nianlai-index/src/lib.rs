@@ -1,20 +1,32 @@
 //! Compact in-memory file index, exclusion matcher, and pinyin/fuzzy ranking engine.
 
 pub mod arena;
+pub mod client;
 pub mod engine;
 pub mod exclusion;
+pub mod ipc_conv;
 pub mod search;
+pub mod usn_store;
 
 pub use arena::{
     CategoryCounts, DirNode, FLAG_HAS_CJK, FLAG_HIDDEN, FLAG_IS_DIR, FLAG_SYSTEM, FileNode,
     IndexMode, IndexStats, IndexStore, NO_PARENT, has_cjk,
 };
+pub use client::HybridIndexEngine;
+pub use nianlai_ipc::{DEFAULT_PIPE_NAME, VolumeBackendStatusDto};
 pub use engine::{FallbackIndexEngine, StatusCallback, sync_scan_into_store};
 pub use exclusion::{
     ExclusionConfig, ExclusionMatcher, ExclusionRule, ExclusionRuleKind, RuleDiff,
     preset_rule_packs,
 };
+pub use ipc_conv::{
+    category_counts_from_dto, category_counts_to_dto, exclusion_config_from_dto,
+    exclusion_config_to_dto, exclusion_rule_from_dto, exclusion_rule_kind_from_dto,
+    exclusion_rule_kind_to_dto, exclusion_rule_to_dto, index_mode_from_dto, index_mode_to_dto,
+    rule_diff_from_dto, rule_diff_to_dto,
+};
 pub use search::SearchEngine;
+pub use usn_store::UsnVolumeIndex;
 
 #[cfg(test)]
 mod tests {
@@ -792,6 +804,845 @@ mod tests {
         assert_eq!(diff.newly_excluded_count, 1);
         assert_eq!(hits.load(std::sync::atomic::Ordering::Acquire), before_prune + 1);
 
+        engine.stop();
+    }
+
+    #[test]
+    fn ipc_conv_round_trips_all_types() {
+        for mode in [
+            IndexMode::ServiceConnected,
+            IndexMode::FallbackDirIndex,
+            IndexMode::Paused,
+        ] {
+            let dto = index_mode_to_dto(mode);
+            assert_eq!(index_mode_from_dto(dto), mode);
+            let dto_via_into: nianlai_ipc::IndexModeDto = mode.into();
+            assert_eq!(dto_via_into, dto);
+            assert_eq!(IndexMode::from(dto_via_into), mode);
+        }
+
+        let counts = CategoryCounts {
+            all: 42,
+            app: 3,
+            document: 10,
+            image: 5,
+            video: 2,
+            audio: 4,
+            code: 8,
+            archive: 1,
+            folder: 6,
+            other: 3,
+        };
+        let counts_dto = category_counts_to_dto(counts);
+        assert_eq!(category_counts_from_dto(counts_dto.clone()), counts);
+        assert_eq!(CategoryCounts::from(nianlai_ipc::CategoryCountsDto::from(counts)), counts);
+        assert_eq!(counts_dto.code, 8);
+
+        for kind in [
+            ExclusionRuleKind::Directory,
+            ExclusionRuleKind::GlobPattern,
+            ExclusionRuleKind::Extension,
+        ] {
+            let dto = exclusion_rule_kind_to_dto(kind);
+            assert_eq!(exclusion_rule_kind_from_dto(dto), kind);
+            assert_eq!(
+                ExclusionRuleKind::from(nianlai_ipc::ExclusionRuleKindDto::from(kind)),
+                kind
+            );
+        }
+
+        let rules = vec![
+            ExclusionRule {
+                id: "r1".into(),
+                kind: ExclusionRuleKind::Directory,
+                pattern: r"D:\Secret".into(),
+                enabled: true,
+                source_pack: None,
+            },
+            ExclusionRule {
+                id: "r2".into(),
+                kind: ExclusionRuleKind::GlobPattern,
+                pattern: "node_modules".into(),
+                enabled: true,
+                source_pack: Some("开发目录".into()),
+            },
+            ExclusionRule {
+                id: "r3".into(),
+                kind: ExclusionRuleKind::Extension,
+                pattern: ".iso".into(),
+                enabled: false,
+                source_pack: None,
+            },
+        ];
+        for r in &rules {
+            let r_dto = exclusion_rule_to_dto(r);
+            assert_eq!(&exclusion_rule_from_dto(r_dto), r);
+            assert_eq!(
+                &ExclusionRule::from(nianlai_ipc::ExclusionRuleDto::from(r.clone())),
+                r
+            );
+        }
+
+        let cfg = ExclusionConfig {
+            rules,
+            exclude_hidden: true,
+            exclude_system: false,
+            max_file_size_bytes: Some(1024 * 1024),
+        };
+        let cfg_dto = exclusion_config_to_dto(&cfg);
+        assert_eq!(exclusion_config_from_dto(cfg_dto), cfg);
+        assert_eq!(
+            ExclusionConfig::from(nianlai_ipc::ExclusionConfigDto::from(cfg.clone())),
+            cfg
+        );
+
+        let diff = RuleDiff {
+            newly_excluded_count: 17,
+            removed_dirs: vec![PathBuf::from(r"D:\Old"), PathBuf::from(r"E:\Cache")],
+            needs_full_rescan: true,
+            has_additions: true,
+            has_removals: true,
+        };
+        let diff_dto = rule_diff_to_dto(&diff);
+        assert_eq!(rule_diff_from_dto(diff_dto), diff);
+        assert_eq!(RuleDiff::from(nianlai_ipc::RuleDiffDto::from(diff.clone())), diff);
+    }
+
+    #[test]
+    fn usn_store_resolves_chains_filters_roots_guards_cycles_and_applies_events() {
+        use nianlai_platform::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnVolumeEntry};
+
+        let root_frn_with_seq = 0x0005_0000_0000_0005u64;
+        let snapshot = UsnSnapshot {
+            volume_root: r"D:\".into(),
+            cursor: UsnJournalCursor {
+                journal_id: 1,
+                next_usn: 100,
+            },
+            entries: vec![
+                // Explicit root dir (hidden + system to confirm should_exclude_root_dir applies).
+                UsnVolumeEntry {
+                    frn: 10,
+                    parent_frn: root_frn_with_seq,
+                    name: "Work".into(),
+                    is_dir: true,
+                    is_hidden: true,
+                    is_system: true,
+                },
+                // Sibling sharing prefix must be excluded (D:\Work2 vs D:\Work).
+                UsnVolumeEntry {
+                    frn: 11,
+                    parent_frn: root_frn_with_seq,
+                    name: "Work2".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 12,
+                    parent_frn: 11,
+                    name: "sibling.txt".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                // Allowed nested directory and file.
+                UsnVolumeEntry {
+                    frn: 20,
+                    parent_frn: 10,
+                    name: "docs".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 21,
+                    parent_frn: 20,
+                    name: "notes.md".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                // Excluded by glob pattern (node_modules) including child.
+                UsnVolumeEntry {
+                    frn: 30,
+                    parent_frn: 10,
+                    name: "node_modules".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 31,
+                    parent_frn: 30,
+                    name: "index.js".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                // Excluded by hidden flag on non-root directory (and its file child).
+                UsnVolumeEntry {
+                    frn: 40,
+                    parent_frn: 10,
+                    name: "hidden_sub".into(),
+                    is_dir: true,
+                    is_hidden: true,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 41,
+                    parent_frn: 40,
+                    name: "secret.txt".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                // Cycle: 50 -> 51 -> 50 (must terminate safely and be skipped).
+                UsnVolumeEntry {
+                    frn: 50,
+                    parent_frn: 51,
+                    name: "loop_a".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 51,
+                    parent_frn: 50,
+                    name: "loop_b".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+            ],
+        };
+
+        let cfg = ExclusionConfig {
+            rules: vec![rule("g1", ExclusionRuleKind::GlobPattern, "node_modules", true)],
+            exclude_hidden: true,
+            exclude_system: true,
+            max_file_size_bytes: None,
+        };
+        let matcher = ExclusionMatcher::compile(&cfg).unwrap();
+        let roots = vec![PathBuf::from(r"D:\Work")];
+        let mut store = IndexStore::new();
+        let mut usn = UsnVolumeIndex::from_snapshot(snapshot, &roots, &matcher, &mut store);
+        assert_eq!(usn.volume_root(), r"D:\");
+        assert_eq!(usn.roots(), roots.as_slice());
+
+        let search = SearchEngine::new();
+        let cancel = AtomicU64::new(1);
+        let mru = HashMap::new();
+        let titles_for = |store: &IndexStore, q: &str| -> Vec<String> {
+            search
+                .search(store, q, FileCategory::All, 20, &mru, &cancel, 1)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|i| i.title)
+                .collect()
+        };
+
+        // Explicit root Work (hidden+system), docs, and notes.md are kept.
+        assert_eq!(store.len(), 3);
+        assert!(titles_for(&store, "Work").contains(&"Work".to_owned()));
+        assert!(titles_for(&store, "notes.md").contains(&"notes.md".to_owned()));
+        assert!(titles_for(&store, "sibling.txt").is_empty());
+        assert!(titles_for(&store, "index.js").is_empty());
+        assert!(titles_for(&store, "secret.txt").is_empty());
+        assert!(titles_for(&store, "loop_a").is_empty());
+
+        // Create inside allowed root succeeds; Create outside root is ignored.
+        assert!(usn.apply_events(
+            &[
+                UsnRecordEvent::Create(UsnVolumeEntry {
+                    frn: 60,
+                    parent_frn: 20,
+                    name: "created.rs".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                }),
+                UsnRecordEvent::Create(UsnVolumeEntry {
+                    frn: 61,
+                    parent_frn: 11,
+                    name: "outside.rs".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                }),
+            ],
+            &matcher,
+            &mut store,
+        ));
+        assert_eq!(titles_for(&store, "created.rs"), vec!["created.rs"]);
+        assert!(titles_for(&store, "outside.rs").is_empty());
+
+        // Rename file within root removes old path and adds new path.
+        assert!(usn.apply_events(
+            &[UsnRecordEvent::Rename {
+                frn: 60,
+                parent_frn: 20,
+                name: "renamed.rs".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            }],
+            &matcher,
+            &mut store,
+        ));
+        assert!(titles_for(&store, "created.rs").is_empty());
+        assert_eq!(titles_for(&store, "renamed.rs"), vec!["renamed.rs"]);
+
+        // BasicInfoChange marking a file hidden removes it when exclude_hidden is true.
+        assert!(usn.apply_events(
+            &[UsnRecordEvent::BasicInfoChange(UsnVolumeEntry {
+                frn: 60,
+                parent_frn: 20,
+                name: "renamed.rs".into(),
+                is_dir: false,
+                is_hidden: true,
+                is_system: false,
+            })],
+            &matcher,
+            &mut store,
+        ));
+        assert!(titles_for(&store, "renamed.rs").is_empty());
+
+        // Delete removes existing entry cleanly; renaming a directory updates descendant paths.
+        assert!(usn.apply_events(
+            &[UsnRecordEvent::Rename {
+                frn: 20,
+                parent_frn: 10,
+                name: "documents".into(),
+                is_dir: true,
+                is_hidden: false,
+                is_system: false,
+            }],
+            &matcher,
+            &mut store,
+        ));
+        let (notes_hits, _) = search
+            .search(&store, "notes.md", FileCategory::All, 10, &mru, &cancel, 1)
+            .unwrap();
+        assert_eq!(notes_hits.len(), 1);
+        assert!(notes_hits[0].subtitle.ends_with(r"Work\documents"));
+
+        assert!(usn.apply_events(
+            &[UsnRecordEvent::Delete { frn: 21 }],
+            &matcher,
+            &mut store,
+        ));
+        assert!(titles_for(&store, "notes.md").is_empty());
+    }
+
+    #[test]
+    fn search_with_scores_returns_descending_scores_matching_items() {
+        let mut store = IndexStore::new();
+        let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
+        store.insert_file(root, "alpha", "", FileCategory::Other, 10, 1, false, false);
+        store.insert_file(root, "alpha_beta.txt", "txt", FileCategory::Document, 10, 1, false, false);
+        store.insert_file(root, "my_alpha_notes.md", "md", FileCategory::Document, 10, 1, false, false);
+        store.insert_file(root, "a_l_p_h_a_fuzzy.rs", "rs", FileCategory::Code, 10, 1, false, false);
+
+        let engine = SearchEngine::new();
+        let cancel = AtomicU64::new(7);
+        let mru = HashMap::new();
+        let (scored, counts) = engine
+            .search_with_scores(&store, "alpha", FileCategory::All, 20, &mru, &cancel, 7)
+            .unwrap();
+        assert_eq!(counts.all, 4);
+        assert_eq!(scored.len(), 4);
+
+        for (item, score) in &scored {
+            assert_eq!(item.score, *score);
+        }
+        for pair in scored.windows(2) {
+            assert!(
+                pair[0].1 >= pair[1].1,
+                "scores must be descending: {} >= {}",
+                pair[0].1,
+                pair[1].1
+            );
+        }
+
+        let (plain, plain_counts) = engine
+            .search(&store, "alpha", FileCategory::All, 20, &mru, &cancel, 7)
+            .unwrap();
+        assert_eq!(plain_counts, counts);
+        let scored_ids: Vec<&str> = scored.iter().map(|(it, _)| it.id.as_str()).collect();
+        let plain_ids: Vec<&str> = plain.iter().map(|it| it.id.as_str()).collect();
+        assert_eq!(scored_ids, plain_ids);
+    }
+
+    #[test]
+    fn hybrid_engine_without_pipe_runs_fallback_mode_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("notes.txt"), b"hello").unwrap();
+        fs::write(root.join("scratch.log"), b"log").unwrap();
+
+        let cfg = ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        };
+        let engine = HybridIndexEngine::new(cfg.clone(), None).unwrap();
+        assert_eq!(engine.stats().mode, IndexMode::FallbackDirIndex);
+        assert!(engine.service_version().is_none());
+        assert!(engine.volume_statuses().is_empty());
+
+        engine.set_apps(vec![make_entry(
+            r"D:\Apps\DemoApp.exe",
+            "DemoApp.exe",
+            r"D:\Apps",
+            "exe",
+            false,
+        )]);
+        engine.start_full_scan(vec![root.to_path_buf()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let stats = engine.stats();
+            if !stats.is_scanning && stats.file_count >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mru = HashMap::new();
+        let g1 = engine.next_query_gen();
+        let (hits, _) = engine
+            .search("DemoApp", FileCategory::App, 10, &mru, g1)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "DemoApp.exe");
+
+        let mut tighter = cfg;
+        tighter
+            .rules
+            .push(rule("no_log", ExclusionRuleKind::Extension, "log", true));
+        let diff = engine.apply_exclusion_config(tighter).unwrap();
+        assert!(diff.has_additions);
+        assert_eq!(diff.newly_excluded_count, 1);
+
+        let g2 = engine.next_query_gen();
+        let (log_hits, _) = engine
+            .search("scratch.log", FileCategory::All, 10, &mru, g2)
+            .unwrap();
+        assert!(log_hits.is_empty());
+
+        engine.set_paused(true);
+        assert!(engine.is_paused());
+        assert_eq!(engine.stats().mode, IndexMode::Paused);
+        engine.set_paused(false);
+        assert!(!engine.is_paused());
+        assert_eq!(engine.stats().mode, IndexMode::FallbackDirIndex);
+
+        engine.stop();
+    }
+
+    #[test]
+    fn usn_explicit_non_drive_root_survives_prune_and_dir_delete_cleans_children() {
+        use nianlai_platform::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnVolumeEntry};
+
+        let root_frn = 0x0001_0000_0000_0005u64;
+        let snapshot = UsnSnapshot {
+            volume_root: r"D:\".into(),
+            cursor: UsnJournalCursor {
+                journal_id: 7,
+                next_usn: 50,
+            },
+            entries: vec![
+                // Hidden + system explicit non-drive root D:\Work.
+                UsnVolumeEntry {
+                    frn: 100,
+                    parent_frn: root_frn,
+                    name: "Work".into(),
+                    is_dir: true,
+                    is_hidden: true,
+                    is_system: true,
+                },
+                // Hidden non-root sibling dir under D:\Work (must be pruned).
+                UsnVolumeEntry {
+                    frn: 101,
+                    parent_frn: 100,
+                    name: "hidden_dir".into(),
+                    is_dir: true,
+                    is_hidden: true,
+                    is_system: false,
+                },
+                // Normal subdirectory with nested grandchild and files.
+                UsnVolumeEntry {
+                    frn: 110,
+                    parent_frn: 100,
+                    name: "project".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 111,
+                    parent_frn: 110,
+                    name: "nested".into(),
+                    is_dir: true,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 112,
+                    parent_frn: 111,
+                    name: "deep.rs".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 113,
+                    parent_frn: 110,
+                    name: "top.txt".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+            ],
+        };
+
+        let cfg = ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: true,
+            exclude_system: true,
+            max_file_size_bytes: None,
+        };
+        let matcher = ExclusionMatcher::compile(&cfg).unwrap();
+        let roots = vec![PathBuf::from(r"D:\Work")];
+        let mut store = IndexStore::new();
+        let mut usn = UsnVolumeIndex::from_snapshot(snapshot, &roots, &matcher, &mut store);
+
+        // Work, project, nested, deep.rs, top.txt.
+        assert_eq!(store.len(), 5);
+        assert_eq!(store.prune(&matcher), 0, "explicit non-drive root D:\\Work must survive prune");
+        assert_eq!(store.len(), 5);
+
+        let search = SearchEngine::new();
+        let cancel = AtomicU64::new(1);
+        let mru = HashMap::new();
+        let (work_hits, _) = search
+            .search(&store, "Work", FileCategory::Folder, 10, &mru, &cancel, 1)
+            .unwrap();
+        assert!(work_hits.iter().any(|h| h.title == "Work"));
+
+        // Deleting directory 110 cleans up 110, 111, 112, and 113 from both store and nodes.
+        assert!(usn.apply_events(&[UsnRecordEvent::Delete { frn: 110 }], &matcher, &mut store));
+        assert!(!usn.contains_frn(110));
+        assert!(!usn.contains_frn(111));
+        assert!(!usn.contains_frn(112));
+        assert!(!usn.contains_frn(113));
+        assert!(usn.contains_frn(100));
+        assert_eq!(store.len(), 1);
+        assert!(
+            search
+                .search(&store, "deep.rs", FileCategory::All, 10, &mru, &cancel, 1)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn usn_bfs_skips_excluded_subtrees_and_does_not_retain_them() {
+        use nianlai_platform::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnVolumeEntry};
+
+        let root_frn = 0x0002_0000_0000_0005u64;
+        let mut entries = vec![
+            // Explicit hidden+system non-drive root D:\Work (must be kept).
+            UsnVolumeEntry {
+                frn: 10,
+                parent_frn: root_frn,
+                name: "Work".into(),
+                is_dir: true,
+                is_hidden: true,
+                is_system: true,
+            },
+            // Non-excluded dir and file under D:\Work (must be kept).
+            UsnVolumeEntry {
+                frn: 20,
+                parent_frn: 10,
+                name: "src".into(),
+                is_dir: true,
+                is_hidden: false,
+                is_system: false,
+            },
+            UsnVolumeEntry {
+                frn: 21,
+                parent_frn: 20,
+                name: "main.rs".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            },
+            // Excluded node_modules directory with 10 files (must NOT be retained).
+            UsnVolumeEntry {
+                frn: 30,
+                parent_frn: 10,
+                name: "node_modules".into(),
+                is_dir: true,
+                is_hidden: false,
+                is_system: false,
+            },
+        ];
+        for i in 0..10u64 {
+            entries.push(UsnVolumeEntry {
+                frn: 31 + i,
+                parent_frn: 30,
+                name: format!("mod_{i}.js"),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            });
+        }
+
+        let snapshot = UsnSnapshot {
+            volume_root: r"D:\".into(),
+            cursor: UsnJournalCursor {
+                journal_id: 9,
+                next_usn: 200,
+            },
+            entries,
+        };
+        let cfg = ExclusionConfig {
+            rules: vec![rule("g_nm", ExclusionRuleKind::GlobPattern, "node_modules", true)],
+            exclude_hidden: true,
+            exclude_system: true,
+            max_file_size_bytes: None,
+        };
+        let matcher = ExclusionMatcher::compile(&cfg).unwrap();
+        let roots = vec![PathBuf::from(r"D:\Work")];
+        let mut store = IndexStore::new();
+        let mut usn = UsnVolumeIndex::from_snapshot(snapshot, &roots, &matcher, &mut store);
+
+        assert!(usn.contains_frn(10));
+        assert!(usn.contains_frn(20));
+        assert!(usn.contains_frn(21));
+        assert!(!usn.contains_frn(30), "excluded dir must not be retained");
+        for i in 0..10u64 {
+            assert!(
+                !usn.contains_frn(31 + i),
+                "excluded child FRN {} must not be retained",
+                31 + i
+            );
+        }
+        assert_eq!(store.len(), 3); // Work, src, main.rs
+
+        // Create inside unretained excluded dir is ignored cleanly in O(1).
+        assert!(!usn.apply_events(
+            &[UsnRecordEvent::Create(UsnVolumeEntry {
+                frn: 99,
+                parent_frn: 30,
+                name: "late.js".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            })],
+            &matcher,
+            &mut store,
+        ));
+        assert!(!usn.contains_frn(99));
+        assert_eq!(store.len(), 3);
+
+        // Verify stop_and_clear_files clears indexed files while preserving apps.
+        let engine = FallbackIndexEngine::new(cfg).unwrap();
+        engine.set_apps(vec![make_entry(
+            r"D:\Apps\KeepMe.exe",
+            "KeepMe.exe",
+            r"D:\Apps",
+            "exe",
+            false,
+        )]);
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("drop_me.txt"), b"x").unwrap();
+        engine.start_full_scan(vec![tmp.path().to_path_buf()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let s = engine.stats();
+            if !s.is_scanning && s.file_count > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.stats().file_count > 0);
+        engine.stop_and_clear_files();
+        let cleared = engine.stats();
+        assert_eq!(cleared.file_count, 0);
+        assert_eq!(cleared.dir_count, 0);
+        assert_eq!(cleared.last_updated_ts, 0);
+        let g = engine.next_query_gen();
+        let (app_hits, _) = engine
+            .search("KeepMe", FileCategory::App, 10, &HashMap::new(), g)
+            .unwrap();
+        assert_eq!(app_hits.len(), 1);
+    }
+
+    #[test]
+    fn fallback_pause_and_resume_scans_deferred_roots_and_changes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let hidden_excl = root.join("excluded_dir");
+        fs::create_dir_all(&hidden_excl).unwrap();
+        fs::write(root.join("hello.txt"), b"hello").unwrap();
+        fs::write(hidden_excl.join("unexcluded.txt"), b"later").unwrap();
+
+        let cfg = ExclusionConfig {
+            rules: vec![rule(
+                "excl_dir",
+                ExclusionRuleKind::Directory,
+                &hidden_excl.to_string_lossy(),
+                true,
+            )],
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        };
+        let engine = FallbackIndexEngine::new(cfg.clone()).unwrap();
+        let mru = HashMap::new();
+
+        // (a) Defer initial scan while paused, then execute automatically on resume.
+        engine.set_paused(true);
+        engine.start_full_scan(vec![root.to_path_buf()]);
+        let s_paused = engine.stats();
+        assert_eq!(s_paused.mode, IndexMode::Paused);
+        assert_eq!(s_paused.file_count, 0);
+        assert!(!s_paused.is_scanning);
+
+        engine.set_paused(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let s = engine.stats();
+            if !s.is_scanning && s.file_count > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let g1 = engine.next_query_gen();
+        assert_eq!(
+            engine
+                .search("hello.txt", FileCategory::All, 10, &mru, g1)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+
+        // (b) Filesystem change while paused is held back until resume.
+        engine.set_paused(true);
+        fs::write(root.join("added_while_paused.txt"), b"new").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let g2 = engine.next_query_gen();
+        assert!(
+            engine
+                .search("added_while_paused.txt", FileCategory::All, 10, &mru, g2)
+                .unwrap()
+                .0
+                .is_empty(),
+            "change made while paused must not be indexed before resume"
+        );
+
+        engine.set_paused(false);
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        let mut found_added = false;
+        while Instant::now() < deadline2 {
+            let g = engine.next_query_gen();
+            if let Some((hits, _)) =
+                engine.search("added_while_paused.txt", FileCategory::All, 10, &mru, g)
+                && hits.iter().any(|h| h.title == "added_while_paused.txt")
+            {
+                found_added = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(found_added, "resuming must catch up on changes made while paused");
+
+        // (c) Relaxing an excluded directory rule while paused rescans on resume.
+        engine.set_paused(true);
+        let relaxed_cfg = ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        };
+        engine.apply_exclusion_config(relaxed_cfg).unwrap();
+        let g3 = engine.next_query_gen();
+        assert!(
+            engine
+                .search("unexcluded.txt", FileCategory::All, 10, &mru, g3)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+
+        engine.set_paused(false);
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        let mut found_unexcluded = false;
+        while Instant::now() < deadline3 {
+            let g = engine.next_query_gen();
+            if let Some((hits, _)) =
+                engine.search("unexcluded.txt", FileCategory::All, 10, &mru, g)
+                && hits.iter().any(|h| h.title == "unexcluded.txt")
+            {
+                found_unexcluded = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(found_unexcluded, "resuming must index directory unexcluded while paused");
+
+        engine.stop();
+    }
+
+    #[test]
+    fn hybrid_disconnect_while_paused_then_resume_triggers_fallback_scan() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("after_resume.txt"), b"ok").unwrap();
+
+        let cfg = ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        };
+        let engine = HybridIndexEngine::new(cfg, None).unwrap();
+        engine.simulate_connected_paused_for_test(vec![root.to_path_buf()]);
+
+        assert!(engine.trigger_disconnect_for_test());
+        let after_disc = engine.stats();
+        assert_eq!(after_disc.mode, IndexMode::Paused);
+        assert_eq!(after_disc.file_count, 0);
+        assert!(!after_disc.is_scanning);
+
+        engine.set_paused(false);
+        let mru = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = false;
+        while Instant::now() < deadline {
+            let stats = engine.stats();
+            let g = engine.next_query_gen();
+            if stats.mode == IndexMode::FallbackDirIndex
+                && stats.file_count > 0
+                && let Some((hits, _)) =
+                    engine.search("after_resume.txt", FileCategory::All, 10, &mru, g)
+                && hits.iter().any(|h| h.title == "after_resume.txt")
+            {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            found,
+            "resuming after disconnecting while paused must scan deferred fallback roots"
+        );
         engine.stop();
     }
 

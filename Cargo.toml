@@ -4,10 +4,12 @@ members = [
     "crates/nianlai-ext-sdk",
     "crates/nianlai-store",
     "crates/nianlai-platform",
+    "crates/nianlai-ipc",
     "crates/nianlai-index",
     "crates/nianlai-core",
     "crates/nianlai-ui",
     "apps/nianlai-app",
+    "apps/nianlai-indexd",
 ]
 exclude = ["poc/gpui-kit-win"]
 
@@ -21,6 +23,7 @@ license = "Apache-2.0"
 nianlai-ext-sdk = { path = "crates/nianlai-ext-sdk" }
 nianlai-store = { path = "crates/nianlai-store" }
 nianlai-platform = { path = "crates/nianlai-platform" }
+nianlai-ipc = { path = "crates/nianlai-ipc" }
 nianlai-index = { path = "crates/nianlai-index" }
 nianlai-core = { path = "crates/nianlai-core" }
 nianlai-ui = { path = "crates/nianlai-ui" }
@@ -29,6 +32,7 @@ nianlai-ui = { path = "crates/nianlai-ui" }
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
@@ -50,3 +54,4 @@ raw-window-handle = "0.6"
 auto-launch = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 windows-sys = { version = "0.101" }
+windows-service = "0.8"

@@ -1,6 +1,9 @@
 //! macOS placeholder implementations of Nianlai platform traits.
 
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use nianlai_ext_sdk::{FileEntry, NianlaiError, Result};
 use raw_window_handle::HasWindowHandle;
@@ -9,6 +12,7 @@ use crate::traits::{
     AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
 };
 use crate::types::PhysRect;
+use crate::usn::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnUnavailableReason};
 
 const NOT_IMPLEMENTED: &str = "not implemented on this platform yet";
 
@@ -115,4 +119,69 @@ pub(crate) struct MacosSingleInstance;
 
 pub fn try_acquire_single_instance(_data_root: &Path) -> Result<Option<SingleInstanceGuard>> {
     Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+}
+
+pub fn current_user_sid_string() -> Result<String> {
+    Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+}
+
+pub struct MacosIpcStream;
+
+impl MacosIpcStream {
+    pub fn connect(_pipe_name: &str, _timeout_ms: u32) -> Result<Self> {
+        Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+    }
+
+    pub fn set_io_timeout(&self, _timeout: Option<Duration>) -> Result<()> {
+        Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+    }
+}
+
+impl Read for MacosIpcStream {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, NOT_IMPLEMENTED))
+    }
+}
+
+impl Write for MacosIpcStream {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, NOT_IMPLEMENTED))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct MacosIpcListener {
+    pipe_name: String,
+}
+
+impl MacosIpcListener {
+    pub fn bind(_pipe_name: &str, _allowed_sid: Option<&str>) -> Result<Self> {
+        Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+    }
+
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    pub fn accept(&self) -> Result<MacosIpcStream> {
+        Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+    }
+}
+
+pub fn snapshot_ntfs_volume(
+    _volume_root: &str,
+    _cancel: Option<&AtomicBool>,
+) -> std::result::Result<UsnSnapshot, UsnUnavailableReason> {
+    Err(UsnUnavailableReason::UnsupportedPlatform)
+}
+
+pub fn read_ntfs_usn_changes(
+    _volume_root: &str,
+    _cursor: &UsnJournalCursor,
+    _reason_mask: u32,
+) -> std::result::Result<(UsnJournalCursor, Vec<UsnRecordEvent>), UsnUnavailableReason> {
+    Err(UsnUnavailableReason::UnsupportedPlatform)
 }

@@ -17,7 +17,10 @@ use nianlai_core::{
     MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
 };
 use nianlai_ext_sdk::{HotkeySpec, SettingField, SettingFieldKind};
-use nianlai_index::{ExclusionConfig, ExclusionRule, ExclusionRuleKind, preset_rule_packs};
+use nianlai_index::{
+    ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
+    preset_rule_packs,
+};
 use serde_json::{Value, json};
 
 use crate::assets::{nianlai_icon_source, nianlai_mascot_source, theme_preview_colors};
@@ -1178,6 +1181,8 @@ impl SettingsView {
         let muted = theme.muted_foreground;
 
         let stats = self.controller.services().index_engine.stats();
+        let volumes = self.controller.services().index_engine.volume_statuses();
+        let service_version = self.controller.services().index_engine.service_version();
         let kind_options = [
             ExclusionRuleKind::Directory,
             ExclusionRuleKind::GlobPattern,
@@ -1214,10 +1219,43 @@ impl SettingsView {
                                         .id("indexing-stats-label")
                                         .text_xs()
                                         .text_color(muted),
+                                    )
+                                    .when_some(
+                                        service_version
+                                            .filter(|_| stats.mode == IndexMode::ServiceConnected),
+                                        |el, ver| {
+                                            el.child(
+                                                Label::new(format!("服务版本 v{ver}"))
+                                                    .id("indexing-service-version")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                        },
                                     ),
                             )
                             .child(m3_status_badge(stats.mode.label(), cx)),
-                    ),
+                    )
+                    .when(!volumes.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .children(volumes.into_iter().map(|vol| match vol {
+                                    VolumeBackendStatusDto::UsnMft { volume } => {
+                                        m3_chip(format!("{volume} · USN/MFT"), true, cx)
+                                    }
+                                    VolumeBackendStatusDto::DirFallback { volume, reason } => {
+                                        m3_chip(
+                                            format!("{volume} · 目录回退（{reason}）"),
+                                            false,
+                                            cx,
+                                        )
+                                    }
+                                })),
+                        )
+                    }),
             )
             // Index roots card
             .child(

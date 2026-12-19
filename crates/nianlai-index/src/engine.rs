@@ -111,6 +111,7 @@ pub struct FallbackIndexEngine {
     config: Arc<RwLock<ExclusionConfig>>,
     matcher: Arc<RwLock<Arc<ExclusionMatcher>>>,
     paused: Arc<AtomicBool>,
+    pending_rescan: Arc<AtomicBool>,
     active_scans: Arc<AtomicUsize>,
     stop_flag: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
@@ -131,6 +132,7 @@ impl FallbackIndexEngine {
             config: Arc::new(RwLock::new(config)),
             matcher: Arc::new(RwLock::new(matcher)),
             paused: Arc::new(AtomicBool::new(false)),
+            pending_rescan: Arc::new(AtomicBool::new(false)),
             active_scans: Arc::new(AtomicUsize::new(0)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             scan_gen: Arc::new(AtomicU64::new(0)),
@@ -152,6 +154,17 @@ impl FallbackIndexEngine {
     pub fn start_full_scan(&self, roots: Vec<PathBuf>) {
         let roots = dedup_roots(roots);
         *self.roots.write() = roots.clone();
+        if self.paused.load(Ordering::Acquire) {
+            self.pending_rescan.store(true, Ordering::Release);
+            if !self.paused.load(Ordering::Acquire) {
+                // Re-check in case set_paused(false) raced right after the first load.
+                self.pending_rescan.store(false, Ordering::Release);
+            } else {
+                return;
+            }
+        } else {
+            self.pending_rescan.store(false, Ordering::Release);
+        }
         self.stop_flag.store(false, Ordering::Release);
         let my_scan_gen = self.scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let prev_active = self.active_scans.fetch_add(1, Ordering::AcqRel);
@@ -247,6 +260,9 @@ impl FallbackIndexEngine {
         }
 
         if self.paused.load(Ordering::Acquire) {
+            if diff.needs_full_rescan || !diff.removed_dirs.is_empty() {
+                self.pending_rescan.store(true, Ordering::Release);
+            }
             return Ok(diff);
         }
 
@@ -274,13 +290,63 @@ impl FallbackIndexEngine {
         Ok(diff)
     }
 
+    /// Compiles and updates exclusion rules without pruning or triggering a local scan.
+    pub fn sync_config_only(&self, next: ExclusionConfig) -> Result<()> {
+        let new_matcher = Arc::new(ExclusionMatcher::compile(&next)?);
+        *self.config.write() = next;
+        *self.matcher.write() = new_matcher;
+        Ok(())
+    }
+
+    pub(crate) fn search_engine(&self) -> &SearchEngine {
+        &self.search_engine
+    }
+
+    /// Updates the paused flag (and cancels in-flight scans when pausing) without starting a
+    /// scan or invoking `status_callback`.
+    pub fn sync_paused_only(&self, paused: bool) {
+        self.paused.swap(paused, Ordering::AcqRel);
+        if paused {
+            self.scan_gen.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Records roots for a deferred scan to be executed when indexing is resumed.
+    pub fn set_roots_pending(&self, roots: Vec<PathBuf>) {
+        *self.roots.write() = dedup_roots(roots);
+        self.pending_rescan.store(true, Ordering::Release);
+    }
+
     /// Pauses or resumes background scanning and live filesystem event ingestion.
     pub fn set_paused(&self, paused: bool) {
         let prev = self.paused.swap(paused, Ordering::AcqRel);
         if paused {
+            if self.active_scans.load(Ordering::Acquire) > 0 {
+                self.pending_rescan.store(true, Ordering::Release);
+            }
             self.scan_gen.fetch_add(1, Ordering::AcqRel);
+            if prev != paused {
+                notify_status(&self.status_callback);
+            }
+            return;
         }
-        if prev != paused {
+
+        let roots = self.roots.read().clone();
+        let need_rescan = if prev {
+            !roots.is_empty()
+                && (self.pending_rescan.swap(false, Ordering::AcqRel)
+                    || self.watcher.lock().is_none()
+                    || self.store.read().is_empty())
+        } else {
+            !roots.is_empty() && self.pending_rescan.swap(false, Ordering::AcqRel)
+        };
+        if need_rescan {
+            let was_scanning = self.active_scans.load(Ordering::Acquire) > 0;
+            self.start_full_scan(roots);
+            if prev && was_scanning {
+                notify_status(&self.status_callback);
+            }
+        } else if prev {
             notify_status(&self.status_callback);
         }
     }
@@ -339,11 +405,49 @@ impl FallbackIndexEngine {
             .search(&store, query, category, limit, mru_boost, &self.query_gen, my_gen)
     }
 
+    /// Runs a cancellable search returning `(item, score)` pairs alongside category counts.
+    pub fn search_with_scores(
+        &self,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        mru_boost: &HashMap<String, i64>,
+        my_gen: u64,
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
+        if self.query_gen.load(Ordering::Relaxed) != my_gen {
+            return None;
+        }
+        let store = self.store.read();
+        self.search_engine.search_with_scores(
+            &store,
+            query,
+            category,
+            limit,
+            mru_boost,
+            &self.query_gen,
+            my_gen,
+        )
+    }
+
     /// Stops background scanning and tears down the filesystem watcher.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.scan_gen.fetch_add(1, Ordering::AcqRel);
         *self.watcher.lock() = None;
+    }
+
+    /// Stops background scanning/watching and replaces the file arena with a fresh empty store
+    /// (preserving launcher app entries) so heap allocations are reclaimed by the OS.
+    pub fn stop_and_clear_files(&self) {
+        self.stop();
+        self.pending_rescan.store(false, Ordering::Release);
+        let mut store = self.store.write();
+        let preserved_apps = store.apps();
+        let mut fresh = IndexStore::new();
+        fresh.replace_apps(preserved_apps);
+        *store = fresh;
+        drop(store);
+        self.last_updated_ts.store(0, Ordering::Release);
     }
 
     fn spawn_targeted_rescan(&self, dirs: Vec<PathBuf>) {
@@ -427,6 +531,7 @@ impl FallbackIndexEngine {
         let store = Arc::clone(&self.store);
         let matcher_slot = Arc::clone(&self.matcher);
         let paused = Arc::clone(&self.paused);
+        let pending_rescan = Arc::clone(&self.pending_rescan);
         let stop_flag = Arc::clone(&self.stop_flag);
         let scan_gen = Arc::clone(&self.scan_gen);
         let last_updated_ts = Arc::clone(&self.last_updated_ts);
@@ -435,9 +540,6 @@ impl FallbackIndexEngine {
             roots.iter().map(|p| normalize_root_key(p)).collect();
 
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return;
-            }
             let event = match res {
                 Ok(ev) => ev,
                 Err(err) => {
@@ -446,6 +548,13 @@ impl FallbackIndexEngine {
                 }
             };
             if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                return;
+            }
+            if paused.load(Ordering::Acquire) {
+                pending_rescan.store(true, Ordering::Release);
                 return;
             }
             if apply_notify_event(

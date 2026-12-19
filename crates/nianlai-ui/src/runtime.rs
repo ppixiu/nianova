@@ -21,7 +21,7 @@ use nianlai_core::{
 };
 use nianlai_ext_sdk::{FileEntry, HotkeySpec, StorageBucket};
 use nianlai_index::{
-    ExclusionConfig, ExclusionRule, FallbackIndexEngine, RuleDiff, preset_rule_packs,
+    ExclusionConfig, ExclusionRule, HybridIndexEngine, RuleDiff, preset_rule_packs,
 };
 use nianlai_platform::{
     AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
@@ -97,7 +97,7 @@ pub enum SearchMode {
 pub struct AppServices {
     pub storage: Arc<dyn AppStorage>,
     pub ext_manager: Arc<RwLock<ExtensionManager>>,
-    pub index_engine: Arc<FallbackIndexEngine>,
+    pub index_engine: Arc<HybridIndexEngine>,
     pub settings: RwLock<AppSettings>,
     pub file_ops: Arc<dyn FileOpsBackend>,
     pub autolaunch: Option<Arc<AutoLaunchBackend>>,
