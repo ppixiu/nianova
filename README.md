@@ -1,0 +1,154 @@
+<div align="center">
+  <img src="assets/icons/nianlai.png" alt="拈来 Nianlai Logo" width="96" height="96" />
+  <h1>拈来 · Nianlai</h1>
+  <p><strong>让文件、算式与剪切板信手拈来</strong></p>
+  <p>基于 Rust 与 <code>gpui-kit 1.0</code> 构建的轻量级 Windows 桌面启动器与效率工具，支持中文拼音模糊搜索、可选 NTFS/USN 极速索引、插件化架构与安装/便携双模式交付。</p>
+
+  <p>
+    <a href="https://github.com/ppixiu/nianlai/releases"><img src="https://img.shields.io/badge/release-v0.1.0-0f766e?style=flat-square" alt="Release v0.1.0" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
+    <img src="https://img.shields.io/badge/Rust-Edition%202024-b7410e?style=flat-square" alt="Rust Edition 2024" />
+    <img src="https://img.shields.io/badge/UI-gpui--kit%201.0-175e60?style=flat-square" alt="UI gpui-kit 1.0" />
+    <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License Apache-2.0" />
+  </p>
+</div>
+
+---
+
+## 核心特性
+
+- **双模搜索与中文拼音匹配**
+  - 按 `Alt+Space` 呼出快搜 / 完整搜索窗口，支持**全拼、简拼（首字母）、多音字与中英混排**（`ib-pinyin` + `nucleo-matcher`）。
+  - 自动发现开始菜单已安装应用，搜索结果异步提取 `.exe` / `.lnk` / `.url` / `.msi` 原生图标，目录与常见文件后缀即时展示定制矢量分类图标。
+- **双引擎文件索引与快照缓存**
+  - 可选安装独立提权的 `nianlai-indexd` Windows 服务，利用 NTFS `$MFT` / `USN` 日志实现高速全盘索引。
+  - 无服务或服务断连时自动无感回退至目录扫描 + `notify` 实时监听，回退模式支持本地紧凑快照预水合与增量排除规则。
+- **精准计算器（`nianlai-ext-calc`）**
+  - 基于 `i128` 精确十进制引擎（如 `0.1+0.2=0.3`，无浮点误差），支持全角 / Unicode 算符、千分位输入、百分比与整数幂，回车一键复制纯数字结果。
+- **剪切板管理（`nianlai-ext-clipboard`）**
+  - 按 `Alt+V` 或从系统托盘快捷入口呼出独立弹窗，支持文本、图片与文件列表历史、`SHA-256` 去重、固定保护、隐私格式自动过滤及沙箱隔离存储。
+  - 与右键菜单联动，提供跨插件动作「复制文件到剪切板」，底部快捷键角标实时同步当前绑定。
+- **轻量文件预览（`nianlai-ext-preview`）**
+  - 纯文本 / 配置 / 日志 / 常见代码采用异步有界滑动窗口流式加载，低内存预览超大文件。
+  - 支持 Markdown 渲染与常见光栅图缩略图（Windows `IShellItemImageFactory` + `image` 回退与磁盘缓存）；复杂格式预留给后续插件扩展。
+- **右键菜单分组置顶 & 6 页签设置**
+  - 右键菜单按「核心操作 → 扁平置顶高级项 → 按插件名分组的二级菜单」组织。
+  - 设置界面分为「通用 / 索引 / 功能 / 外观 / 插件 / 关于」，内置 6 套 Material 3 主题（青绿 / 蓝紫 / 樱粉 / 琥珀 / 深邃 / 浅色）、字体与显示缩放、预览后缀冲突裁决，以及全局快捷键冲突检测与一键「重新注册」。
+- **风格一致的安装 / 卸载向导与便携版**
+  - 原生 GUI 安装器与主程序风格一致，自动识别当前权限推荐安装范围（用户目录免管理员 / 系统目录），支持自定义目录、原位安全升级、不兼容大版本提醒以及已有 `NianlaiIndexd` 服务覆盖确认。
+  - 同时提供免安装便携版 ZIP，内置 `portable` 标记，开箱即用。
+- **解耦与最小权限插件架构**
+  - 所有内置模块遵循统一扩展契约（`nianlai-ext-sdk` / `nianlai-ui-sdk` / `nianlai-design`），实现读写分离权限校验、激活世代句柄吊销与隔离存储；平台实现收敛于 `nianlai-platform`，为后续多端适配保留清晰边界。
+
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/ppixiu/nianlai/releases) 下载对应版本：
+
+| 发行版 | 文件名 | 适用场景 |
+| :--- | :--- | :--- |
+| **安装版（推荐）** | `nianlai-<version>-x64-setup.exe` | 包含图形化安装/卸载向导、快捷方式、开机自启与可选 Windows 索引服务（`NianlaiIndexd`） |
+| **便携版** | `nianlai-<version>-x64-portable.zip` | 解压后双击 `nianlai-app.exe` 即可运行；不自动注册提权服务，所有数据随目录迁移 |
+| **校验文件** | `SHA256SUMS.txt` | 用于核对安装包与便携包的 SHA-256 哈希 |
+
+### 完整性与来源校验
+
+```powershell
+# 核对 SHA-256
+Get-FileHash .\nianlai-0.1.0-x64-setup.exe -Algorithm SHA256
+
+# 验证 GitHub Actions 构建来源证明（需安装 GitHub CLI）
+gh attestation verify nianlai-0.1.0-x64-setup.exe --repo ppixiu/nianlai
+```
+
+## 默认快捷键
+
+| 快捷键 | 功能 | 说明 |
+| :--- | :--- | :--- |
+| `Alt+Space` | 呼出 / 切换搜索窗口 | 可在「设置 → 功能 → 快捷键」自定义 |
+| `Alt+V` | 打开 / 隐藏剪切板历史面板 | 实时同步当前绑定至面板底部角标 |
+
+> 如快捷键被系统或其他软件占用，主程序状态栏会给出提示，可在「设置 → 功能 → 快捷键」查看占用状态、更换组合键或点击「重新注册」。
+
+## 数据存储位置
+
+| 模式 | 默认路径 |
+| :--- | :--- |
+| 安装版（用户态数据） | `%LOCALAPPDATA%\nookloom\nianlai` |
+| 安装版（索引服务系统态数据） | `%ProgramData%\nookloom\nianlai` |
+| 便携版（存在 `portable` 标记文件） | `<程序所在目录>\nianlai-data` |
+
+## 项目结构
+
+本仓库为包含 16 个 crate 的 Cargo Workspace（`poc/gpui-kit-win` 已排除在工作区之外）：
+
+```text
+nianlai/
+├── apps/
+│   ├── nianlai-app/          # 主程序（普通权限，常驻系统托盘）
+│   ├── nianlai-indexd/       # Windows 独立 NTFS/USN 索引服务（可选提权）
+│   └── nianlai-installer/    # 原生 GUI 安装 / 卸载程序（尾附自解压）
+├── assets/                   # 图标、吉祥物与 6 套 Material 3 主题 JSON
+├── crates/
+│   ├── nianlai-ext-sdk/      # 扩展契约、Manifest、权限与贡献点类型
+│   ├── nianlai-core/         # 扩展生命周期、权限代理、配置与热键管理
+│   ├── nianlai-index/        # 内存索引、拼音匹配、目录扫描与快照持久化
+│   ├── nianlai-ipc/          # 命名管道只读 IPC 协议与自动回退
+│   ├── nianlai-store/        # SQLite、KV、Blob 与原子写存储实现
+│   ├── nianlai-platform/     # 跨平台 trait 边界与 Windows 原生实现
+│   ├── nianlai-design/       # 风格解耦的设计 token 与语义组件库
+│   ├── nianlai-ui-sdk/       # 插件自定义 UI 贡献点契约
+│   ├── nianlai-ui/           # 搜索窗、设置窗与托盘面板宿主
+│   └── extensions/           # 内置功能模块（calc / preview / context-menu / clipboard）
+├── docs/                     # 架构设计、软件说明与插件开发规范
+└── scripts/build-release.ps1 # Windows Release 安装版与便携版构建脚本
+```
+
+## 从源码构建（Windows）
+
+### 环境要求
+
+- Windows 10 / 11（x64）
+- Rust `stable`（需支持 Edition 2024，建议 `>= 1.85`）
+- Visual Studio C++ 构建工具及 **Windows SDK**（提供 `rc.exe`，用于嵌入多分辨率 `.ico` 图标资源）
+- PowerShell 5.1 或 PowerShell 7（用于运行发布构建脚本）
+
+### 常用命令
+
+```powershell
+# 运行全工作区测试
+cargo test --workspace
+
+# 运行 Clippy 静态检查
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 开发模式启动主程序
+cargo run -p nianlai-app
+
+# 构建 Release 安装版、便携版与 SHA256SUMS.txt（输出至 dist/）
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
+```
+
+`scripts/build-release.ps1` 支持以下常用参数：
+
+- `-Target all|installed|portable`：指定构建目标（默认 `all`）
+- `-Offline`：向 Cargo 传递 `--offline`
+- `-SkipTests`：跳过 `cargo test --workspace`
+- `-OutDir <path>`：自定义输出目录（默认 `dist`）
+- `-MinCompatibleVersion <semver>`：写入安装包的最小兼容版本，用于跨大版本/不兼容升级提示
+
+## 文档与开发规范
+
+- 架构设计与技术选型：[docs/architecture.md](docs/architecture.md)
+- 插件开发规范：[docs/plugin-dev-guide.md](docs/plugin-dev-guide.md)
+- 软件功能说明：[docs/拈来 软件说明.html](docs/拈来%20软件说明.html)
+
+## 后续规划
+
+- 截图、标注与贴图扩展模块
+- `nianlai-indexd`（NTFS/USN 服务）索引快照与游标续传
+- macOS / Linux 平台后端实现
+- 更多视觉设计预设与外部插件能力拓展
+
+## 开源协议
+
+本项目基于 **Apache-2.0** 协议开源。
