@@ -9,7 +9,7 @@ pub mod settings;
 pub use core_module::{
     CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_RENAME,
     CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreCommandCallback,
-    CoreExtension, EXT_CONTEXT_MENU_ID, EXT_CORE_ID, EXT_PREVIEW_ID, core_context_actions,
+    CoreExtension, EXT_CORE_ID, core_context_actions,
 };
 pub use events::{CoreEvent, EventBus, SubscriptionId};
 pub use host::{ExtensionManager, ExtensionStatus};
@@ -27,12 +27,13 @@ mod tests {
 
     use nianlai_ext_sdk::{
         ActionGroup, CommandContribution, CommandHandler, ContextActionContribution,
-        EXT_API_VERSION, ExtensionHost, ExtensionKind, ExtensionManifest, FileCategory, FileEntry,
-        FilePredicate, HotkeyContribution, HotkeySpec, NianlaiError, NianlaiExtension, Permission,
-        PreviewContent, PreviewProvider, Result, SearchProvider, SearchQuery, SearchResultItem,
-        SettingField, SettingFieldKind, TrayEntryContribution,
+        ContextActionSort, ContextMenuPolicy, EXT_API_VERSION, ExtensionHost, ExtensionKind,
+        ExtensionManifest, FileCategory, FileEntry, FilePredicate, HostCapability,
+        HostThumbnailProvider, HotkeyContribution, HotkeySpec, NianlaiError, NianlaiExtension,
+        Permission, PreviewContent, PreviewProvider, PreviewProviderInfo, Result, SearchProvider,
+        SearchQuery, SearchResultItem, SettingField, SettingFieldKind, TrayEntryContribution,
     };
-    use nianlai_store::{AppDataPaths, RunMode, SqliteAppStorage, StorageScope};
+    use nianlai_store::{AppDataPaths, AppStorage, RunMode, SqliteAppStorage, StorageScope};
     use parking_lot::Mutex;
     use tempfile::TempDir;
 
@@ -202,12 +203,21 @@ mod tests {
         }
     }
 
-    struct GateExtension(ExtensionManifest);
+    const TEST_CONTEXT_GATE_ID: &str = "official.ctx-gate";
+    const TEST_PREVIEW_GATE_ID: &str = "official.prev-gate";
+
+    struct GateExtension {
+        manifest: ExtensionManifest,
+        capability: Option<HostCapability>,
+    }
     impl NianlaiExtension for GateExtension {
         fn manifest(&self) -> &ExtensionManifest {
-            &self.0
+            &self.manifest
         }
-        fn activate(&self, _host: &mut dyn ExtensionHost) -> Result<()> {
+        fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+            if let Some(cap) = self.capability {
+                host.claim_capability(cap)?;
+            }
             Ok(())
         }
         fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
@@ -287,15 +297,15 @@ mod tests {
         events.subscribe(move |evt| log_clone.lock().push(evt.clone()));
 
         let mut mgr = ExtensionManager::new(storage, events);
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_CONTEXT_MENU_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
         .unwrap();
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_PREVIEW_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
         .unwrap();
 
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -424,7 +434,10 @@ mod tests {
         let mut bad = make_manifest("third.bad", ExtensionKind::ThirdParty);
         bad.api_version = EXT_API_VERSION + 9;
         assert!(matches!(
-            mgr.register(Box::new(GateExtension(bad))),
+            mgr.register(Box::new(GateExtension {
+                manifest: bad,
+                capability: None,
+            })),
             Err(NianlaiError::IncompatibleApiVersion {
                 expected: EXT_API_VERSION,
                 actual,
@@ -432,9 +445,16 @@ mod tests {
         ));
 
         let good = make_manifest("official.dup", ExtensionKind::OfficialFeature);
-        mgr.register(Box::new(GateExtension(good.clone()))).unwrap();
+        mgr.register(Box::new(GateExtension {
+            manifest: good.clone(),
+            capability: None,
+        }))
+        .unwrap();
         assert!(matches!(
-            mgr.register(Box::new(GateExtension(good))),
+            mgr.register(Box::new(GateExtension {
+                manifest: good,
+                capability: None,
+            })),
             Err(NianlaiError::AlreadyRegistered(_))
         ));
     }
@@ -443,15 +463,15 @@ mod tests {
     fn partial_activate_failure_rolls_back_all_contributions() {
         let (_dir, storage) = open_test_storage();
         let mut mgr = ExtensionManager::new(storage, EventBus::new());
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_CONTEXT_MENU_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
         .unwrap();
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_PREVIEW_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
         .unwrap();
 
         let should_fail = Arc::new(AtomicBool::new(true));
@@ -505,15 +525,15 @@ mod tests {
         let (_dir, storage) = open_test_storage();
         let mut mgr = ExtensionManager::new(storage, EventBus::new());
         mgr.register(Box::new(CoreExtension::new())).unwrap();
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_CONTEXT_MENU_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
         .unwrap();
-        mgr.register(Box::new(GateExtension(make_manifest(
-            EXT_PREVIEW_ID,
-            ExtensionKind::OfficialExtension,
-        ))))
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
         .unwrap();
 
         mgr.register(Box::new(FullContractExtension {
@@ -549,15 +569,15 @@ mod tests {
         assert_eq!(adv[0].source_name, "official.capture");
 
         // Disable context-menu gate: all Advanced actions hide, Core & preview stay
-        mgr.set_enabled(EXT_CONTEXT_MENU_ID, false).unwrap();
+        mgr.set_enabled(TEST_CONTEXT_GATE_ID, false).unwrap();
         let (core, adv) = mgr.context_actions_for(&img);
         assert_eq!(core.len(), 5);
         assert!(adv.is_empty());
         assert!(mgr.preview_for(&img).unwrap().is_some());
 
         // Re-enable context-menu, disable preview: Advanced returns, preview becomes None
-        mgr.set_enabled(EXT_CONTEXT_MENU_ID, true).unwrap();
-        mgr.set_enabled(EXT_PREVIEW_ID, false).unwrap();
+        mgr.set_enabled(TEST_CONTEXT_GATE_ID, true).unwrap();
+        mgr.set_enabled(TEST_PREVIEW_GATE_ID, false).unwrap();
         assert_eq!(mgr.context_actions_for(&img).1.len(), 1);
         assert_eq!(mgr.preview_for(&img).unwrap(), None);
     }
@@ -885,6 +905,24 @@ mod tests {
         assert_eq!(legacy.font_family, None);
         assert_eq!(legacy.font_size, 15);
         assert_eq!(legacy.ui_scale_percent, 100);
+        assert_eq!(legacy.context_menu_policy, ContextMenuPolicy::default());
+        assert!(legacy.preview_routes.is_empty());
+
+        // Round-trip populated context_menu_policy and preview_routes
+        let mut routed = AppSettings {
+            context_menu_policy: ContextMenuPolicy {
+                pinned_action_ids: vec!["official.a.pin".into()],
+                sort_mode: ContextActionSort::Label,
+            },
+            ..AppSettings::default()
+        };
+        routed
+            .preview_routes
+            .insert("md".into(), "official.custom.md".into());
+        routed.save(storage.as_ref()).unwrap();
+        let routed_loaded = AppSettings::load(storage.as_ref()).unwrap();
+        assert_eq!(routed_loaded.context_menu_policy, routed.context_menu_policy);
+        assert_eq!(routed_loaded.preview_routes, routed.preview_routes);
 
         // Verify all 6 themes and metadata
         assert_eq!(ThemeId::all().len(), 6);
@@ -1059,5 +1097,804 @@ mod tests {
             .unwrap();
         assert_eq!(hk.current, rebound_hotkey);
         assert_eq!(hk.default, default_hotkey);
+    }
+
+    #[derive(Default)]
+    struct RecordingClipboard(Arc<Mutex<Vec<String>>>);
+
+    impl nianlai_ext_sdk::HostClipboard for RecordingClipboard {
+        fn write_text(&self, text: &str) -> Result<()> {
+            self.0.lock().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    struct ClipboardProbeExtension {
+        manifest: ExtensionManifest,
+        captured: Arc<Mutex<Option<Arc<dyn nianlai_ext_sdk::HostClipboard>>>>,
+        settings_reloads: Arc<AtomicUsize>,
+    }
+
+    impl NianlaiExtension for ClipboardProbeExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+            let clip = host.clipboard()?;
+            *self.captured.lock() = Some(clip);
+            Ok(())
+        }
+
+        fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+
+        fn on_settings_changed(&self, host: &dyn ExtensionHost) {
+            if host
+                .storage()
+                .get_setting_json("k")
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                self.settings_reloads.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct PrioritizedPreviewProvider {
+        id: &'static str,
+        priority: i32,
+        text: &'static str,
+    }
+
+    impl PreviewProvider for PrioritizedPreviewProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn priority(&self) -> i32 {
+            self.priority
+        }
+
+        fn supports(&self, entry: &FileEntry) -> bool {
+            entry.extension.eq_ignore_ascii_case("txt")
+        }
+
+        fn preview(&self, _entry: &FileEntry) -> Result<PreviewContent> {
+            Ok(PreviewContent::Text {
+                text: self.text.to_owned(),
+                language: None,
+            })
+        }
+    }
+
+    struct MultiPreviewExtension {
+        manifest: ExtensionManifest,
+        providers: Vec<Arc<dyn PreviewProvider>>,
+    }
+
+    impl NianlaiExtension for MultiPreviewExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+            for p in &self.providers {
+                host.register_preview_provider(Arc::clone(p))?;
+            }
+            Ok(())
+        }
+
+        fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+    }
+
+    struct ActionListExtension {
+        manifest: ExtensionManifest,
+        actions: Vec<ContextActionContribution>,
+    }
+
+    impl NianlaiExtension for ActionListExtension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+            for a in &self.actions {
+                host.register_context_action(a.clone())?;
+            }
+            Ok(())
+        }
+
+        fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+    }
+
+    #[test]
+    fn clipboard_permission_check_and_handle_revocation() {
+        let (_dir, storage) = open_test_storage();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut mgr = ExtensionManager::with_clipboard(
+            Arc::clone(&storage) as Arc<dyn AppStorage>,
+            EventBus::new(),
+            Arc::new(RecordingClipboard(Arc::clone(&writes))),
+        );
+
+        let mut no_perm = make_manifest("official.noperm", ExtensionKind::OfficialExtension);
+        no_perm.permissions = vec![Permission::Storage];
+        mgr.register(Box::new(ClipboardProbeExtension {
+            manifest: no_perm,
+            captured: Arc::new(Mutex::new(None)),
+            settings_reloads: Arc::new(AtomicUsize::new(0)),
+        }))
+        .unwrap();
+
+        let mut with_perm = make_manifest("official.withperm", ExtensionKind::OfficialExtension);
+        with_perm.permissions = vec![Permission::ClipboardWrite, Permission::Storage];
+        let captured = Arc::new(Mutex::new(None));
+        let reloads = Arc::new(AtomicUsize::new(0));
+        mgr.register(Box::new(ClipboardProbeExtension {
+            manifest: with_perm,
+            captured: Arc::clone(&captured),
+            settings_reloads: Arc::clone(&reloads),
+        }))
+        .unwrap();
+
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+        assert!(!mgr.list_statuses()[0].active);
+        assert!(
+            mgr.list_statuses()[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("ClipboardWrite"))
+        );
+
+        let old_handle = captured.lock().clone().expect("clipboard handle captured");
+        old_handle.write_text("42").unwrap();
+        assert_eq!(*writes.lock(), vec!["42"]);
+
+        mgr.set_enabled("official.withperm", false).unwrap();
+        assert!(matches!(
+            old_handle.write_text("stale"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+
+        // Even after re-enabling, the handle from the previous activation remains revoked.
+        mgr.set_enabled("official.withperm", true).unwrap();
+        assert!(matches!(
+            old_handle.write_text("still-stale"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        let fresh_handle = captured.lock().clone().unwrap();
+        fresh_handle.write_text("99").unwrap();
+        assert_eq!(*writes.lock(), vec!["42", "99"]);
+
+        // Settings-change hook sees persisted storage value.
+        storage
+            .for_extension("official.withperm")
+            .unwrap()
+            .set_setting_json("k", serde_json::json!(true))
+            .unwrap();
+        mgr.notify_settings_changed("official.withperm");
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn capability_conflict_sort_policy_file_read_permission_and_notifier() {
+        use std::fs;
+        use std::path::Path;
+        use nianlai_ext_sdk::{HostFileReader, HostNotifier};
+
+        struct RecordingThumbs(Arc<Mutex<Vec<(String, u32)>>>);
+        impl HostThumbnailProvider for RecordingThumbs {
+            fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
+                self.0
+                    .lock()
+                    .push((path.to_string_lossy().into_owned(), size_px));
+                Ok(Some(vec![0x89, 0x50, 0x4E, 0x47]))
+            }
+        }
+
+        struct FsProbeExtension {
+            manifest: ExtensionManifest,
+            reader: Arc<Mutex<Option<Arc<dyn HostFileReader>>>>,
+            thumbs: Arc<Mutex<Option<Arc<dyn HostThumbnailProvider>>>>,
+            notifier: Arc<Mutex<Option<Arc<dyn HostNotifier>>>>,
+        }
+        impl NianlaiExtension for FsProbeExtension {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.manifest
+            }
+            fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+                *self.notifier.lock() = Some(host.notifier());
+                *self.reader.lock() = Some(host.file_reader()?);
+                *self.thumbs.lock() = Some(host.thumbnail_provider()?);
+                Ok(())
+            }
+            fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+        }
+
+        let (dir, storage) = open_test_storage();
+        let sample = dir.path().join("hello.txt");
+        fs::write(&sample, b"abcdef").unwrap();
+
+        let events = EventBus::new();
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let messages_c = Arc::clone(&messages);
+        events.subscribe(move |ev| {
+            if let CoreEvent::StatusMessage(msg) = ev {
+                messages_c.lock().push(msg.clone());
+            }
+        });
+        let thumb_calls = Arc::new(Mutex::new(Vec::new()));
+
+        let mut mgr = ExtensionManager::with_full_services(
+            Arc::clone(&storage) as Arc<dyn AppStorage>,
+            events.clone(),
+            Arc::new(RecordingClipboard::default()),
+            Arc::new(RecordingNotifier(events)),
+            Arc::new(RecordingThumbs(Arc::clone(&thumb_calls))),
+        );
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
+        .unwrap();
+        // Second extension trying to claim the same capability must fail with Conflict.
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest("official.dup-gate", ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
+        .unwrap();
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
+        .unwrap();
+
+        let mut fs_denied = make_manifest("official.fs-denied", ExtensionKind::OfficialExtension);
+        fs_denied.permissions = vec![Permission::Storage];
+        mgr.register(Box::new(FsProbeExtension {
+            manifest: fs_denied,
+            reader: Arc::new(Mutex::new(None)),
+            thumbs: Arc::new(Mutex::new(None)),
+            notifier: Arc::new(Mutex::new(None)),
+        }))
+        .unwrap();
+
+        let mut fs_ok = make_manifest("official.fs-ok", ExtensionKind::OfficialExtension);
+        fs_ok.permissions = vec![Permission::FileRead, Permission::Storage];
+        let reader_slot = Arc::new(Mutex::new(None));
+        let thumb_slot = Arc::new(Mutex::new(None));
+        let notifier_slot = Arc::new(Mutex::new(None));
+        mgr.register(Box::new(FsProbeExtension {
+            manifest: fs_ok,
+            reader: Arc::clone(&reader_slot),
+            thumbs: Arc::clone(&thumb_slot),
+            notifier: Arc::clone(&notifier_slot),
+        }))
+        .unwrap();
+
+        mgr.register(Box::new(MultiPreviewExtension {
+            manifest: make_manifest("official.prev_a", ExtensionKind::OfficialExtension),
+            providers: vec![
+                Arc::new(PrioritizedPreviewProvider {
+                    id: "official.prev_a.low",
+                    priority: 0,
+                    text: "base",
+                }),
+                Arc::new(PrioritizedPreviewProvider {
+                    id: "official.prev_a.high",
+                    priority: 10,
+                    text: "override",
+                }),
+            ],
+        }))
+        .unwrap();
+        mgr.register(Box::new(ActionListExtension {
+            manifest: make_manifest("official.acts", ExtensionKind::OfficialExtension),
+            actions: vec![
+                ContextActionContribution {
+                    id: "official.acts.first".into(),
+                    command_id: "official.acts.first".into(),
+                    label: "B动作".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "B来源".into(),
+                    predicate: FilePredicate::Any,
+                    order: 10,
+                },
+                ContextActionContribution {
+                    id: "official.acts.second".into(),
+                    command_id: "official.acts.second".into(),
+                    label: "A动作".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "A来源".into(),
+                    predicate: FilePredicate::Any,
+                    order: 20,
+                },
+            ],
+        }))
+        .unwrap();
+
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+        let statuses = mgr.list_statuses();
+        let dup_status = statuses
+            .iter()
+            .find(|s| s.manifest.id == "official.dup-gate")
+            .unwrap();
+        assert!(!dup_status.active);
+        assert!(dup_status.last_error.as_deref().unwrap().contains("already claimed"));
+
+        let denied_status = statuses
+            .iter()
+            .find(|s| s.manifest.id == "official.fs-denied")
+            .unwrap();
+        assert!(!denied_status.active);
+        assert!(denied_status.last_error.as_deref().unwrap().contains("FileRead"));
+
+        // File reader & thumbnail provider work while active and revoke permanently on deactivation.
+        let old_reader = reader_slot.lock().clone().unwrap();
+        assert_eq!(old_reader.file_size(&sample).unwrap(), 6);
+        let prefix = old_reader.read_prefix(&sample, 4).unwrap();
+        assert_eq!(prefix.bytes, b"abcd");
+        assert!(prefix.truncated);
+        assert!(old_reader.file_size(dir.path()).is_err());
+
+        let c0 = old_reader.read_chunk(&sample, 0, 4).unwrap();
+        assert_eq!(c0.bytes, b"abcd");
+        assert_eq!(c0.offset, 0);
+        assert_eq!(c0.total_size, 6);
+        assert!(!c0.eof);
+
+        let c1 = old_reader.read_chunk(&sample, 4, 4).unwrap();
+        assert_eq!(c1.bytes, b"ef");
+        assert_eq!(c1.offset, 4);
+        assert_eq!(c1.total_size, 6);
+        assert!(c1.eof);
+
+        let c_empty = old_reader.read_chunk(&sample, 0, 0).unwrap();
+        assert!(c_empty.bytes.is_empty());
+        assert!(!c_empty.eof);
+
+        let c_past = old_reader.read_chunk(&sample, 6, 4).unwrap();
+        assert!(c_past.bytes.is_empty());
+        assert_eq!(c_past.offset, 6);
+        assert_eq!(c_past.total_size, 6);
+        assert!(c_past.eof);
+
+        let c_over = old_reader.read_chunk(&sample, 99, 4).unwrap();
+        assert!(c_over.bytes.is_empty());
+        assert!(c_over.eof);
+        assert!(old_reader.read_chunk(dir.path(), 0, 4).is_err());
+
+        let old_thumb = thumb_slot.lock().clone().unwrap();
+        assert_eq!(
+            old_thumb.thumbnail_png(&sample, 64).unwrap(),
+            Some(vec![0x89, 0x50, 0x4E, 0x47])
+        );
+        assert_eq!(thumb_calls.lock().len(), 1);
+        assert_eq!(thumb_calls.lock()[0].1, 64);
+
+        let old_notifier = notifier_slot.lock().clone().unwrap();
+        old_notifier.notify("hi");
+        assert_eq!(*messages.lock(), vec!["hi"]);
+
+        mgr.set_enabled("official.fs-ok", false).unwrap();
+        assert!(matches!(
+            old_reader.read_prefix(&sample, 4),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            old_reader.read_chunk(&sample, 0, 4),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            old_thumb.thumbnail_png(&sample, 64),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        old_notifier.notify("muted");
+        assert_eq!(*messages.lock(), vec!["hi"]);
+
+        mgr.set_enabled("official.fs-ok", true).unwrap();
+        assert!(matches!(
+            old_reader.file_size(&sample),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            old_thumb.thumbnail_png(&sample, 64),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        let fresh_thumb = thumb_slot.lock().clone().unwrap();
+        assert!(fresh_thumb.thumbnail_png(&sample, 96).unwrap().is_some());
+        assert_eq!(thumb_calls.lock().len(), 2);
+
+        // Preview priority & host-owned context-menu policy
+        let txt = sample_text_entry();
+        assert_eq!(
+            mgr.preview_for(&txt).unwrap(),
+            Some(PreviewContent::Text {
+                text: "override".into(),
+                language: None,
+            })
+        );
+        let default_ids: Vec<_> = mgr
+            .context_actions_for(&txt)
+            .1
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(default_ids, vec!["official.acts.first", "official.acts.second"]);
+
+        mgr.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: Vec::new(),
+            sort_mode: ContextActionSort::Source,
+        });
+        let source_ids: Vec<_> = mgr
+            .context_actions_for(&txt)
+            .1
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(source_ids, vec!["official.acts.second", "official.acts.first"]);
+
+        mgr.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: Vec::new(),
+            sort_mode: ContextActionSort::Label,
+        });
+        let label_ids: Vec<_> = mgr
+            .context_actions_for(&txt)
+            .1
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(label_ids, vec!["official.acts.second", "official.acts.first"]);
+
+        // Disabling capability holder hides Advanced actions cleanly.
+        mgr.set_enabled(TEST_CONTEXT_GATE_ID, false).unwrap();
+        assert!(!mgr.has_capability(HostCapability::AdvancedContextMenu));
+        assert!(mgr.context_actions_for(&txt).1.is_empty());
+    }
+
+    struct RecordingNotifier(EventBus);
+    impl nianlai_ext_sdk::HostNotifier for RecordingNotifier {
+        fn notify(&self, message: &str) {
+            self.0.publish(&CoreEvent::StatusMessage(message.to_owned()));
+        }
+    }
+
+    #[test]
+    fn resolved_context_actions_pinning_grouping_and_all_advanced_listing() {
+        let (_dir, storage) = open_test_storage();
+        let mut mgr = ExtensionManager::new(storage, EventBus::new());
+        mgr.register(Box::new(CoreExtension::new())).unwrap();
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::AdvancedContextMenu),
+        }))
+        .unwrap();
+
+        let mut zeta = make_manifest("official.zeta", ExtensionKind::OfficialExtension);
+        zeta.display_name = "乙插件".into();
+        mgr.register(Box::new(ActionListExtension {
+            manifest: zeta,
+            actions: vec![
+                ContextActionContribution {
+                    id: "official.zeta.b".into(),
+                    command_id: "official.zeta.b".into(),
+                    label: "乙-B".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "乙".into(),
+                    predicate: FilePredicate::Any,
+                    order: 20,
+                },
+                ContextActionContribution {
+                    id: "official.zeta.img".into(),
+                    command_id: "official.zeta.img".into(),
+                    label: "乙-图片专用".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "乙".into(),
+                    predicate: FilePredicate::Categories(vec![FileCategory::Image]),
+                    order: 10,
+                },
+            ],
+        }))
+        .unwrap();
+
+        let mut alpha = make_manifest("official.alpha", ExtensionKind::OfficialExtension);
+        alpha.display_name = "甲插件".into();
+        mgr.register(Box::new(ActionListExtension {
+            manifest: alpha,
+            actions: vec![
+                ContextActionContribution {
+                    id: "official.alpha.two".into(),
+                    command_id: "official.alpha.two".into(),
+                    label: "A项".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "甲".into(),
+                    predicate: FilePredicate::Any,
+                    order: 20,
+                },
+                ContextActionContribution {
+                    id: "official.alpha.one".into(),
+                    command_id: "official.alpha.one".into(),
+                    label: "Z项".into(),
+                    group: ActionGroup::Advanced,
+                    source_name: "甲".into(),
+                    predicate: FilePredicate::Any,
+                    order: 10,
+                },
+            ],
+        }))
+        .unwrap();
+
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+        mgr.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: vec!["official.zeta.b".into()],
+            sort_mode: ContextActionSort::Order,
+        });
+
+        let txt = sample_text_entry();
+        let (core, pinned, grouped) = mgr.resolved_context_actions_for(&txt);
+        assert_eq!(core.len(), 5);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].action.id, "official.zeta.b");
+        assert!(pinned[0].pinned);
+        assert_eq!(pinned[0].extension_name, "乙插件");
+        let grouped_ids: Vec<_> = grouped.iter().map(|a| a.action.id.as_str()).collect();
+        assert_eq!(grouped_ids, vec!["official.alpha.one", "official.alpha.two"]);
+
+        // Switch intra-plugin sort to Label.
+        mgr.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: vec!["official.zeta.b".into()],
+            sort_mode: ContextActionSort::Label,
+        });
+        let (_, _, grouped_label) = mgr.resolved_context_actions_for(&txt);
+        let grouped_label_ids: Vec<_> = grouped_label
+            .iter()
+            .map(|a| a.action.id.as_str())
+            .collect();
+        assert_eq!(
+            grouped_label_ids,
+            vec!["official.alpha.two", "official.alpha.one"]
+        );
+
+        // all_registered_advanced_actions includes predicate-filtered actions regardless of gate state.
+        mgr.set_enabled(TEST_CONTEXT_GATE_ID, false).unwrap();
+        let (core2, pinned2, grouped2) = mgr.resolved_context_actions_for(&txt);
+        assert_eq!(core2.len(), 5);
+        assert!(pinned2.is_empty());
+        assert!(grouped2.is_empty());
+
+        let all_adv = mgr.all_registered_advanced_actions();
+        assert_eq!(all_adv.len(), 4);
+        assert!(all_adv.iter().any(|a| a.action.id == "official.zeta.img"));
+        assert!(
+            all_adv
+                .iter()
+                .find(|a| a.action.id == "official.zeta.b")
+                .unwrap()
+                .pinned
+        );
+    }
+
+    #[test]
+    fn preview_winner_selection_routes_specificity_priority_id_and_custom_pool() {
+        struct SpecPreviewProvider {
+            id: &'static str,
+            priority: i32,
+            spec: u8,
+            exts: &'static [&'static str],
+        }
+        impl PreviewProvider for SpecPreviewProvider {
+            fn id(&self) -> &str {
+                self.id
+            }
+            fn priority(&self) -> i32 {
+                self.priority
+            }
+            fn supports(&self, _entry: &FileEntry) -> bool {
+                true
+            }
+            fn supports_specificity(&self, _entry: &FileEntry) -> Option<u8> {
+                Some(self.spec)
+            }
+            fn supported_extensions(&self) -> Vec<String> {
+                self.exts.iter().map(|s| (*s).to_owned()).collect()
+            }
+            fn preview(&self, _entry: &FileEntry) -> Result<PreviewContent> {
+                Ok(PreviewContent::MetadataOnly)
+            }
+        }
+
+        let (_dir, storage) = open_test_storage();
+        let mut mgr = ExtensionManager::new(storage, EventBus::new());
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
+        .unwrap();
+        let mut prev_manifest = make_manifest("official.prevpool", ExtensionKind::OfficialExtension);
+        prev_manifest.display_name = "预览池".into();
+        mgr.register(Box::new(MultiPreviewExtension {
+            manifest: prev_manifest,
+            providers: vec![
+                Arc::new(SpecPreviewProvider {
+                    id: "official.prev.generic_high",
+                    priority: 500,
+                    spec: 0,
+                    exts: &[],
+                }),
+                Arc::new(SpecPreviewProvider {
+                    id: "official.prev.cat_low",
+                    priority: 10,
+                    spec: 10,
+                    exts: &[],
+                }),
+                Arc::new(SpecPreviewProvider {
+                    id: "official.prev.exact_b",
+                    priority: 5,
+                    spec: 20,
+                    exts: &["png"],
+                }),
+                Arc::new(SpecPreviewProvider {
+                    id: "official.prev.exact_a",
+                    priority: 5,
+                    spec: 20,
+                    exts: &["png"],
+                }),
+            ],
+        }))
+        .unwrap();
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        let img = sample_image_entry();
+        assert_eq!(mgr.preview_provider_infos().len(), 4);
+        assert_eq!(mgr.preview_candidates_for(&img).len(), 4);
+
+        // Tie on specificity(20) and priority(5) -> smallest id wins.
+        assert_eq!(
+            mgr.resolve_preview_winner(&img, &[]),
+            Some("official.prev.exact_a".into())
+        );
+
+        // Custom candidate with exact extension and higher priority beats static.
+        let custom_high = PreviewProviderInfo {
+            id: "official.custom.png_view".into(),
+            extension_id: "official.custom".into(),
+            extension_name: "自定义预览".into(),
+            priority: 100,
+            supported_extensions: vec!["PNG".into()],
+        };
+        assert_eq!(
+            mgr.resolve_preview_winner(&img, std::slice::from_ref(&custom_high)),
+            Some("official.custom.png_view".into())
+        );
+
+        // User route override beats specificity and priority across static + custom pool.
+        mgr.set_preview_route(".PNG", Some("official.prev.generic_high".into()));
+        assert_eq!(
+            mgr.resolve_preview_winner(&img, std::slice::from_ref(&custom_high)),
+            Some("official.prev.generic_high".into())
+        );
+        assert_eq!(
+            mgr.preview_provider_for(&img).map(|p| p.id().to_owned()),
+            Some("official.prev.generic_high".into())
+        );
+
+        // Clearing route restores normal ranking.
+        mgr.set_preview_route("png", None);
+        assert_eq!(
+            mgr.resolve_preview_winner(&img, std::slice::from_ref(&custom_high)),
+            Some("official.custom.png_view".into())
+        );
+
+        // Disabling PreviewPanel gate yields None.
+        mgr.set_enabled(TEST_PREVIEW_GATE_ID, false).unwrap();
+        assert_eq!(mgr.resolve_preview_winner(&img, &[custom_high]), None);
+        assert!(mgr.preview_candidates_for(&img).is_empty());
+    }
+
+    #[test]
+    fn describe_contributions_and_all_hotkey_slots_with_disabled_plugin() {
+        struct DeclaredHotkeyExt {
+            manifest: ExtensionManifest,
+            hotkey: HotkeyContribution,
+        }
+        impl NianlaiExtension for DeclaredHotkeyExt {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.manifest
+            }
+            fn declared_hotkeys(&self) -> Vec<HotkeyContribution> {
+                vec![self.hotkey.clone()]
+            }
+            fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+                host.register_command(CommandContribution {
+                    id: self.hotkey.command_id.clone(),
+                    title: "打开插件".into(),
+                    description: "".into(),
+                    handler: Arc::new(FnCommand(Arc::new(Mutex::new(Vec::new())))),
+                })?;
+                host.register_hotkey(self.hotkey.clone())?;
+                Ok(())
+            }
+            fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+        }
+
+        let (_dir, storage) = open_test_storage();
+        let mut mgr = ExtensionManager::new(storage, EventBus::new());
+        mgr.register(Box::new(CoreExtension::new())).unwrap();
+        mgr.register(Box::new(GateExtension {
+            manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
+            capability: Some(HostCapability::PreviewPanel),
+        }))
+        .unwrap();
+
+        let mut ext_a_manifest = make_manifest("official.active_hk", ExtensionKind::OfficialExtension);
+        ext_a_manifest.display_name = "启用插件".into();
+        mgr.register(Box::new(DeclaredHotkeyExt {
+            manifest: ext_a_manifest,
+            hotkey: HotkeyContribution {
+                id: "official.active_hk.toggle".into(),
+                command_id: "official.active_hk.open".into(),
+                default_hotkey: HotkeySpec::parse("Alt+K").unwrap(),
+                description: "启用插件热键".into(),
+            },
+        }))
+        .unwrap();
+
+        let mut ext_b_manifest =
+            make_manifest("official.disabled_hk", ExtensionKind::OfficialExtension);
+        ext_b_manifest.display_name = "已禁用插件".into();
+        mgr.register(Box::new(DeclaredHotkeyExt {
+            manifest: ext_b_manifest,
+            hotkey: HotkeyContribution {
+                id: "official.disabled_hk.toggle".into(),
+                command_id: "official.disabled_hk.open".into(),
+                default_hotkey: HotkeySpec::parse("Alt+D").unwrap(),
+                description: "禁用插件热键".into(),
+            },
+        }))
+        .unwrap();
+
+        let mut disabled = BTreeSet::new();
+        disabled.insert("official.disabled_hk".into());
+        let mut overrides = BTreeMap::new();
+        // Override disabled plugin's hotkey to collide with active plugin's Alt+K!
+        overrides.insert(
+            "official.disabled_hk.toggle".into(),
+            HotkeySpec::parse("alt + k").unwrap(),
+        );
+        mgr.activate_all(&disabled, &overrides);
+
+        // describe_contributions
+        assert!(mgr.describe_contributions("unknown.ext").is_none());
+        let prev_summary = mgr.describe_contributions(TEST_PREVIEW_GATE_ID).unwrap();
+        assert_eq!(prev_summary.capabilities, vec![HostCapability::PreviewPanel]);
+        let active_summary = mgr.describe_contributions("official.active_hk").unwrap();
+        assert_eq!(
+            active_summary.commands,
+            vec![("official.active_hk.open".into(), "打开插件".into())]
+        );
+        let disabled_summary = mgr.describe_contributions("official.disabled_hk").unwrap();
+        assert!(disabled_summary.commands.is_empty());
+
+        // all_hotkey_slots includes disabled plugin with Chinese name, override preserved, conflict flagged.
+        let slots = mgr.all_hotkey_slots();
+        let active_slot = slots
+            .iter()
+            .find(|s| s.id == "official.active_hk.toggle")
+            .unwrap();
+        let disabled_slot = slots
+            .iter()
+            .find(|s| s.id == "official.disabled_hk.toggle")
+            .unwrap();
+
+        assert!(active_slot.extension_enabled);
+        assert_eq!(active_slot.extension_name, "启用插件");
+        assert_eq!(active_slot.conflict_with.as_deref(), Some("禁用插件热键"));
+
+        assert!(!disabled_slot.extension_enabled);
+        assert_eq!(disabled_slot.extension_name, "已禁用插件");
+        assert_eq!(disabled_slot.default.display(), "Alt+D");
+        assert_eq!(disabled_slot.current.display(), "Alt+K");
+        assert_eq!(disabled_slot.conflict_with.as_deref(), Some("启用插件热键"));
     }
 }

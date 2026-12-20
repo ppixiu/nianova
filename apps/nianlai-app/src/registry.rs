@@ -11,14 +11,28 @@
 //! 4. Run the host contract tests (enable/disable/re-enable idempotency, cleanup
 //!    on disable, hotkey conflict checks, and dependency boundary verification).
 
+use std::sync::Arc;
+
 use nianlai_core::{CoreCommandCallback, CoreExtension, ExtensionManager};
 use nianlai_ext_sdk::Result;
+use nianlai_ui_sdk::UiContributionRegistry;
 
-/// Registers all built-in modules into `manager`.
+/// Registers all built-in domain modules and optional UI contributions.
 pub fn register_builtin_extensions(
     manager: &mut ExtensionManager,
+    ui_registry: &mut UiContributionRegistry,
     core_callback: CoreCommandCallback,
 ) -> Result<()> {
     manager.register(Box::new(CoreExtension::with_handler(core_callback)))?;
+    manager.register(Box::new(nianlai_ext_calc::CalcExtension::new()))?;
+    manager.register(Box::new(nianlai_ext_preview::PreviewExtension::new()))?;
+    manager.register(Box::new(
+        nianlai_ext_context_menu::ContextMenuExtension::new(),
+    ))?;
+
+    ui_registry.register_settings_panel(Arc::new(nianlai_ext_calc::ui::CalcSettingsPanel::new()))?;
+    ui_registry.register_settings_panel(Arc::new(
+        nianlai_ext_preview::ui::PreviewSettingsPanel::new(),
+    ))?;
     Ok(())
 }

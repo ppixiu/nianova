@@ -1,0 +1,10 @@
+[package]
+name = "nianlai-ui-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+nianlai-ext-sdk.workspace = true
+nianlai-design.workspace = true

@@ -18,14 +18,16 @@ use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK,
+    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK, SIZE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGBQUAD,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, MoveFileExW};
 use windows_sys::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
@@ -40,9 +42,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW,
-    ILFree, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
-    ShellExecuteW,
+    ILFree, SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath,
+    SHOpenFolderAndSelectItems, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
+use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -629,13 +632,247 @@ fn scan_start_menu_dir(
     }
 }
 
-/// Phase 1 stub implementation of [`ThumbnailProvider`].
+/// Windows implementation of [`ThumbnailProvider`] using `IShellItemImageFactory`
+/// with a bounded cross-platform `image` fallback for regular image files.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsThumbnailProvider;
 
+const IID_ISHELL_ITEM_IMAGE_FACTORY: GUID = GUID {
+    data1: 0xBCC1_8B79,
+    data2: 0xBA16,
+    data3: 0x442F,
+    data4: [0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B],
+};
+
+const MAX_SHELL_BITMAP_DIM: u32 = 4096;
+
+#[repr(C)]
+struct IShellItemImageFactoryVtbl {
+    query_interface: unsafe extern "system" fn(
+        this: *mut c_void,
+        riid: *const GUID,
+        ppv_object: *mut *mut c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    get_image: unsafe extern "system" fn(
+        this: *mut c_void,
+        size: SIZE,
+        flags: SIIGBF,
+        phbm: *mut HBITMAP,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IShellItemImageFactoryRaw {
+    vtbl: *const IShellItemImageFactoryVtbl,
+}
+
+struct ComObjectGuard(*mut c_void);
+
+impl Drop for ComObjectGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `ComObjectGuard` owns a valid COM interface pointer whose vtable
+            // begins with the standard `IUnknown` header.
+            unsafe {
+                let raw = self.0 as *const IShellItemImageFactoryRaw;
+                ((*(*raw).vtbl).release)(self.0);
+            }
+        }
+    }
+}
+
+struct HBitmapGuard(HBITMAP);
+
+impl Drop for HBitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `HBitmapGuard` exclusively owns the `HBITMAP` returned by `GetImage`.
+            unsafe {
+                DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+struct MemoryDcGuard(HDC);
+
+impl Drop for MemoryDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `MemoryDcGuard` exclusively owns the DC created by `CreateCompatibleDC`.
+            unsafe {
+                DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+fn shell_parsing_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut s = abs.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    PathBuf::from(s)
+}
+
+fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let _com = ComInitGuard::init_sta()?;
+    let wide = path_to_wide_null(&shell_parsing_path(path))?;
+
+    let mut factory_ptr: *mut c_void = ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `IID_ISHELL_ITEM_IMAGE_FACTORY` matches
+    // `IShellItemImageFactoryRaw`.
+    let hr = unsafe {
+        SHCreateItemFromParsingName(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            &IID_ISHELL_ITEM_IMAGE_FACTORY,
+            &mut factory_ptr,
+        )
+    };
+    if hr < 0 || factory_ptr.is_null() {
+        return Ok(None);
+    }
+    let factory = ComObjectGuard(factory_ptr);
+
+    let mut hbmp_raw: HBITMAP = ptr::null_mut();
+    let requested = SIZE {
+        cx: target_px as i32,
+        cy: target_px as i32,
+    };
+    let flags = SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT;
+    // SAFETY: `factory.0` is a live `IShellItemImageFactory` pointer valid for this call.
+    let hr = unsafe {
+        let raw = factory.0 as *const IShellItemImageFactoryRaw;
+        ((*(*raw).vtbl).get_image)(factory.0, requested, flags, &mut hbmp_raw)
+    };
+    if hr < 0 || hbmp_raw.is_null() {
+        return Ok(None);
+    }
+    let hbmp = HBitmapGuard(hbmp_raw);
+
+    let mut bm = BITMAP {
+        bmType: 0,
+        bmWidth: 0,
+        bmHeight: 0,
+        bmWidthBytes: 0,
+        bmPlanes: 0,
+        bmBitsPixel: 0,
+        bmBits: ptr::null_mut(),
+    };
+    // SAFETY: `hbmp.0` is valid and `bm` has size `size_of::<BITMAP>()`.
+    let got_obj = unsafe {
+        GetObjectW(
+            hbmp.0,
+            size_of::<BITMAP>() as i32,
+            (&mut bm as *mut BITMAP).cast(),
+        )
+    };
+    if got_obj == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return Ok(None);
+    }
+
+    let width = bm.bmWidth as u32;
+    let height = bm.bmHeight as u32;
+    if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
+        return Ok(None);
+    }
+
+    let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
+    if dc.0.is_null() {
+        return Ok(None);
+    }
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            // Negative height requests a top-down DIB starting at row 0.
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Ok(None);
+    };
+    let mut pixels = vec![0u8; byte_len];
+
+    // SAFETY: `pixels` holds `width * height * 4` bytes matching the 32bpp top-down `bmi`.
+    let lines = unsafe {
+        GetDIBits(
+            dc.0,
+            hbmp.0,
+            0,
+            height,
+            pixels.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return Ok(None);
+    }
+
+    crate::thumbnail::bgra_to_rgba_in_place(&mut pixels);
+    let Some(rgba) = image::RgbaImage::from_raw(width, height, pixels) else {
+        return Ok(None);
+    };
+
+    let final_rgba = if width > target_px || height > target_px {
+        let scale =
+            (f64::from(target_px) / f64::from(width)).min(f64::from(target_px) / f64::from(height));
+        let tw = ((f64::from(width) * scale).round() as u32).clamp(1, target_px);
+        let th = ((f64::from(height) * scale).round() as u32).clamp(1, target_px);
+        image::imageops::thumbnail(&rgba, tw, th)
+    } else {
+        rgba
+    };
+
+    crate::thumbnail::encode_rgba_png(&final_rgba).map(Some)
+}
+
 impl ThumbnailProvider for WindowsThumbnailProvider {
-    fn thumbnail_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
+        let Ok(meta) = fs::metadata(path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+
+        let target = crate::thumbnail::clamp_thumbnail_px(size_px);
+        if let Ok(Some(bytes)) = shell_thumbnail_png(path, target) {
+            return Ok(Some(bytes));
+        }
+        crate::thumbnail::fallback_thumbnail_png(path, target)
     }
 }
 
@@ -725,7 +962,12 @@ struct ComInitGuard {
 
 impl ComInitGuard {
     fn init_sta() -> Result<Self> {
-        let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        let hr = unsafe {
+            CoInitializeEx(
+                ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self { uninit: true })
         } else if hr == RPC_E_CHANGED_MODE {

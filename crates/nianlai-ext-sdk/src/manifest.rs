@@ -23,8 +23,8 @@ impl ExtensionKind {
         match self {
             Self::Core => "核心",
             Self::OfficialFeature => "官方功能",
-            Self::OfficialExtension => "官方扩展",
-            Self::ThirdParty => "第三方扩展",
+            Self::OfficialExtension => "官方插件",
+            Self::ThirdParty => "第三方插件",
         }
     }
 }
@@ -33,6 +33,7 @@ impl ExtensionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Permission {
     FileIndex,
+    FileRead,
     FileOps,
     ScreenCapture,
     ClipboardRead,
@@ -47,6 +48,7 @@ impl Permission {
     pub fn label(&self) -> &'static str {
         match self {
             Self::FileIndex => "文件索引",
+            Self::FileRead => "读取文件内容",
             Self::FileOps => "文件操作",
             Self::ScreenCapture => "屏幕截图",
             Self::ClipboardRead => "读取剪贴板",

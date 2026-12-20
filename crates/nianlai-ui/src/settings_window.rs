@@ -1,6 +1,6 @@
 //! Standalone 6-tab settings window coexisting with the search window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
@@ -13,27 +13,26 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_core::{
-    CoreEvent, DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT,
+    DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT,
     MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
 };
-use nianlai_ext_sdk::{HotkeySpec, SettingField, SettingFieldKind};
+use nianlai_ext_sdk::ContextMenuPolicy;
 use nianlai_index::{
     ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
     preset_rule_packs,
 };
-use serde_json::{Value, json};
 
 use crate::assets::{nianlai_icon_source, nianlai_mascot_source, theme_preview_colors};
 use crate::design::{
-    m3_chip, m3_empty_state, m3_filled_pill_button, m3_kbd, m3_outlined_button, m3_outlined_card,
-    m3_section_header, m3_separator, m3_status_badge, m3_surface_card, m3_text_button,
-    m3_tonal_button,
+    chip, design_tokens, empty_state, ghost_button, nav_item, primary_button, scroll_area,
+    secondary_button, section_header, separator, status_badge, surface_card, tonal_button,
 };
 use crate::format::{
     exclusion_rule_kind_label, format_bytes, is_valid_global_hotkey, keystroke_to_hotkey_spec,
     truncate_middle_path,
 };
 use crate::runtime::{SettingsTab, UiController, load_exclusion_config};
+use crate::settings_features::FeatureSubPage;
 
 pub(crate) const SYSTEM_FONT_LABEL: &str = "跟随系统默认";
 const PREFERRED_FONTS: &[&str] = &[
@@ -92,8 +91,10 @@ pub(crate) fn build_font_options(installed: Vec<String>) -> Vec<SharedString> {
 
 /// Standard desktop settings window with 6 navigation sections.
 pub struct SettingsView {
-    controller: UiController,
+    pub(crate) controller: UiController,
     active_tab: SettingsTab,
+    pub(crate) active_feature_page: Option<FeatureSubPage>,
+    pub(crate) active_plugin_id: Option<String>,
     window_focus: FocusHandle,
     // General typography state
     font_select: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -106,11 +107,8 @@ pub struct SettingsView {
     new_rule_input: Entity<InputState>,
     max_size_mb_input: Entity<InputState>,
     next_rule_seq: u64,
-    // Hotkey capture state
-    capturing_hotkey_id: Option<String>,
-    // Extension declarative setting caches
-    ext_setting_values: HashMap<(String, String), Value>,
-    ext_inputs: HashMap<(String, String), Entity<InputState>>,
+    // Shared inline hotkey capture state
+    pub(crate) capturing_hotkey_id: Option<String>,
     // Feedback line (message, is_error)
     feedback: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
@@ -218,9 +216,11 @@ impl SettingsView {
             }
         });
 
-        let mut view = Self {
+        Self {
             controller,
             active_tab: initial_tab,
+            active_feature_page: None,
+            active_plugin_id: None,
             window_focus,
             font_select,
             draft_roots,
@@ -232,29 +232,119 @@ impl SettingsView {
             max_size_mb_input,
             next_rule_seq: 1,
             capturing_hotkey_id: None,
-            ext_setting_values: HashMap::new(),
-            ext_inputs: HashMap::new(),
             feedback: None,
             _subscriptions: vec![font_sub, activation_sub],
-        };
-        if initial_tab == SettingsTab::Modules {
-            view.load_ext_settings();
         }
-        view
     }
 
-    fn cancel_hotkey_capture(&mut self) {
+    pub(crate) fn begin_hotkey_capture(
+        &mut self,
+        binding_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.begin_hotkey_capture();
+        self.capturing_hotkey_id = Some(binding_id);
+        self.window_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_hotkey_capture(&mut self) {
         self.capturing_hotkey_id = None;
         self.controller.end_hotkey_capture();
     }
 
+    pub(crate) fn reset_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture();
+        match self.controller.reset_hotkey_to_default(binding_id, cx) {
+            Ok(()) => self.set_feedback("快捷键已恢复默认", false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_feature_overview(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture();
+        self.active_feature_page = None;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_feature_page(&mut self, page: FeatureSubPage, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture();
+        self.active_feature_page = Some(page);
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_plugins_list(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture();
+        self.active_plugin_id = None;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn open_plugin_detail(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture();
+        self.active_plugin_id = Some(plugin_id);
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_plugin(
+        &mut self,
+        ext_id: &str,
+        display_name: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !enabled {
+            self.cancel_hotkey_capture();
+        }
+        match self.controller.set_extension_enabled(ext_id, enabled, cx) {
+            Ok(()) => self.set_feedback(
+                format!(
+                    "{display_name}已{}",
+                    if enabled { "启用" } else { "停用" }
+                ),
+                false,
+            ),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_context_menu_policy(
+        &mut self,
+        policy: ContextMenuPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.save_context_menu_policy(policy, cx) {
+            Ok(()) => self.set_feedback("右键菜单配置已保存", false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_preview_route(
+        &mut self,
+        ext: &str,
+        provider_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.set_preview_route(ext, provider_id, cx) {
+            Ok(()) => self.set_feedback(format!(".{ext} 预览默认方案已更新"), false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.active_tab = tab;
+        self.active_feature_page = None;
+        self.active_plugin_id = None;
         self.cancel_hotkey_capture();
         self.feedback = None;
-        if tab == SettingsTab::Modules {
-            self.load_ext_settings();
-        }
         cx.notify();
     }
 
@@ -263,115 +353,18 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
+    pub(crate) fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
         self.feedback = Some((msg.into(), is_error));
     }
 
-    fn load_ext_settings(&mut self) {
-        let services = self.controller.services();
-        let (statuses, schemas) = {
-            let mgr = services.ext_manager.read();
-            let map: HashMap<String, Vec<SettingField>> =
-                mgr.settings_schemas().into_iter().collect();
-            (mgr.list_statuses(), map)
-        };
-
-        self.ext_setting_values.clear();
-        let mut first_error = None;
-        for status in statuses {
-            if !status.enabled {
-                continue;
-            }
-            let ext_id = &status.manifest.id;
-            let Some(fields) = schemas.get(ext_id) else {
-                continue;
-            };
-            if fields.is_empty() {
-                continue;
-            }
-            match services.storage.for_extension(ext_id) {
-                Ok(store) => {
-                    for field in fields {
-                        match store.get_setting_json(&field.key) {
-                            Ok(Some(val)) => {
-                                self.ext_setting_values
-                                    .insert((ext_id.clone(), field.key.clone()), val);
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                if first_error.is_none() {
-                                    first_error = Some(format!(
-                                        "读取扩展「{}」设置失败：{err}",
-                                        status.manifest.display_name
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(format!(
-                            "无法打开扩展「{}」存储：{err}",
-                            status.manifest.display_name
-                        ));
-                    }
-                }
-            }
+    fn header_title(&self) -> &'static str {
+        match (self.active_tab, self.active_feature_page, &self.active_plugin_id) {
+            (SettingsTab::Features, Some(FeatureSubPage::Hotkeys), _) => "功能 · 快捷键",
+            (SettingsTab::Features, Some(FeatureSubPage::ContextMenu), _) => "功能 · 右键菜单",
+            (SettingsTab::Features, Some(FeatureSubPage::Preview), _) => "功能 · 文件预览",
+            (SettingsTab::Plugins, _, Some(_)) => "插件详情",
+            (tab, _, _) => tab.label(),
         }
-        if let Some(msg) = first_error {
-            self.set_feedback(msg, true);
-        }
-    }
-
-    fn save_ext_setting(
-        &mut self,
-        ext_id: &str,
-        key: &str,
-        value: Value,
-        success_msg: Option<&str>,
-    ) {
-        let services = self.controller.services();
-        match services.storage.for_extension(ext_id) {
-            Ok(store) => match store.set_setting_json(key, value.clone()) {
-                Ok(()) => {
-                    self.ext_setting_values
-                        .insert((ext_id.to_owned(), key.to_owned()), value);
-                    services.events.publish(&CoreEvent::SettingsChanged);
-                    if let Some(msg) = success_msg {
-                        self.set_feedback(msg, false);
-                    }
-                }
-                Err(err) => self.set_feedback(err.to_string(), true),
-            },
-            Err(err) => self.set_feedback(err.to_string(), true),
-        }
-    }
-
-    fn ensure_ext_input(
-        &mut self,
-        ext_id: &str,
-        field: &SettingField,
-        current_value: &str,
-        placeholder: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<InputState> {
-        let key = (ext_id.to_owned(), field.key.clone());
-        if let Some(existing) = self.ext_inputs.get(&key) {
-            return existing.clone();
-        }
-        let val = current_value.to_owned();
-        let ph = placeholder.to_owned();
-        let input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder(ph);
-            if !val.is_empty() {
-                st.set_value(val, window, cx);
-            }
-            st
-        });
-        self.ext_inputs.insert(key, input.clone());
-        input
     }
 
     fn toggle_preset_pack(&mut self, pack_name: &str, cx: &mut Context<Self>) {
@@ -501,18 +494,18 @@ impl Render for SettingsView {
         let surface = theme.secondary;
         let border = theme.border;
         let fg = theme.foreground;
-        let accent = theme.primary;
         let danger = theme.danger;
 
         let active_tab = self.active_tab;
+        let header_title = self.header_title();
         let feedback = self.feedback.clone();
 
         let page_content: AnyElement = match active_tab {
             SettingsTab::General => self.render_general(cx).into_any_element(),
             SettingsTab::Indexing => self.render_indexing(cx).into_any_element(),
-            SettingsTab::Hotkeys => self.render_hotkeys(cx).into_any_element(),
+            SettingsTab::Features => self.render_features(cx),
             SettingsTab::Appearance => self.render_appearance(cx).into_any_element(),
-            SettingsTab::Modules => self.render_modules(window, cx).into_any_element(),
+            SettingsTab::Plugins => self.render_plugins(window, cx),
             SettingsTab::About => self.render_about(cx).into_any_element(),
         };
 
@@ -600,7 +593,7 @@ impl Render for SettingsView {
                 }
                 cx.notify();
             }))
-            // Left navigation sidebar (M3 pill nav)
+            // Left navigation sidebar
             .child(
                 div()
                     .w(px(196.0))
@@ -634,25 +627,10 @@ impl Render for SettingsView {
                     )
                     .children(SettingsTab::all().iter().copied().map(|tab| {
                         let selected = tab == active_tab;
-                        let item_bg = if selected {
-                            accent.opacity(0.16)
-                        } else {
-                            surface
-                        };
-                        let text_color = if selected { accent } else { fg };
-                        div()
-                            .id(("settings-nav", tab as usize))
-                            .px_3p5()
-                            .py_2()
-                            .rounded_full()
-                            .bg(item_bg)
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(text_color)
+                        nav_item(("settings-nav", tab as usize), tab.label(), selected, cx)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_tab(tab, cx);
                             }))
-                            .child(tab.label())
                     })),
             )
             // Right content area
@@ -673,8 +651,9 @@ impl Render for SettingsView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
-                                Label::new(active_tab.label())
+                                Label::new(header_title)
                                     .id("settings-header-title")
                                     .text_lg()
                                     .text_color(fg),
@@ -694,19 +673,11 @@ impl Render for SettingsView {
                                         )
                                         .into_any_element()
                                 } else {
-                                    m3_status_badge(msg, cx).into_any_element()
+                                    status_badge(msg, cx).into_any_element()
                                 })
                             }),
                     )
-                    .child(
-                        div()
-                            .id("settings-scroll-body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_6()
-                            .child(page_content),
-                    ),
+                    .child(scroll_area("settings-scroll-body").p_6().child(page_content)),
             )
     }
 }
@@ -744,91 +715,87 @@ impl SettingsView {
             .flex_col()
             .gap_4()
             .child(
-                m3_surface_card()
-                    .id("general-autolaunch-card")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(m3_section_header("开机自动启动", cx))
-                                    .child(
-                                        Label::new(if autolaunch_available {
-                                            "登录系统后自动在托盘待命"
-                                        } else {
-                                            "当前运行环境未启用自启动后端"
-                                        })
-                                        .id("general-autolaunch-desc")
+                surface_card(cx).id("general-autolaunch-card").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(section_header("开机自动启动", cx))
+                                .child(
+                                    Label::new(if autolaunch_available {
+                                        "登录系统后自动在托盘待命"
+                                    } else {
+                                        "当前运行环境未启用自启动后端"
+                                    })
+                                    .id("general-autolaunch-desc")
+                                    .text_xs()
+                                    .text_color(muted),
+                                ),
+                        )
+                        .child(
+                            Switch::new("settings-autolaunch-switch")
+                                .checked(auto_launch)
+                                .disabled(!autolaunch_available)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    match this.controller.set_auto_launch(*checked, cx) {
+                                        Ok(()) => this.set_feedback("开机自启设置已更新", false),
+                                        Err(err) => this.set_feedback(err.to_string(), true),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                surface_card(cx).id("general-pause-card").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(section_header("暂停后台索引", cx))
+                                .child(
+                                    Label::new("暂停后保留现有索引快照，仍可继续搜索")
+                                        .id("general-pause-desc")
                                         .text_xs()
                                         .text_color(muted),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("settings-autolaunch-switch")
-                                    .checked(auto_launch)
-                                    .disabled(!autolaunch_available)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        match this.controller.set_auto_launch(*checked, cx) {
-                                            Ok(()) => this.set_feedback("开机自启设置已更新", false),
-                                            Err(err) => this.set_feedback(err.to_string(), true),
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                                ),
+                        )
+                        .child(
+                            Switch::new("settings-pause-index-switch")
+                                .checked(index_paused)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    match this.controller.set_index_paused(*checked, cx) {
+                                        Ok(()) => this.set_feedback(
+                                            if *checked {
+                                                "后台索引已暂停"
+                                            } else {
+                                                "后台索引已恢复"
+                                            },
+                                            false,
+                                        ),
+                                        Err(err) => this.set_feedback(err.to_string(), true),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             )
             .child(
-                m3_surface_card()
-                    .id("general-pause-card")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(m3_section_header("暂停后台索引", cx))
-                                    .child(
-                                        Label::new("暂停后保留现有索引快照，仍可继续搜索")
-                                            .id("general-pause-desc")
-                                            .text_xs()
-                                            .text_color(muted),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("settings-pause-index-switch")
-                                    .checked(index_paused)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        match this.controller.set_index_paused(*checked, cx) {
-                                            Ok(()) => this.set_feedback(
-                                                if *checked {
-                                                    "后台索引已暂停"
-                                                } else {
-                                                    "后台索引已恢复"
-                                                },
-                                                false,
-                                            ),
-                                            Err(err) => this.set_feedback(err.to_string(), true),
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("general-display-card")
-                    .child(m3_section_header("字体与显示缩放", cx))
+                    .child(section_header("字体与显示缩放", cx))
                     .child(
                         div()
                             .flex()
@@ -872,7 +839,7 @@ impl SettingsView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        m3_outlined_button("general-font-size-dec", "-")
+                                        secondary_button("general-font-size-dec", "-", cx)
                                             .small()
                                             .disabled(font_size <= MIN_FONT_SIZE)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -903,7 +870,7 @@ impl SettingsView {
                                             .text_color(fg),
                                     )
                                     .child(
-                                        m3_outlined_button("general-font-size-inc", "+")
+                                        secondary_button("general-font-size-inc", "+", cx)
                                             .small()
                                             .disabled(font_size >= MAX_FONT_SIZE)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -932,14 +899,16 @@ impl SettingsView {
                                             let selected = font_size == preset;
                                             let fam = fam_size_preset.clone();
                                             let btn = if selected {
-                                                m3_filled_pill_button(
+                                                primary_button(
                                                     ("general-font-size-preset", idx),
                                                     format!("{preset}"),
+                                                    cx,
                                                 )
                                             } else {
-                                                m3_outlined_button(
+                                                secondary_button(
                                                     ("general-font-size-preset", idx),
                                                     format!("{preset}"),
+                                                    cx,
                                                 )
                                             };
                                             btn.small().on_click(cx.listener(
@@ -987,7 +956,7 @@ impl SettingsView {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        m3_outlined_button("general-ui-scale-dec", "-")
+                                        secondary_button("general-ui-scale-dec", "-", cx)
                                             .small()
                                             .disabled(ui_scale_percent <= MIN_UI_SCALE_PERCENT)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1019,7 +988,7 @@ impl SettingsView {
                                             .text_color(fg),
                                     )
                                     .child(
-                                        m3_outlined_button("general-ui-scale-inc", "+")
+                                        secondary_button("general-ui-scale-inc", "+", cx)
                                             .small()
                                             .disabled(ui_scale_percent >= MAX_UI_SCALE_PERCENT)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1049,14 +1018,16 @@ impl SettingsView {
                                             let selected = ui_scale_percent == preset;
                                             let fam = fam_scale_preset.clone();
                                             let btn = if selected {
-                                                m3_filled_pill_button(
+                                                primary_button(
                                                     ("general-ui-scale-preset", idx),
                                                     format!("{preset}%"),
+                                                    cx,
                                                 )
                                             } else {
-                                                m3_outlined_button(
+                                                secondary_button(
                                                     ("general-ui-scale-preset", idx),
                                                     format!("{preset}%"),
+                                                    cx,
                                                 )
                                             };
                                             btn.small().on_click(cx.listener(
@@ -1082,7 +1053,7 @@ impl SettingsView {
                                     )),
                             ),
                     )
-                    .child(m3_separator())
+                    .child(separator())
                     .child(
                         div()
                             .flex()
@@ -1109,7 +1080,7 @@ impl SettingsView {
                                     ),
                             )
                             .child(
-                                m3_text_button("general-typography-reset", "恢复默认")
+                                ghost_button("general-typography-reset", "恢复默认", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         match this.controller.set_typography(
@@ -1139,37 +1110,35 @@ impl SettingsView {
                     ),
             )
             .child(
-                m3_surface_card()
-                    .id("general-mode-card")
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(m3_section_header("运行模式与数据位置", cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Label::new("当前模式：")
-                                            .id("general-mode-label")
-                                            .text_xs()
-                                            .text_color(fg),
-                                    )
-                                    .child(m3_status_badge(info.mode.label(), cx)),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "数据目录：{}",
-                                    truncate_middle_path(&info.root_dir.display().to_string(), 68)
-                                ))
-                                .id("general-data-dir-label")
-                                .text_xs()
-                                .text_color(muted),
-                            ),
-                    ),
+                surface_card(cx).id("general-mode-card").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_header("运行模式与数据位置", cx))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new("当前模式：")
+                                        .id("general-mode-label")
+                                        .text_xs()
+                                        .text_color(fg),
+                                )
+                                .child(status_badge(info.mode.label(), cx)),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "数据目录：{}",
+                                truncate_middle_path(&info.root_dir.display().to_string(), 68)
+                            ))
+                            .id("general-data-dir-label")
+                            .text_xs()
+                            .text_color(muted),
+                        ),
+                ),
             )
     }
 
@@ -1195,7 +1164,7 @@ impl SettingsView {
             .gap_4()
             // Mode summary card
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("indexing-summary-card")
                     .child(
                         div()
@@ -1208,7 +1177,7 @@ impl SettingsView {
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .child(m3_section_header("当前索引模式", cx))
+                                    .child(section_header("当前索引模式", cx))
                                     .child(
                                         Label::new(format!(
                                             "共 {} 个文件 · {} 个目录{}",
@@ -1233,7 +1202,7 @@ impl SettingsView {
                                         },
                                     ),
                             )
-                            .child(m3_status_badge(stats.mode.label(), cx)),
+                            .child(status_badge(stats.mode.label(), cx)),
                     )
                     .when(!volumes.is_empty(), |el| {
                         el.child(
@@ -1244,22 +1213,20 @@ impl SettingsView {
                                 .gap_2()
                                 .children(volumes.into_iter().map(|vol| match vol {
                                     VolumeBackendStatusDto::UsnMft { volume } => {
-                                        m3_chip(format!("{volume} · USN/MFT"), true, cx)
+                                        chip(format!("{volume} · USN/MFT"), true, cx)
                                     }
-                                    VolumeBackendStatusDto::DirFallback { volume, reason } => {
-                                        m3_chip(
-                                            format!("{volume} · 目录回退（{reason}）"),
-                                            false,
-                                            cx,
-                                        )
-                                    }
+                                    VolumeBackendStatusDto::DirFallback { volume, reason } => chip(
+                                        format!("{volume} · 目录回退（{reason}）"),
+                                        false,
+                                        cx,
+                                    ),
                                 })),
                         )
                     }),
             )
             // Index roots card
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("indexing-roots-card")
                     .child(
                         div()
@@ -1267,9 +1234,9 @@ impl SettingsView {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(m3_section_header("索引根目录", cx))
+                            .child(section_header("索引根目录", cx))
                             .child(
-                                m3_filled_pill_button("pick-root-btn", "选择文件夹")
+                                primary_button("pick-root-btn", "选择文件夹", cx)
                                     .small()
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -1334,7 +1301,7 @@ impl SettingsView {
                                             .text_color(fg),
                                     )
                                     .child(
-                                        m3_text_button(("rm-root-btn", idx), "移除")
+                                        ghost_button(("rm-root-btn", idx), "移除", cx)
                                             .small()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if idx < this.draft_roots.len() {
@@ -1345,13 +1312,13 @@ impl SettingsView {
                                     )
                             }))
                             .when(self.draft_roots.is_empty(), |el| {
-                                el.child(m3_empty_state(
+                                el.child(empty_state(
                                     "尚未配置索引目录",
                                     "点击“选择文件夹”添加要索引的目录",
                                 ))
                             }),
                     )
-                    .child(m3_separator())
+                    .child(separator())
                     .child(
                         div()
                             .flex()
@@ -1359,7 +1326,7 @@ impl SettingsView {
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(Input::new(&self.root_input)))
                             .child(
-                                m3_tonal_button("add-root-btn", "添加目录", cx)
+                                tonal_button("add-root-btn", "添加目录", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let path =
@@ -1387,9 +1354,9 @@ impl SettingsView {
             )
             // Exclusion rules card
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("indexing-exclusions-card")
-                    .child(m3_section_header("排除规则", cx))
+                    .child(section_header("排除规则", cx))
                     // Preset packs
                     .child(
                         div()
@@ -1420,9 +1387,9 @@ impl SettingsView {
                                         format!("{pack} · 已停用")
                                     };
                                     let btn = if is_on {
-                                        m3_filled_pill_button(("preset-pack-btn", idx), label)
+                                        primary_button(("preset-pack-btn", idx), label, cx)
                                     } else {
-                                        m3_outlined_button(("preset-pack-btn", idx), label)
+                                        secondary_button(("preset-pack-btn", idx), label, cx)
                                     };
                                     btn.small().on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_preset_pack(&pack_name, cx);
@@ -1475,7 +1442,7 @@ impl SettingsView {
                                     ),
                             ),
                     )
-                    .child(m3_separator())
+                    .child(separator())
                     // Add custom rule row
                     .child(
                         div()
@@ -1497,7 +1464,7 @@ impl SettingsView {
                                                     this.new_rule_kind = kind;
                                                     cx.notify();
                                                 }))
-                                                .child(m3_chip(
+                                                .child(chip(
                                                     exclusion_rule_kind_label(kind),
                                                     selected,
                                                     cx,
@@ -1512,7 +1479,7 @@ impl SettingsView {
                                     .child(Input::new(&self.new_rule_input)),
                             )
                             .child(
-                                m3_tonal_button("add-rule-btn", "添加规则", cx)
+                                tonal_button("add-rule-btn", "添加规则", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_rule(window, cx);
@@ -1538,7 +1505,7 @@ impl SettingsView {
                                         .flex()
                                         .items_center()
                                         .gap_2p5()
-                                        .child(m3_chip(
+                                        .child(chip(
                                             exclusion_rule_kind_label(rule.kind),
                                             false,
                                             cx,
@@ -1575,7 +1542,7 @@ impl SettingsView {
                                                 )),
                                         )
                                         .child(
-                                            m3_text_button(("rm-rule-btn", idx), "删除")
+                                            ghost_button(("rm-rule-btn", idx), "删除", cx)
                                                 .small()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if idx < this.draft_exclusions.rules.len() {
@@ -1594,7 +1561,7 @@ impl SettingsView {
                             .items_center()
                             .justify_end()
                             .child(
-                                m3_filled_pill_button("save-rules-btn", "保存规则")
+                                primary_button("save-rules-btn", "保存规则", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_exclusions(cx);
@@ -1604,110 +1571,9 @@ impl SettingsView {
             )
     }
 
-    fn render_hotkeys(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let accent = theme.primary;
-
-        let bindings = self.controller.services().ext_manager.read().hotkeys().list();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                Label::new("点击“修改”后直接按下新的组合键；录制时会暂时释放本应用已绑定的快捷键以检测冲突。若被其他软件或系统占用，请先释放或更换组合键。")
-                    .id("hotkeys-intro-label")
-                    .text_xs()
-                    .text_color(muted),
-            )
-            .when(bindings.is_empty(), |el| {
-                el.child(m3_empty_state(
-                    "暂无全局快捷键",
-                    "当前没有已注册的全局快捷键",
-                ))
-            })
-            .children(bindings.into_iter().enumerate().map(|(idx, binding)| {
-                let is_capturing = self.capturing_hotkey_id.as_deref() == Some(&binding.id);
-                let id_for_capture = binding.id.clone();
-                let card = if is_capturing {
-                    m3_outlined_card()
-                        .id(("hotkey-card", idx))
-                        .content_style(
-                            StyleRefinement::default()
-                                .rounded(px(16.0))
-                                .shadow_none()
-                                .border_color(accent),
-                        )
-                } else {
-                    m3_surface_card().id(("hotkey-card", idx))
-                };
-                let key_badge = if is_capturing {
-                    m3_status_badge("请按下新快捷键（Esc 取消）", cx).into_any_element()
-                } else {
-                    m3_kbd(binding.current.display()).into_any_element()
-                };
-                let btn = if is_capturing {
-                    m3_outlined_button(("rebind-btn", idx), "取消")
-                } else {
-                    m3_tonal_button(("rebind-btn", idx), "修改", cx)
-                };
-
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .min_w_0()
-                                .child(
-                                    Label::new(binding.label)
-                                        .id(("hotkey-label", idx))
-                                        .text_sm()
-                                        .text_color(theme.foreground),
-                                )
-                                .child(
-                                    Label::new(format!(
-                                        "来源：{} · 默认：{}",
-                                        binding.extension_id,
-                                        binding.default.display()
-                                    ))
-                                    .id(("hotkey-meta", idx))
-                                    .text_xs()
-                                    .text_color(muted),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(key_badge)
-                                .child(btn.small().on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        if is_capturing {
-                                            this.cancel_hotkey_capture();
-                                            this.set_feedback("已取消快捷键修改", false);
-                                        } else {
-                                            this.controller.begin_hotkey_capture();
-                                            this.capturing_hotkey_id = Some(id_for_capture.clone());
-                                            this.window_focus.focus(window, cx);
-                                        }
-                                        cx.notify();
-                                    },
-                                ))),
-                        ),
-                )
-            }))
-    }
-
     fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let tokens = design_tokens(cx);
         let surface = theme.secondary;
         let border = theme.border;
         let fg = theme.foreground;
@@ -1720,18 +1586,14 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                m3_surface_card()
-                    .id("appearance-intro-card")
-                    .child(
-                        Label::new(
-                            "所有 6 套 Material 3 主题共用同一套静态品牌图标（猫耳放大镜），仅切换界面配色。",
-                        )
-                        .id("appearance-intro-label")
-                        .text_xs()
-                        .text_color(muted),
-                    ),
-            )
+            .child(surface_card(cx).id("appearance-intro-card").child(
+                Label::new(
+                    "所有 6 套主题共用同一套静态品牌图标（猫耳放大镜），仅切换界面配色。",
+                )
+                .id("appearance-intro-label")
+                .text_xs()
+                .text_color(muted),
+            ))
             .child(
                 div()
                     .flex()
@@ -1749,7 +1611,7 @@ impl SettingsView {
                             .id(("theme-card", idx))
                             .w(px(206.0))
                             .p_3()
-                            .rounded(px(16.0))
+                            .rounded(px(tokens.card_radius))
                             .bg(surface)
                             .border_2()
                             .border_color(if selected { accent } else { border })
@@ -1798,402 +1660,15 @@ impl SettingsView {
                                             .text_sm()
                                             .text_color(fg),
                                     )
-                                    .when(selected, |el| el.child(m3_status_badge("当前", cx))),
+                                    .when(selected, |el| el.child(status_badge("当前", cx))),
                             )
                     })),
             )
     }
 
-    fn render_modules(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let danger = theme.danger;
-
-        let (statuses, schemas) = {
-            let mgr = self.controller.services().ext_manager.read();
-            let map: HashMap<String, Vec<SettingField>> =
-                mgr.settings_schemas().into_iter().collect();
-            (mgr.list_statuses(), map)
-        };
-
-        let mut cards = Vec::with_capacity(statuses.len());
-        for (idx, status) in statuses.into_iter().enumerate() {
-            let manifest = status.manifest;
-            let ext_id = manifest.id.clone();
-            let toggle_id = manifest.id.clone();
-            let display_name_for_msg = manifest.display_name.clone();
-            let can_disable = manifest.can_disable;
-            let enabled = status.enabled;
-            let fields = if enabled {
-                schemas.get(&ext_id).cloned().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-
-            let mut field_rows = Vec::with_capacity(fields.len());
-            for (f_idx, field) in fields.into_iter().enumerate() {
-                let stored = self
-                    .ext_setting_values
-                    .get(&(ext_id.clone(), field.key.clone()))
-                    .cloned();
-                let row = self.render_setting_field(&ext_id, f_idx, &field, stored, window, cx);
-                field_rows.push(row);
-            }
-
-            cards.push(
-                m3_surface_card()
-                    .id(("ext-card", idx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Label::new(manifest.display_name)
-                                                    .id(("ext-name-label", idx))
-                                                    .text_sm()
-                                                    .text_color(fg),
-                                            )
-                                            .child(m3_status_badge(manifest.kind.label(), cx))
-                                            .child(
-                                                Label::new(format!("v{}", manifest.version))
-                                                    .id(("ext-version-label", idx))
-                                                    .text_xs()
-                                                    .text_color(muted),
-                                            ),
-                                    )
-                                    .child(
-                                        Label::new(manifest.description)
-                                            .id(("ext-desc-label", idx))
-                                            .text_xs()
-                                            .text_color(muted),
-                                    )
-                                    .when(!manifest.permissions.is_empty(), |el| {
-                                        el.child(
-                                            div().flex().flex_wrap().gap_1().children(
-                                                manifest.permissions.into_iter().map(|perm| {
-                                                    m3_chip(perm.label(), false, cx)
-                                                }),
-                                            ),
-                                        )
-                                    })
-                                    .when_some(status.last_error, |el, err| {
-                                        el.child(
-                                            Label::new(format!("加载异常：{err}"))
-                                                .id(("ext-error-label", idx))
-                                                .text_xs()
-                                                .text_color(danger),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_end()
-                                    .gap_1()
-                                    .child(
-                                        Switch::new(("ext-toggle", idx))
-                                            .checked(enabled)
-                                            .disabled(!can_disable)
-                                            .on_change(cx.listener(
-                                                move |this, checked: &bool, _, cx| {
-                                                    match this
-                                                        .controller
-                                                        .set_extension_enabled(
-                                                            &toggle_id, *checked, cx,
-                                                        ) {
-                                                        Ok(()) => {
-                                                            if *checked {
-                                                                this.load_ext_settings();
-                                                            }
-                                                            this.set_feedback(
-                                                                format!(
-                                                                    "{display_name_for_msg}已{}",
-                                                                    if *checked {
-                                                                        "启用"
-                                                                    } else {
-                                                                        "停用"
-                                                                    }
-                                                                ),
-                                                                false,
-                                                            );
-                                                        }
-                                                        Err(err) => {
-                                                            this.set_feedback(err.to_string(), true)
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                    .when(!can_disable, |el| {
-                                        el.child(m3_chip("核心必选", false, cx))
-                                    }),
-                            ),
-                    )
-                    .when(!field_rows.is_empty(), |el| {
-                        el.child(m3_separator()).child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(field_rows),
-                        )
-                    }),
-            );
-        }
-
-        div().flex().flex_col().gap_3().children(cards)
-    }
-
-    fn render_setting_field(
-        &mut self,
-        ext_id: &str,
-        field_idx: usize,
-        field: &SettingField,
-        stored: Option<Value>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-
-        let ext_owned = ext_id.to_owned();
-        let key_owned = field.key.clone();
-
-        let control: AnyElement = match &field.kind {
-            SettingFieldKind::Toggle { default } => {
-                let checked = stored.as_ref().and_then(|v| v.as_bool()).unwrap_or(*default);
-                Switch::new(SharedString::from(format!(
-                    "ext-field-toggle:{ext_id}:{field_idx}"
-                )))
-                    .small()
-                    .checked(checked)
-                    .on_change(cx.listener(move |this, val: &bool, _, cx| {
-                        this.save_ext_setting(&ext_owned, &key_owned, json!(*val), None);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
-            SettingFieldKind::Number { default, min, max } => {
-                let current = stored
-                    .as_ref()
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(*default)
-                    .to_string();
-                let input = self.ensure_ext_input(
-                    ext_id,
-                    field,
-                    &current,
-                    &format!("{min}..{max}"),
-                    window,
-                    cx,
-                );
-                let input_save = input.clone();
-                let min_v = *min;
-                let max_v = *max;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().w(px(100.0)).child(Input::new(&input)))
-                    .child(
-                        m3_tonal_button(
-                            SharedString::from(format!("ext-field-num-save:{ext_id}:{field_idx}")),
-                            "保存",
-                            cx,
-                        )
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let raw = input_save.read(cx).value().trim().to_owned();
-                            match raw.parse::<i64>() {
-                                Ok(n) if (min_v..=max_v).contains(&n) => {
-                                    this.save_ext_setting(
-                                        &ext_owned,
-                                        &key_owned,
-                                        json!(n),
-                                        Some("扩展设置已保存"),
-                                    );
-                                }
-                                _ => this.set_feedback(
-                                    format!("请输入 {min_v} 到 {max_v} 之间的整数"),
-                                    true,
-                                ),
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .into_any_element()
-            }
-            SettingFieldKind::Text {
-                default,
-                placeholder,
-            } => {
-                let current = stored
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(default.as_str());
-                let input = self.ensure_ext_input(ext_id, field, current, placeholder, window, cx);
-                let input_save = input.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().w(px(180.0)).child(Input::new(&input)))
-                    .child(
-                        m3_tonal_button(
-                            SharedString::from(format!("ext-field-txt-save:{ext_id}:{field_idx}")),
-                            "保存",
-                            cx,
-                        )
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let val = input_save.read(cx).value().to_string();
-                            this.save_ext_setting(
-                                &ext_owned,
-                                &key_owned,
-                                json!(val),
-                                Some("扩展设置已保存"),
-                            );
-                            cx.notify();
-                        })),
-                    )
-                    .into_any_element()
-            }
-            SettingFieldKind::Select { default, options } => {
-                let current = stored
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(default.as_str())
-                    .to_owned();
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(options.iter().enumerate().map(|(o_idx, (val, label))| {
-                        let active = current == *val;
-                        let ext_c = ext_owned.clone();
-                        let key_c = key_owned.clone();
-                        let val_c = val.clone();
-                        div()
-                            .id(SharedString::from(format!(
-                                "ext-field-opt:{ext_id}:{field_idx}:{o_idx}"
-                            )))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.save_ext_setting(&ext_c, &key_c, json!(val_c.clone()), None);
-                                cx.notify();
-                            }))
-                            .child(m3_chip(label.clone(), active, cx))
-                    }))
-                    .into_any_element()
-            }
-            SettingFieldKind::Hotkey { default } => {
-                let current = stored
-                    .as_ref()
-                    .and_then(|v| serde_json::from_value::<HotkeySpec>(v.clone()).ok())
-                    .or_else(|| default.clone())
-                    .map(|hk| hk.display())
-                    .unwrap_or_default();
-                let input = self.ensure_ext_input(
-                    ext_id,
-                    field,
-                    &current,
-                    "例如：Alt+V",
-                    window,
-                    cx,
-                );
-                let input_save = input.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().w(px(140.0)).child(Input::new(&input)))
-                    .child(
-                        m3_tonal_button(
-                            SharedString::from(format!("ext-field-hk-save:{ext_id}:{field_idx}")),
-                            "保存",
-                            cx,
-                        )
-                        .small()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let raw = input_save.read(cx).value().trim().to_owned();
-                            match HotkeySpec::parse(&raw) {
-                                Ok(spec) => match serde_json::to_value(&spec) {
-                                    Ok(val) => this.save_ext_setting(
-                                        &ext_owned,
-                                        &key_owned,
-                                        val,
-                                        Some("快捷键配置已保存"),
-                                    ),
-                                    Err(err) => this.set_feedback(err.to_string(), true),
-                                },
-                                Err(err) => this.set_feedback(err.to_string(), true),
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .into_any_element()
-            }
-        };
-
-        div()
-            .id(SharedString::from(format!(
-                "ext-field-row:{ext_id}:{field_idx}"
-            )))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .min_w_0()
-                    .child(
-                        Label::new(field.label.clone())
-                            .id(SharedString::from(format!(
-                                "ext-field-label:{ext_id}:{field_idx}"
-                            )))
-                            .text_xs()
-                            .text_color(fg),
-                    )
-                    .child(
-                        Label::new(field.description.clone())
-                            .id(SharedString::from(format!(
-                                "ext-field-desc:{ext_id}:{field_idx}"
-                            )))
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .child(control)
-            .into_any_element()
-    }
-
     fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let tokens = design_tokens(cx);
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
 
@@ -2204,11 +1679,11 @@ impl SettingsView {
             .flex_col()
             .gap_4()
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("about-brand-card")
                     .content_style(
                         StyleRefinement::default()
-                            .rounded(px(16.0))
+                            .rounded(px(tokens.card_radius))
                             .shadow_none()
                             .p_5()
                             .gap_0(),
@@ -2257,15 +1732,15 @@ impl SettingsView {
                     ),
             )
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("about-storage-card")
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(m3_section_header("运行模式：", cx))
-                            .child(m3_status_badge(info.mode.label(), cx)),
+                            .child(section_header("运行模式：", cx))
+                            .child(status_badge(info.mode.label(), cx)),
                     )
                     .child(
                         Label::new(format!("数据根目录：{}", info.root_dir.display()))
@@ -2273,14 +1748,14 @@ impl SettingsView {
                             .text_xs()
                             .text_color(muted),
                     )
-                    .child(m3_separator())
+                    .child(separator())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
-                                m3_filled_pill_button("about-open-data-dir", "打开数据目录")
+                                primary_button("about-open-data-dir", "打开数据目录", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         match this.controller.open_data_dir() {
@@ -2294,7 +1769,7 @@ impl SettingsView {
                                     })),
                             )
                             .child(
-                                m3_tonal_button("about-clear-cache", "清理缓存", cx)
+                                tonal_button("about-clear-cache", "清理缓存", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         match this.controller.clear_rebuildable_cache(cx) {

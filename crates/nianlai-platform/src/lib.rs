@@ -3,6 +3,7 @@
 pub mod autolaunch;
 pub mod hotkey;
 pub mod ipc;
+pub mod thumbnail;
 pub mod traits;
 pub mod tray;
 pub mod types;
@@ -392,7 +393,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_app_dirs_and_thumbnail_stub() {
+    fn windows_app_dirs_and_thumbnail_provider() {
         let dirs = PlatformAppDirs;
         let user_dir = dirs.user_data_base_dir();
         let machine_dir = dirs.machine_data_base_dir();
@@ -406,5 +407,18 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let img_path = dir.path().join("sample.png");
+        let img = image::RgbaImage::from_pixel(200, 100, image::Rgba([30, 160, 120, 255]));
+        img.save(&img_path).unwrap();
+
+        let png_bytes = thumbs
+            .thumbnail_png(&img_path, 64)
+            .unwrap()
+            .expect("expected PNG thumbnail bytes");
+        let decoded = image::load_from_memory(&png_bytes).unwrap();
+        assert!(decoded.width() > 0 && decoded.width() <= 64);
+        assert!(decoded.height() > 0 && decoded.height() <= 64);
     }
 }

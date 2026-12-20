@@ -2,9 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, label::Label, switch::Switch,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, label::Label, switch::Switch};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_core::CMD_SEARCH_TOGGLE;
@@ -12,16 +10,16 @@ use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 
 use crate::assets::nianlai_mascot_source;
 use crate::design::{
-    m3_filled_pill_button, m3_kbd, m3_separator, m3_status_badge, m3_surface_card, m3_text_button,
-    m3_tonal_button,
+    design_tokens, ghost_button, kbd, primary_button, separator, status_badge, surface_card,
+    tonal_button,
 };
 use crate::runtime::{SearchMode, SettingsTab, UiController};
 
 pub const POPOVER_WIDTH_DP: f32 = 300.0;
-pub const POPOVER_HEIGHT_DP: f32 = 360.0;
+pub const POPOVER_HEIGHT_DP: f32 = 320.0;
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(150);
 
-/// Custom frameless tray popover driven by live index stats and enabled extension entries.
+/// Custom frameless tray popover with core official quick actions and live index stats.
 pub struct TrayPopoverView {
     controller: UiController,
     focus_handle: FocusHandle,
@@ -136,6 +134,7 @@ impl TrayPopoverView {
 impl Render for TrayPopoverView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let tokens = design_tokens(cx);
         let bg = theme.background;
         let border = theme.border;
         let fg = theme.foreground;
@@ -143,7 +142,7 @@ impl Render for TrayPopoverView {
         let danger = theme.danger;
 
         let stats = self.controller.services().index_engine.stats();
-        let (status_badge, count_text) = if stats.is_paused {
+        let (index_status_label, count_text) = if stats.is_paused {
             ("已暂停", format!("共 {} 个文件", stats.file_count))
         } else if stats.is_scanning {
             ("扫描中…", format!("当前 {} 个文件", stats.file_count))
@@ -156,8 +155,6 @@ impl Render for TrayPopoverView {
             (s.auto_launch, s.index_paused)
         };
         let autolaunch_available = self.controller.services().autolaunch.is_some();
-
-        let tray_entries = self.controller.services().ext_manager.read().tray_entries();
         let quick_hotkey_hint = self.quick_hotkey_hint.clone();
 
         div()
@@ -171,18 +168,18 @@ impl Render for TrayPopoverView {
             .border_1()
             .border_color(border)
             .p_3()
-            .gap_2()
+            .gap_2p5()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     this.close_without_blur(window);
                 }
             }))
             .child(
-                m3_surface_card()
+                surface_card(cx)
                     .id("tray-header-card")
                     .content_style(
                         StyleRefinement::default()
-                            .rounded(px(16.0))
+                            .rounded(px(tokens.card_radius))
                             .shadow_none()
                             .p_2p5()
                             .gap_0(),
@@ -217,7 +214,7 @@ impl Render for TrayPopoverView {
                                                     .text_sm()
                                                     .text_color(fg),
                                             )
-                                            .child(m3_status_badge(status_badge, cx)),
+                                            .child(status_badge(index_status_label, cx)),
                                     )
                                     .child(
                                         Label::new(count_text)
@@ -234,14 +231,14 @@ impl Render for TrayPopoverView {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
-                                m3_filled_pill_button("tray-quick-search", "快搜")
+                                primary_button("tray-quick-search", "快搜", cx)
                                     .flex_1()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let ctrl = this.controller.clone();
@@ -253,54 +250,17 @@ impl Render for TrayPopoverView {
                                         );
                                     })),
                             )
-                            .when_some(quick_hotkey_hint, |el, hint| el.child(m3_kbd(hint))),
+                            .when_some(quick_hotkey_hint, |el, hint| el.child(kbd(hint))),
                     )
                     .child(
-                        m3_tonal_button("tray-full-search", "完整搜索", cx)
+                        tonal_button("tray-full-search", "完整搜索", cx)
                             .w_full()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let ctrl = this.controller.clone();
                                 this.close_without_blur(window);
                                 ctrl.open_or_toggle_search(false, Some(SearchMode::Full), cx);
                             })),
-                    )
-                    .when(!tray_entries.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id("tray-dynamic-entries")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .pt_1()
-                                .children(tray_entries.into_iter().enumerate().map(
-                                    |(idx, entry)| {
-                                        let label = match entry.hotkey_hint {
-                                            Some(hint) => format!("{} ({hint})", entry.label),
-                                            None => entry.label,
-                                        };
-                                        let cmd_id = entry.command_id;
-                                        m3_text_button(("tray-ext-entry", idx), label)
-                                            .w_full()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let ctrl = this.controller.clone();
-                                                this.close_without_blur(window);
-                                                if let Err(err) =
-                                                    ctrl.execute_command(&cmd_id, None, cx)
-                                                {
-                                                    tracing::warn!(
-                                                        cmd_id,
-                                                        error = %err,
-                                                        "tray extension command failed"
-                                                    );
-                                                }
-                                            }))
-                                    },
-                                )),
-                        )
-                    }),
+                    ),
             )
             .when_some(self.status_error.clone(), |el, msg| {
                 el.child(
@@ -310,7 +270,7 @@ impl Render for TrayPopoverView {
                         .text_color(danger),
                 )
             })
-            .child(m3_separator())
+            .child(separator())
             .child(
                 div()
                     .flex()
@@ -370,7 +330,7 @@ impl Render for TrayPopoverView {
                             ),
                     ),
             )
-            .child(m3_separator())
+            .child(separator())
             .child(
                 div()
                     .flex()
@@ -378,7 +338,7 @@ impl Render for TrayPopoverView {
                     .justify_between()
                     .gap_2()
                     .child(
-                        m3_text_button("tray-settings-btn", "设置")
+                        ghost_button("tray-settings-btn", "设置", cx)
                             .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let ctrl = this.controller.clone();
@@ -387,7 +347,7 @@ impl Render for TrayPopoverView {
                             })),
                     )
                     .child(
-                        m3_text_button("tray-quit-btn", "退出拈来")
+                        ghost_button("tray-quit-btn", "退出拈来", cx)
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.closing_by_action = true;

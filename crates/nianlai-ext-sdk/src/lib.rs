@@ -10,9 +10,12 @@ pub mod storage;
 pub mod validation;
 
 pub use contributions::{
-    ActionGroup, CommandContribution, CommandHandler, ContextActionContribution,
-    HotkeyContribution, PreviewContent, PreviewProvider, SearchProvider, SearchQuery,
-    SearchResultItem, SettingField, SettingFieldKind, TrayEntryContribution,
+    ActionGroup, ChunkedTextSource, CommandContribution, CommandHandler, ContextActionContribution,
+    ContextActionSort, ContextMenuPolicy, FileChunkRead, FilePrefixRead, HostCapability,
+    HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
+    HotkeySlotInfo, PluginContributionSummary, PreviewContent, PreviewProvider,
+    PreviewProviderInfo, ResolvedContextAction, SearchProvider, SearchQuery, SearchResultItem,
+    SettingField, SettingFieldKind, TextChunk, TrayEntryContribution,
 };
 pub use error::{NianlaiError, Result};
 pub use extension::{ExtensionHost, NianlaiExtension};
@@ -401,5 +404,39 @@ mod tests {
         let fields_json = serde_json::to_string(&fields).unwrap();
         let fields_back: Vec<SettingField> = serde_json::from_str(&fields_json).unwrap();
         assert_eq!(fields, fields_back);
+    }
+
+    #[test]
+    fn extension_kind_labels_and_new_contract_round_trips() {
+        assert_eq!(ExtensionKind::Core.label(), "核心");
+        assert_eq!(ExtensionKind::OfficialFeature.label(), "官方功能");
+        assert_eq!(ExtensionKind::OfficialExtension.label(), "官方插件");
+        assert_eq!(ExtensionKind::ThirdParty.label(), "第三方插件");
+
+        let policy: ContextMenuPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy, ContextMenuPolicy::default());
+        assert_eq!(policy.sort_mode, ContextActionSort::Order);
+        assert!(policy.pinned_action_ids.is_empty());
+
+        let chunk = TextChunk {
+            text: "hello".into(),
+            start_offset: 0,
+            next_offset: 5,
+            total_size: 10,
+            eof: false,
+        };
+        let chunk_back: TextChunk =
+            serde_json::from_str(&serde_json::to_string(&chunk).unwrap()).unwrap();
+        assert_eq!(chunk, chunk_back);
+
+        let thumb = PreviewContent::ImageThumbnail {
+            png_bytes: vec![1, 2, 3],
+            width: Some(64),
+            height: Some(32),
+            path: "C:\\a.mp4".into(),
+        };
+        let thumb_back: PreviewContent =
+            serde_json::from_str(&serde_json::to_string(&thumb).unwrap()).unwrap();
+        assert_eq!(thumb, thumb_back);
     }
 }

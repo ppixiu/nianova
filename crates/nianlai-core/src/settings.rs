@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nianlai_ext_sdk::{HotkeySpec, NianlaiError, Result};
+use nianlai_ext_sdk::{ContextMenuPolicy, HotkeySpec, NianlaiError, Result};
 use nianlai_store::AppStorage;
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +106,8 @@ pub struct AppSettings {
     pub font_family: Option<String>,
     pub font_size: u16,
     pub ui_scale_percent: u16,
+    pub context_menu_policy: ContextMenuPolicy,
+    pub preview_routes: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -124,6 +126,8 @@ impl Default for AppSettings {
             font_family: None,
             font_size: DEFAULT_FONT_SIZE,
             ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
+            context_menu_policy: ContextMenuPolicy::default(),
+            preview_routes: BTreeMap::new(),
         }
     }
 }

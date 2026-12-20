@@ -1,6 +1,6 @@
 //! Single-instance Quick/Full search window with 280ms bounds animation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,26 +8,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, VirtualListScrollHandle,
+    ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
     input::{Input, InputEvent, InputState},
     label::Label,
     menu::{ContextMenuExt as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
     status_bar::StatusBar,
+    text::TextView,
     v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_core::{
     CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_RENAME, CMD_FILE_REVEAL, CMD_SEARCH_TOGGLE,
-    EXT_PREVIEW_ID,
 };
-use nianlai_ext_sdk::{FileCategory, FileEntry, PreviewContent, SearchQuery, SearchResultItem};
+use nianlai_ext_sdk::{
+    ChunkedTextSource, FileCategory, FileEntry, HostCapability, PreviewContent,
+    PreviewProviderInfo, ResolvedContextAction, SearchQuery, SearchResultItem, TextChunk,
+};
 use nianlai_index::{CategoryCounts, IndexStats};
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
 
+use crate::assets::image_source_from_png_bytes;
 use crate::design::{
-    m3_chip, m3_empty_state, m3_filled_pill_button, m3_kbd, m3_separator, m3_status_badge,
-    m3_surface_card, m3_text_button, m3_tonal_button,
+    chip, design_tokens, empty_state, ghost_button, kbd, primary_button, progress_bar, separator,
+    status_badge, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
 use crate::runtime::{AppServices, SearchMode, UiController};
@@ -39,11 +44,104 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(30);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 const QUICK_RESULT_LIMIT: usize = 50;
 const FULL_RESULT_LIMIT: usize = 200;
-const MAX_PREVIEW_TEXT_BYTES: usize = 16 * 1024;
+const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
+pub(crate) const STREAM_CHUNK_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_RESIDENT_CHUNKS: usize = 4;
 const RESULT_ROW_HEIGHT: f32 = 58.0;
 
 pub(crate) fn compute_result_row_height(font_size_px: f32) -> f32 {
     (RESULT_ROW_HEIGHT * (font_size_px / 14.0).max(1.0)).round()
+}
+
+/// Groups resolved context actions by owning plugin while preserving encounter order.
+pub(crate) fn group_actions_by_extension(
+    actions: Vec<ResolvedContextAction>,
+) -> Vec<(String, Vec<ResolvedContextAction>)> {
+    let mut groups: Vec<(String, String, Vec<ResolvedContextAction>)> = Vec::new();
+    for item in actions {
+        if let Some((_, _, list)) = groups
+            .iter_mut()
+            .find(|(ext_id, _, _)| ext_id == &item.extension_id)
+        {
+            list.push(item);
+        } else {
+            groups.push((item.extension_id.clone(), item.extension_name.clone(), vec![item]));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, ext_name, list)| (ext_name, list))
+        .collect()
+}
+
+/// Pure sliding-window push helper capping resident chunks at `max_chunks`.
+pub(crate) fn push_sliding_chunk(
+    chunks: &mut VecDeque<TextChunk>,
+    chunk: TextChunk,
+    max_chunks: usize,
+) -> bool {
+    chunks.push_back(chunk);
+    let mut dropped = false;
+    while chunks.len() > max_chunks {
+        chunks.pop_front();
+        dropped = true;
+    }
+    dropped
+}
+
+struct TextStreamState {
+    source: Arc<dyn ChunkedTextSource>,
+    chunks: VecDeque<TextChunk>,
+    loading_next: bool,
+    dropped_prefix: bool,
+    total_size: u64,
+    language: Option<String>,
+}
+
+impl TextStreamState {
+    fn new(source: Arc<dyn ChunkedTextSource>, first_chunk: TextChunk) -> Self {
+        let total_size = first_chunk.total_size.max(source.total_size());
+        let language = source.language().map(str::to_owned);
+        let mut chunks = VecDeque::with_capacity(MAX_RESIDENT_CHUNKS);
+        let dropped_prefix = push_sliding_chunk(&mut chunks, first_chunk, MAX_RESIDENT_CHUNKS);
+        Self {
+            source,
+            chunks,
+            loading_next: false,
+            dropped_prefix,
+            total_size,
+            language,
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: TextChunk) {
+        self.total_size = self.total_size.max(chunk.total_size);
+        if push_sliding_chunk(&mut self.chunks, chunk, MAX_RESIDENT_CHUNKS) {
+            self.dropped_prefix = true;
+        }
+    }
+
+    fn first_offset(&self) -> u64 {
+        self.chunks.front().map_or(0, |c| c.start_offset)
+    }
+
+    fn loaded_end(&self) -> u64 {
+        self.chunks.back().map_or(0, |c| c.next_offset)
+    }
+
+    fn is_eof(&self) -> bool {
+        self.chunks.back().is_some_and(|c| c.eof)
+    }
+}
+
+enum PreviewLoadResult {
+    None,
+    Custom(String),
+    Static(PreviewContent),
+    Stream {
+        source: Arc<dyn ChunkedTextSource>,
+        first_chunk: TextChunk,
+    },
 }
 
 struct AnimState {
@@ -73,9 +171,7 @@ fn read_preview_active(services: &AppServices) -> bool {
     services
         .ext_manager
         .read()
-        .list_statuses()
-        .into_iter()
-        .any(|s| s.manifest.id == EXT_PREVIEW_ID && s.active)
+        .has_capability(HostCapability::PreviewPanel)
 }
 
 fn read_search_hotkey_hint(services: &AppServices) -> String {
@@ -112,11 +208,15 @@ pub struct SearchView {
     show_preview: bool,
     preview_active: bool,
     hotkey_hint: String,
+    active_custom_preview_id: Option<String>,
     preview_content: Option<PreviewContent>,
+    cached_preview_image: Option<ImageSource>,
+    text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
     active_query_gen: u64,
     latest_query_gen: Arc<AtomicU64>,
     preview_gen: u64,
+    latest_preview_gen: Arc<AtomicU64>,
     status_message: Option<String>,
     anim: Option<AnimState>,
     anim_gen: u64,
@@ -251,11 +351,15 @@ impl SearchView {
             show_preview: true,
             preview_active,
             hotkey_hint,
+            active_custom_preview_id: None,
             preview_content: None,
+            cached_preview_image: None,
+            text_stream: None,
             preview_error: None,
             active_query_gen: 0,
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
+            latest_preview_gen: Arc::new(AtomicU64::new(0)),
             status_message: None,
             anim: None,
             anim_gen: 0,
@@ -339,11 +443,18 @@ impl SearchView {
         tracing::debug!(reason, "SearchWindow hidden (kept warm)");
     }
 
+    fn clear_preview_state(&mut self) {
+        self.active_custom_preview_id = None;
+        self.preview_content = None;
+        self.cached_preview_image = None;
+        self.text_stream = None;
+        self.preview_error = None;
+    }
+
     pub fn refresh_search(&mut self, cx: &mut Context<Self>) {
         self.preview_active = read_preview_active(self.controller.services());
         if !self.preview_active {
-            self.preview_content = None;
-            self.preview_error = None;
+            self.clear_preview_state();
         }
         self.schedule_search(false, cx);
         cx.notify();
@@ -351,6 +462,12 @@ impl SearchView {
 
     pub fn refresh_hotkeys(&mut self, cx: &mut Context<Self>) {
         self.hotkey_hint = read_search_hotkey_hint(self.controller.services());
+        cx.notify();
+    }
+
+    /// Updates the status bar message shown at the bottom of the search window.
+    pub fn set_status_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.status_message = Some(message);
         cx.notify();
     }
 
@@ -653,8 +770,10 @@ impl SearchView {
     fn schedule_preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         let my_gen = self.preview_gen;
+        self.latest_preview_gen.store(my_gen, Ordering::Relaxed);
 
         let ext_manager = self.controller.services().ext_manager.clone();
+        let ui_contributions = self.controller.services().ui_contributions.clone();
         self.preview_active = read_preview_active(self.controller.services());
 
         let Some(entry) = self
@@ -662,38 +781,218 @@ impl SearchView {
             .get(self.selected_idx)
             .and_then(|item| item.file_entry.clone())
         else {
-            self.preview_content = None;
-            self.preview_error = None;
+            self.clear_preview_state();
             return;
         };
 
         if !self.preview_active || self.mode != SearchMode::Full || !self.show_preview {
-            self.preview_content = None;
-            self.preview_error = None;
+            self.clear_preview_state();
             return;
         }
 
+        let latest_preview_gen = Arc::clone(&self.latest_preview_gen);
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if debounce {
                 cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
             }
-            let bg = cx
-                .background_executor()
-                .spawn(async move { ext_manager.read().preview_for(&entry) });
-            let result = bg.await;
+            if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let bg = cx.background_executor().spawn(async move {
+                if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
+                    return None;
+                }
+                // Arbitrate between active custom UI views and static providers,
+                // then release all locks before performing any disk I/O.
+                let (custom_winner, static_provider) = {
+                    let mgr = ext_manager.read();
+                    if !mgr.has_capability(HostCapability::PreviewPanel) {
+                        (None, None)
+                    } else {
+                        let ui_reg = ui_contributions.read();
+                        let custom_matches =
+                            ui_reg.matching_preview_views(&entry, |id| mgr.is_active(id));
+                        let custom_infos: Vec<PreviewProviderInfo> = custom_matches
+                            .into_iter()
+                            .map(|(info, _)| PreviewProviderInfo {
+                                id: info.id,
+                                extension_id: info.extension_id,
+                                extension_name: info.extension_name,
+                                priority: info.priority,
+                                supported_extensions: info.supported_extensions,
+                            })
+                            .collect();
+                        match mgr.resolve_preview_winner(&entry, &custom_infos) {
+                            Some(winner_id) if ui_reg.preview_view_by_id(&winner_id).is_some() => {
+                                (Some(winner_id), None)
+                            }
+                            Some(_) => (None, mgr.preview_provider_for(&entry)),
+                            None => (None, None),
+                        }
+                    }
+                };
+
+                if let Some(winner_id) = custom_winner {
+                    return Some(Ok(PreviewLoadResult::Custom(winner_id)));
+                }
+                let Some(provider) = static_provider else {
+                    return Some(Ok(PreviewLoadResult::None));
+                };
+                if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
+                    return None;
+                }
+                match provider.open_text_stream(&entry) {
+                    Ok(Some(source)) => match source.read_chunk(0, STREAM_CHUNK_BYTES) {
+                        Ok(first_chunk) => Some(Ok(PreviewLoadResult::Stream {
+                            source,
+                            first_chunk,
+                        })),
+                        Err(err) => Some(Err(err)),
+                    },
+                    Ok(None) => Some(provider.preview(&entry).map(PreviewLoadResult::Static)),
+                    Err(err) => Some(Err(err)),
+                }
+            });
+            let Some(result) = bg.await else {
+                return;
+            };
             let _ = weak.update(cx, |this, cx| {
                 if this.preview_gen != my_gen {
                     return;
                 }
                 match result {
-                    Ok(content) => {
-                        this.preview_content = content;
+                    Ok(PreviewLoadResult::Custom(id)) => {
+                        this.active_custom_preview_id = Some(id);
+                        this.preview_content = None;
+                        this.cached_preview_image = None;
+                        this.text_stream = None;
                         this.preview_error = None;
                     }
-                    Err(err) => {
+                    Ok(PreviewLoadResult::Stream {
+                        source,
+                        first_chunk,
+                    }) => {
+                        this.active_custom_preview_id = None;
                         this.preview_content = None;
+                        this.cached_preview_image = None;
+                        this.text_stream = Some(TextStreamState::new(source, first_chunk));
+                        this.preview_error = None;
+                    }
+                    Ok(PreviewLoadResult::Static(content)) => {
+                        this.active_custom_preview_id = None;
+                        this.text_stream = None;
+                        this.cached_preview_image = match &content {
+                            PreviewContent::ImageThumbnail { png_bytes, .. } => {
+                                Some(image_source_from_png_bytes(png_bytes))
+                            }
+                            _ => None,
+                        };
+                        this.preview_content = Some(content);
+                        this.preview_error = None;
+                    }
+                    Ok(PreviewLoadResult::None) => {
+                        this.clear_preview_state();
+                    }
+                    Err(err) => {
+                        this.clear_preview_state();
                         this.preview_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_next_text_chunk(&mut self, cx: &mut Context<Self>) {
+        let Some(stream) = self.text_stream.as_mut() else {
+            return;
+        };
+        if stream.loading_next || stream.is_eof() {
+            return;
+        }
+        let source = Arc::clone(&stream.source);
+        let next_offset = stream.loaded_end();
+        let my_gen = self.preview_gen;
+        let latest_preview_gen = Arc::clone(&self.latest_preview_gen);
+        stream.loading_next = true;
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let bg = cx.background_executor().spawn(async move {
+                if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
+                    return None;
+                }
+                Some(source.read_chunk(next_offset, STREAM_CHUNK_BYTES))
+            });
+            let Some(result) = bg.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.preview_gen != my_gen {
+                    return;
+                }
+                if let Some(stream) = this.text_stream.as_mut() {
+                    stream.loading_next = false;
+                    match result {
+                        Ok(chunk) => {
+                            stream.push_chunk(chunk);
+                            this.preview_error = None;
+                        }
+                        Err(err) => {
+                            this.preview_error = Some(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_text_stream_from_start(&mut self, cx: &mut Context<Self>) {
+        let Some(stream) = self.text_stream.as_mut() else {
+            return;
+        };
+        if stream.loading_next {
+            return;
+        }
+        let source = Arc::clone(&stream.source);
+        let my_gen = self.preview_gen;
+        let latest_preview_gen = Arc::clone(&self.latest_preview_gen);
+        stream.chunks.clear();
+        stream.dropped_prefix = false;
+        stream.loading_next = true;
+        self.preview_error = None;
+        cx.notify();
+
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let bg = cx.background_executor().spawn(async move {
+                if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
+                    return None;
+                }
+                Some(source.read_chunk(0, STREAM_CHUNK_BYTES))
+            });
+            let Some(result) = bg.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.preview_gen != my_gen {
+                    return;
+                }
+                if let Some(stream) = this.text_stream.as_mut() {
+                    stream.loading_next = false;
+                    match result {
+                        Ok(chunk) => {
+                            stream.push_chunk(chunk);
+                            this.preview_error = None;
+                        }
+                        Err(err) => {
+                            this.preview_error = Some(err.to_string());
+                        }
                     }
                 }
                 cx.notify();
@@ -722,14 +1021,13 @@ impl SearchView {
             return;
         };
         if let Some(cmd_id) = item.command_id {
-            match self
-                .controller
-                .execute_command(&cmd_id, item.payload.as_deref(), cx)
+            if let Err(err) =
+                self.controller
+                    .execute_command(&cmd_id, item.payload.as_deref(), cx)
             {
-                Ok(()) => self.status_message = Some(format!("已执行：{}", item.title)),
-                Err(err) => self.status_message = Some(err.to_string()),
+                self.status_message = Some(err.to_string());
+                cx.notify();
             }
-            cx.notify();
             return;
         }
         if let Some(entry) = item.file_entry
@@ -801,7 +1099,7 @@ impl SearchView {
 }
 
 impl Render for SearchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let bg = theme.background;
         let surface = theme.secondary;
@@ -935,17 +1233,18 @@ impl Render for SearchView {
                                         .cleanable(true),
                                 ),
                             )
-                            .child(m3_kbd(hotkey_hint)),
+                            .child(kbd(hotkey_hint)),
                     )
                     .when(is_full, |el| {
                         el.child(
-                            m3_text_button(
+                            ghost_button(
                                 "toggle-sidebar-btn",
                                 if self.show_sidebar {
                                     "隐藏分类"
                                 } else {
                                     "显示分类"
                                 },
+                                cx,
                             )
                             .small()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -955,13 +1254,14 @@ impl Render for SearchView {
                         )
                         .when(self.preview_active, |el| {
                             el.child(
-                                m3_text_button(
+                                ghost_button(
                                     "toggle-preview-btn",
                                     if self.show_preview {
                                         "隐藏预览"
                                     } else {
                                         "显示预览"
                                     },
+                                    cx,
                                 )
                                 .small()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -975,9 +1275,10 @@ impl Render for SearchView {
                         })
                     })
                     .child(
-                        m3_filled_pill_button(
+                        primary_button(
                             "toggle-mode-btn",
                             if is_full { "收起" } else { "完整搜索" },
+                            cx,
                         )
                         .small()
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1013,14 +1314,14 @@ impl Render for SearchView {
                                 .child(Input::new(&self.rename_input_state)),
                         )
                         .child(
-                            m3_filled_pill_button("rename-confirm-btn", "确认重命名")
+                            primary_button("rename-confirm-btn", "确认重命名", cx)
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_rename(window, cx);
                                 })),
                         )
                         .child(
-                            m3_text_button("rename-cancel-btn", "取消")
+                            ghost_button("rename-cancel-btn", "取消", cx)
                                 .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_rename(window, cx);
@@ -1044,7 +1345,7 @@ impl Render for SearchView {
                                 .border_r_1()
                                 .border_color(border)
                                 .p_2p5()
-                                .overflow_y_scroll()
+                                .overflow_y_scrollbar()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -1114,13 +1415,13 @@ impl Render for SearchView {
                                     .w_full()
                                     .pt_1p5()
                                     .when(is_results_empty && is_empty_query, |el| {
-                                        el.child(m3_empty_state(
+                                        el.child(empty_state(
                                             "开始搜索",
                                             "输入关键词或拼音开始搜索文件与应用",
                                         ))
                                     })
                                     .when(is_results_empty && !is_empty_query, |el| {
-                                        el.child(m3_empty_state(
+                                        el.child(empty_state(
                                             "未找到匹配项",
                                             "试试更短的关键词、拼音全拼或首字母",
                                         ))
@@ -1155,7 +1456,7 @@ impl Render for SearchView {
                     )
                     // Right preview panel (Full mode, auto-hidden when preview module is inactive)
                     .when(preview_visible, |el| {
-                        el.child(self.render_preview_panel(selected_entry, cx))
+                        el.child(self.render_preview_panel(selected_entry, window, cx))
                     }),
             )
             // Bottom status bar
@@ -1201,9 +1502,9 @@ impl SearchView {
             item.source_name.clone()
         };
         let badge = if item.is_top_row {
-            m3_status_badge(badge_text, cx)
+            status_badge(badge_text, cx)
         } else {
-            m3_chip(badge_text, selected, cx)
+            chip(badge_text, selected, cx)
         };
         let subtitle = truncate_middle_path(&item.subtitle, path_max_chars);
         let entry_for_ctx = item.file_entry.clone();
@@ -1272,11 +1573,11 @@ impl SearchView {
             let weak = cx.entity().downgrade();
             let services = self.controller.services().clone();
             base_row
-                .context_menu(move |menu, _, _| {
-                    let (core_actions, advanced_actions) = services
+                .context_menu(move |menu, window, cx| {
+                    let (core_actions, pinned_actions, plugin_actions) = services
                         .ext_manager
                         .read()
-                        .context_actions_for(&entry);
+                        .resolved_context_actions_for(&entry);
                     let mut menu = menu.min_w(px(220.0));
                     for act in core_actions {
                         let cmd = act.command_id;
@@ -1295,41 +1596,66 @@ impl SearchView {
                         }
                         menu = menu.item(popup_item);
                     }
-                    if !advanced_actions.is_empty() {
-                        menu = menu.separator().label("高级操作");
-                        for act in advanced_actions {
-                            let cmd = act.command_id;
-                            let entry_c = entry.clone();
-                            let weak_c = weak.clone();
-                            let label = act.label;
-                            let source_name = act.source_name;
-                            let a11y_label = format!("{label}（{source_name}）");
-                            menu = menu.item(
-                                PopupMenuItem::element(move |_, cx| {
-                                    let fg = cx.theme().foreground;
-                                    let muted = cx.theme().muted_foreground;
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .child(div().text_sm().text_color(fg).child(label.clone()))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .child(source_name.clone()),
-                                        )
-                                })
-                                .accessibility_label(a11y_label)
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak_c.update(cx, |this, cx| {
-                                        this.run_context_action(&cmd, &entry_c, window, cx);
-                                    });
-                                }),
-                            );
-                        }
+                    let has_pinned = !pinned_actions.is_empty();
+                    let plugin_groups = group_actions_by_extension(plugin_actions);
+                    let has_groups = !plugin_groups.is_empty();
+                    if has_pinned || has_groups {
+                        menu = menu.separator();
+                    }
+                    for resolved in pinned_actions {
+                        let cmd = resolved.action.command_id;
+                        let entry_c = entry.clone();
+                        let weak_c = weak.clone();
+                        let label = resolved.action.label;
+                        let ext_name = resolved.extension_name;
+                        let a11y_label = format!("{label}（{ext_name}）");
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                let fg = cx.theme().foreground;
+                                let muted = cx.theme().muted_foreground;
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(div().text_sm().text_color(fg).child(label.clone()))
+                                    .child(
+                                        div().text_xs().text_color(muted).child(ext_name.clone()),
+                                    )
+                            })
+                            .accessibility_label(a11y_label)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_c.update(cx, |this, cx| {
+                                    this.run_context_action(&cmd, &entry_c, window, cx);
+                                });
+                            }),
+                        );
+                    }
+                    if has_pinned && has_groups {
+                        menu = menu.separator();
+                    }
+                    for (ext_name, actions) in plugin_groups {
+                        let entry_for_sub = entry.clone();
+                        let weak_for_sub = weak.clone();
+                        menu = menu.submenu(ext_name, window, cx, move |mut sub, _, _| {
+                            sub = sub.min_w(px(180.0));
+                            for resolved in &actions {
+                                let cmd = resolved.action.command_id.clone();
+                                let entry_c = entry_for_sub.clone();
+                                let weak_c = weak_for_sub.clone();
+                                sub = sub.item(
+                                    PopupMenuItem::new(resolved.action.label.clone()).on_click(
+                                        move |_, window, cx| {
+                                            let _ = weak_c.update(cx, |this, cx| {
+                                                this.run_context_action(&cmd, &entry_c, window, cx);
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            sub
+                        });
                     }
                     menu
                 })
@@ -1351,10 +1677,13 @@ impl SearchView {
     fn render_preview_panel(
         &self,
         selected_entry: Option<FileEntry>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
+        let tokens = design_tokens(cx);
         let bg = theme.background;
+        let surface = theme.secondary;
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
@@ -1362,13 +1691,16 @@ impl SearchView {
         div()
             .id("preview-panel")
             .w(px(300.0))
+            .flex_shrink_0()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .border_l_1()
             .border_color(border)
             .p_3p5()
             .flex()
             .flex_col()
             .gap_3()
-            .min_h_0()
             .child(
                 Label::new("预览与详情")
                     .id("preview-panel-heading")
@@ -1376,42 +1708,53 @@ impl SearchView {
                     .text_color(fg),
             )
             .child(match selected_entry {
-                None => m3_empty_state("未选择结果", "选择一条结果查看详情").into_any_element(),
+                None => empty_state("未选择结果", "选择一条结果查看详情").into_any_element(),
                 Some(entry) => {
                     let open_entry = entry.clone();
                     let reveal_entry = entry.clone();
-                    let preview_body = self.render_preview_body(cx);
+                    let preview_body = self.render_preview_body(&entry, window, cx);
                     div()
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
                         .flex()
                         .flex_col()
                         .gap_2p5()
                         .child(
-                            m3_surface_card()
+                            div()
                                 .id("preview-content-card")
                                 .flex_1()
+                                .min_w_0()
                                 .min_h_0()
-                                .content_style(
-                                    StyleRefinement::default()
-                                        .rounded(px(16.0))
-                                        .shadow_none()
-                                        .p_2p5()
-                                        .gap_0()
-                                        .h_full(),
-                                )
+                                .w_full()
+                                .rounded(px(tokens.card_radius))
+                                .bg(surface.opacity(0.65))
+                                .border_1()
+                                .border_color(border)
+                                .p_2p5()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
                                 .child(
                                     div()
                                         .id("preview-content-box")
                                         .flex_1()
+                                        .min_w_0()
                                         .min_h_0()
-                                        .overflow_y_scroll()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .overflow_y_scrollbar()
                                         .child(preview_body),
                                 ),
                         )
-                        .child(m3_separator())
+                        .child(separator())
                         .child(
                             div()
+                                .min_w_0()
+                                .w_full()
+                                .overflow_hidden()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -1459,7 +1802,7 @@ impl SearchView {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    m3_filled_pill_button("preview-open-btn", "打开")
+                                    primary_button("preview-open-btn", "打开", cx)
                                         .small()
                                         .flex_1()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1474,7 +1817,7 @@ impl SearchView {
                                         })),
                                 )
                                 .child(
-                                    m3_tonal_button("preview-reveal-btn", "打开所在位置", cx)
+                                    tonal_button("preview-reveal-btn", "打开所在位置", cx)
                                         .small()
                                         .flex_1()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1494,56 +1837,348 @@ impl SearchView {
             })
     }
 
-    fn render_preview_body(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_preview_body(
+        &self,
+        entry: &FileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
+        let mono_font = cx.theme().mono_font_family.clone();
 
         if !self.preview_active {
             return Label::new("预览模块未启用，仅显示基础元信息。")
+                .id("preview-disabled-label")
                 .text_xs()
                 .text_color(muted)
                 .into_any_element();
         }
+
+        if let Some(ref custom_id) = self.active_custom_preview_id {
+            let factory = {
+                let services = self.controller.services();
+                let mgr = services.ext_manager.read();
+                services
+                    .ui_contributions
+                    .read()
+                    .preview_view_by_id(custom_id)
+                    .filter(|f| mgr.is_active(f.extension_id()))
+            };
+            if let Some(factory) = factory {
+                return div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(factory.render_preview(entry, window, cx))
+                    .into_any_element();
+            }
+        }
+
         if let Some(ref err) = self.preview_error {
-            return Label::new(format!("预览失败：{err}"))
-                .text_xs()
-                .text_color(muted)
+            return div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_normal()
+                .child(
+                    Label::new(format!("预览失败：{err}"))
+                        .id("preview-error-label")
+                        .text_xs()
+                        .text_color(muted),
+                )
                 .into_any_element();
         }
+
+        if let Some(ref stream) = self.text_stream {
+            return self.render_text_stream(stream, mono_font, fg, muted, cx);
+        }
+
+        let img_id = SharedString::from(format!("preview-img-{}", self.preview_gen));
+        let md_id = SharedString::from(format!("preview-md-{}", self.preview_gen));
         match &self.preview_content {
             Some(PreviewContent::Text { text, language }) => {
                 let snippet = truncate_utf8_prefix(text, MAX_PREVIEW_TEXT_BYTES);
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_1p5()
                     .when_some(language.clone(), |el, lang| {
-                        el.child(Label::new(lang).text_xs().text_color(muted))
+                        el.child(div().flex().child(chip(lang, false, cx)))
                     })
-                    .child(Label::new(snippet).text_xs().text_color(fg))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_normal()
+                            .text_xs()
+                            .font_family(mono_font)
+                            .text_color(fg)
+                            .child(snippet),
+                    )
                     .into_any_element()
             }
             Some(PreviewContent::Markdown(md)) => {
                 let snippet = truncate_utf8_prefix(md, MAX_PREVIEW_TEXT_BYTES);
-                Label::new(snippet)
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_normal()
                     .text_xs()
                     .text_color(fg)
+                    .child(TextView::markdown(md_id, snippet).selectable(true))
+                    .into_any_element()
+            }
+            Some(PreviewContent::Image {
+                path,
+                width,
+                height,
+            }) => {
+                let dims_label = match (width, height) {
+                    (Some(w), Some(h)) => Some(format!("尺寸：{w} × {h}")),
+                    _ => None,
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        img(PathBuf::from(path))
+                            .id(img_id)
+                            .w_full()
+                            .h(px(220.0))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback(move || {
+                                Label::new("图片无法加载或格式已损坏")
+                                    .id("preview-image-fallback")
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .into_any_element()
+                            }),
+                    )
+                    .when_some(dims_label, |el, dims| {
+                        el.child(
+                            Label::new(dims)
+                                .id("preview-image-dims")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Some(PreviewContent::ImageThumbnail { width, height, .. }) => {
+                let dims_label = match (width, height) {
+                    (Some(w), Some(h)) => Some(format!("尺寸：{w} × {h}")),
+                    _ => None,
+                };
+                let body = match self.cached_preview_image.clone() {
+                    Some(source) => img(source)
+                        .id(img_id)
+                        .w_full()
+                        .h(px(220.0))
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || {
+                            Label::new("缩略图无法加载或格式已损坏")
+                                .id("preview-thumb-fallback")
+                                .text_xs()
+                                .text_color(muted)
+                                .into_any_element()
+                        })
+                        .into_any_element(),
+                    None => Label::new("缩略图暂不可用")
+                        .id("preview-thumb-missing")
+                        .text_xs()
+                        .text_color(muted)
+                        .into_any_element(),
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(body)
+                    .when_some(dims_label, |el, dims| {
+                        el.child(
+                            Label::new(dims)
+                                .id("preview-thumb-dims")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                    })
                     .into_any_element()
             }
             Some(PreviewContent::ImagePath(path)) => img(PathBuf::from(path))
+                .id(img_id)
                 .w_full()
                 .h(px(220.0))
                 .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    Label::new("图片无法加载或格式已损坏")
+                        .id("preview-image-path-fallback")
+                        .text_xs()
+                        .text_color(muted)
+                        .into_any_element()
+                })
                 .into_any_element(),
             Some(PreviewContent::MetadataOnly) => Label::new("此文件类型仅展示元信息。")
+                .id("preview-metadata-only-label")
                 .text_xs()
                 .text_color(muted)
                 .into_any_element(),
-            None => Label::new("当前无可用预览提供者，已展示基础元信息。")
+            None => Label::new("当前格式暂不支持内置预览，可通过插件支持；下方已展示基础元信息。")
+                .id("preview-unsupported-label")
                 .text_xs()
                 .text_color(muted)
                 .into_any_element(),
         }
+    }
+
+    fn render_text_stream(
+        &self,
+        stream: &TextStreamState,
+        mono_font: SharedString,
+        fg: Hsla,
+        muted: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let first_offset = stream.first_offset();
+        let loaded_end = stream.loaded_end();
+        let total_size = stream.total_size;
+        let is_eof = stream.is_eof();
+        let loading_next = stream.loading_next;
+        let dropped_prefix = stream.dropped_prefix;
+        let pct = if total_size > 0 {
+            ((loaded_end as f64 / total_size as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            100.0
+        };
+        let range_label = format!(
+            "已加载 {} – {} / {}",
+            format_bytes(first_offset),
+            format_bytes(loaded_end),
+            format_bytes(total_size)
+        );
+
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .when_some(stream.language.clone(), |el, lang| {
+                        el.child(chip(lang, false, cx))
+                    })
+                    .child(
+                        Label::new(range_label)
+                            .id("preview-stream-range")
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            )
+            .when(dropped_prefix, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            Label::new("已释放前序内容")
+                                .id("preview-stream-dropped")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .child(
+                            ghost_button("preview-stream-top-btn", "回到开头", cx)
+                                .xsmall()
+                                .disabled(loading_next)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload_text_stream_from_start(cx);
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .children(stream.chunks.iter().enumerate().map(|(c_idx, chunk)| {
+                        div()
+                            .id(("preview-stream-chunk", c_idx))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_normal()
+                            .text_xs()
+                            .font_family(mono_font.clone())
+                            .text_color(fg)
+                            .child(chunk.text.clone())
+                    })),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(total_size > 0, |el| {
+                        el.child(progress_bar("preview-stream-progress", pct))
+                    })
+                    .child(if !is_eof {
+                        tonal_button(
+                            "preview-stream-more-btn",
+                            if loading_next {
+                                "加载中…"
+                            } else {
+                                "加载后续"
+                            },
+                            cx,
+                        )
+                        .small()
+                        .w_full()
+                        .disabled(loading_next)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_next_text_chunk(cx);
+                        }))
+                        .into_any_element()
+                    } else {
+                        Label::new("已到达文件末尾")
+                            .id("preview-stream-eof")
+                            .text_xs()
+                            .text_color(muted)
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
     }
 }
 

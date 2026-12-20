@@ -11,8 +11,6 @@ use nianlai_ext_sdk::{
 use crate::settings::default_quick_search_hotkey;
 
 pub const EXT_CORE_ID: &str = "core.search";
-pub const EXT_CONTEXT_MENU_ID: &str = "official.context-menu";
-pub const EXT_PREVIEW_ID: &str = "official.preview";
 
 pub const CMD_SEARCH_TOGGLE: &str = "core.search.toggle";
 pub const CMD_SEARCH_FULL: &str = "core.search.full";

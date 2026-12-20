@@ -4792,11 +4792,15 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "nianlai-core",
+ "nianlai-ext-calc",
+ "nianlai-ext-context-menu",
+ "nianlai-ext-preview",
  "nianlai-ext-sdk",
  "nianlai-index",
  "nianlai-platform",
  "nianlai-store",
  "nianlai-ui",
+ "nianlai-ui-sdk",
  "parking_lot",
  "tempfile",
  "tracing",
@@ -4816,6 +4820,50 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "nianlai-design"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+]
+
+[[package]]
+name = "nianlai-ext-calc"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "nianlai-core",
+ "nianlai-ext-sdk",
+ "nianlai-store",
+ "nianlai-ui-sdk",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "nianlai-ext-context-menu"
+version = "0.1.0"
+dependencies = [
+ "nianlai-core",
+ "nianlai-ext-sdk",
+ "nianlai-store",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "nianlai-ext-preview"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "nianlai-core",
+ "nianlai-ext-sdk",
+ "nianlai-store",
+ "nianlai-ui-sdk",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4912,17 +4960,25 @@ dependencies = [
  "async-channel",
  "chrono",
  "gpui-kit",
- "image",
  "nianlai-core",
+ "nianlai-design",
  "nianlai-ext-sdk",
  "nianlai-index",
  "nianlai-platform",
  "nianlai-store",
+ "nianlai-ui-sdk",
  "parking_lot",
- "raw-window-handle",
- "serde",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "nianlai-ui-sdk"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "nianlai-design",
+ "nianlai-ext-sdk",
 ]
 
 [[package]]

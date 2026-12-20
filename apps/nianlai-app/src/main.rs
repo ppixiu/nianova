@@ -11,24 +11,28 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::QuitMode;
+use gpui_kit::{ClipboardItem, QuitMode};
 use nianlai_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN,
     CMD_FILE_RENAME, CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN,
     CoreCommandCallback, CoreEvent, EventBus, ExtensionManager,
 };
-use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, StorageBucket};
+use nianlai_ext_sdk::{
+    BlobRef, FileCategory, FileEntry, HostClipboard, HostNotifier, HostThumbnailProvider,
+    NianlaiError, StorageBucket,
+};
 use nianlai_index::{DEFAULT_PIPE_NAME, HybridIndexEngine};
 use nianlai_platform::{
     AppDirsBackend, AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, HotkeyEvent,
-    PlatformAppDirs, PlatformFileOps, TrayBackend, TrayEvent, TrayMouseButton,
-    try_acquire_single_instance,
+    PlatformAppDirs, PlatformFileOps, PlatformThumbnails, ThumbnailProvider, TrayBackend,
+    TrayEvent, TrayMouseButton, try_acquire_single_instance,
 };
-use nianlai_store::{AppStorage, SqliteAppStorage, StorageScope, resolve_app_data_paths};
+use nianlai_store::{AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths};
 use nianlai_ui::{
     AppServices, UiController, apply_theme_with_typography, load_exclusion_config,
     nianlai_icon_png, run_smoke_sequence, seed_preset_exclusions_if_needed,
 };
+use nianlai_ui_sdk::UiContributionRegistry;
 use parking_lot::{Mutex, RwLock};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -52,6 +56,107 @@ enum CoreCommandMsg {
         cmd_id: String,
         payload: Option<String>,
     },
+    WriteClipboardText {
+        text: String,
+    },
+    NotifyStatus {
+        message: String,
+    },
+}
+
+struct ChannelHostClipboard(async_channel::Sender<CoreCommandMsg>);
+
+impl HostClipboard for ChannelHostClipboard {
+    fn write_text(&self, text: &str) -> nianlai_ext_sdk::Result<()> {
+        self.0
+            .try_send(CoreCommandMsg::WriteClipboardText {
+                text: text.to_owned(),
+            })
+            .map_err(|err| NianlaiError::Platform(format!("failed to enqueue clipboard write: {err}")))
+    }
+}
+
+struct ChannelHostNotifier(async_channel::Sender<CoreCommandMsg>);
+
+impl HostNotifier for ChannelHostNotifier {
+    fn notify(&self, message: &str) {
+        let _ = self.0.try_send(CoreCommandMsg::NotifyStatus {
+            message: message.to_owned(),
+        });
+    }
+}
+
+const THUMBNAIL_CACHE_NAMESPACE: &str = "thumbnails";
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn thumbnail_cache_key(path: &Path, size_bytes: u64, modified_ts: u128, size_px: u32) -> String {
+    let canonical = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0xaf63_dc4c_8601_ec8cu64;
+    for chunk in [
+        canonical.as_bytes(),
+        &[0],
+        &size_bytes.to_le_bytes(),
+        &modified_ts.to_le_bytes(),
+        &size_px.to_le_bytes(),
+    ] {
+        h1 = fnv1a_64_update(h1, chunk);
+        h2 = fnv1a_64_update(h2.rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15, chunk);
+    }
+    format!("{h1:016x}-{h2:016x}.png")
+}
+
+struct CachingHostThumbnailProvider {
+    inner: PlatformThumbnails,
+    cache: Option<Arc<dyn BlobStore>>,
+}
+
+impl HostThumbnailProvider for CachingHostThumbnailProvider {
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+        let cache_key = fs::metadata(path).ok().and_then(|meta| {
+            meta.is_file().then(|| {
+                let modified_ts = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                thumbnail_cache_key(path, meta.len(), modified_ts, size_px)
+            })
+        });
+
+        if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
+            let blob_ref = BlobRef {
+                bucket: StorageBucket::Cache,
+                namespace: THUMBNAIL_CACHE_NAMESPACE.to_owned(),
+                key: key.clone(),
+            };
+            if let Ok(Some(cached)) = cache.get(&blob_ref)
+                && !cached.is_empty()
+            {
+                return Ok(Some(cached));
+            }
+        }
+
+        let generated = self.inner.thumbnail_png(path, size_px)?;
+        if let (Some(cache), Some(key), Some(bytes)) = (&self.cache, &cache_key, &generated)
+            && !bytes.is_empty()
+            && let Err(err) = cache.put(key, bytes)
+        {
+            tracing::debug!(key, error = %err, "failed to persist thumbnail cache entry");
+        }
+        Ok(generated)
+    }
 }
 
 enum AppSignal {
@@ -290,8 +395,9 @@ fn run(cli: CliArgs) -> Result<()> {
         let _ = tx_idx.try_send(AppSignal::IndexStatusChanged);
     }));
 
+    let cmd_tx_cb = cmd_tx.clone();
     let core_callback: CoreCommandCallback = Arc::new(move |cmd_id, payload| {
-        cmd_tx
+        cmd_tx_cb
             .try_send(CoreCommandMsg::Execute {
                 cmd_id: cmd_id.to_owned(),
                 payload: payload.map(str::to_owned),
@@ -301,11 +407,36 @@ fn run(cli: CliArgs) -> Result<()> {
             })
     });
 
-    let mut manager = ExtensionManager::new(storage.clone(), events.clone());
-    registry::register_builtin_extensions(&mut manager, core_callback)
+    let host_clipboard: Arc<dyn HostClipboard> = Arc::new(ChannelHostClipboard(cmd_tx.clone()));
+    let host_notifier: Arc<dyn HostNotifier> = Arc::new(ChannelHostNotifier(cmd_tx));
+    let thumbnail_cache: Option<Arc<dyn BlobStore>> = match storage
+        .blobs(StorageBucket::Cache, THUMBNAIL_CACHE_NAMESPACE)
+    {
+        Ok(store) => Some(Arc::from(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "thumbnail cache bucket unavailable; caching disabled");
+            None
+        }
+    };
+    let host_thumbnails: Arc<dyn HostThumbnailProvider> = Arc::new(CachingHostThumbnailProvider {
+        inner: PlatformThumbnails,
+        cache: thumbnail_cache,
+    });
+    let mut manager = ExtensionManager::with_full_services(
+        storage.clone(),
+        events.clone(),
+        host_clipboard,
+        host_notifier,
+        host_thumbnails,
+    );
+    manager.set_context_menu_policy(settings.context_menu_policy.clone());
+    manager.set_preview_routes(settings.preview_routes.clone());
+    let mut ui_contributions = UiContributionRegistry::new();
+    registry::register_builtin_extensions(&mut manager, &mut ui_contributions, core_callback)
         .map_err(|err| anyhow!("{err}"))?;
     manager.activate_all(&settings.disabled_extensions, &settings.hotkey_overrides);
     let ext_manager = Arc::new(RwLock::new(manager));
+    let ui_contributions = Arc::new(RwLock::new(ui_contributions));
 
     let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
     let index_for_apps = Arc::clone(&index_engine);
@@ -341,6 +472,7 @@ fn run(cli: CliArgs) -> Result<()> {
 
     let storage_ui = storage;
     let ext_ui = ext_manager;
+    let ui_contrib_ui = ui_contributions;
     let index_ui = index_engine;
     let file_ops_ui = file_ops;
     let events_ui = events;
@@ -350,6 +482,11 @@ fn run(cli: CliArgs) -> Result<()> {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            nianlai_ui_sdk::design::init_design_style(
+                nianlai_ui_sdk::design::DesignPreset::Material3,
+                cx,
+            );
             if let Err(err) = apply_theme_with_typography(
                 initial_theme,
                 initial_font_family.as_deref(),
@@ -389,6 +526,7 @@ fn run(cli: CliArgs) -> Result<()> {
             let services = Rc::new(AppServices {
                 storage: storage_ui,
                 ext_manager: ext_ui,
+                ui_contributions: ui_contrib_ui,
                 index_engine: index_ui,
                 settings: RwLock::new(settings),
                 file_ops: file_ops_ui,
@@ -425,8 +563,24 @@ fn run(cli: CliArgs) -> Result<()> {
 
             let ctrl_cmd = controller.clone();
             cx.spawn(async move |cx| {
-                while let Ok(CoreCommandMsg::Execute { cmd_id, payload }) = cmd_rx.recv().await {
-                    cx.update(|cx| dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx));
+                while let Ok(msg) = cmd_rx.recv().await {
+                    match msg {
+                        CoreCommandMsg::Execute { cmd_id, payload } => {
+                            cx.update(|cx| {
+                                dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx)
+                            });
+                        }
+                        CoreCommandMsg::WriteClipboardText { text } => {
+                            cx.update(|cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            });
+                        }
+                        CoreCommandMsg::NotifyStatus { message } => {
+                            cx.update(|cx| {
+                                ctrl_cmd.set_search_status(message, cx);
+                            });
+                        }
+                    }
                 }
             })
             .detach();
@@ -523,7 +677,40 @@ mod tests {
     }
 
     #[test]
-    fn registry_registers_core_extension_and_routes_callback() {
+    fn registry_registers_builtin_modules_and_routes_callbacks() {
+        use nianlai_ext_calc::EXT_CALC_ID;
+        use nianlai_ext_context_menu::{CMD_COPY_NAME, EXT_CONTEXT_MENU_ID};
+        use nianlai_ext_preview::EXT_PREVIEW_ID;
+        use nianlai_ext_sdk::{
+            ContextActionSort, ContextMenuPolicy, HostCapability, PreviewContent, SearchQuery,
+        };
+
+        struct RecordingClipboard(Arc<Mutex<Vec<String>>>);
+        impl HostClipboard for RecordingClipboard {
+            fn write_text(&self, text: &str) -> nianlai_ext_sdk::Result<()> {
+                self.0.lock().push(text.to_owned());
+                Ok(())
+            }
+        }
+
+        struct RecordingNotifier(Arc<Mutex<Vec<String>>>);
+        impl HostNotifier for RecordingNotifier {
+            fn notify(&self, message: &str) {
+                self.0.lock().push(message.to_owned());
+            }
+        }
+
+        struct StubThumbnails(Vec<u8>);
+        impl HostThumbnailProvider for StubThumbnails {
+            fn thumbnail_png(
+                &self,
+                _path: &Path,
+                _size_px: u32,
+            ) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
         let dir = TempDir::new().unwrap();
         let storage = Arc::new(
             SqliteAppStorage::open(AppDataPaths {
@@ -541,17 +728,146 @@ mod tests {
                 .push((cmd.to_owned(), payload.map(str::to_owned)));
             Ok(())
         });
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let thumb_bytes = vec![0x89, b'P', b'N', b'G', 9, 8, 7];
 
-        let mut manager = ExtensionManager::new(storage, EventBus::new());
-        registry::register_builtin_extensions(&mut manager, cb).unwrap();
+        let mut manager = ExtensionManager::with_full_services(
+            storage,
+            EventBus::new(),
+            Arc::new(RecordingClipboard(Arc::clone(&copied))),
+            Arc::new(RecordingNotifier(Arc::clone(&notices))),
+            Arc::new(StubThumbnails(thumb_bytes.clone())),
+        );
+        let mut ui_contributions = UiContributionRegistry::new();
+        registry::register_builtin_extensions(&mut manager, &mut ui_contributions, cb).unwrap();
         manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
 
         assert!(manager.is_enabled(EXT_CORE_ID));
-        manager.execute_command(CMD_SETTINGS_OPEN, None).unwrap();
-        assert_eq!(
-            *seen.lock(),
-            vec![(CMD_SETTINGS_OPEN.to_owned(), None)]
+        assert!(manager.is_enabled(EXT_CALC_ID));
+        assert!(manager.is_enabled(EXT_PREVIEW_ID));
+        assert!(manager.is_enabled(EXT_CONTEXT_MENU_ID));
+        assert!(manager.has_capability(HostCapability::PreviewPanel));
+        assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
+
+        // Plugin-owned settings panels registered only for extensions with private settings.
+        assert!(ui_contributions.settings_panel_for(EXT_CALC_ID).is_some());
+        assert!(ui_contributions.settings_panel_for(EXT_PREVIEW_ID).is_some());
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_CONTEXT_MENU_ID)
+                .is_none()
         );
+
+        // Core callback
+        manager.execute_command(CMD_SETTINGS_OPEN, None).unwrap();
+        assert_eq!(*seen.lock(), vec![(CMD_SETTINGS_OPEN.to_owned(), None)]);
+
+        // Calculator evaluates, copies silently via clipboard, and explicitly emits feedback.
+        let calc_items = manager.search_providers()[0].query(&SearchQuery {
+            text: "1280*0.85".into(),
+            category: FileCategory::All,
+            limit: 10,
+        });
+        assert_eq!(calc_items[0].title, "= 1088");
+        manager
+            .execute_command(
+                calc_items[0].command_id.as_deref().unwrap(),
+                calc_items[0].payload.as_deref(),
+            )
+            .unwrap();
+
+        // Preview supports simple text, chunked text stream, image thumbnails, and skips complex formats.
+        let txt_path = dir.path().join("demo.txt");
+        fs::write(&txt_path, "hello nianlai").unwrap();
+        let txt_entry = build_file_entry_from_path(&txt_path.to_string_lossy());
+        assert_eq!(
+            manager.preview_for(&txt_entry).unwrap(),
+            Some(PreviewContent::Text {
+                text: "hello nianlai".into(),
+                language: Some("Text".into()),
+            })
+        );
+        let text_stream = manager
+            .preview_provider_for(&txt_entry)
+            .unwrap()
+            .open_text_stream(&txt_entry)
+            .unwrap()
+            .expect("expected chunked text stream for demo.txt");
+        let chunk = text_stream.read_chunk(0, 64).unwrap();
+        assert_eq!(chunk.text, "hello nianlai");
+        assert!(chunk.eof);
+
+        let png_path = dir.path().join("thumb.png");
+        let mut png_header = vec![0u8; 24];
+        png_header[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_header[12..16].copy_from_slice(b"IHDR");
+        png_header[16..20].copy_from_slice(&32u32.to_be_bytes());
+        png_header[20..24].copy_from_slice(&16u32.to_be_bytes());
+        fs::write(&png_path, png_header).unwrap();
+        let png_entry = build_file_entry_from_path(&png_path.to_string_lossy());
+        assert_eq!(
+            manager.preview_for(&png_entry).unwrap(),
+            Some(PreviewContent::ImageThumbnail {
+                png_bytes: thumb_bytes,
+                width: Some(32),
+                height: Some(16),
+                path: png_entry.path.clone(),
+            })
+        );
+
+        let pdf_entry = build_file_entry_from_path(&dir.path().join("doc.pdf").to_string_lossy());
+        assert_eq!(manager.preview_for(&pdf_entry).unwrap(), None);
+
+        // Context menu returns 5 core + 3 advanced and respects host policy pinning.
+        let (core, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(core.len(), 5);
+        assert!(pinned.is_empty());
+        assert_eq!(grouped.len(), 3);
+        manager.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: vec![CMD_COPY_NAME.into()],
+            sort_mode: ContextActionSort::Order,
+        });
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].action.id, CMD_COPY_NAME);
+        assert_eq!(grouped.len(), 2);
+        manager
+            .execute_command(CMD_COPY_NAME, Some(&txt_entry.path))
+            .unwrap();
+        assert_eq!(*copied.lock(), vec!["1088", "demo.txt"]);
+        assert_eq!(*notices.lock(), vec!["已复制：1088", "已复制：demo.txt"]);
+
+        // Disabling each module leaves the others unaffected
+        manager.set_enabled(EXT_CALC_ID, false).unwrap();
+        assert!(manager.search_providers().is_empty());
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len() + grouped.len(), 3);
+
+        manager.set_enabled(EXT_CONTEXT_MENU_ID, false).unwrap();
+        assert!(!manager.has_capability(HostCapability::AdvancedContextMenu));
+        let (core, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(core.len(), 5);
+        assert!(pinned.is_empty());
+        assert!(grouped.is_empty());
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+
+        manager.set_enabled(EXT_PREVIEW_ID, false).unwrap();
+        assert!(!manager.has_capability(HostCapability::PreviewPanel));
+        assert_eq!(manager.preview_for(&txt_entry).unwrap(), None);
+
+        // Re-enabling restores all three cleanly
+        manager.set_enabled(EXT_CALC_ID, true).unwrap();
+        manager.set_enabled(EXT_CONTEXT_MENU_ID, true).unwrap();
+        manager.set_enabled(EXT_PREVIEW_ID, true).unwrap();
+        assert!(manager.has_capability(HostCapability::PreviewPanel));
+        assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
+        assert_eq!(manager.search_providers().len(), 1);
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(grouped.len(), 2);
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
     }
 
     #[test]

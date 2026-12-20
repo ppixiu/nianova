@@ -11,7 +11,11 @@ nianlai-store.workspace = true
 nianlai-platform.workspace = true
 nianlai-index.workspace = true
 nianlai-core.workspace = true
+nianlai-ui-sdk.workspace = true
 nianlai-ui.workspace = true
+nianlai-ext-calc = { workspace = true, features = ["ui-gpui"] }
+nianlai-ext-preview = { workspace = true, features = ["ui-gpui"] }
+nianlai-ext-context-menu.workspace = true
 anyhow.workspace = true
 async-channel.workspace = true
 parking_lot.workspace = true

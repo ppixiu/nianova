@@ -14,6 +14,7 @@ pub enum CoreEvent {
     ThemeChanged(ThemeId),
     IndexStatusChanged,
     SettingsChanged,
+    StatusMessage(String),
     CommandExecuted { command_id: String },
 }
 

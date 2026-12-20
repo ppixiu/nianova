@@ -110,8 +110,8 @@ impl FileOpsBackend for MacosFileOps {
 pub struct MacosThumbnailProvider;
 
 impl ThumbnailProvider for MacosThumbnailProvider {
-    fn thumbnail_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
-        Err(NianlaiError::Platform(NOT_IMPLEMENTED.into()))
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
+        crate::thumbnail::fallback_thumbnail_png(path, size_px)
     }
 }
 

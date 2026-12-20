@@ -19,7 +19,7 @@ use nianlai_core::{
     ExtensionManager, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT,
     ThemeId,
 };
-use nianlai_ext_sdk::{FileEntry, HotkeySpec, StorageBucket};
+use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, StorageBucket};
 use nianlai_index::{
     ExclusionConfig, ExclusionRule, HybridIndexEngine, RuleDiff, preset_rule_packs,
 };
@@ -28,6 +28,7 @@ use nianlai_platform::{
     PlatformWindowShim as _, compute_search_rects, compute_tray_popover_rect,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
+use nianlai_ui_sdk::UiContributionRegistry;
 use parking_lot::RwLock;
 
 use crate::assets::apply_theme_with_typography;
@@ -51,18 +52,18 @@ pub enum SettingsTab {
     #[default]
     General,
     Indexing,
-    Hotkeys,
+    Features,
     Appearance,
-    Modules,
+    Plugins,
     About,
 }
 
 const ALL_SETTINGS_TABS: &[SettingsTab] = &[
     SettingsTab::General,
     SettingsTab::Indexing,
-    SettingsTab::Hotkeys,
+    SettingsTab::Features,
     SettingsTab::Appearance,
-    SettingsTab::Modules,
+    SettingsTab::Plugins,
     SettingsTab::About,
 ];
 
@@ -71,10 +72,10 @@ impl SettingsTab {
     pub fn label(&self) -> &'static str {
         match self {
             Self::General => "通用",
-            Self::Indexing => "快搜与索引",
-            Self::Hotkeys => "快捷键",
+            Self::Indexing => "索引",
+            Self::Features => "功能",
             Self::Appearance => "外观",
-            Self::Modules => "功能",
+            Self::Plugins => "插件",
             Self::About => "关于",
         }
     }
@@ -97,6 +98,7 @@ pub enum SearchMode {
 pub struct AppServices {
     pub storage: Arc<dyn AppStorage>,
     pub ext_manager: Arc<RwLock<ExtensionManager>>,
+    pub ui_contributions: Arc<RwLock<UiContributionRegistry>>,
     pub index_engine: Arc<HybridIndexEngine>,
     pub settings: RwLock<AppSettings>,
     pub file_ops: Arc<dyn FileOpsBackend>,
@@ -789,6 +791,80 @@ impl UiController {
         Ok(())
     }
 
+    /// Resets an active hotkey binding to its declared default and clears its persisted override.
+    pub fn reset_hotkey_to_default(&self, binding_id: &str, cx: &mut App) -> Result<()> {
+        let default_spec = self
+            .services
+            .ext_manager
+            .read()
+            .hotkeys()
+            .list()
+            .into_iter()
+            .find(|b| b.id == binding_id)
+            .map(|b| b.default)
+            .ok_or_else(|| anyhow!("未找到已启用的快捷键槽位：{binding_id}"))?;
+        self.rebind_hotkey(binding_id, default_spec, cx)?;
+        {
+            let mut settings = self.services.settings.write();
+            settings.hotkey_overrides.remove(binding_id);
+            settings.save(self.services.storage.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Persists the host-owned context-menu presentation policy and refreshes open windows.
+    pub fn save_context_menu_policy(&self, policy: ContextMenuPolicy, cx: &mut App) -> Result<()> {
+        {
+            let mut settings = self.services.settings.write();
+            settings.context_menu_policy = policy.clone();
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services
+            .ext_manager
+            .write()
+            .set_context_menu_policy(policy);
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Persists or clears the default preview provider/view ID for a file extension.
+    pub fn set_preview_route(
+        &self,
+        ext: &str,
+        provider_id: Option<String>,
+        cx: &mut App,
+    ) -> Result<()> {
+        let norm_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if norm_ext.is_empty() {
+            return Err(anyhow!("文件后缀不能为空"));
+        }
+        let cleaned_id = provider_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        {
+            let mut settings = self.services.settings.write();
+            match &cleaned_id {
+                Some(id) => {
+                    settings.preview_routes.insert(norm_ext.clone(), id.clone());
+                }
+                None => {
+                    settings.preview_routes.remove(&norm_ext);
+                }
+            }
+            settings.save(self.services.storage.as_ref())?;
+        }
+        self.services
+            .ext_manager
+            .write()
+            .set_preview_route(&norm_ext, cleaned_id);
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
     /// Synchronizes all active hotkey bindings and drains deferred unregistrations.
     pub fn sync_os_hotkeys(&self) -> Vec<(String, String)> {
         let Some(backend) = self.services.hotkeys.clone() else {
@@ -1072,12 +1148,27 @@ impl UiController {
                 self.quit(cx);
                 Ok(())
             }
-            other => self
-                .services
-                .ext_manager
-                .read()
-                .execute_command(other, payload)
-                .map_err(|err| anyhow!("{err}")),
+            other => {
+                let window_factory = self
+                    .services
+                    .ui_contributions
+                    .read()
+                    .window_factory_for(other);
+                if let Some(factory) = window_factory
+                    && self
+                        .services
+                        .ext_manager
+                        .read()
+                        .is_active(factory.extension_id())
+                {
+                    return factory.open(payload, cx).map_err(|err| anyhow!("{err}"));
+                }
+                self.services
+                    .ext_manager
+                    .read()
+                    .execute_command(other, payload)
+                    .map_err(|err| anyhow!("{err}"))
+            }
         }
     }
 
@@ -1150,6 +1241,30 @@ impl UiController {
                 view.update(cx, |this, cx| this.refresh_search(cx));
             });
         }
+    }
+
+    /// Updates the status bar text in the search window, if it is currently open and visible.
+    pub fn set_search_status(&self, message: String, cx: &mut App) {
+        let existing = self.inner.borrow().search_window.clone();
+        if let Some((win_handle, view)) = existing {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    if this.is_visible() {
+                        this.set_status_message(message, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Notifies an active plugin that its settings changed and refreshes search UI.
+    pub fn notify_extension_settings_changed(&self, ext_id: &str, cx: &mut App) {
+        self.services
+            .ext_manager
+            .write()
+            .notify_settings_changed(ext_id);
+        self.notify_search_refresh(cx);
+        cx.refresh_windows();
     }
 
     fn notify_hotkeys_changed(&self, cx: &mut App) {
