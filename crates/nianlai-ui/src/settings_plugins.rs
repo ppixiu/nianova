@@ -552,8 +552,9 @@ impl SettingsView {
                         )
                     })
                     .children(plugin_hotkeys.into_iter().enumerate().map(|(idx, slot)| {
+                        let os_error = self.controller.os_hotkey_error(&slot.id);
                         let is_capturing = self.capturing_hotkey_id.as_deref() == Some(&slot.id);
-                        render_hotkey_slot_card(slot, is_capturing, "plugin-hk", idx, cx)
+                        render_hotkey_slot_card(slot, os_error, is_capturing, "plugin-hk", idx, cx)
                     })),
             )
             // Card 4: Plugin-owned settings panel

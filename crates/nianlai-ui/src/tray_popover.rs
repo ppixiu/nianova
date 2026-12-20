@@ -88,6 +88,7 @@ impl TrayPopoverView {
         });
 
         if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
+            PlatformWindow::set_window_icon_from_exe(hwnd);
             let (topmost, toolwindow) = PlatformWindow::read_ex_style_flags(hwnd);
             let dpi = PlatformWindow::dpi_for_window(hwnd);
             let actual = PlatformWindow::get_window_rect_phys(hwnd);

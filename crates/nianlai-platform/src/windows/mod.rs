@@ -32,6 +32,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, MoveFileExW};
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
@@ -45,15 +46,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW,
-    ILFree, SHCreateItemFromParsingName, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath,
-    SHOpenFolderAndSelectItems, SIIGBF, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
+    ILFree, SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
+    SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
+    SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    DestroyIcon, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::traits::{
@@ -392,6 +396,40 @@ impl PlatformWindowShim for WindowsWindowShim {
         }
         Some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
     }
+
+    fn set_window_icon_from_exe(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: `ptr::null()` queries the current executable module handle.
+        let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+        if hinstance.is_null() {
+            return;
+        }
+        let target = as_hwnd(hwnd);
+        for (cx_metric, cy_metric, slot) in [
+            (SM_CXSMICON, SM_CYSMICON, ICON_SMALL),
+            (SM_CXICON, SM_CYICON, ICON_BIG),
+        ] {
+            // SAFETY: Standard Win32 icon metric lookup and shared resource load (`ID = 1`).
+            // Because `LR_SHARED` is set, the returned handle must not be passed to `DestroyIcon`.
+            unsafe {
+                let cx = GetSystemMetrics(cx_metric);
+                let cy = GetSystemMetrics(cy_metric);
+                let icon = LoadImageW(
+                    hinstance,
+                    ptr::without_provenance::<u16>(1),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_SHARED | LR_DEFAULTCOLOR,
+                );
+                if !icon.is_null() {
+                    SendMessageW(target, WM_SETICON, slot as usize, icon as isize);
+                }
+            }
+        }
+    }
 }
 
 /// Windows implementation of [`FileOpsBackend`].
@@ -648,6 +686,7 @@ const IID_ISHELL_ITEM_IMAGE_FACTORY: GUID = GUID {
 };
 
 const MAX_SHELL_BITMAP_DIM: u32 = 4096;
+const MAX_ICON_PX: u32 = 128;
 
 #[repr(C)]
 struct IShellItemImageFactoryVtbl {
@@ -691,9 +730,22 @@ struct HBitmapGuard(HBITMAP);
 impl Drop for HBitmapGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `HBitmapGuard` exclusively owns the `HBITMAP` returned by `GetImage`.
+            // SAFETY: `HBitmapGuard` exclusively owns the `HBITMAP` returned by `GetImage` or `GetIconInfo`.
             unsafe {
                 DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+struct HIconGuard(HICON);
+
+impl Drop for HIconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `HIconGuard` exclusively owns the `HICON` returned by `SHGetFileInfoW`.
+            unsafe {
+                DestroyIcon(self.0);
             }
         }
     }
@@ -729,42 +781,7 @@ fn shell_parsing_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
-    let _com = ComInitGuard::init_sta()?;
-    let wide = path_to_wide_null(&shell_parsing_path(path))?;
-
-    let mut factory_ptr: *mut c_void = ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `IID_ISHELL_ITEM_IMAGE_FACTORY` matches
-    // `IShellItemImageFactoryRaw`.
-    let hr = unsafe {
-        SHCreateItemFromParsingName(
-            wide.as_ptr(),
-            ptr::null_mut(),
-            &IID_ISHELL_ITEM_IMAGE_FACTORY,
-            &mut factory_ptr,
-        )
-    };
-    if hr < 0 || factory_ptr.is_null() {
-        return Ok(None);
-    }
-    let factory = ComObjectGuard(factory_ptr);
-
-    let mut hbmp_raw: HBITMAP = ptr::null_mut();
-    let requested = SIZE {
-        cx: target_px as i32,
-        cy: target_px as i32,
-    };
-    let flags = SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT;
-    // SAFETY: `factory.0` is a live `IShellItemImageFactory` pointer valid for this call.
-    let hr = unsafe {
-        let raw = factory.0 as *const IShellItemImageFactoryRaw;
-        ((*(*raw).vtbl).get_image)(factory.0, requested, flags, &mut hbmp_raw)
-    };
-    if hr < 0 || hbmp_raw.is_null() {
-        return Ok(None);
-    }
-    let hbmp = HBitmapGuard(hbmp_raw);
-
+fn read_bitmap_dimensions(hbmp: HBITMAP) -> Option<(u32, u32)> {
     let mut bm = BITMAP {
         bmType: 0,
         bmWidth: 0,
@@ -774,29 +791,21 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
         bmBitsPixel: 0,
         bmBits: ptr::null_mut(),
     };
-    // SAFETY: `hbmp.0` is valid and `bm` has size `size_of::<BITMAP>()`.
+    // SAFETY: `hbmp` is valid and `bm` has size `size_of::<BITMAP>()`.
     let got_obj = unsafe {
         GetObjectW(
-            hbmp.0,
+            hbmp,
             size_of::<BITMAP>() as i32,
             (&mut bm as *mut BITMAP).cast(),
         )
     };
     if got_obj == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
-        return Ok(None);
+        return None;
     }
+    Some((bm.bmWidth as u32, bm.bmHeight as u32))
+}
 
-    let width = bm.bmWidth as u32;
-    let height = bm.bmHeight as u32;
-    if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
-        return Ok(None);
-    }
-
-    let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
-    if dc.0.is_null() {
-        return Ok(None);
-    }
-
+fn read_bgra_dib(dc: HDC, hbmp: HBITMAP, width: u32, height: u32) -> Option<Vec<u8>> {
     let mut bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -820,19 +829,16 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
         }],
     };
 
-    let Some(byte_len) = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-    else {
-        return Ok(None);
-    };
+    let byte_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     let mut pixels = vec![0u8; byte_len];
 
     // SAFETY: `pixels` holds `width * height * 4` bytes matching the 32bpp top-down `bmi`.
     let lines = unsafe {
         GetDIBits(
-            dc.0,
-            hbmp.0,
+            dc,
+            hbmp,
             0,
             height,
             pixels.as_mut_ptr().cast(),
@@ -841,10 +847,99 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
         )
     };
     if lines == 0 {
-        return Ok(None);
+        return None;
+    }
+    Some(pixels)
+}
+
+#[repr(C)]
+struct BitmapInfo1Bpp {
+    header: BITMAPINFOHEADER,
+    colors: [RGBQUAD; 2],
+}
+
+fn apply_icon_mask_alpha(
+    dc: HDC,
+    hbm_mask: HBITMAP,
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+) -> bool {
+    let Some((mask_w, mask_h)) = read_bitmap_dimensions(hbm_mask) else {
+        return false;
+    };
+    if mask_w != width || mask_h < height || mask_h > MAX_SHELL_BITMAP_DIM * 2 {
+        return false;
+    }
+    let row_stride = (width as usize).div_ceil(32) * 4;
+    let Some(mask_len) = row_stride.checked_mul(mask_h as usize) else {
+        return false;
+    };
+    let mut mask_bits = vec![0u8; mask_len];
+    let zero_quad = RGBQUAD {
+        rgbBlue: 0,
+        rgbGreen: 0,
+        rgbRed: 0,
+        rgbReserved: 0,
+    };
+    let mut bmi = BitmapInfo1Bpp {
+        header: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(mask_h as i32),
+            biPlanes: 1,
+            biBitCount: 1,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        colors: [zero_quad, zero_quad],
+    };
+    // SAFETY: `bmi` includes a 2-entry `RGBQUAD` table required for 1bpp `GetDIBits`,
+    // and `mask_bits` holds `row_stride * mask_h` bytes for the top-down DIB.
+    let lines = unsafe {
+        GetDIBits(
+            dc,
+            hbm_mask,
+            0,
+            mask_h,
+            mask_bits.as_mut_ptr().cast(),
+            (&mut bmi as *mut BitmapInfo1Bpp).cast(),
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines == 0 {
+        return false;
     }
 
-    crate::thumbnail::bgra_to_rgba_in_place(&mut pixels);
+    for y in 0..height as usize {
+        let mask_row = &mask_bits[y * row_stride..(y + 1) * row_stride];
+        let pixel_row_offset = y * width as usize * 4;
+        for x in 0..width as usize {
+            let transparent = (mask_row[x >> 3] & (0x80 >> (x & 7))) != 0;
+            pixels[pixel_row_offset + x * 4 + 3] = if transparent { 0 } else { 255 };
+        }
+    }
+    true
+}
+
+fn encode_bgra_png(
+    width: u32,
+    height: u32,
+    mut pixels: Vec<u8>,
+    target_px: u32,
+    preserve_all_zero_alpha: bool,
+) -> Result<Option<Vec<u8>>> {
+    if preserve_all_zero_alpha && pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+    } else {
+        crate::thumbnail::bgra_to_rgba_in_place(&mut pixels);
+    }
     let Some(rgba) = image::RgbaImage::from_raw(width, height, pixels) else {
         return Ok(None);
     };
@@ -862,6 +957,143 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
     crate::thumbnail::encode_rgba_png(&final_rgba).map(Some)
 }
 
+fn hbitmap_to_png(hbmp: HBITMAP, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let Some((width, height)) = read_bitmap_dimensions(hbmp) else {
+        return Ok(None);
+    };
+    if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
+        return Ok(None);
+    }
+    let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
+    if dc.0.is_null() {
+        return Ok(None);
+    }
+    let Some(pixels) = read_bgra_dib(dc.0, hbmp, width, height) else {
+        return Ok(None);
+    };
+    encode_bgra_png(width, height, pixels, target_px, false)
+}
+
+fn shell_item_image_png(
+    wide: &[u16],
+    target_px: u32,
+    flags: SIIGBF,
+) -> Result<Option<Vec<u8>>> {
+    let mut factory_ptr: *mut c_void = ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `IID_ISHELL_ITEM_IMAGE_FACTORY` matches
+    // `IShellItemImageFactoryRaw`.
+    let hr = unsafe {
+        SHCreateItemFromParsingName(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            &IID_ISHELL_ITEM_IMAGE_FACTORY,
+            &mut factory_ptr,
+        )
+    };
+    if hr < 0 || factory_ptr.is_null() {
+        return Ok(None);
+    }
+    let factory = ComObjectGuard(factory_ptr);
+
+    let mut hbmp_raw: HBITMAP = ptr::null_mut();
+    let requested = SIZE {
+        cx: target_px as i32,
+        cy: target_px as i32,
+    };
+    // SAFETY: `factory.0` is a live `IShellItemImageFactory` pointer valid for this call.
+    let hr = unsafe {
+        let raw = factory.0 as *const IShellItemImageFactoryRaw;
+        ((*(*raw).vtbl).get_image)(factory.0, requested, flags, &mut hbmp_raw)
+    };
+    if hr < 0 || hbmp_raw.is_null() {
+        return Ok(None);
+    }
+    let hbmp = HBitmapGuard(hbmp_raw);
+    hbitmap_to_png(hbmp.0, target_px)
+}
+
+fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let _com = ComInitGuard::init_sta()?;
+    let wide = path_to_wide_null(&shell_parsing_path(path))?;
+    shell_item_image_png(&wide, target_px, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)
+}
+
+fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>>> {
+    let mut shfi = SHFILEINFOW {
+        hIcon: ptr::null_mut(),
+        iIcon: 0,
+        dwAttributes: 0,
+        szDisplayName: [0; 260],
+        szTypeName: [0; 80],
+    };
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `shfi` matches `size_of::<SHFILEINFOW>()`.
+    let ret = unsafe {
+        SHGetFileInfoW(
+            wide.as_ptr(),
+            0,
+            &mut shfi,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if ret == 0 || shfi.hIcon.is_null() {
+        return Ok(None);
+    }
+    let icon = HIconGuard(shfi.hIcon);
+
+    let mut info = ICONINFO {
+        fIcon: 0,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: ptr::null_mut(),
+        hbmColor: ptr::null_mut(),
+    };
+    // SAFETY: `icon.0` is a valid `HICON` owned by `icon`.
+    if unsafe { GetIconInfo(icon.0, &mut info) } == 0 {
+        return Ok(None);
+    }
+    let hbm_color = HBitmapGuard(info.hbmColor);
+    let hbm_mask = HBitmapGuard(info.hbmMask);
+    if hbm_color.0.is_null() {
+        return Ok(None);
+    }
+
+    let Some((width, height)) = read_bitmap_dimensions(hbm_color.0) else {
+        return Ok(None);
+    };
+    if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
+        return Ok(None);
+    }
+
+    let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
+    if dc.0.is_null() {
+        return Ok(None);
+    }
+    let Some(mut pixels) = read_bgra_dib(dc.0, hbm_color.0, width, height) else {
+        return Ok(None);
+    };
+
+    let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+    let mask_applied = if all_alpha_zero && !hbm_mask.0.is_null() {
+        apply_icon_mask_alpha(dc.0, hbm_mask.0, width, height, &mut pixels)
+    } else {
+        false
+    };
+
+    encode_bgra_png(width, height, pixels, target_px, mask_applied)
+}
+
+fn shell_icon_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let _com = ComInitGuard::init_sta()?;
+    let wide = path_to_wide_null(&shell_parsing_path(path))?;
+    if let Ok(Some(bytes)) =
+        shell_item_image_png(&wide, target_px, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT)
+    {
+        return Ok(Some(bytes));
+    }
+    shgetfileinfo_icon_png(&wide, target_px)
+}
+
 impl ThumbnailProvider for WindowsThumbnailProvider {
     fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
         let Ok(meta) = fs::metadata(path) else {
@@ -876,6 +1108,14 @@ impl ThumbnailProvider for WindowsThumbnailProvider {
             return Ok(Some(bytes));
         }
         crate::thumbnail::fallback_thumbnail_png(path, target)
+    }
+
+    fn file_icon_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let target = size_px.clamp(crate::thumbnail::MIN_THUMBNAIL_PX, MAX_ICON_PX);
+        shell_icon_png(path, target)
     }
 }
 
@@ -1113,5 +1353,22 @@ mod tests {
 
         let result = dedup_existing_dirs([Some(a.clone()), Some(a_upper), Some(missing), Some(file), Some(b.clone()), None]);
         assert_eq!(result, vec![a, b]);
+    }
+
+    #[test]
+    fn shgetfileinfo_fallback_extracts_valid_png_for_notepad() {
+        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
+        if !notepad.exists() {
+            return;
+        }
+        let _com = ComInitGuard::init_sta().unwrap();
+        let wide = path_to_wide_null(&shell_parsing_path(notepad)).unwrap();
+        let png_bytes = shgetfileinfo_icon_png(&wide, 32)
+            .unwrap()
+            .expect("expected SHGetFileInfoW icon PNG for notepad.exe");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png_bytes).unwrap();
+        assert!(decoded.width() > 0 && decoded.width() <= 32);
+        assert!(decoded.height() > 0 && decoded.height() <= 32);
     }
 }

@@ -210,6 +210,7 @@ impl SettingsView {
         let danger = theme.danger;
 
         let services = self.controller.services();
+        let hotkey_os_errors = self.controller.os_hotkey_errors().len();
         let (
             hotkey_total,
             hotkey_enabled,
@@ -289,6 +290,16 @@ impl SettingsView {
                                                     .id("feature-hotkeys-conflict-count")
                                                     .text_xs()
                                                     .text_color(danger),
+                                            )
+                                        })
+                                        .when(hotkey_os_errors > 0, |el| {
+                                            el.child(
+                                                Label::new(format!(
+                                                    "{hotkey_os_errors} 项注册失败"
+                                                ))
+                                                .id("feature-hotkeys-oserr-count")
+                                                .text_xs()
+                                                .text_color(danger),
                                             )
                                         }),
                                 )
@@ -424,7 +435,11 @@ impl SettingsView {
     }
 
     fn render_features_hotkeys(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let danger = theme.danger;
+        let os_errors = self.controller.os_hotkey_errors();
+        let os_error_count = os_errors.len();
         let slots = self
             .controller
             .services()
@@ -438,9 +453,11 @@ impl SettingsView {
         for (g_idx, (ext_name, group_slots)) in grouped.into_iter().enumerate() {
             let mut cards = Vec::with_capacity(group_slots.len());
             for slot in group_slots {
+                let os_error = os_errors.get(&slot.id).cloned();
                 let is_capturing = self.capturing_hotkey_id.as_deref() == Some(&slot.id);
                 cards.push(render_hotkey_slot_card(
                     slot,
+                    os_error,
                     is_capturing,
                     "feat-hk",
                     flat_idx,
@@ -475,6 +492,36 @@ impl SettingsView {
                             })),
                     ),
             )
+            .when(os_error_count > 0, |el| {
+                el.child(
+                    surface_card(cx).id("feat-hotkeys-os-warning").child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                Label::new(format!(
+                                    "有 {os_error_count} 项全局快捷键可能被系统或其他程序占用，注册失败。释放占用或更换键位后可点击重试。"
+                                ))
+                                .id("feat-hotkeys-os-warning-text")
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(danger)
+                                .whitespace_normal(),
+                            )
+                            .child(
+                                tonal_button("feat-hotkeys-retry-all", "重新注册失败项", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retry_all_failed_hotkeys(cx);
+                                    })),
+                            ),
+                    ),
+                )
+            })
             .child(
                 Label::new(
                     "点击“修改”后直接按下新的组合键；录制时会暂时释放本应用已绑定的快捷键以检测冲突。停用插件的按键不会占用系统快捷键。",

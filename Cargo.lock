@@ -4933,6 +4933,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nianlai-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "dirs 7.0.0",
+ "flate2",
+ "gpui-kit",
+ "nianlai-design",
+ "nianlai-ext-sdk",
+ "parking_lot",
+ "postcard",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "nianlai-ipc"
 version = "0.1.0"
 dependencies = [

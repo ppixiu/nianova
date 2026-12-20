@@ -1,7 +1,7 @@
 //! Shared UI runtime services, window coordinator, and smoke-test driver.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,13 +19,14 @@ use nianlai_core::{
     ExtensionManager, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT,
     ThemeId,
 };
-use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, StorageBucket};
+use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, StorageBucket};
 use nianlai_index::{
     ExclusionConfig, ExclusionRule, HybridIndexEngine, RuleDiff, preset_rule_packs,
 };
 use nianlai_platform::{
     AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
-    PlatformWindowShim as _, compute_search_rects, compute_tray_popover_rect, dp_to_px,
+    PlatformWindowShim as _, ThumbnailProvider, compute_search_rects, compute_tray_popover_rect,
+    dp_to_px,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
@@ -48,6 +49,9 @@ const SETTINGS_HEIGHT_DP: f32 = 620.0;
 const SETTINGS_MIN_WIDTH_DP: f32 = 760.0;
 const SETTINGS_MIN_HEIGHT_DP: f32 = 520.0;
 const EXCLUSIONS_SEEDED_KEY: &str = "exclusions_seeded";
+/// User-facing status hint shown when one or more global hotkeys fail OS registration.
+pub const HOTKEY_OCCUPIED_STATUS_MSG: &str =
+    "部分全局快捷键被占用，可在「设置 → 功能 → 快捷键」重试";
 
 /// Active tab inside [`SettingsView`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,6 +109,7 @@ pub struct AppServices {
     pub index_engine: Arc<HybridIndexEngine>,
     pub settings: RwLock<AppSettings>,
     pub file_ops: Arc<dyn FileOpsBackend>,
+    pub thumbnails: Arc<dyn ThumbnailProvider>,
     pub autolaunch: Option<Arc<AutoLaunchBackend>>,
     pub hotkeys: Option<Rc<GlobalHotkeyBackend>>,
     pub events: EventBus,
@@ -259,6 +264,7 @@ struct UiControllerInner {
     tray_opening: bool,
     last_popover_blur: Option<Instant>,
     registered_os_hotkeys: HashMap<u32, HotkeySpec>,
+    os_hotkey_errors: BTreeMap<String, String>,
     hotkey_capture_active: bool,
     smoke_mode: bool,
 }
@@ -285,6 +291,7 @@ impl UiController {
                 tray_opening: false,
                 last_popover_blur: None,
                 registered_os_hotkeys: HashMap::new(),
+                os_hotkey_errors: BTreeMap::new(),
                 hotkey_capture_active: false,
                 smoke_mode,
             })),
@@ -502,7 +509,10 @@ impl UiController {
 
     /// Closes the settings window if it is currently open.
     pub fn close_settings(&self, cx: &mut App) {
-        self.end_hotkey_capture();
+        let failures = self.end_hotkey_capture();
+        if !failures.is_empty() {
+            self.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+        }
         let existing = self.inner.borrow_mut().settings_window.take();
         if let Some((win_handle, _)) = existing {
             let _ = win_handle.update(cx, |_, window, _| {
@@ -828,7 +838,17 @@ impl UiController {
                 },
             )
         };
-        rebind_res.map_err(|err| anyhow!("{err}"))?;
+        if let Err(err) = rebind_res {
+            if !matches!(err, NianlaiError::Conflict(_) | NianlaiError::NotFound(_)) {
+                self.inner
+                    .borrow_mut()
+                    .os_hotkey_errors
+                    .insert(binding_id.to_owned(), err.to_string());
+                cx.refresh_windows();
+            }
+            return Err(anyhow!("{err}"));
+        }
+        self.inner.borrow_mut().os_hotkey_errors.remove(binding_id);
 
         self.services
             .ext_manager
@@ -925,15 +945,99 @@ impl UiController {
         Ok(())
     }
 
+    /// Returns the last OS registration error for `binding_id`, if any.
+    pub fn os_hotkey_error(&self, binding_id: &str) -> Option<String> {
+        self.inner.borrow().os_hotkey_errors.get(binding_id).cloned()
+    }
+
+    /// Returns a snapshot of all bindings that failed OS hotkey registration.
+    pub fn os_hotkey_errors(&self) -> BTreeMap<String, String> {
+        self.inner.borrow().os_hotkey_errors.clone()
+    }
+
+    /// Retries OS registration for a single active hotkey binding.
+    pub fn retry_register_hotkey(&self, binding_id: &str, cx: &mut App) -> Result<()> {
+        let backend = self
+            .services
+            .hotkeys
+            .clone()
+            .ok_or_else(|| anyhow!("全局快捷键服务未初始化"))?;
+        let current_spec = self
+            .services
+            .ext_manager
+            .read()
+            .hotkeys()
+            .list()
+            .into_iter()
+            .find(|b| b.id == binding_id)
+            .map(|b| b.current)
+            .ok_or_else(|| anyhow!("未找到已启用的快捷键槽位：{binding_id}"))?;
+
+        let inner = self.inner.clone();
+        let retry_res = {
+            let mut mgr = self.services.ext_manager.write();
+            mgr.hotkeys_mut().rebind(
+                binding_id,
+                current_spec,
+                |spec| {
+                    let os_id = backend.register(spec)?;
+                    inner
+                        .borrow_mut()
+                        .registered_os_hotkeys
+                        .insert(os_id, spec.clone());
+                    Ok(os_id)
+                },
+                |os_id| {
+                    let prev = inner.borrow_mut().registered_os_hotkeys.remove(&os_id);
+                    if let Some(prev_spec) = prev
+                        && let Err(err) = backend.unregister(&prev_spec)
+                    {
+                        tracing::warn!(
+                            os_id,
+                            hotkey = %prev_spec.display(),
+                            error = %err,
+                            "failed to unregister OS hotkey during retry"
+                        );
+                    }
+                },
+            )
+        };
+
+        match retry_res {
+            Ok(()) => {
+                self.inner.borrow_mut().os_hotkey_errors.remove(binding_id);
+                self.notify_hotkeys_changed(cx);
+                cx.refresh_windows();
+                Ok(())
+            }
+            Err(err) => {
+                self.inner
+                    .borrow_mut()
+                    .os_hotkey_errors
+                    .insert(binding_id.to_owned(), err.to_string());
+                cx.refresh_windows();
+                Err(anyhow!("{err}"))
+            }
+        }
+    }
+
+    /// Retries OS registration for all currently unregistered active hotkey bindings.
+    pub fn retry_all_failed_hotkeys(&self, cx: &mut App) -> Vec<(String, String)> {
+        let failures = self.sync_os_hotkeys();
+        self.notify_hotkeys_changed(cx);
+        cx.refresh_windows();
+        failures
+    }
+
     /// Synchronizes all active hotkey bindings and drains deferred unregistrations.
     pub fn sync_os_hotkeys(&self) -> Vec<(String, String)> {
         let Some(backend) = self.services.hotkeys.clone() else {
             return Vec::new();
         };
         let inner = self.inner.clone();
-        let failures = {
+        let (failures, binding_states) = {
             let mut mgr = self.services.ext_manager.write();
-            mgr.hotkeys_mut().sync_os_hotkeys(
+            let failures = mgr.hotkeys_mut().sync_os_hotkeys(
                 |spec| {
                     let os_id = backend.register(spec)?;
                     inner
@@ -955,12 +1059,29 @@ impl UiController {
                         );
                     }
                 },
-            )
+            );
+            let states: HashMap<String, bool> = mgr
+                .hotkeys()
+                .list()
+                .into_iter()
+                .map(|b| (b.id, b.os_id.is_some()))
+                .collect();
+            (failures, states)
         };
-        failures
+        let formatted: Vec<(String, String)> = failures
             .into_iter()
             .map(|(id, err)| (id, err.to_string()))
-            .collect()
+            .collect();
+        {
+            let mut inner_mut = self.inner.borrow_mut();
+            inner_mut
+                .os_hotkey_errors
+                .retain(|id, _| binding_states.get(id) == Some(&false));
+            for (id, err) in &formatted {
+                inner_mut.os_hotkey_errors.insert(id.clone(), err.clone());
+            }
+        }
+        formatted
     }
 
     /// Temporarily releases all OS-registered hotkeys while recording a new shortcut.
@@ -1008,12 +1129,12 @@ impl UiController {
 
     /// Exits hotkey capture mode and re-registers all suspended global hotkeys.
     ///
-    /// Idempotent if capture mode is not active.
-    pub fn end_hotkey_capture(&self) {
+    /// Idempotent if capture mode is not active. Returns any `(binding_id, error)` restore failures.
+    pub fn end_hotkey_capture(&self) -> Vec<(String, String)> {
         {
             let mut inner = self.inner.borrow_mut();
             if !inner.hotkey_capture_active {
-                return;
+                return Vec::new();
             }
             inner.hotkey_capture_active = false;
         }
@@ -1024,6 +1145,7 @@ impl UiController {
                 "some global hotkeys failed to restore after capture mode"
             );
         }
+        failures
     }
 
     /// Routes a pressed OS hotkey ID to its registered command.

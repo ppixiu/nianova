@@ -22,8 +22,8 @@ pub use format::{
     keystroke_to_hotkey_spec, physical_to_logical_bounds, truncate_middle_path,
 };
 pub use runtime::{
-    AppServices, SearchMode, SettingsTab, UiController, load_exclusion_config, run_smoke_sequence,
-    seed_preset_exclusions_if_needed,
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, SettingsTab, UiController,
+    load_exclusion_config, run_smoke_sequence, seed_preset_exclusions_if_needed,
 };
 
 #[cfg(test)]
@@ -563,5 +563,35 @@ mod tests {
         assert_eq!(compute_tray_popover_height(2), 400.0);
         assert_eq!(compute_tray_popover_height(4), 480.0);
         assert_eq!(compute_tray_popover_height(10), 480.0);
+    }
+
+    #[test]
+    fn should_extract_shell_icon_matches_apps_and_executables_only() {
+        use nianlai_ext_sdk::FileEntry;
+        use search_window::should_extract_shell_icon;
+
+        let make = |ext: &str, category: FileCategory, is_dir: bool| FileEntry {
+            id: 1,
+            name: "sample".into(),
+            path: r"C:\sample".into(),
+            parent_dir: r"C:\".into(),
+            extension: ext.into(),
+            category,
+            size_bytes: 0,
+            modified_ts: 0,
+            is_dir,
+            is_hidden: false,
+            is_system: false,
+        };
+
+        assert!(should_extract_shell_icon(&make("", FileCategory::App, false)));
+        assert!(should_extract_shell_icon(&make("exe", FileCategory::Other, false)));
+        assert!(should_extract_shell_icon(&make(".LNK", FileCategory::Other, false)));
+        assert!(should_extract_shell_icon(&make("url", FileCategory::Other, false)));
+        assert!(should_extract_shell_icon(&make("msi", FileCategory::Archive, false)));
+        assert!(!should_extract_shell_icon(&make("exe", FileCategory::App, true)));
+        assert!(!should_extract_shell_icon(&make("rs", FileCategory::Code, false)));
+        assert!(!should_extract_shell_icon(&make("pdf", FileCategory::Document, false)));
+        assert!(!should_extract_shell_icon(&make("png", FileCategory::Image, false)));
     }
 }

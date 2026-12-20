@@ -32,9 +32,10 @@ pub(crate) fn group_hotkey_slots_by_extension(
         .collect()
 }
 
-/// Renders one reusable inline hotkey slot card with capture, conflict, and reset controls.
+/// Renders one reusable inline hotkey slot card with capture, conflict, OS failure, and reset controls.
 pub(crate) fn render_hotkey_slot_card(
     slot: HotkeySlotInfo,
+    os_error: Option<String>,
     is_capturing: bool,
     id_prefix: &'static str,
     idx: usize,
@@ -51,6 +52,9 @@ pub(crate) fn render_hotkey_slot_card(
     let label_id = SharedString::from(format!("{id_prefix}-label-{idx}"));
     let meta_id = SharedString::from(format!("{id_prefix}-meta-{idx}"));
     let conflict_id = SharedString::from(format!("{id_prefix}-conflict-{idx}"));
+    let os_err_badge_id = SharedString::from(format!("{id_prefix}-oserr-badge-{idx}"));
+    let os_err_detail_id = SharedString::from(format!("{id_prefix}-oserr-detail-{idx}"));
+    let retry_id = SharedString::from(format!("{id_prefix}-retry-{idx}"));
     let edit_id = SharedString::from(format!("{id_prefix}-edit-{idx}"));
     let reset_id = SharedString::from(format!("{id_prefix}-reset-{idx}"));
 
@@ -71,7 +75,13 @@ pub(crate) fn render_hotkey_slot_card(
     let is_modified = slot.current != slot.default;
     let id_for_capture = slot.id.clone();
     let id_for_reset = slot.id.clone();
+    let id_for_retry = slot.id.clone();
     let default_display = slot.default.display();
+    let active_os_error = if enabled && !is_capturing {
+        os_error
+    } else {
+        None
+    };
 
     let key_badge = if is_capturing {
         status_badge("请按下新快捷键（Esc 取消）", cx).into_any_element()
@@ -86,8 +96,9 @@ pub(crate) fn render_hotkey_slot_card(
         secondary_button(edit_id, "取消", cx)
             .small()
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.cancel_hotkey_capture();
-                this.set_feedback("已取消快捷键修改", false);
+                if this.cancel_hotkey_capture(cx) {
+                    this.set_feedback("已取消快捷键修改", false);
+                }
                 cx.notify();
             }))
             .into_any_element()
@@ -101,6 +112,7 @@ pub(crate) fn render_hotkey_slot_card(
             .into_any_element()
     };
 
+    let os_err_detail = active_os_error.clone();
     card.child(
         div()
             .flex()
@@ -146,6 +158,23 @@ pub(crate) fn render_hotkey_slot_card(
                                                 .text_color(danger),
                                         ),
                                 )
+                            })
+                            .when(active_os_error.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(tokens.chip_radius))
+                                        .bg(danger.opacity(0.14))
+                                        .border_1()
+                                        .border_color(danger.opacity(0.35))
+                                        .child(
+                                            Label::new("占用/注册失败")
+                                                .id(os_err_badge_id)
+                                                .text_xs()
+                                                .text_color(danger),
+                                        ),
+                                )
                             }),
                     )
                     .child(
@@ -156,7 +185,16 @@ pub(crate) fn render_hotkey_slot_card(
                         .id(meta_id)
                         .text_xs()
                         .text_color(muted),
-                    ),
+                    )
+                    .when_some(os_err_detail, |el, err| {
+                        el.child(
+                            Label::new(format!("可能被系统或其他程序占用：{err}"))
+                                .id(os_err_detail_id)
+                                .text_xs()
+                                .text_color(danger)
+                                .whitespace_normal(),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -164,6 +202,15 @@ pub(crate) fn render_hotkey_slot_card(
                     .items_center()
                     .gap_2()
                     .child(key_badge)
+                    .when(active_os_error.is_some(), |el| {
+                        el.child(
+                            tonal_button(retry_id, "重新注册", cx)
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_hotkey(&id_for_retry, cx);
+                                })),
+                        )
+                    })
                     .when(!is_capturing && enabled && is_modified, |el| {
                         el.child(
                             ghost_button(reset_id, "恢复默认", cx)

@@ -21,6 +21,7 @@ use nianlai_index::{
     ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
     preset_rule_packs,
 };
+use nianlai_platform::{PlatformWindow, PlatformWindowShim as _};
 
 use crate::assets::{
     image_source_from_png_bytes, nianlai_icon_source, nianlai_mascot_source, theme_preview_colors,
@@ -33,7 +34,7 @@ use crate::format::{
     exclusion_rule_kind_label, format_bytes, is_valid_global_hotkey, keystroke_to_hotkey_spec,
     truncate_middle_path,
 };
-use crate::runtime::{SettingsTab, UiController, load_exclusion_config};
+use crate::runtime::{HOTKEY_OCCUPIED_STATUS_MSG, SettingsTab, UiController, load_exclusion_config};
 use crate::settings_features::FeatureSubPage;
 
 pub(crate) const SYSTEM_FONT_LABEL: &str = "跟随系统默认";
@@ -136,6 +137,9 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
+            PlatformWindow::set_window_icon_from_exe(hwnd);
+        }
         let draft_roots = controller.services().settings.read().index_roots.clone();
         let draft_exclusions = {
             let settings = controller.services().settings.read();
@@ -213,8 +217,9 @@ impl SettingsView {
 
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && this.capturing_hotkey_id.is_some() {
-                this.cancel_hotkey_capture();
-                this.set_feedback("窗口失焦，已取消快捷键录制并恢复原键位", false);
+                if this.cancel_hotkey_capture(cx) {
+                    this.set_feedback("窗口失焦，已取消快捷键录制并恢复原键位", false);
+                }
                 cx.notify();
             }
         });
@@ -267,13 +272,27 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(crate) fn cancel_hotkey_capture(&mut self) {
+    pub(crate) fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) -> bool {
         self.capturing_hotkey_id = None;
-        self.controller.end_hotkey_capture();
+        let failures = self.controller.end_hotkey_capture();
+        if failures.is_empty() {
+            true
+        } else {
+            self.set_feedback(
+                format!(
+                    "有 {} 项快捷键恢复注册失败，可能被系统或其他程序占用",
+                    failures.len()
+                ),
+                true,
+            );
+            self.controller
+                .set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+            false
+        }
     }
 
     pub(crate) fn reset_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
-        self.cancel_hotkey_capture();
+        self.cancel_hotkey_capture(cx);
         match self.controller.reset_hotkey_to_default(binding_id, cx) {
             Ok(()) => self.set_feedback("快捷键已恢复默认", false),
             Err(err) => self.set_feedback(err.to_string(), true),
@@ -281,31 +300,60 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(crate) fn retry_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture(cx);
+        match self.controller.retry_register_hotkey(binding_id, cx) {
+            Ok(()) => self.set_feedback("快捷键已重新注册成功", false),
+            Err(err) => self.set_feedback(
+                format!("重新注册失败（可能仍被占用）：{err}"),
+                true,
+            ),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_all_failed_hotkeys(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture(cx);
+        let failures = self.controller.retry_all_failed_hotkeys(cx);
+        if failures.is_empty() {
+            self.set_feedback("所有失败的全局快捷键已重新注册成功", false);
+        } else {
+            self.set_feedback(
+                format!(
+                    "仍有 {} 项快捷键注册失败，请检查是否被其他程序占用",
+                    failures.len()
+                ),
+                true,
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_feature_overview(&mut self, cx: &mut Context<Self>) {
-        self.cancel_hotkey_capture();
         self.active_feature_page = None;
         self.feedback = None;
+        self.cancel_hotkey_capture(cx);
         cx.notify();
     }
 
     pub(crate) fn open_feature_page(&mut self, page: FeatureSubPage, cx: &mut Context<Self>) {
-        self.cancel_hotkey_capture();
         self.active_feature_page = Some(page);
         self.feedback = None;
+        self.cancel_hotkey_capture(cx);
         cx.notify();
     }
 
     pub(crate) fn open_plugins_list(&mut self, cx: &mut Context<Self>) {
-        self.cancel_hotkey_capture();
         self.active_plugin_id = None;
         self.feedback = None;
+        self.cancel_hotkey_capture(cx);
         cx.notify();
     }
 
     pub(crate) fn open_plugin_detail(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        self.cancel_hotkey_capture();
         self.active_plugin_id = Some(plugin_id);
         self.feedback = None;
+        self.cancel_hotkey_capture(cx);
         cx.notify();
     }
 
@@ -317,7 +365,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if !enabled {
-            self.cancel_hotkey_capture();
+            self.cancel_hotkey_capture(cx);
         }
         match self.controller.set_extension_enabled(ext_id, enabled, cx) {
             Ok(()) => self.set_feedback(
@@ -361,8 +409,8 @@ impl SettingsView {
         self.active_tab = tab;
         self.active_feature_page = None;
         self.active_plugin_id = None;
-        self.cancel_hotkey_capture();
         self.feedback = None;
+        self.cancel_hotkey_capture(cx);
         cx.notify();
     }
 
@@ -545,8 +593,9 @@ impl Render for SettingsView {
                     && !ev.keystroke.modifiers.shift
                     && !ev.keystroke.modifiers.platform
                 {
-                    this.cancel_hotkey_capture();
-                    this.set_feedback("已取消快捷键修改", false);
+                    if this.cancel_hotkey_capture(cx) {
+                        this.set_feedback("已取消快捷键修改", false);
+                    }
                     cx.notify();
                     return;
                 }
@@ -575,8 +624,9 @@ impl Render for SettingsView {
                 };
                 match check_result {
                     Ok(true) => {
-                        this.cancel_hotkey_capture();
-                        this.set_feedback("快捷键未变化", false);
+                        if this.cancel_hotkey_capture(cx) {
+                            this.set_feedback("快捷键未变化", false);
+                        }
                         cx.notify();
                         return;
                     }
@@ -596,8 +646,21 @@ impl Render for SettingsView {
                 match this.controller.rebind_hotkey(&binding_id, spec.clone(), cx) {
                     Ok(()) => {
                         this.capturing_hotkey_id = None;
-                        this.controller.end_hotkey_capture();
-                        this.set_feedback(format!("快捷键已更新为 {}", spec.display()), false);
+                        let restore_failures = this.controller.end_hotkey_capture();
+                        if restore_failures.is_empty() {
+                            this.set_feedback(format!("快捷键已更新为 {}", spec.display()), false);
+                        } else {
+                            this.set_feedback(
+                                format!(
+                                    "快捷键已更新为 {}，但有 {} 项快捷键恢复注册失败",
+                                    spec.display(),
+                                    restore_failures.len()
+                                ),
+                                true,
+                            );
+                            this.controller
+                                .set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+                        }
                     }
                     Err(err) => {
                         this.set_feedback(

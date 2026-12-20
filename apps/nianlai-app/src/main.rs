@@ -1,4 +1,8 @@
 //! Nianlai desktop entry point (Phase 1 console subsystem for visible diagnostics).
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod registry;
 
@@ -32,8 +36,9 @@ use nianlai_platform::{
 };
 use nianlai_store::{AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths};
 use nianlai_ui::{
-    AppServices, UiController, apply_theme_with_typography, load_exclusion_config,
-    nianlai_icon_png, run_smoke_sequence, seed_preset_exclusions_if_needed,
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, UiController, apply_theme_with_typography,
+    load_exclusion_config, nianlai_icon_png, run_smoke_sequence,
+    seed_preset_exclusions_if_needed,
 };
 use nianlai_ui_sdk::UiContributionRegistry;
 use parking_lot::{Mutex, RwLock};
@@ -169,6 +174,7 @@ impl HostNotifier for ChannelHostNotifier {
 }
 
 const THUMBNAIL_CACHE_NAMESPACE: &str = "thumbnails";
+const APP_ICON_CACHE_NAMESPACE: &str = "app-icons";
 const INDEX_CACHE_NAMESPACE: &str = "index";
 const INDEX_SNAPSHOT_KEY: &str = "fallback-snapshot.bin";
 
@@ -220,11 +226,12 @@ fn thumbnail_cache_key(path: &Path, size_bytes: u64, modified_ts: u128, size_px:
 struct CachingHostThumbnailProvider {
     inner: PlatformThumbnails,
     cache: Option<Arc<dyn BlobStore>>,
+    app_icon_cache: Option<Arc<dyn BlobStore>>,
 }
 
-impl HostThumbnailProvider for CachingHostThumbnailProvider {
-    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
-        let cache_key = fs::metadata(path).ok().and_then(|meta| {
+impl CachingHostThumbnailProvider {
+    fn metadata_cache_key(path: &Path, size_px: u32) -> Option<String> {
+        fs::metadata(path).ok().and_then(|meta| {
             meta.is_file().then(|| {
                 let modified_ts = meta
                     .modified()
@@ -234,28 +241,72 @@ impl HostThumbnailProvider for CachingHostThumbnailProvider {
                     .unwrap_or(0);
                 thumbnail_cache_key(path, meta.len(), modified_ts, size_px)
             })
-        });
+        })
+    }
 
-        if let (Some(cache), Some(key)) = (&self.cache, &cache_key) {
-            let blob_ref = BlobRef {
-                bucket: StorageBucket::Cache,
-                namespace: THUMBNAIL_CACHE_NAMESPACE.to_owned(),
-                key: key.clone(),
-            };
-            if let Ok(Some(cached)) = cache.get(&blob_ref)
-                && !cached.is_empty()
-            {
-                return Ok(Some(cached));
-            }
+    fn cached_png(
+        cache: Option<&Arc<dyn BlobStore>>,
+        namespace: &str,
+        key: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        let (cache, key) = (cache?, key?);
+        let blob_ref = BlobRef {
+            bucket: StorageBucket::Cache,
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        };
+        match cache.get(&blob_ref) {
+            Ok(Some(cached)) if !cached.is_empty() => Some(cached),
+            _ => None,
         }
+    }
 
-        let generated = self.inner.thumbnail_png(path, size_px)?;
-        if let (Some(cache), Some(key), Some(bytes)) = (&self.cache, &cache_key, &generated)
+    fn store_cached_png(cache: Option<&Arc<dyn BlobStore>>, key: Option<&str>, bytes: Option<&[u8]>) {
+        if let (Some(cache), Some(key), Some(bytes)) = (cache, key, bytes)
             && !bytes.is_empty()
             && let Err(err) = cache.put(key, bytes)
         {
-            tracing::debug!(key, error = %err, "failed to persist thumbnail cache entry");
+            tracing::debug!(key, error = %err, "failed to persist cached PNG entry");
         }
+    }
+}
+
+impl HostThumbnailProvider for CachingHostThumbnailProvider {
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+        let cache_key = Self::metadata_cache_key(path, size_px);
+        if let Some(cached) =
+            Self::cached_png(self.cache.as_ref(), THUMBNAIL_CACHE_NAMESPACE, cache_key.as_deref())
+        {
+            return Ok(Some(cached));
+        }
+
+        let generated = self.inner.thumbnail_png(path, size_px)?;
+        Self::store_cached_png(self.cache.as_ref(), cache_key.as_deref(), generated.as_deref());
+        Ok(generated)
+    }
+}
+
+impl ThumbnailProvider for CachingHostThumbnailProvider {
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+        HostThumbnailProvider::thumbnail_png(self, path, size_px)
+    }
+
+    fn file_icon_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+        let cache_key = Self::metadata_cache_key(path, size_px);
+        if let Some(cached) = Self::cached_png(
+            self.app_icon_cache.as_ref(),
+            APP_ICON_CACHE_NAMESPACE,
+            cache_key.as_deref(),
+        ) {
+            return Ok(Some(cached));
+        }
+
+        let generated = self.inner.file_icon_png(path, size_px)?;
+        Self::store_cached_png(
+            self.app_icon_cache.as_ref(),
+            cache_key.as_deref(),
+            generated.as_deref(),
+        );
         Ok(generated)
     }
 }
@@ -565,10 +616,24 @@ fn run(cli: CliArgs) -> Result<()> {
             None
         }
     };
-    let host_thumbnails: Arc<dyn HostThumbnailProvider> = Arc::new(CachingHostThumbnailProvider {
+    let app_icon_cache: Option<Arc<dyn BlobStore>> = match storage
+        .blobs(StorageBucket::Cache, APP_ICON_CACHE_NAMESPACE)
+    {
+        Ok(store) => Some(Arc::from(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "app icon cache bucket unavailable; disk caching disabled");
+            None
+        }
+    };
+    let shared_thumbnails = Arc::new(CachingHostThumbnailProvider {
         inner: PlatformThumbnails,
         cache: thumbnail_cache,
+        app_icon_cache,
     });
+    let host_thumbnails: Arc<dyn HostThumbnailProvider> =
+        Arc::clone(&shared_thumbnails) as Arc<dyn HostThumbnailProvider>;
+    let ui_thumbnails: Arc<dyn ThumbnailProvider> =
+        Arc::clone(&shared_thumbnails) as Arc<dyn ThumbnailProvider>;
     let mut manager = ExtensionManager::with_full_services(
         storage.clone(),
         events.clone(),
@@ -716,6 +781,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 index_engine: index_ui,
                 settings: RwLock::new(settings),
                 file_ops: file_ops_ui,
+                thumbnails: ui_thumbnails,
                 autolaunch,
                 hotkeys,
                 events: events_ui,
@@ -725,6 +791,7 @@ fn run(cli: CliArgs) -> Result<()> {
             let failures = controller.sync_os_hotkeys();
             if !failures.is_empty() {
                 tracing::warn!(?failures, "some global hotkeys failed to register");
+                controller.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
             }
 
             let ctrl_hk = controller.clone();

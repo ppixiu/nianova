@@ -1,6 +1,6 @@
 //! Windows Service Control Manager (SCM) lifecycle integration for `nianlai-indexd`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use parking_lot::{Condvar, Mutex};
 use tracing::{error, info, warn};
 use windows_service::define_windows_service;
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
@@ -26,19 +26,17 @@ pub const SERVICE_DESC: &str = "Read-only NTFS/USN file indexing service for Nia
 
 const STATUS_WAIT_HINT: Duration = Duration::from_secs(10);
 const UNINSTALL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
 static SERVICE_CONFIG: OnceLock<IndexdConfig> = OnceLock::new();
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
-/// Installs `NianlaiIndexd` as an auto-start LocalSystem service scoped to `allowed_sid`
-/// (defaulting to the installing user's SID so the pipe is never opened to `Everyone`).
-pub fn install_service(
-    exe_path: &Path,
+fn build_launch_arguments(
     pipe_name: &str,
     allowed_sid: Option<&str>,
     data_dir: Option<&Path>,
-) -> Result<()> {
+) -> Result<Vec<OsString>> {
     let valid_pipe = validate_pipe_name(pipe_name).map_err(|e| anyhow!("{e}"))?;
     let sid = match allowed_sid {
         Some(s) => validate_sid_string(s).map_err(|e| anyhow!("{e}"))?.to_owned(),
@@ -57,14 +55,11 @@ pub fn install_service(
         launch_arguments.push(OsString::from("--data-dir"));
         launch_arguments.push(dir.as_os_str().to_os_string());
     }
+    Ok(launch_arguments)
+}
 
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )
-    .context("failed to open Windows Service Control Manager (run elevated)")?;
-
-    let service_info = ServiceInfo {
+fn build_service_info(exe_path: &Path, launch_arguments: Vec<OsString>) -> ServiceInfo {
+    ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
@@ -75,12 +70,75 @@ pub fn install_service(
         dependencies: Vec::new(),
         account_name: None, // LocalSystem
         account_password: None,
-    };
+    }
+}
+
+fn stop_service_and_wait(service: &Service, timeout: Duration) {
+    if let Ok(status) = service.query_status()
+        && status.current_state != ServiceState::Stopped
+    {
+        if status.current_state != ServiceState::StopPending
+            && let Err(err) = service.stop()
+        {
+            let err = anyhow::Error::from(err);
+            warn!(
+                service = SERVICE_NAME,
+                error = %format_args!("{err:#}"),
+                "ignoring error while requesting service stop"
+            );
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match service.query_status() {
+                Ok(s) if s.current_state == ServiceState::Stopped => return,
+                Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => return,
+            }
+        }
+        warn!(
+            service = SERVICE_NAME,
+            timeout_secs = timeout.as_secs(),
+            "timed out waiting for Windows service to stop"
+        );
+    }
+}
+
+fn try_start_service(service: &Service) {
+    match service.start::<&OsStr>(&[]) {
+        Ok(()) => info!(service = SERVICE_NAME, "started Windows service"),
+        Err(err) => {
+            let err = anyhow::Error::from(err);
+            warn!(
+                service = SERVICE_NAME,
+                error = %format_args!("{err:#}"),
+                "failed to start Windows service automatically; registration remains intact"
+            );
+        }
+    }
+}
+
+/// Installs `NianlaiIndexd` as an auto-start LocalSystem service scoped to `allowed_sid`
+/// (defaulting to the installing user's SID so the pipe is never opened to `Everyone`),
+/// then attempts to start it.
+pub fn install_service(
+    exe_path: &Path,
+    pipe_name: &str,
+    allowed_sid: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    let launch_arguments = build_launch_arguments(pipe_name, allowed_sid, data_dir)?;
+    let service_info = build_service_info(exe_path, launch_arguments);
+
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .context("failed to open Windows Service Control Manager (run elevated)")?;
 
     let service = manager
         .create_service(
             &service_info,
-            ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START,
         )
         .with_context(|| format!("failed to create Windows service {SERVICE_NAME}"))?;
 
@@ -88,7 +146,63 @@ pub fn install_service(
         .set_description(SERVICE_DESC)
         .with_context(|| format!("failed to set description for {SERVICE_NAME}"))?;
 
+    try_start_service(&service);
+
     info!(service = SERVICE_NAME, exe = %exe_path.display(), "installed Windows service");
+    Ok(())
+}
+
+/// Updates an existing `NianlaiIndexd` service in place (stopping it first, overwriting config
+/// via `change_config` to avoid SCM `ERROR_SERVICE_MARKED_FOR_DELETE` races, and restarting it),
+/// or installs it if it does not yet exist.
+pub fn reinstall_service(
+    exe_path: &Path,
+    pipe_name: &str,
+    allowed_sid: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    let launch_arguments = build_launch_arguments(pipe_name, allowed_sid, data_dir)?;
+    let service_info = build_service_info(exe_path, launch_arguments);
+
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .context("failed to open Windows Service Control Manager (run elevated)")?;
+
+    let service = match manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::CHANGE_CONFIG
+            | ServiceAccess::QUERY_STATUS
+            | ServiceAccess::STOP
+            | ServiceAccess::START,
+    ) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            drop(manager);
+            return install_service(exe_path, pipe_name, allowed_sid, data_dir);
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to open Windows service {SERVICE_NAME}"));
+        }
+    };
+
+    stop_service_and_wait(&service, UNINSTALL_STOP_TIMEOUT);
+
+    service
+        .change_config(&service_info)
+        .with_context(|| format!("failed to update Windows service {SERVICE_NAME} config"))?;
+
+    service
+        .set_description(SERVICE_DESC)
+        .with_context(|| format!("failed to set description for {SERVICE_NAME}"))?;
+
+    try_start_service(&service);
+
+    info!(service = SERVICE_NAME, exe = %exe_path.display(), "reinstalled Windows service");
     Ok(())
 }
 
@@ -104,23 +218,7 @@ pub fn uninstall_service() -> Result<()> {
         )
         .with_context(|| format!("failed to open Windows service {SERVICE_NAME}"))?;
 
-    if let Ok(status) = service.query_status()
-        && status.current_state != ServiceState::Stopped
-    {
-        if status.current_state != ServiceState::StopPending
-            && let Err(err) = service.stop()
-        {
-            warn!(error = %err, "ignoring error while requesting service stop during uninstall");
-        }
-        let deadline = Instant::now() + UNINSTALL_STOP_TIMEOUT;
-        while Instant::now() < deadline {
-            match service.query_status() {
-                Ok(s) if s.current_state == ServiceState::Stopped => break,
-                Ok(_) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => break,
-            }
-        }
-    }
+    stop_service_and_wait(&service, UNINSTALL_STOP_TIMEOUT);
 
     service
         .delete()

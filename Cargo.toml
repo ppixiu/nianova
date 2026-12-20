@@ -16,6 +16,7 @@ members = [
     "crates/extensions/nianlai-ext-clipboard",
     "apps/nianlai-app",
     "apps/nianlai-indexd",
+    "apps/nianlai-installer",
 ]
 exclude = ["poc/gpui-kit-win"]
 
@@ -68,3 +69,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 windows-sys = { version = "0.101" }
 windows-service = "0.8"
 sha2 = "0.11"
+flate2 = "1.1"

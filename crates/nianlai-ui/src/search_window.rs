@@ -1,7 +1,7 @@
 //! Single-instance Quick/Full search window with 280ms bounds animation.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,11 +31,11 @@ use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, comput
 
 use crate::assets::image_source_from_png_bytes;
 use crate::design::{
-    chip, design_tokens, empty_state, ghost_button, kbd, primary_button, progress_bar, separator,
-    status_badge, tonal_button,
+    chip, design_tokens, empty_state, file_icon_tile, ghost_button, kbd, plugin_icon_tile,
+    primary_button, progress_bar, separator, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
-use crate::runtime::{AppServices, SearchMode, UiController};
+use crate::runtime::{AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController};
 
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Ignore transient deactivation bounces immediately after showing a popup window.
@@ -48,9 +48,26 @@ const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
 pub(crate) const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_RESIDENT_CHUNKS: usize = 4;
 const RESULT_ROW_HEIGHT: f32 = 58.0;
+const APP_ICON_CACHE_MAX_ENTRIES: usize = 512;
+const APP_ICON_SIZE_PX: u32 = 64;
 
 pub(crate) fn compute_result_row_height(font_size_px: f32) -> f32 {
     (RESULT_ROW_HEIGHT * (font_size_px / 14.0).max(1.0)).round()
+}
+
+pub(crate) fn should_extract_shell_icon(entry: &FileEntry) -> bool {
+    if entry.is_dir {
+        return false;
+    }
+    if entry.category == FileCategory::App {
+        return true;
+    }
+    let ext = entry
+        .extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "exe" | "lnk" | "url" | "msi")
 }
 
 /// Groups resolved context actions by owning plugin while preserving encounter order.
@@ -211,6 +228,9 @@ pub struct SearchView {
     active_custom_preview_id: Option<String>,
     preview_content: Option<PreviewContent>,
     cached_preview_image: Option<ImageSource>,
+    app_icon_cache: HashMap<String, Option<ImageSource>>,
+    app_icon_order: VecDeque<String>,
+    app_icon_inflight: HashSet<String>,
     text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
     active_query_gen: u64,
@@ -250,6 +270,7 @@ impl SearchView {
         });
 
         if let Some(h) = hwnd {
+            PlatformWindow::set_window_icon_from_exe(h);
             let (topmost, toolwindow) = PlatformWindow::read_ex_style_flags(h);
             let dpi = PlatformWindow::dpi_for_window(h);
             let actual = PlatformWindow::get_window_rect_phys(h);
@@ -328,6 +349,8 @@ impl SearchView {
         let index_stats = services.index_engine.stats();
         let preview_active = read_preview_active(services);
         let hotkey_hint = read_search_hotkey_hint(services);
+        let initial_status = (!controller.os_hotkey_errors().is_empty())
+            .then(|| HOTKEY_OCCUPIED_STATUS_MSG.to_owned());
         let result_row_height = compute_result_row_height(f32::from(cx.theme().font_size));
 
         let mut view = Self {
@@ -354,13 +377,16 @@ impl SearchView {
             active_custom_preview_id: None,
             preview_content: None,
             cached_preview_image: None,
+            app_icon_cache: HashMap::new(),
+            app_icon_order: VecDeque::new(),
+            app_icon_inflight: HashSet::new(),
             text_stream: None,
             preview_error: None,
             active_query_gen: 0,
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
             latest_preview_gen: Arc::new(AtomicU64::new(0)),
-            status_message: None,
+            status_message: initial_status,
             anim: None,
             anim_gen: 0,
             allow_blur_hide,
@@ -381,7 +407,8 @@ impl SearchView {
         let t0 = Instant::now();
         self.visible = true;
         self.shown_at = t0;
-        self.status_message = None;
+        self.status_message = (!self.controller.os_hotkey_errors().is_empty())
+            .then(|| HOTKEY_OCCUPIED_STATUS_MSG.to_owned());
         self.preview_active = read_preview_active(self.controller.services());
         self.hotkey_hint = read_search_hotkey_hint(self.controller.services());
         self.input_state
@@ -1478,8 +1505,52 @@ impl Render for SearchView {
 }
 
 impl SearchView {
+    fn insert_app_icon_cache(&mut self, path: String, source: Option<ImageSource>) {
+        if let Some(slot) = self.app_icon_cache.get_mut(&path) {
+            *slot = source;
+            return;
+        }
+        while self.app_icon_cache.len() >= APP_ICON_CACHE_MAX_ENTRIES {
+            let Some(oldest) = self.app_icon_order.pop_front() else {
+                self.app_icon_cache.clear();
+                break;
+            };
+            self.app_icon_cache.remove(&oldest);
+        }
+        self.app_icon_order.push_back(path.clone());
+        self.app_icon_cache.insert(path, source);
+    }
+
+    fn queue_app_icon_fetch(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.app_icon_cache.contains_key(&path) || !self.app_icon_inflight.insert(path.clone()) {
+            return;
+        }
+        let thumbnails = Arc::clone(&self.controller.services().thumbnails);
+        let weak = cx.entity().downgrade();
+        let path_bg = path.clone();
+        cx.spawn(async move |_, cx| {
+            let bg = cx.background_executor().spawn(async move {
+                thumbnails.file_icon_png(Path::new(&path_bg), APP_ICON_SIZE_PX)
+            });
+            let loaded = match bg.await {
+                Ok(Some(bytes)) if !bytes.is_empty() => Some(image_source_from_png_bytes(&bytes)),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::debug!(path = %path, error = %err, "failed to extract shell icon");
+                    None
+                }
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.app_icon_inflight.remove(&path);
+                this.insert_app_icon_cache(path, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_result_row(
-        &self,
+        &mut self,
         idx: usize,
         item: SearchResultItem,
         path_max_chars: usize,
@@ -1501,17 +1572,41 @@ impl SearchView {
         } else {
             bg
         };
-        let badge_text = if item.is_top_row {
-            item.source_name.clone()
-        } else if let Some(ref e) = item.file_entry {
-            e.category.label().to_owned()
+        let tile_px = (30.0 * (self.result_row_height / RESULT_ROW_HEIGHT).max(1.0))
+            .round()
+            .clamp(28.0, 40.0);
+        let icon_tile: AnyElement = if let Some(ref entry) = item.file_entry {
+            let is_app = entry.category == FileCategory::App;
+            let image_src = if should_extract_shell_icon(entry) {
+                match self.app_icon_cache.get(&entry.path) {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        self.queue_app_icon_fetch(entry.path.clone(), cx);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            file_icon_tile(
+                ("result-icon", idx),
+                &entry.extension,
+                entry.is_dir,
+                is_app,
+                image_src,
+                tile_px,
+                cx,
+            )
         } else {
-            item.source_name.clone()
-        };
-        let badge = if item.is_top_row {
-            status_badge(badge_text, cx)
-        } else {
-            chip(badge_text, selected, cx)
+            plugin_icon_tile(
+                ("result-icon", idx),
+                item.icon_key.as_deref(),
+                None,
+                item.is_top_row || selected,
+                tile_px,
+                cx,
+            )
+            .into_any_element()
         };
         let subtitle = truncate_middle_path(&item.subtitle, path_max_chars);
         let entry_for_ctx = item.file_entry.clone();
@@ -1548,7 +1643,7 @@ impl SearchView {
                     this.select_index(idx, cx);
                 }),
             )
-            .child(badge)
+            .child(icon_tile)
             .child(
                 div()
                     .flex_1()

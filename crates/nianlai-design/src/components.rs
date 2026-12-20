@@ -51,6 +51,29 @@ icon_assets!(
     ]
 );
 
+icon_assets!(
+    pub FileTypeIconAssets,
+    [
+        Folder,
+        FolderOpen,
+        AppWindow,
+        Terminal,
+        FileCode,
+        FileBraces,
+        FileCog,
+        Database,
+        FileText,
+        BookOpen,
+        FileSpreadsheet,
+        Presentation,
+        FileImage,
+        FilePlay,
+        FileMusic,
+        FileArchive,
+        File,
+    ]
+);
+
 use crate::tokens::{CardSurface, DesignTokens, design_tokens};
 
 fn card_content_style(tokens: DesignTokens) -> StyleRefinement {
@@ -414,6 +437,162 @@ pub fn plugin_icon_tile(
     }
 }
 
+/// Semantic color tone for file-type icon tiles, resolved against the active theme palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileIconTone {
+    Primary,
+    Info,
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+impl FileIconTone {
+    /// Resolves this tone to its corresponding `Hsla` color from the active theme.
+    pub fn color(self, cx: &App) -> Hsla {
+        let theme = cx.theme();
+        match self {
+            Self::Primary => theme.primary,
+            Self::Info => theme.info,
+            Self::Success => theme.success,
+            Self::Warning => theme.warning,
+            Self::Danger => theme.danger,
+            Self::Neutral => theme.muted_foreground,
+        }
+    }
+}
+
+/// Resolves a directory, application, or file extension to a bundled Lucide icon and calm
+/// semantic [`FileIconTone`].
+///
+/// `ext` is normalized by trimming whitespace, stripping leading `.` characters, and
+/// ASCII-lowercasing. Precedence is `is_dir`, then `is_app`, then `ext`.
+pub fn resolve_file_icon(ext: &str, is_dir: bool, is_app: bool) -> (LucideIconName, FileIconTone) {
+    if is_dir {
+        return (LucideIconName::Folder, FileIconTone::Warning);
+    }
+    if is_app {
+        return (LucideIconName::AppWindow, FileIconTone::Primary);
+    }
+
+    let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    match normalized.as_str() {
+        "exe" | "lnk" | "url" | "msi" => (LucideIconName::AppWindow, FileIconTone::Primary),
+        "bat" | "cmd" => (LucideIconName::Terminal, FileIconTone::Primary),
+        "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "go" | "java" | "c" | "cpp" | "h" | "hpp"
+        | "cs" | "rb" | "php" | "swift" | "kt" | "scala" | "lua" | "sh" | "ps1" | "sql"
+        | "html" | "css" | "scss" | "vue" | "svelte" => {
+            (LucideIconName::FileCode, FileIconTone::Info)
+        }
+        "json" | "toml" | "yaml" | "yml" | "xml" => {
+            (LucideIconName::FileBraces, FileIconTone::Info)
+        }
+        "ini" | "cfg" | "conf" | "env" | "lock" => {
+            (LucideIconName::FileCog, FileIconTone::Neutral)
+        }
+        "db" | "sqlite" | "sqlite3" | "sqlitedb" => {
+            (LucideIconName::Database, FileIconTone::Info)
+        }
+        "md" | "markdown" | "txt" | "log" | "rst" => {
+            (LucideIconName::FileText, FileIconTone::Neutral)
+        }
+        "pdf" => (LucideIconName::FileText, FileIconTone::Danger),
+        "doc" | "docx" | "rtf" | "odt" => (LucideIconName::FileText, FileIconTone::Info),
+        "epub" => (LucideIconName::BookOpen, FileIconTone::Info),
+        "xls" | "xlsx" | "csv" | "tsv" | "ods" => {
+            (LucideIconName::FileSpreadsheet, FileIconTone::Success)
+        }
+        "ppt" | "pptx" | "odp" | "key" => {
+            (LucideIconName::Presentation, FileIconTone::Warning)
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "psd" | "tiff"
+        | "heic" => (LucideIconName::FileImage, FileIconTone::Success),
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => {
+            (LucideIconName::FilePlay, FileIconTone::Danger)
+        }
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => {
+            (LucideIconName::FileMusic, FileIconTone::Primary)
+        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" => {
+            (LucideIconName::FileArchive, FileIconTone::Warning)
+        }
+        _ => (LucideIconName::File, FileIconTone::Neutral),
+    }
+}
+
+/// Renders a Lucide icon loaded from [`FileTypeIconAssets`] so file-type icons work regardless of
+/// whether the host registers `gpui_kit::assets::Assets` or `AllAssets`.
+pub fn file_icon_element(icon_name: LucideIconName, icon_px: f32, icon_color: Hsla) -> Icon {
+    let icon = match FileTypeIconAssets.load(icon_name.path().as_ref()) {
+        Ok(Some(bytes)) => Icon::default().data(&bytes),
+        _ => Icon::new(icon_name),
+    };
+    icon.with_size(px(icon_px)).text_color(icon_color)
+}
+
+/// Rounded file-type icon tile styled with [`DesignTokens`] and active theme semantic colors.
+///
+/// When `image_src` is `Some`, renders the native/decoded image cleanly without a heavy tinted
+/// backing and falls back to the resolved tonal vector icon tile if decoding fails. The child
+/// image derives a unique element ID (`(id, "img")`) to avoid Windows UIA duplicate node IDs.
+pub fn file_icon_tile(
+    id: impl Into<ElementId>,
+    ext: &str,
+    is_dir: bool,
+    is_app: bool,
+    image_src: Option<ImageSource>,
+    tile_px: f32,
+    cx: &App,
+) -> AnyElement {
+    let tile_id = id.into();
+    let img_id = (tile_id.clone(), "img");
+    let tokens = design_tokens(cx);
+    let (icon_name, tone) = resolve_file_icon(ext, is_dir, is_app);
+    let tone_color = tone.color(cx);
+    let radius = (tokens.input_radius * (tile_px / 40.0)).max(6.0);
+    let icon_px = (tile_px * 0.56).round().max(12.0);
+    let tint_bg = tone_color.opacity(tokens.accent_tint_opacity);
+
+    let base = div()
+        .id(tile_id)
+        .w(px(tile_px))
+        .h(px(tile_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .rounded(px(radius));
+
+    if let Some(source) = image_src {
+        base.child(
+            img(source)
+                .id(img_id)
+                .w(px(tile_px))
+                .h(px(tile_px))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    div()
+                        .w(px(tile_px))
+                        .h(px(tile_px))
+                        .rounded(px(radius))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(tint_bg)
+                        .child(file_icon_element(icon_name, icon_px, tone_color))
+                        .into_any_element()
+                }),
+        )
+        .into_any_element()
+    } else {
+        base.bg(tint_bg)
+            .child(file_icon_element(icon_name, icon_px, tone_color))
+            .into_any_element()
+    }
+}
+
 /// Linear horizontal progress bar wrapping `gpui_kit::component::progress::Progress`.
 ///
 /// Always pass a unique `id` when multiple progress bars render side by side.
@@ -512,5 +691,122 @@ mod tests {
                 "missing embedded SVG for {actual:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_file_icon_covers_all_categories_and_embeds_every_svg() {
+        let assert_embedded = |icon: LucideIconName, context: &str| {
+            assert!(
+                matches!(FileTypeIconAssets.load(icon.path().as_ref()), Ok(Some(_))),
+                "missing embedded SVG for {icon:?} ({context})"
+            );
+        };
+
+        // Precedence and normalization
+        let dir_icon = resolve_file_icon(".exe", true, true);
+        assert_eq!(dir_icon, (LucideIconName::Folder, FileIconTone::Warning));
+        assert_embedded(dir_icon.0, "dir precedence");
+
+        let app_icon = resolve_file_icon(".rs", false, true);
+        assert_eq!(app_icon, (LucideIconName::AppWindow, FileIconTone::Primary));
+        assert_embedded(app_icon.0, "app precedence");
+
+        assert_eq!(
+            resolve_file_icon("  .RS ", false, false),
+            (LucideIconName::FileCode, FileIconTone::Info)
+        );
+        assert_eq!(
+            resolve_file_icon("..PDF", false, false),
+            (LucideIconName::FileText, FileIconTone::Danger)
+        );
+
+        let category_cases: &[(&[&str], LucideIconName, FileIconTone)] = &[
+            (
+                &["exe", "lnk", "url", "msi"],
+                LucideIconName::AppWindow,
+                FileIconTone::Primary,
+            ),
+            (&["bat", "cmd"], LucideIconName::Terminal, FileIconTone::Primary),
+            (
+                &[
+                    "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "c", "cpp", "h", "hpp",
+                    "cs", "rb", "php", "swift", "kt", "scala", "lua", "sh", "ps1", "sql", "html",
+                    "css", "scss", "vue", "svelte",
+                ],
+                LucideIconName::FileCode,
+                FileIconTone::Info,
+            ),
+            (
+                &["json", "toml", "yaml", "yml", "xml"],
+                LucideIconName::FileBraces,
+                FileIconTone::Info,
+            ),
+            (
+                &["ini", "cfg", "conf", "env", "lock"],
+                LucideIconName::FileCog,
+                FileIconTone::Neutral,
+            ),
+            (
+                &["db", "sqlite", "sqlite3", "sqlitedb"],
+                LucideIconName::Database,
+                FileIconTone::Info,
+            ),
+            (
+                &["md", "markdown", "txt", "log", "rst"],
+                LucideIconName::FileText,
+                FileIconTone::Neutral,
+            ),
+            (&["pdf"], LucideIconName::FileText, FileIconTone::Danger),
+            (
+                &["doc", "docx", "rtf", "odt"],
+                LucideIconName::FileText,
+                FileIconTone::Info,
+            ),
+            (&["epub"], LucideIconName::BookOpen, FileIconTone::Info),
+            (
+                &["xls", "xlsx", "csv", "tsv", "ods"],
+                LucideIconName::FileSpreadsheet,
+                FileIconTone::Success,
+            ),
+            (
+                &["ppt", "pptx", "odp", "key"],
+                LucideIconName::Presentation,
+                FileIconTone::Warning,
+            ),
+            (
+                &[
+                    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "psd", "tiff", "heic",
+                ],
+                LucideIconName::FileImage,
+                FileIconTone::Success,
+            ),
+            (
+                &["mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v"],
+                LucideIconName::FilePlay,
+                FileIconTone::Danger,
+            ),
+            (
+                &["mp3", "wav", "flac", "aac", "ogg", "m4a", "wma", "opus"],
+                LucideIconName::FileMusic,
+                FileIconTone::Primary,
+            ),
+            (
+                &["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "iso"],
+                LucideIconName::FileArchive,
+                FileIconTone::Warning,
+            ),
+            (&["", "   ", "unknownext", "."], LucideIconName::File, FileIconTone::Neutral),
+        ];
+
+        for &(exts, expected_icon, expected_tone) in category_cases {
+            for &ext in exts {
+                let actual = resolve_file_icon(ext, false, false);
+                assert_eq!(actual, (expected_icon, expected_tone), "ext={ext:?}");
+                assert_embedded(actual.0, ext);
+            }
+        }
+
+        // Also ensure FolderOpen is embedded as part of FileTypeIconAssets.
+        assert_embedded(LucideIconName::FolderOpen, "folder-open");
     }
 }

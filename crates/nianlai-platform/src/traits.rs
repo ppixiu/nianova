@@ -55,6 +55,9 @@ pub trait PlatformWindowShim {
 
     /// Returns the current process working set size in MiB, if supported.
     fn working_set_mb() -> Option<f64>;
+
+    /// Applies the executable's embedded icon resource (`ID = 1`) as both big and small window icons.
+    fn set_window_icon_from_exe(_hwnd: isize) {}
 }
 
 /// Shell-level file operations and installed application discovery.
@@ -75,10 +78,15 @@ pub trait FileOpsBackend: Send + Sync {
     fn discover_installed_apps(&self) -> Vec<FileEntry>;
 }
 
-/// Extracts OS thumbnails as PNG bytes.
+/// Extracts OS thumbnails and shell icons as PNG bytes.
 pub trait ThumbnailProvider: Send + Sync {
     /// Returns PNG-encoded thumbnail bytes capped at `size_px`, or `Ok(None)` if unavailable.
     fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>>;
+
+    /// Extracts the OS shell icon for `path` as PNG bytes capped at `size_px`, or `Ok(None)` if unavailable.
+    fn file_icon_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// Cross-platform clipboard content representation.

@@ -10,7 +10,7 @@ const SETTINGS_KV_NAMESPACE: &str = "core";
 const SETTINGS_KV_KEY: &str = "app_settings";
 
 /// Default base font size in logical pixels.
-pub const DEFAULT_FONT_SIZE: u16 = 15;
+pub const DEFAULT_FONT_SIZE: u16 = 16;
 /// Minimum allowed base font size in logical pixels.
 pub const MIN_FONT_SIZE: u16 = 12;
 /// Maximum allowed base font size in logical pixels.

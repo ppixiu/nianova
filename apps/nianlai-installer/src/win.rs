@@ -1,0 +1,1604 @@
+//! Windows installation integration (dual-scope paths, elevation, shortcuts, registry,
+//! service inspection/replacement, self-delete) with clean compile stubs for non-Windows targets.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, bail};
+
+use crate::payload::{STAGED_INDEXD_FILENAME, read_installed_manifest};
+
+pub const APP_DISPLAY_NAME: &str = "拈来 Nianlai";
+pub const APP_PUBLISHER: &str = "nookloom";
+pub const APP_EXE_NAME: &str = "nianlai-app.exe";
+pub const INDEXD_EXE_NAME: &str = "nianlai-indexd.exe";
+pub const UNINSTALL_EXE_NAME: &str = "uninstall.exe";
+pub const SHORTCUT_NAME: &str = "拈来 Nianlai.lnk";
+pub const SERVICE_NAME: &str = "NianlaiIndexd";
+pub const AUTOLAUNCH_VALUE_NAME: &str = "Nianlai";
+
+#[cfg(windows)]
+const UNINSTALL_REG_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Nianlai";
+#[cfg(windows)]
+const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallScope {
+    User,
+    System,
+}
+
+impl InstallScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "system" | "machine" | "all-users" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingInstall {
+    pub version: String,
+    pub install_dir: PathBuf,
+    pub scope: InstallScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingServiceInfo {
+    pub exe_path: Option<PathBuf>,
+    pub is_running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceOpOutcome {
+    Installed,
+    Uninstalled,
+    NotInstalled,
+    Cancelled,
+    Failed(String),
+}
+
+pub fn recommended_scope() -> InstallScope {
+    if is_elevated() {
+        InstallScope::System
+    } else {
+        InstallScope::User
+    }
+}
+
+pub fn default_install_dir_for_scope(scope: InstallScope) -> Option<PathBuf> {
+    match scope {
+        InstallScope::User => dirs::data_local_dir().map(|d| d.join("Programs").join("nianlai")),
+        InstallScope::System => {
+            let base = std::env::var_os("ProgramFiles")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            Some(base.join("nianlai"))
+        }
+    }
+}
+
+pub fn default_data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("nookloom").join("nianlai"))
+}
+
+/// Validates an installation directory before writing files or registering uninstall entries.
+///
+/// Rejects empty, relative, UNC/device, traversal (`..`), drive root, and exact OS system
+/// or user-profile root directories.
+pub fn validate_install_dir(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("安装目录不能为空");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("安装目录包含非法控制字符");
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        bail!("安装目录不支持网络 UNC 或设备路径");
+    }
+
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        bail!("安装目录必须是绝对路径");
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!("安装目录不能包含 '..' 上级目录跳转");
+    }
+
+    let norm = normalize_for_compare(candidate);
+    if is_drive_or_fs_root(&norm) {
+        bail!("不能直接安装到磁盘根目录");
+    }
+
+    let mut forbidden_roots: Vec<String> = vec![
+        r"c:\windows",
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\programdata",
+        r"c:\users",
+        r"c:\system volume information",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    for env_key in [
+        "WINDIR",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+    ] {
+        if let Ok(val) = std::env::var(env_key)
+            && !val.trim().is_empty()
+        {
+            forbidden_roots.push(normalize_for_compare(Path::new(val.trim())));
+        }
+    }
+
+    if forbidden_roots.iter().any(|r| r == &norm) {
+        bail!("不能直接安装到系统或用户根目录，请指定子目录（例如 …\\Programs\\nianlai）");
+    }
+
+    let cleaned = trimmed.trim_end_matches(['\\', '/']);
+    Ok(PathBuf::from(cleaned))
+}
+
+fn normalize_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('/', "\\")
+        .to_lowercase();
+    stripped.trim_end_matches('\\').to_owned()
+}
+
+fn is_drive_or_fs_root(norm_lower: &str) -> bool {
+    if norm_lower.is_empty() {
+        return true;
+    }
+    let bytes = norm_lower.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_same_or_descendant(norm_candidate: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    if norm_candidate == norm_root {
+        return true;
+    }
+    let Some(rest) = norm_candidate.strip_prefix(norm_root) else {
+        return false;
+    };
+    rest.starts_with('\\')
+}
+
+/// Returns `true` iff `a` and `b` denote the same path after stripping verbatim prefixes,
+/// normalizing separators, and ASCII-lowercasing.
+pub fn paths_equal_case_insensitive(a: &Path, b: &Path) -> bool {
+    normalize_for_compare(a) == normalize_for_compare(b)
+}
+
+/// Returns `true` iff `candidate` equals `dir` or is located underneath `dir`.
+pub fn path_is_inside_dir(candidate: &Path, dir: &Path) -> bool {
+    is_same_or_descendant(&normalize_for_compare(candidate), &normalize_for_compare(dir))
+}
+
+/// Returns `true` when `path` lies inside `%ProgramFiles%`, `%ProgramFiles(x86)%`, or
+/// `%ProgramData%` (including standard `C:\` fallbacks).
+pub fn is_protected_system_path(path: &Path) -> bool {
+    let norm = normalize_for_compare(path);
+    let mut protected_roots: Vec<String> = vec![
+        r"c:\program files".to_owned(),
+        r"c:\program files (x86)".to_owned(),
+        r"c:\programdata".to_owned(),
+    ];
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(env_key)
+            && !val.trim().is_empty()
+        {
+            protected_roots.push(normalize_for_compare(Path::new(val.trim())));
+        }
+    }
+    protected_roots
+        .iter()
+        .any(|root| is_same_or_descendant(&norm, root))
+}
+
+/// Returns `true` when the current process is not elevated and `path` either lies in a
+/// protected system directory or fails a temporary write probe at the nearest existing ancestor.
+pub fn requires_elevation_for_dir(path: &Path) -> bool {
+    if is_elevated() {
+        return false;
+    }
+    if is_protected_system_path(path) {
+        return true;
+    }
+    let mut probe_dir = Some(path);
+    while let Some(dir) = probe_dir {
+        if dir.exists() {
+            if !dir.is_dir() {
+                return true;
+            }
+            return tempfile::Builder::new()
+                .prefix(".nianlai-probe-")
+                .tempfile_in(dir)
+                .is_err();
+        }
+        probe_dir = dir.parent();
+    }
+    true
+}
+
+/// Strictly verifies that a candidate data-purge path is absolute, non-UNC, free of `..`,
+/// and ends with exactly `nookloom\nianlai`.
+pub fn is_safe_purge_data_dir(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || !path.is_absolute()
+    {
+        return false;
+    }
+    let mut normals = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => return false,
+            Component::Normal(seg) => normals.push(seg.to_string_lossy().to_lowercase()),
+            _ => {}
+        }
+    }
+    if normals.len() < 2 {
+        return false;
+    }
+    normals[normals.len() - 2] == "nookloom" && normals[normals.len() - 1] == "nianlai"
+}
+
+/// Deletes the user data directory ONLY when [`is_safe_purge_data_dir`] passes.
+pub fn purge_user_data_dir(path: &Path) -> Result<bool> {
+    if !is_safe_purge_data_dir(path) {
+        bail!(
+            "refusing to purge directory that does not end with nookloom\\nianlai: {}",
+            path.display()
+        );
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(path)
+        .with_context(|| format!("failed to purge user data dir {}", path.display()))?;
+    Ok(true)
+}
+
+pub fn desktop_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
+    match scope {
+        InstallScope::User => dirs::desktop_dir().map(|d| d.join(SHORTCUT_NAME)),
+        InstallScope::System => {
+            let public_root = std::env::var_os("PUBLIC")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"));
+            Some(public_root.join("Desktop").join(SHORTCUT_NAME))
+        }
+    }
+}
+
+pub fn start_menu_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
+    match scope {
+        InstallScope::User => dirs::data_dir().map(|d| {
+            d.join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join(SHORTCUT_NAME)
+        }),
+        InstallScope::System => {
+            let program_data = std::env::var_os("ProgramData")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            Some(
+                program_data
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join(SHORTCUT_NAME),
+            )
+        }
+    }
+}
+
+pub fn remove_shortcuts(scope: InstallScope) {
+    for path in [desktop_shortcut_path(scope), start_menu_shortcut_path(scope)]
+        .into_iter()
+        .flatten()
+    {
+        if path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub fn is_safe_cmd_arg_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    !raw.is_empty()
+        && !raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '&' | '|' | '<' | '>' | '^' | '"' | '%'))
+}
+
+/// Quotes a single Windows command-line argument following `CommandLineToArgvW` rules.
+pub fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Validates a Windows user SID string before forwarding it to `--allowed-sid`.
+pub fn is_valid_sid_arg(sid: &str) -> bool {
+    let s = sid.trim();
+    if s.len() > 128 || !s.starts_with("S-1-") {
+        return false;
+    }
+    let rest = &s[4..];
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Extracts the executable path from `sc.exe qc` output's `BINARY_PATH_NAME` line.
+pub fn parse_sc_qc_binary_path(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(pos) = trimmed.find("BINARY_PATH_NAME") else {
+            continue;
+        };
+        if pos != 0 {
+            continue;
+        }
+        let after = trimmed["BINARY_PATH_NAME".len()..].trim_start();
+        let value = after.strip_prefix(':')?.trim();
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(rest) = value.strip_prefix('"') {
+            let end_quote = rest.find('"')?;
+            let exe = &rest[..end_quote];
+            return (!exe.trim().is_empty()).then(|| PathBuf::from(exe));
+        }
+        let exe_end = value
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(value.len());
+        let exe = &value[..exe_end];
+        return (!exe.is_empty()).then(|| PathBuf::from(exe));
+    }
+    None
+}
+
+/// Returns `true` when `sc.exe query` output reports `STATE` as `RUNNING`.
+pub fn parse_sc_query_is_running(output: &str) -> bool {
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("STATE") && trimmed.contains("RUNNING")
+    })
+}
+
+/// Detects an installation directly inside `dir` by reading `installed-manifest.json`,
+/// preserving the registry scope if `dir` matches an entry from [`detect_existing_installs`].
+pub fn detect_install_in_dir(dir: &Path, fallback_scope: InstallScope) -> Option<ExistingInstall> {
+    let manifest = read_installed_manifest(dir).ok().flatten()?;
+    let version = manifest.version.trim().to_owned();
+    if version.is_empty() {
+        return None;
+    }
+    let scope = detect_existing_installs()
+        .into_iter()
+        .find(|item| paths_equal_case_insensitive(&item.install_dir, dir))
+        .map_or(fallback_scope, |item| item.scope);
+    Some(ExistingInstall {
+        version,
+        install_dir: dir.to_path_buf(),
+        scope,
+    })
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ffi::{OsString, c_void};
+    use std::mem::size_of;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::slice;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND,
+        INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    };
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW,
+        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOWNORMAL, SendMessageW,
+        WM_SETICON,
+    };
+    use windows_sys::core::PWSTR;
+
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn from_raw(raw: HANDLE) -> Option<Self> {
+            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(raw))
+            }
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `OwnedHandle` exclusively owns a valid kernel handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct LocalFreeGuard(*mut c_void);
+
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: pointer was allocated by Windows APIs requiring `LocalFree`.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    }
+
+    fn scope_root_key(scope: InstallScope) -> HKEY {
+        match scope {
+            InstallScope::User => HKEY_CURRENT_USER,
+            InstallScope::System => HKEY_LOCAL_MACHINE,
+        }
+    }
+
+    pub fn is_elevated() -> bool {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        // SAFETY: querying current process token with TOKEN_QUERY.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+        if ok == 0 {
+            return false;
+        }
+        let Some(token) = OwnedHandle::from_raw(raw_token) else {
+            return false;
+        };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        // SAFETY: `elevation` buffer matches `size_of::<TOKEN_ELEVATION>()`.
+        let got = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        got != 0 && elevation.TokenIsElevated != 0
+    }
+
+    pub fn current_user_sid_string() -> Option<String> {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        // SAFETY: querying current process token with TOKEN_QUERY.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return None;
+        }
+        let token = OwnedHandle::from_raw(raw_token)?;
+
+        let mut needed: u32 = 0;
+        // SAFETY: sizing call with null buffer returns required byte count.
+        unsafe {
+            let _ = GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return None;
+        }
+
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        // SAFETY: `buf` is 8-byte aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+
+        // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at the start of `buf`.
+        let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+        let mut sid_ptr: PWSTR = ptr::null_mut();
+        // SAFETY: `token_user.User.Sid` points inside `buf` which stays alive for this call.
+        if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) } == 0
+            || sid_ptr.is_null()
+        {
+            return None;
+        }
+        let _guard = LocalFreeGuard(sid_ptr.cast::<c_void>());
+
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let wide = slice::from_raw_parts(sid_ptr, len);
+            Some(OsString::from_wide(wide).to_string_lossy().into_owned())
+        }
+    }
+
+    pub fn attach_parent_console_if_cli() {
+        // SAFETY: Win32 AttachConsole accepts ATTACH_PARENT_PROCESS safely; failure simply
+        // means there is no parent console or one is already attached.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
+    pub fn set_window_icon_from_exe(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: GetModuleHandleW(null) returns the current executable module handle.
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        if hinst.is_null() {
+            return;
+        }
+        // Resource ID 1 matches `1 ICON "..."` emitted by build.rs (equivalent to MAKEINTRESOURCEW(1)).
+        let icon_id = ptr::without_provenance::<u16>(1);
+        let target_hwnd = hwnd as HWND;
+        // SAFETY: `target_hwnd` is a valid Win32 window handle provided by the caller; icons
+        // loaded with `LR_SHARED` are system-managed and must not be freed via `DestroyIcon`.
+        unsafe {
+            let big_cx = GetSystemMetrics(SM_CXICON);
+            let big_cy = GetSystemMetrics(SM_CYICON);
+            let big_icon = LoadImageW(
+                hinst,
+                icon_id,
+                IMAGE_ICON,
+                big_cx,
+                big_cy,
+                LR_SHARED | LR_DEFAULTCOLOR,
+            );
+            if !big_icon.is_null() {
+                SendMessageW(
+                    target_hwnd,
+                    WM_SETICON,
+                    ICON_BIG as usize,
+                    big_icon as isize,
+                );
+            }
+
+            let small_cx = GetSystemMetrics(SM_CXSMICON);
+            let small_cy = GetSystemMetrics(SM_CYSMICON);
+            let small_icon = LoadImageW(
+                hinst,
+                icon_id,
+                IMAGE_ICON,
+                small_cx,
+                small_cy,
+                LR_SHARED | LR_DEFAULTCOLOR,
+            );
+            if !small_icon.is_null() {
+                SendMessageW(
+                    target_hwnd,
+                    WM_SETICON,
+                    ICON_SMALL as usize,
+                    small_icon as isize,
+                );
+            }
+        }
+    }
+
+    pub fn stop_running_app(exe_name: &str) {
+        let _ = Command::new("taskkill.exe")
+            .args(["/F", "/IM", exe_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    pub fn create_shortcut(
+        lnk_path: &Path,
+        target: &Path,
+        workdir: &Path,
+        icon: &Path,
+        description: &str,
+    ) -> Result<()> {
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create shortcut parent dir {}", parent.display())
+            })?;
+        }
+        let script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:NL_LNK_PATH); \
+                      $s.TargetPath=$env:NL_TARGET; \
+                      $s.WorkingDirectory=$env:NL_WORKDIR; \
+                      $s.IconLocation=$env:NL_ICON; \
+                      $s.Description=$env:NL_DESC; \
+                      $s.Save()";
+        let status = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("NL_LNK_PATH", lnk_path)
+            .env("NL_TARGET", target)
+            .env("NL_WORKDIR", workdir)
+            .env("NL_ICON", format!("{},0", icon.display()))
+            .env("NL_DESC", description)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .context("failed to launch powershell.exe to create shortcut")?;
+        if !status.success() {
+            bail!(
+                "shortcut creation failed for {} (exit {:?})",
+                lnk_path.display(),
+                status.code()
+            );
+        }
+        Ok(())
+    }
+
+    fn reg_set_sz(hkey: HKEY, name: &str, value: &str) -> Result<()> {
+        let name_w = to_wide_null(name);
+        let value_w = to_wide_null(value);
+        let byte_len = (value_w.len() * size_of::<u16>()) as u32;
+        // SAFETY: `hkey` is an open key, `name_w` and `value_w` are valid NUL-terminated UTF-16.
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_SZ,
+                value_w.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("RegSetValueExW({name}) failed with Win32 error {status}");
+        }
+        Ok(())
+    }
+
+    fn reg_set_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
+        let name_w = to_wide_null(name);
+        let bytes = value.to_le_bytes();
+        // SAFETY: `hkey` is an open key and `bytes` is a valid 4-byte DWORD.
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("RegSetValueExW({name}) DWORD failed with Win32 error {status}");
+        }
+        Ok(())
+    }
+
+    fn reg_query_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let name_w = to_wide_null(name);
+        let mut value_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: sizing query with null output buffer.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || (value_type != REG_SZ && value_type != REG_EXPAND_SZ) {
+            return None;
+        }
+        if byte_len == 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(size_of::<u16>())];
+        let mut actual_bytes = (buf.len() * size_of::<u16>()) as u32;
+        // SAFETY: `buf` is allocated to at least `actual_bytes` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let u16_len = (actual_bytes as usize) / size_of::<u16>();
+        let slice = &buf[..u16_len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(OsString::from_wide(&slice[..end]).to_string_lossy().into_owned())
+    }
+
+    fn detect_install_in_registry(scope: InstallScope) -> Option<ExistingInstall> {
+        let subkey_w = to_wide_null(UNINSTALL_REG_SUBKEY);
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: opening Uninstall subkey read-only.
+        let status = unsafe {
+            RegOpenKeyExW(scope_root_key(scope), subkey_w.as_ptr(), 0, KEY_READ, &mut hkey)
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let install_loc = reg_query_sz(hkey, "InstallLocation");
+        let display_ver = reg_query_sz(hkey, "DisplayVersion");
+        // SAFETY: `hkey` was opened by RegOpenKeyExW above.
+        unsafe {
+            RegCloseKey(hkey);
+        }
+
+        let dir_str = install_loc?.trim().to_owned();
+        if dir_str.is_empty() {
+            return None;
+        }
+        let install_dir = PathBuf::from(dir_str);
+        if !install_dir.is_dir() {
+            return None;
+        }
+        let version = display_ver
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                read_installed_manifest(&install_dir)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.version)
+            })
+            .unwrap_or_default();
+        if version.is_empty() {
+            return None;
+        }
+        Some(ExistingInstall {
+            version,
+            install_dir,
+            scope,
+        })
+    }
+
+    pub fn detect_existing_installs() -> Vec<ExistingInstall> {
+        let mut found = Vec::new();
+        for scope in [InstallScope::System, InstallScope::User] {
+            if let Some(entry) = detect_install_in_registry(scope) {
+                found.push(entry);
+            }
+        }
+        found
+    }
+
+    pub fn write_uninstall_registry(
+        install_dir: &Path,
+        version: &str,
+        estimated_size_kib: u32,
+        scope: InstallScope,
+    ) -> Result<()> {
+        let subkey_w = to_wide_null(UNINSTALL_REG_SUBKEY);
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: creating/opening Uninstall subkey in HKCU or HKLM with KEY_SET_VALUE.
+        let status = unsafe {
+            RegCreateKeyExW(
+                scope_root_key(scope),
+                subkey_w.as_ptr(),
+                0,
+                ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!(
+                "RegCreateKeyExW({UNINSTALL_REG_SUBKEY}, scope={}) failed with Win32 error {status}",
+                scope.as_str()
+            );
+        }
+
+        let res = (|| {
+            let install_str = install_dir.to_string_lossy();
+            let display_icon = format!("{},0", install_dir.join(APP_EXE_NAME).display());
+            let uninstall_cmd = format!(
+                "\"{}\" --uninstall",
+                install_dir.join(UNINSTALL_EXE_NAME).display()
+            );
+            reg_set_sz(hkey, "DisplayName", APP_DISPLAY_NAME)?;
+            reg_set_sz(hkey, "DisplayVersion", version)?;
+            reg_set_sz(hkey, "Publisher", APP_PUBLISHER)?;
+            reg_set_sz(hkey, "InstallLocation", &install_str)?;
+            reg_set_sz(hkey, "DisplayIcon", &display_icon)?;
+            reg_set_sz(hkey, "UninstallString", &uninstall_cmd)?;
+            reg_set_dword(hkey, "NoModify", 1)?;
+            reg_set_dword(hkey, "NoRepair", 1)?;
+            reg_set_dword(hkey, "EstimatedSize", estimated_size_kib)?;
+            Ok(())
+        })();
+
+        // SAFETY: `hkey` was opened by RegCreateKeyExW above.
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        res
+    }
+
+    pub fn remove_uninstall_registry(scope: InstallScope) -> Result<()> {
+        let subkey_w = to_wide_null(UNINSTALL_REG_SUBKEY);
+        // SAFETY: deleting Uninstall subkey in HKCU or HKLM if present.
+        let status = unsafe { RegDeleteKeyW(scope_root_key(scope), subkey_w.as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            bail!(
+                "RegDeleteKeyW({UNINSTALL_REG_SUBKEY}, scope={}) failed with Win32 error {status}",
+                scope.as_str()
+            );
+        }
+        let _ = remove_autolaunch_value();
+        Ok(())
+    }
+
+    fn remove_autolaunch_value() -> Result<()> {
+        let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: opening HKCU Run key for deleting value; ignore if key missing.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            bail!("RegOpenKeyExW({RUN_REG_SUBKEY}) failed with Win32 error {status}");
+        }
+        let name_w = to_wide_null(AUTOLAUNCH_VALUE_NAME);
+        // SAFETY: deleting named value if present.
+        let del_status = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+            bail!(
+                "RegDeleteValueW({AUTOLAUNCH_VALUE_NAME}) failed with Win32 error {del_status}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_autolaunch(install_dir: &Path, enabled: bool) -> Result<()> {
+        if !enabled {
+            return remove_autolaunch_value();
+        }
+        let subkey_w = to_wide_null(RUN_REG_SUBKEY);
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: creating/opening HKCU Run key.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                ptr::null_mut(),
+                0,
+                KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("RegCreateKeyExW({RUN_REG_SUBKEY}) failed with Win32 error {status}");
+        }
+        let cmd = format!("\"{}\"", install_dir.join(APP_EXE_NAME).display());
+        let res = reg_set_sz(hkey, AUTOLAUNCH_VALUE_NAME, &cmd);
+        // SAFETY: closing opened registry handle.
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        res
+    }
+
+    pub fn relaunch_elevated(exe: &Path, args: &[String]) -> Result<bool> {
+        let params = args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let verb_w = to_wide_null("runas");
+        let file_w = to_wide_null(&exe.to_string_lossy());
+        let params_w = to_wide_null(&params);
+        let dir_w = exe.parent().map(|p| to_wide_null(&p.to_string_lossy()));
+
+        // SAFETY: SHELLEXECUTEINFOW is zero-initializable; all pointer buffers stay alive
+        // throughout ShellExecuteExW.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.lpVerb = verb_w.as_ptr();
+        info.lpFile = file_w.as_ptr();
+        info.lpParameters = params_w.as_ptr();
+        info.lpDirectory = dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+        info.nShow = SW_SHOWNORMAL;
+
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                return Ok(false);
+            }
+            return Err(err).context("failed to relaunch installer with administrator privileges");
+        }
+        Ok(true)
+    }
+
+    pub fn query_indexd_service() -> Option<ExistingServiceInfo> {
+        let qc_out = Command::new("sc.exe")
+            .args(["qc", SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !qc_out.status.success() {
+            return None;
+        }
+        let qc_text = String::from_utf8_lossy(&qc_out.stdout);
+        let exe_path = parse_sc_qc_binary_path(&qc_text);
+
+        let query_out = Command::new("sc.exe")
+            .args(["query", SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok();
+        let is_running = query_out
+            .filter(|o| o.status.success())
+            .is_some_and(|o| parse_sc_query_is_running(&String::from_utf8_lossy(&o.stdout)));
+
+        Some(ExistingServiceInfo {
+            exe_path,
+            is_running,
+        })
+    }
+
+    pub fn is_indexd_service_installed() -> bool {
+        query_indexd_service().is_some()
+    }
+
+    pub fn stop_indexd_service_and_wait(timeout: Duration) -> Result<()> {
+        let Some(info) = query_indexd_service() else {
+            return Ok(());
+        };
+        if !info.is_running {
+            return Ok(());
+        }
+        let _ = Command::new("sc.exe")
+            .args(["stop", SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match query_indexd_service() {
+                Some(s) if !s.is_running => return Ok(()),
+                None => return Ok(()),
+                Some(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        }
+        bail!("停止现有索引服务 {SERVICE_NAME} 超时")
+    }
+
+    pub fn delete_indexd_service_and_wait(timeout: Duration) -> Result<()> {
+        if query_indexd_service().is_none() {
+            return Ok(());
+        }
+        let output = Command::new("sc.exe")
+            .args(["delete", SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("failed to run sc.exe delete")?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let msg = if detail.trim().is_empty() {
+                stdout.trim()
+            } else {
+                detail.trim()
+            };
+            bail!("删除旧索引服务失败：{msg}");
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if query_indexd_service().is_none() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        bail!("等待旧索引服务删除超时（可能被系统服务管理器窗口占用）")
+    }
+
+    fn run_indexd_direct(exe: &Path, args: &[String]) -> ServiceOpOutcome {
+        if !exe.is_file() {
+            return ServiceOpOutcome::Failed(format!("未找到索引服务程序：{}", exe.display()));
+        }
+        let output = match Command::new(exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(o) => o,
+            Err(err) => return ServiceOpOutcome::Failed(format!("启动索引服务程序失败：{err}")),
+        };
+        if output.status.success() {
+            ServiceOpOutcome::Installed
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.trim();
+            if msg.is_empty() {
+                ServiceOpOutcome::Failed(format!("索引服务退出码：{:?}", output.status.code()))
+            } else {
+                ServiceOpOutcome::Failed(msg.to_owned())
+            }
+        }
+    }
+
+    fn run_elevated_and_wait(exe: &Path, args: &[String], installing: bool) -> ServiceOpOutcome {
+        if !exe.is_file() {
+            return ServiceOpOutcome::Failed(format!("未找到索引服务程序：{}", exe.display()));
+        }
+        let params = args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let verb_w = to_wide_null("runas");
+        let file_w = to_wide_null(&exe.to_string_lossy());
+        let params_w = to_wide_null(&params);
+        let dir_w = exe.parent().map(|p| to_wide_null(&p.to_string_lossy()));
+
+        // SAFETY: SHELLEXECUTEINFOW is plain zero-initializable FFI struct; all pointers
+        // remain alive throughout ShellExecuteExW.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb_w.as_ptr();
+        info.lpFile = file_w.as_ptr();
+        info.lpParameters = params_w.as_ptr();
+        info.lpDirectory = dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+        info.nShow = SW_HIDE;
+
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                return ServiceOpOutcome::Cancelled;
+            }
+            return ServiceOpOutcome::Failed(format!("提权启动失败：{err}"));
+        }
+        if info.hProcess.is_null() {
+            return ServiceOpOutcome::Failed("无法获取提权进程句柄".into());
+        }
+
+        // SAFETY: valid process handle returned by ShellExecuteExW with SEE_MASK_NOCLOSEPROCESS.
+        unsafe {
+            let wait_res = WaitForSingleObject(info.hProcess, 60_000);
+            let mut exit_code: u32 = 1;
+            let got_code = if wait_res == 0 {
+                GetExitCodeProcess(info.hProcess, &mut exit_code) != 0
+            } else {
+                false
+            };
+            CloseHandle(info.hProcess);
+            if wait_res != 0 {
+                return ServiceOpOutcome::Failed("等待索引服务操作超时".into());
+            }
+            if !got_code {
+                return ServiceOpOutcome::Failed("无法读取索引服务操作退出码".into());
+            }
+            if exit_code == 0 {
+                if installing {
+                    ServiceOpOutcome::Installed
+                } else {
+                    ServiceOpOutcome::Uninstalled
+                }
+            } else {
+                ServiceOpOutcome::Failed(format!("索引服务退出码：{exit_code}"))
+            }
+        }
+    }
+
+    /// Elevated single-step helper used by `--replace-service`: stops the running service,
+    /// promotes `nianlai-indexd.exe.new` if present, removes the previous service registration
+    /// (since `nianlai-indexd.exe` only supports `--install`/`--uninstall`), registers the new
+    /// service, and starts it.
+    pub fn replace_staged_indexd_and_reinstall(
+        install_dir: &Path,
+        allowed_sid: Option<&str>,
+    ) -> Result<ServiceOpOutcome> {
+        let valid_dir = validate_install_dir(install_dir)?;
+        if let Some(sid) = allowed_sid
+            && !is_valid_sid_arg(sid)
+        {
+            bail!("invalid --allowed-sid value: {sid:?}");
+        }
+
+        if query_indexd_service().is_some() {
+            stop_indexd_service_and_wait(Duration::from_secs(5))?;
+        }
+
+        let staged = valid_dir.join(STAGED_INDEXD_FILENAME);
+        let target = valid_dir.join(INDEXD_EXE_NAME);
+        if staged.is_file() {
+            let mut last_err = None;
+            let mut replaced = false;
+            for _ in 0..15 {
+                match fs::rename(&staged, &target) {
+                    Ok(()) => {
+                        replaced = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+            if !replaced {
+                let err = last_err.expect("at least one attempt recorded");
+                return Err(err).with_context(|| {
+                    format!(
+                        "无法替换正在使用的索引服务程序 {} -> {}",
+                        staged.display(),
+                        target.display()
+                    )
+                });
+            }
+        }
+
+        if !target.is_file() {
+            return Ok(ServiceOpOutcome::Failed(format!(
+                "未找到索引服务程序：{}",
+                target.display()
+            )));
+        }
+
+        let mode_flag = if query_indexd_service().is_some() {
+            "--reinstall"
+        } else {
+            "--install"
+        };
+        let mut install_args = vec![mode_flag.to_owned()];
+        if let Some(sid) = allowed_sid {
+            install_args.push("--allowed-sid".to_owned());
+            install_args.push(sid.trim().to_owned());
+        }
+        Ok(run_indexd_direct(&target, &install_args))
+    }
+
+    /// Installs or replaces `NianlaiIndexd` in at most a single UAC prompt.
+    pub fn install_or_replace_indexd_service(
+        install_dir: &Path,
+        replace_existing: bool,
+        allowed_sid: Option<&str>,
+    ) -> ServiceOpOutcome {
+        if let Some(sid) = allowed_sid
+            && !is_valid_sid_arg(sid)
+        {
+            return ServiceOpOutcome::Failed(format!("无效的用户 SID：{sid}"));
+        }
+
+        if is_elevated() {
+            return match replace_staged_indexd_and_reinstall(install_dir, allowed_sid) {
+                Ok(outcome) => outcome,
+                Err(err) => ServiceOpOutcome::Failed(format!("{err:#}")),
+            };
+        }
+
+        let helper_exe = {
+            let uninstall = install_dir.join(UNINSTALL_EXE_NAME);
+            if uninstall.is_file() {
+                Some(uninstall)
+            } else {
+                std::env::current_exe().ok().filter(|p| p.is_file())
+            }
+        };
+
+        if let Some(helper) = helper_exe {
+            let mut args = vec![
+                "--replace-service".to_owned(),
+                "--install-dir".to_owned(),
+                install_dir.to_string_lossy().into_owned(),
+            ];
+            if let Some(sid) = allowed_sid {
+                args.push("--allowed-sid".to_owned());
+                args.push(sid.trim().to_owned());
+            }
+            return run_elevated_and_wait(&helper, &args, true);
+        }
+
+        if replace_existing {
+            return ServiceOpOutcome::Failed("未找到用于替换索引服务的辅助程序".into());
+        }
+
+        let exe = install_dir.join(INDEXD_EXE_NAME);
+        let mut args = vec!["--install".to_owned()];
+        if let Some(sid) = allowed_sid {
+            args.push("--allowed-sid".to_owned());
+            args.push(sid.trim().to_owned());
+        }
+        run_elevated_and_wait(&exe, &args, true)
+    }
+
+    pub fn uninstall_indexd_service(install_dir: &Path) -> ServiceOpOutcome {
+        if !is_indexd_service_installed() {
+            return ServiceOpOutcome::NotInstalled;
+        }
+        let exe = install_dir.join(INDEXD_EXE_NAME);
+        if is_elevated() {
+            if exe.is_file() {
+                let output = Command::new(&exe)
+                    .arg("--uninstall")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output();
+                if let Ok(o) = output
+                    && o.status.success()
+                {
+                    return ServiceOpOutcome::Uninstalled;
+                }
+            }
+            return match stop_indexd_service_and_wait(Duration::from_secs(5))
+                .and_then(|()| delete_indexd_service_and_wait(Duration::from_secs(5)))
+            {
+                Ok(()) => ServiceOpOutcome::Uninstalled,
+                Err(err) => ServiceOpOutcome::Failed(format!("{err:#}")),
+            };
+        }
+        run_elevated_and_wait(&exe, &["--uninstall".to_owned()], false)
+    }
+
+    pub fn launch_app(exe_path: &Path) -> Result<()> {
+        let mut cmd = Command::new(exe_path);
+        if let Some(parent) = exe_path.parent() {
+            cmd.current_dir(parent);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch {}", exe_path.display()))?;
+        Ok(())
+    }
+
+    pub fn schedule_self_delete(uninstall_exe: &Path, install_dir: &Path) -> Result<()> {
+        if !is_safe_cmd_arg_path(uninstall_exe) || !is_safe_cmd_arg_path(install_dir) {
+            bail!(
+                "refusing to schedule self-delete for path with unsafe shell characters: {}",
+                uninstall_exe.display()
+            );
+        }
+        let raw = format!(
+            "/C ping 127.0.0.1 -n 3 >nul & del /f /q \"{}\" & rmdir \"{}\"",
+            uninstall_exe.display(),
+            install_dir.display()
+        );
+        Command::new("cmd.exe")
+            .raw_arg(raw)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to schedule uninstaller self-delete")?;
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+mod platform {
+    use super::*;
+
+    pub fn is_elevated() -> bool {
+        false
+    }
+    pub fn current_user_sid_string() -> Option<String> {
+        None
+    }
+    pub fn attach_parent_console_if_cli() {}
+    pub fn set_window_icon_from_exe(_hwnd: isize) {}
+    pub fn stop_running_app(_exe_name: &str) {}
+    pub fn create_shortcut(
+        _lnk_path: &Path,
+        _target: &Path,
+        _workdir: &Path,
+        _icon: &Path,
+        _description: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+    pub fn detect_existing_installs() -> Vec<ExistingInstall> {
+        Vec::new()
+    }
+    pub fn write_uninstall_registry(
+        _install_dir: &Path,
+        _version: &str,
+        _estimated_size_kib: u32,
+        _scope: InstallScope,
+    ) -> Result<()> {
+        Ok(())
+    }
+    pub fn remove_uninstall_registry(_scope: InstallScope) -> Result<()> {
+        Ok(())
+    }
+    pub fn set_autolaunch(_install_dir: &Path, _enabled: bool) -> Result<()> {
+        Ok(())
+    }
+    pub fn relaunch_elevated(_exe: &Path, _args: &[String]) -> Result<bool> {
+        bail!("elevation is only supported on Windows")
+    }
+    pub fn query_indexd_service() -> Option<ExistingServiceInfo> {
+        None
+    }
+    pub fn is_indexd_service_installed() -> bool {
+        false
+    }
+    pub fn stop_indexd_service_and_wait(_timeout: Duration) -> Result<()> {
+        Ok(())
+    }
+    pub fn replace_staged_indexd_and_reinstall(
+        _install_dir: &Path,
+        _allowed_sid: Option<&str>,
+    ) -> Result<ServiceOpOutcome> {
+        Ok(ServiceOpOutcome::NotInstalled)
+    }
+    pub fn install_or_replace_indexd_service(
+        _install_dir: &Path,
+        _replace_existing: bool,
+        _allowed_sid: Option<&str>,
+    ) -> ServiceOpOutcome {
+        ServiceOpOutcome::NotInstalled
+    }
+    pub fn uninstall_indexd_service(_install_dir: &Path) -> ServiceOpOutcome {
+        ServiceOpOutcome::NotInstalled
+    }
+    pub fn launch_app(_exe_path: &Path) -> Result<()> {
+        Ok(())
+    }
+    pub fn schedule_self_delete(_uninstall_exe: &Path, _install_dir: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub use platform::{
+    attach_parent_console_if_cli, create_shortcut, current_user_sid_string,
+    detect_existing_installs, install_or_replace_indexd_service, is_elevated, launch_app,
+    query_indexd_service, relaunch_elevated, remove_uninstall_registry,
+    replace_staged_indexd_and_reinstall, schedule_self_delete, set_autolaunch,
+    set_window_icon_from_exe, stop_indexd_service_and_wait, stop_running_app,
+    uninstall_indexd_service, write_uninstall_registry,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validate_install_dir_and_purge_guard() {
+        for invalid in [
+            Path::new(""),
+            Path::new("relative/nianlai"),
+            Path::new(r"C:\"),
+            Path::new(r"\\server\share\nianlai"),
+            Path::new(r"C:\Windows"),
+            Path::new(r"C:\Program Files"),
+            Path::new(r"C:\Users\demo\..\nianlai"),
+        ] {
+            assert!(
+                validate_install_dir(invalid).is_err(),
+                "expected validate_install_dir to reject {}",
+                invalid.display()
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let valid_dir = tmp.path().join("nianlai-test");
+        assert!(validate_install_dir(&valid_dir).is_ok());
+
+        // Safe purge guard strictly requires absolute path ending with nookloom\nianlai.
+        let safe_data = tmp.path().join("nookloom").join("nianlai");
+        assert!(is_safe_purge_data_dir(&safe_data));
+        fs::create_dir_all(&safe_data).unwrap();
+        fs::write(safe_data.join("cache.db"), b"x").unwrap();
+        assert!(purge_user_data_dir(&safe_data).unwrap());
+        assert!(!safe_data.exists());
+
+        for unsafe_dir in [
+            tmp.path().to_path_buf(),
+            tmp.path().join("other").join("nianlai"),
+            tmp.path().join("nookloom").join("other"),
+            tmp.path().join("nookloom").join("nianlai").join("child"),
+            PathBuf::from("nookloom/nianlai"),
+            PathBuf::from(r"\\server\share\nookloom\nianlai"),
+            PathBuf::from(r"C:\a\..\nookloom\nianlai"),
+        ] {
+            assert!(
+                !is_safe_purge_data_dir(&unsafe_dir),
+                "expected is_safe_purge_data_dir to reject {}",
+                unsafe_dir.display()
+            );
+            assert!(purge_user_data_dir(&unsafe_dir).is_err());
+        }
+
+        assert!(is_safe_cmd_arg_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Programs\nianlai\uninstall.exe"
+        )));
+        assert!(!is_safe_cmd_arg_path(Path::new(r"C:\bad&dir\uninstall.exe")));
+        assert!(!is_safe_cmd_arg_path(Path::new(r"C:\bad%dir\uninstall.exe")));
+
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files\nianlai"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files (x86)\nianlai"
+        )));
+        assert!(!is_protected_system_path(Path::new(
+            r"C:\Program Files2\nianlai"
+        )));
+        assert!(path_is_inside_dir(
+            Path::new(r"c:\program files\nianlai\nianlai-indexd.exe"),
+            Path::new(r"C:\Program Files\nianlai")
+        ));
+        assert!(!path_is_inside_dir(
+            Path::new(r"C:\Program Files\nianlai2\nianlai-indexd.exe"),
+            Path::new(r"C:\Program Files\nianlai")
+        ));
+
+        assert_eq!(quote_win_arg("simple"), "simple");
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\nianlai\"),
+            r#""C:\Program Files\nianlai\\""#
+        );
+        assert!(is_valid_sid_arg("S-1-5-21-100-200-300-1001"));
+        assert!(!is_valid_sid_arg("WD"));
+
+        let qc_sample = "[SC] QueryServiceConfig SUCCESS\n        BINARY_PATH_NAME   : \"C:\\Program Files\\nianlai\\nianlai-indexd.exe\" --service --pipe-name foo\n";
+        assert_eq!(
+            parse_sc_qc_binary_path(qc_sample),
+            Some(PathBuf::from(r"C:\Program Files\nianlai\nianlai-indexd.exe"))
+        );
+        let qc_unquoted = "        BINARY_PATH_NAME   : C:\\nianlai\\nianlai-indexd.exe --service\n";
+        assert_eq!(
+            parse_sc_qc_binary_path(qc_unquoted),
+            Some(PathBuf::from(r"C:\nianlai\nianlai-indexd.exe"))
+        );
+        assert!(parse_sc_query_is_running("        STATE              : 4  RUNNING\n"));
+        assert!(!parse_sc_query_is_running("        STATE              : 1  STOPPED\n"));
+    }
+}

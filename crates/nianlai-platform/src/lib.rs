@@ -423,4 +423,29 @@ mod tests {
         assert!(decoded.width() > 0 && decoded.width() <= 64);
         assert!(decoded.height() > 0 && decoded.height() <= 64);
     }
+
+    #[test]
+    fn file_icon_png_returns_none_for_missing_path() {
+        let thumbs = PlatformThumbnails;
+        let missing = std::path::Path::new(r"C:\definitely-nonexistent-nianlai-icon-target.exe");
+        assert!(thumbs.file_icon_png(missing, 32).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_file_icon_png_extracts_notepad_icon() {
+        let notepad = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        if !notepad.exists() {
+            return;
+        }
+        let thumbs = PlatformThumbnails;
+        let png_bytes = thumbs
+            .file_icon_png(notepad, 32)
+            .unwrap()
+            .expect("expected PNG icon bytes for notepad.exe");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png_bytes).unwrap();
+        assert!(decoded.width() > 0 && decoded.width() <= 32);
+        assert!(decoded.height() > 0 && decoded.height() <= 32);
+    }
 }

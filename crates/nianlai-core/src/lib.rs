@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(defaults.font_family, None);
         assert_eq!(defaults.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(defaults.ui_scale_percent, DEFAULT_UI_SCALE_PERCENT);
-        assert_eq!(defaults.effective_font_size_px(), 15.0);
+        assert_eq!(defaults.effective_font_size_px(), 16.0);
 
         let mut custom = AppSettings {
             theme: ThemeId::Indigo,
@@ -903,7 +903,7 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
         assert_eq!(legacy.theme, ThemeId::Dark);
         assert_eq!(legacy.font_family, None);
-        assert_eq!(legacy.font_size, 15);
+        assert_eq!(legacy.font_size, 16);
         assert_eq!(legacy.ui_scale_percent, 100);
         assert_eq!(legacy.context_menu_policy, ContextMenuPolicy::default());
         assert!(legacy.preview_routes.is_empty());

@@ -23,7 +23,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use crate::service_core::{IndexdConfig, IndexdServer, SERVICE_VERSION};
 
-const USAGE: &str = "usage: nianlai-indexd [--console | --service | --install | --uninstall] [--pipe-name <name>] [--data-dir <path>] [--allowed-sid <sid>] [--version]";
+const USAGE: &str = "usage: nianlai-indexd [--console | --service | --install | --uninstall | --reinstall] [--pipe-name <name>] [--data-dir <path>] [--allowed-sid <sid>] [--version]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DaemonMode {
@@ -31,6 +31,7 @@ enum DaemonMode {
     Service,
     Install,
     Uninstall,
+    Reinstall,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,7 @@ where
             "--service" => set_mode(DaemonMode::Service)?,
             "--install" => set_mode(DaemonMode::Install)?,
             "--uninstall" => set_mode(DaemonMode::Uninstall)?,
+            "--reinstall" => set_mode(DaemonMode::Reinstall)?,
             "--version" => parsed.version = true,
             "--pipe-name" => {
                 let value = iter
@@ -253,6 +255,21 @@ fn run() -> Result<()> {
                 Err(anyhow!("--uninstall is only supported on Windows"))
             }
         }
+        DaemonMode::Reinstall => {
+            #[cfg(windows)]
+            {
+                win_service::reinstall_service(
+                    &exe_path,
+                    &cli.pipe_name,
+                    cli.allowed_sid.as_deref(),
+                    cli.data_dir.as_deref(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                Err(anyhow!("--reinstall is only supported on Windows"))
+            }
+        }
     }
 }
 
@@ -325,5 +342,17 @@ mod tests {
         assert!(parse_cli_args(["--pipe-name", "bad\\pipe"]).is_err());
         assert!(parse_cli_args(["--data-dir", "   "]).is_err());
         assert!(parse_cli_args(["--allowed-sid", "WD"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_args_reinstall_and_conflicts() {
+        assert_eq!(
+            parse_cli_args(["--reinstall"]).unwrap().mode,
+            DaemonMode::Reinstall
+        );
+        assert!(parse_cli_args(["--reinstall", "--install"]).is_err());
+        assert!(parse_cli_args(["--reinstall", "--uninstall"]).is_err());
+        assert!(parse_cli_args(["--install", "--reinstall"]).is_err());
+        assert!(parse_cli_args(["--uninstall", "--reinstall"]).is_err());
     }
 }
