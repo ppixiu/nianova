@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use crate::contributions::{
-    CommandContribution, ContextActionContribution, HostCapability, HostClipboard, HostFileReader,
-    HostNotifier, HostThumbnailProvider, HotkeyContribution, PreviewProvider, SearchProvider,
-    SettingField, TrayEntryContribution,
+    ClipboardSubscription, CommandContribution, ContextActionContribution, HostCapability,
+    HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
+    PreviewProvider, SearchProvider, SettingField, TrayEntryContribution,
 };
-use crate::error::Result;
+use crate::error::{NianlaiError, Result};
 use crate::manifest::ExtensionManifest;
 use crate::storage::ExtensionStorage;
 
@@ -28,6 +28,27 @@ pub trait ExtensionHost {
     fn storage(&self) -> &dyn ExtensionStorage;
     /// Returns a permission-checked clipboard handle if the extension declares `ClipboardWrite`.
     fn clipboard(&self) -> Result<Arc<dyn HostClipboard>>;
+    /// Returns a permission-checked read-only clipboard handle if the extension declares `ClipboardRead`.
+    fn clipboard_reader(&self) -> Result<Arc<dyn HostClipboard>> {
+        Err(NianlaiError::PermissionDenied(
+            "clipboard reader unavailable".into(),
+        ))
+    }
+    /// Subscribes to OS clipboard change notifications if the extension declares `ClipboardRead`.
+    fn subscribe_clipboard(
+        &self,
+        _handler: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> Result<ClipboardSubscription> {
+        Err(NianlaiError::PermissionDenied(
+            "clipboard monitor unavailable".into(),
+        ))
+    }
+    /// Returns a generation-scoped storage handle if the extension declares `Storage`.
+    fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
+        Err(NianlaiError::PermissionDenied(
+            "storage handle unavailable".into(),
+        ))
+    }
     /// Returns a permission-checked read-only file handle if the extension declares `FileRead`.
     fn file_reader(&self) -> Result<Arc<dyn HostFileReader>>;
     /// Returns a permission-checked thumbnail handle if the extension declares `FileRead`.
@@ -48,4 +69,9 @@ pub trait NianlaiExtension: Send + Sync {
     }
     /// Invoked when a setting owned by this extension is updated while active.
     fn on_settings_changed(&self, _host: &dyn ExtensionHost) {}
+    /// Returns optional static PNG icon bytes configured by the plugin author at compile time.
+    /// When `None`, the host falls back to `manifest().icon_key` or the default plugin icon.
+    fn icon_png(&self) -> Option<&[u8]> {
+        None
+    }
 }

@@ -10,9 +10,10 @@ pub mod storage;
 pub mod validation;
 
 pub use contributions::{
-    ActionGroup, ChunkedTextSource, CommandContribution, CommandHandler, ContextActionContribution,
-    ContextActionSort, ContextMenuPolicy, FileChunkRead, FilePrefixRead, HostCapability,
-    HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
+    ActionGroup, ChunkedTextSource, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
+    CommandContribution, CommandHandler, ContextActionContribution, ContextActionSort,
+    ContextMenuPolicy, FileChunkRead, FilePrefixRead, HostCapability, HostClipboard,
+    HostClipboardMonitor, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
     HotkeySlotInfo, PluginContributionSummary, PreviewContent, PreviewProvider,
     PreviewProviderInfo, ResolvedContextAction, SearchProvider, SearchQuery, SearchResultItem,
     SettingField, SettingFieldKind, TextChunk, TrayEntryContribution,
@@ -438,5 +439,83 @@ mod tests {
         let thumb_back: PreviewContent =
             serde_json::from_str(&serde_json::to_string(&thumb).unwrap()).unwrap();
         assert_eq!(thumb, thumb_back);
+    }
+
+    #[test]
+    fn clipboard_types_serde_subscription_drop_and_defaults() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let payloads = vec![
+            ClipboardPayload::Text("hello 你好".into()),
+            ClipboardPayload::ImagePng {
+                png_bytes: vec![137, 80, 78, 71],
+                width: 2,
+                height: 3,
+            },
+            ClipboardPayload::Files(vec![r"C:\docs\报告.pdf".into(), r"C:\a\b.txt".into()]),
+        ];
+        for payload in payloads {
+            let json = serde_json::to_string(&payload).unwrap();
+            let back: ClipboardPayload = serde_json::from_str(&json).unwrap();
+            assert_eq!(payload, back);
+        }
+
+        let outcomes = vec![
+            ClipboardReadResult::Empty,
+            ClipboardReadResult::SensitiveSkipped,
+            ClipboardReadResult::Unsupported,
+            ClipboardReadResult::Content {
+                payload: ClipboardPayload::Text("copied".into()),
+                sequence: 42,
+            },
+        ];
+        for outcome in outcomes {
+            let json = serde_json::to_string(&outcome).unwrap();
+            let back: ClipboardReadResult = serde_json::from_str(&json).unwrap();
+            assert_eq!(outcome, back);
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let sub = ClipboardSubscription::new(move || {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(sub);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(ClipboardSubscription::noop());
+
+        struct MinimalClipboard(Arc<AtomicUsize>);
+        impl HostClipboard for MinimalClipboard {
+            fn write_text(&self, _text: &str) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let clip = MinimalClipboard(Arc::clone(&writes));
+        assert_eq!(
+            clip.write_payload(&ClipboardPayload::Text("ok".into())).unwrap(),
+            0
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            clip.write_payload(&ClipboardPayload::ImagePng {
+                png_bytes: vec![],
+                width: 0,
+                height: 0,
+            }),
+            Err(NianlaiError::Platform(_))
+        ));
+        assert!(matches!(
+            clip.write_payload(&ClipboardPayload::Files(vec![])),
+            Err(NianlaiError::Platform(_))
+        ));
+        assert_eq!(clip.read_current().unwrap(), ClipboardReadResult::Unsupported);
+        assert_eq!(clip.sequence_number(), 0);
+        assert_eq!(clip.capture_foreground_window(), None);
+        assert!(!clip.paste_to_target(Some(1)).unwrap());
     }
 }

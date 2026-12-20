@@ -9,15 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nianlai_ext_sdk::{
-    ActionGroup, CommandContribution, ContextActionContribution, ContextActionSort,
-    ContextMenuPolicy, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
-    FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostFileReader,
-    HostNotifier, HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo, HotkeySpec,
-    NianlaiError, NianlaiExtension, Permission, PluginContributionSummary, PreviewContent,
-    PreviewProvider, PreviewProviderInfo, ResolvedContextAction, Result, SearchProvider,
-    SettingField, TrayEntryContribution, validate_namespaced_id,
+    ActionGroup, BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
+    CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
+    ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
+    FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
+    HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo,
+    HotkeySpec, NianlaiError, NianlaiExtension, Permission, PluginContributionSummary,
+    PreviewContent, PreviewProvider, PreviewProviderInfo, ResolvedContextAction, Result,
+    SearchProvider, SettingField, TrayEntryContribution, validate_namespaced_id,
 };
 use nianlai_store::AppStorage;
+use parking_lot::Mutex;
 
 use crate::events::{CoreEvent, EventBus};
 use crate::hotkeys::{HotkeyBinding, HotkeyManager};
@@ -141,21 +143,131 @@ impl HostFileReader for LocalHostFileReader {
     }
 }
 
-struct PermissionCheckedClipboard {
+struct PermissionCheckedStorage {
     ext_id: String,
     active: Arc<AtomicBool>,
-    inner: Arc<dyn HostClipboard>,
+    inner: Arc<dyn ExtensionStorage>,
 }
 
-impl HostClipboard for PermissionCheckedClipboard {
-    fn write_text(&self, text: &str) -> Result<()> {
+impl PermissionCheckedStorage {
+    fn ensure_active(&self) -> Result<()> {
         if !self.active.load(Ordering::Acquire) {
             return Err(NianlaiError::PermissionDenied(format!(
                 "extension {} is not active",
                 self.ext_id
             )));
         }
+        Ok(())
+    }
+}
+
+impl ExtensionStorage for PermissionCheckedStorage {
+    fn get_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        self.ensure_active()?;
+        self.inner.get_setting_json(key)
+    }
+
+    fn set_setting_json(&self, key: &str, value: serde_json::Value) -> Result<()> {
+        self.ensure_active()?;
+        self.inner.set_setting_json(key, value)
+    }
+
+    fn remove_setting(&self, key: &str) -> Result<()> {
+        self.ensure_active()?;
+        self.inner.remove_setting(key)
+    }
+
+    fn put_blob(&self, bucket: ExtBlobBucket, key: &str, bytes: &[u8]) -> Result<BlobRef> {
+        self.ensure_active()?;
+        self.inner.put_blob(bucket, key, bytes)
+    }
+
+    fn get_blob(&self, blob: &BlobRef) -> Result<Option<Vec<u8>>> {
+        self.ensure_active()?;
+        self.inner.get_blob(blob)
+    }
+
+    fn delete_blob(&self, blob: &BlobRef) -> Result<()> {
+        self.ensure_active()?;
+        self.inner.delete_blob(blob)
+    }
+}
+
+struct PermissionCheckedClipboard {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+    can_read: bool,
+    can_write: bool,
+    inner: Arc<dyn HostClipboard>,
+}
+
+impl PermissionCheckedClipboard {
+    fn ensure_write(&self) -> Result<()> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} is not active",
+                self.ext_id
+            )));
+        }
+        if !self.can_write {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} lacks Permission::ClipboardWrite",
+                self.ext_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_read(&self) -> Result<()> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} is not active",
+                self.ext_id
+            )));
+        }
+        if !self.can_read {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} lacks Permission::ClipboardRead",
+                self.ext_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl HostClipboard for PermissionCheckedClipboard {
+    fn write_text(&self, text: &str) -> Result<()> {
+        self.ensure_write()?;
         self.inner.write_text(text)
+    }
+
+    fn write_payload(&self, payload: &ClipboardPayload) -> Result<u32> {
+        self.ensure_write()?;
+        self.inner.write_payload(payload)
+    }
+
+    fn read_current(&self) -> Result<ClipboardReadResult> {
+        self.ensure_read()?;
+        self.inner.read_current()
+    }
+
+    fn sequence_number(&self) -> u32 {
+        if !self.active.load(Ordering::Acquire) || !self.can_read {
+            return 0;
+        }
+        self.inner.sequence_number()
+    }
+
+    fn capture_foreground_window(&self) -> Option<isize> {
+        if !self.active.load(Ordering::Acquire) || !self.can_write {
+            return None;
+        }
+        self.inner.capture_foreground_window()
+    }
+
+    fn paste_to_target(&self, target_hwnd: Option<isize>) -> Result<bool> {
+        self.ensure_write()?;
+        self.inner.paste_to_target(target_hwnd)
     }
 }
 
@@ -242,6 +354,46 @@ fn checked_clipboard_for(
     Ok(Arc::new(PermissionCheckedClipboard {
         ext_id: ext_id.to_owned(),
         active: Arc::clone(active),
+        can_read: false,
+        can_write: true,
+        inner: Arc::clone(inner),
+    }))
+}
+
+fn checked_clipboard_reader_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+    inner: &Arc<dyn HostClipboard>,
+) -> Result<Arc<dyn HostClipboard>> {
+    if !permissions.contains(&Permission::ClipboardRead) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::ClipboardRead"
+        )));
+    }
+    Ok(Arc::new(PermissionCheckedClipboard {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
+        can_read: true,
+        can_write: false,
+        inner: Arc::clone(inner),
+    }))
+}
+
+fn checked_storage_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+    inner: &Arc<dyn ExtensionStorage>,
+) -> Result<Arc<dyn ExtensionStorage>> {
+    if !permissions.contains(&Permission::Storage) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::Storage"
+        )));
+    }
+    Ok(Arc::new(PermissionCheckedStorage {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
         inner: Arc::clone(inner),
     }))
 }
@@ -282,6 +434,8 @@ fn checked_thumbnail_provider_for(
     }))
 }
 
+type SharedClipboardSub = Arc<Mutex<Option<ClipboardSubscription>>>;
+
 #[derive(Default)]
 struct OwnedContributions {
     command_ids: Vec<String>,
@@ -291,6 +445,15 @@ struct OwnedContributions {
     tray_entry_ids: Vec<String>,
     settings_schema_ext_id: Option<String>,
     capabilities: Vec<HostCapability>,
+    clipboard_subs: Vec<SharedClipboardSub>,
+}
+
+impl OwnedContributions {
+    fn cancel_subscriptions(&mut self) {
+        for slot in self.clipboard_subs.drain(..) {
+            let _ = slot.lock().take();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -333,7 +496,7 @@ impl ContributionRegistries {
 struct ExtensionRecord {
     ext: Arc<dyn NianlaiExtension>,
     permissions: HashSet<Permission>,
-    storage: Box<dyn ExtensionStorage>,
+    storage: Arc<dyn ExtensionStorage>,
     active_flag: Arc<AtomicBool>,
     enabled: bool,
     active: bool,
@@ -346,15 +509,17 @@ struct ScopedExtensionHost<'a> {
     permissions: &'a HashSet<Permission>,
     active_flag: &'a Arc<AtomicBool>,
     clipboard: &'a Arc<dyn HostClipboard>,
+    clipboard_monitor: Option<&'a Arc<dyn HostClipboardMonitor>>,
     file_reader: &'a Arc<dyn HostFileReader>,
     thumbnail_provider: &'a Arc<dyn HostThumbnailProvider>,
     notifier: &'a Arc<dyn HostNotifier>,
     registries: &'a mut ContributionRegistries,
     hotkeys: &'a mut HotkeyManager,
     hotkey_overrides: &'a BTreeMap<String, HotkeySpec>,
-    storage: &'a dyn ExtensionStorage,
+    storage: &'a Arc<dyn ExtensionStorage>,
     events: &'a EventBus,
     staged: &'a mut OwnedContributions,
+    staged_subs: &'a Mutex<Vec<SharedClipboardSub>>,
 }
 
 impl ScopedExtensionHost<'_> {
@@ -512,7 +677,11 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
     }
 
     fn storage(&self) -> &dyn ExtensionStorage {
-        self.storage
+        self.storage.as_ref()
+    }
+
+    fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
+        checked_storage_for(self.ext_id, self.permissions, self.active_flag, self.storage)
     }
 
     fn clipboard(&self) -> Result<Arc<dyn HostClipboard>> {
@@ -522,6 +691,44 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
             self.active_flag,
             self.clipboard,
         )
+    }
+
+    fn clipboard_reader(&self) -> Result<Arc<dyn HostClipboard>> {
+        checked_clipboard_reader_for(
+            self.ext_id,
+            self.permissions,
+            self.active_flag,
+            self.clipboard,
+        )
+    }
+
+    fn subscribe_clipboard(
+        &self,
+        handler: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> Result<ClipboardSubscription> {
+        if !self.permissions.contains(&Permission::ClipboardRead) {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} lacks Permission::ClipboardRead",
+                self.ext_id
+            )));
+        }
+        let Some(monitor) = self.clipboard_monitor else {
+            return Err(NianlaiError::PermissionDenied(
+                "clipboard monitor unavailable".into(),
+            ));
+        };
+        let active = Arc::clone(self.active_flag);
+        let gated = Arc::new(move |seq: u32| {
+            if active.load(Ordering::Acquire) {
+                handler(seq);
+            }
+        });
+        let sub = monitor.subscribe(gated)?;
+        let shared = Arc::new(Mutex::new(Some(sub)));
+        self.staged_subs.lock().push(Arc::clone(&shared));
+        Ok(ClipboardSubscription::new(move || {
+            let _ = shared.lock().take();
+        }))
     }
 
     fn file_reader(&self) -> Result<Arc<dyn HostFileReader>> {
@@ -563,7 +770,7 @@ struct ReadOnlyExtensionHost<'a> {
     thumbnail_provider: Option<&'a Arc<dyn HostThumbnailProvider>>,
     notifier: &'a Arc<dyn HostNotifier>,
     commands: &'a BTreeMap<String, (String, CommandContribution)>,
-    storage: &'a dyn ExtensionStorage,
+    storage: &'a Arc<dyn ExtensionStorage>,
     events: &'a EventBus,
     phase: &'static str,
 }
@@ -630,7 +837,11 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
     }
 
     fn storage(&self) -> &dyn ExtensionStorage {
-        self.storage
+        self.storage.as_ref()
+    }
+
+    fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
+        checked_storage_for(self.ext_id, self.permissions, self.active_flag, self.storage)
     }
 
     fn clipboard(&self) -> Result<Arc<dyn HostClipboard>> {
@@ -641,6 +852,16 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
             )));
         };
         checked_clipboard_for(self.ext_id, self.permissions, self.active_flag, inner)
+    }
+
+    fn clipboard_reader(&self) -> Result<Arc<dyn HostClipboard>> {
+        let Some(inner) = self.clipboard else {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "clipboard reader unavailable during {}",
+                self.phase
+            )));
+        };
+        checked_clipboard_reader_for(self.ext_id, self.permissions, self.active_flag, inner)
     }
 
     fn file_reader(&self) -> Result<Arc<dyn HostFileReader>> {
@@ -696,6 +917,7 @@ pub struct ExtensionManager {
     storage: Arc<dyn AppStorage>,
     events: EventBus,
     clipboard: Arc<dyn HostClipboard>,
+    clipboard_monitor: Option<Arc<dyn HostClipboardMonitor>>,
     file_reader: Arc<dyn HostFileReader>,
     thumbnail_provider: Arc<dyn HostThumbnailProvider>,
     notifier: Arc<dyn HostNotifier>,
@@ -761,6 +983,7 @@ impl ExtensionManager {
             storage,
             events,
             clipboard,
+            clipboard_monitor: None,
             file_reader: Arc::new(LocalHostFileReader),
             thumbnail_provider,
             notifier,
@@ -774,6 +997,16 @@ impl ExtensionManager {
         }
     }
 
+    /// Configures the clipboard change monitor used by `ExtensionHost::subscribe_clipboard`.
+    pub fn set_clipboard_monitor(&mut self, monitor: Arc<dyn HostClipboardMonitor>) {
+        self.clipboard_monitor = Some(monitor);
+    }
+
+    /// Replaces the controlled [`HostClipboard`] backend exposed to extensions.
+    pub fn set_clipboard_backend(&mut self, clipboard: Arc<dyn HostClipboard>) {
+        self.clipboard = clipboard;
+    }
+
     /// Validates and registers an extension without activating it yet.
     pub fn register(&mut self, ext: Box<dyn NianlaiExtension>) -> Result<()> {
         let manifest = ext.manifest();
@@ -783,7 +1016,7 @@ impl ExtensionManager {
         if self.extensions.contains_key(&id) {
             return Err(NianlaiError::AlreadyRegistered(format!("extension {id}")));
         }
-        let storage = self.storage.for_extension(&id)?;
+        let storage: Arc<dyn ExtensionStorage> = Arc::from(self.storage.for_extension(&id)?);
         self.extensions.insert(
             id.clone(),
             ExtensionRecord {
@@ -888,6 +1121,7 @@ impl ExtensionManager {
 
     fn activate_record(&mut self, ext_id: &str) -> Result<()> {
         let mut staged = OwnedContributions::default();
+        let staged_subs = Mutex::new(Vec::new());
         // Mint a fresh active flag on each activation so handles retained across
         // deactivate/re-enable stay permanently revoked.
         let fresh_flag = Arc::new(AtomicBool::new(true));
@@ -902,18 +1136,21 @@ impl ExtensionManager {
                 permissions: &rec.permissions,
                 active_flag: &rec.active_flag,
                 clipboard: &self.clipboard,
+                clipboard_monitor: self.clipboard_monitor.as_ref(),
                 file_reader: &self.file_reader,
                 thumbnail_provider: &self.thumbnail_provider,
                 notifier: &self.notifier,
                 registries: &mut self.registries,
                 hotkeys: &mut self.hotkeys,
                 hotkey_overrides: &self.hotkey_overrides,
-                storage: rec.storage.as_ref(),
+                storage: &rec.storage,
                 events: &self.events,
                 staged: &mut staged,
+                staged_subs: &staged_subs,
             };
             rec.ext.activate(&mut host)
         };
+        staged.clipboard_subs = staged_subs.into_inner();
 
         match result {
             Ok(()) => {
@@ -929,6 +1166,7 @@ impl ExtensionManager {
             }
             Err(err) => {
                 fresh_flag.store(false, Ordering::Release);
+                staged.cancel_subscriptions();
                 self.registries.remove_owned(&staged);
                 self.hotkeys.remove_by_extension_deferred(ext_id);
                 tracing::warn!(ext_id, error = %err, "extension activation failed; rolled back");
@@ -946,7 +1184,7 @@ impl ExtensionManager {
     }
 
     fn deactivate_record(&mut self, ext_id: &str) {
-        let owned = {
+        let mut owned = {
             let rec = self
                 .extensions
                 .get_mut(ext_id)
@@ -961,7 +1199,7 @@ impl ExtensionManager {
                 thumbnail_provider: None,
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
-                storage: rec.storage.as_ref(),
+                storage: &rec.storage,
                 events: &self.events,
                 phase: "deactivation",
             };
@@ -971,6 +1209,7 @@ impl ExtensionManager {
             std::mem::take(&mut rec.owned)
         };
 
+        owned.cancel_subscriptions();
         self.registries.remove_owned(&owned);
         self.hotkeys.remove_by_extension_deferred(ext_id);
     }
@@ -989,7 +1228,7 @@ impl ExtensionManager {
                 thumbnail_provider: Some(&self.thumbnail_provider),
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
-                storage: rec.storage.as_ref(),
+                storage: &rec.storage,
                 events: &self.events,
                 phase: "settings refresh",
             };
@@ -1064,13 +1303,23 @@ impl ExtensionManager {
         }
     }
 
-    /// Returns a permission-checked clipboard handle for an active extension, if permitted.
+    /// Returns a permission-checked write-only clipboard handle for an active extension, if permitted.
     pub fn clipboard_for(&self, ext_id: &str) -> Option<Arc<dyn HostClipboard>> {
         let rec = self.extensions.get(ext_id)?;
         if !rec.active {
             return None;
         }
         checked_clipboard_for(ext_id, &rec.permissions, &rec.active_flag, &self.clipboard).ok()
+    }
+
+    /// Returns a permission-checked read-only clipboard handle for an active extension, if permitted.
+    pub fn clipboard_reader_for(&self, ext_id: &str) -> Option<Arc<dyn HostClipboard>> {
+        let rec = self.extensions.get(ext_id)?;
+        if !rec.active {
+            return None;
+        }
+        checked_clipboard_reader_for(ext_id, &rec.permissions, &rec.active_flag, &self.clipboard)
+            .ok()
     }
 
     /// Returns a permission-checked thumbnail handle for an active extension, if permitted.
@@ -1435,6 +1684,35 @@ impl ExtensionManager {
             .collect();
         entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         entries
+    }
+
+    /// Returns active tray entries owned by `Core` or `OfficialFeature` extensions,
+    /// sorted deterministically by `(order, id)`.
+    pub fn official_tray_entries(&self) -> Vec<TrayEntryContribution> {
+        let mut entries: Vec<TrayEntryContribution> = self
+            .registries
+            .tray_entries
+            .values()
+            .filter(|(ext_id, _)| {
+                self.extensions.get(ext_id).is_some_and(|rec| {
+                    rec.active
+                        && matches!(
+                            rec.ext.manifest().kind,
+                            ExtensionKind::Core | ExtensionKind::OfficialFeature
+                        )
+                })
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+        entries
+    }
+
+    /// Returns optional compile-time PNG icon bytes provided by `ext_id`, if registered.
+    pub fn plugin_icon_png(&self, ext_id: &str) -> Option<Vec<u8>> {
+        self.extensions
+            .get(ext_id)
+            .and_then(|rec| rec.ext.icon_png().map(|bytes| bytes.to_vec()))
     }
 
     /// Returns registered legacy declarative settings schemas paired with their extension ID.

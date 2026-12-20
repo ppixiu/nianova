@@ -1897,4 +1897,483 @@ mod tests {
         assert_eq!(disabled_slot.current.display(), "Alt+K");
         assert_eq!(disabled_slot.conflict_with.as_deref(), Some("启用插件热键"));
     }
+
+    #[test]
+    fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() {
+        use nianlai_ext_sdk::{
+            BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, ExtBlobBucket,
+            ExtensionStorage, HostClipboard, HostClipboardMonitor, StorageBucket,
+        };
+
+        struct FakeClipboard {
+            writes: Arc<Mutex<Vec<ClipboardPayload>>>,
+            pastes: Arc<Mutex<Vec<Option<isize>>>>,
+        }
+        impl HostClipboard for FakeClipboard {
+            fn write_text(&self, text: &str) -> Result<()> {
+                self.writes
+                    .lock()
+                    .push(ClipboardPayload::Text(text.to_owned()));
+                Ok(())
+            }
+            fn write_payload(&self, payload: &ClipboardPayload) -> Result<u32> {
+                self.writes.lock().push(payload.clone());
+                Ok(77)
+            }
+            fn read_current(&self) -> Result<ClipboardReadResult> {
+                Ok(ClipboardReadResult::Content {
+                    payload: ClipboardPayload::Text("secret".into()),
+                    sequence: 9,
+                })
+            }
+            fn sequence_number(&self) -> u32 {
+                9
+            }
+            fn capture_foreground_window(&self) -> Option<isize> {
+                Some(0x1234)
+            }
+            fn paste_to_target(&self, target_hwnd: Option<isize>) -> Result<bool> {
+                self.pastes.lock().push(target_hwnd);
+                Ok(true)
+            }
+        }
+
+        type ChangeCallback = Arc<dyn Fn(u32) + Send + Sync>;
+
+        struct FakeMonitor {
+            callbacks: Arc<Mutex<Vec<ChangeCallback>>>,
+            cancels: Arc<AtomicUsize>,
+        }
+        impl HostClipboardMonitor for FakeMonitor {
+            fn subscribe(&self, on_change: ChangeCallback) -> Result<ClipboardSubscription> {
+                self.callbacks.lock().push(on_change);
+                let cancels = Arc::clone(&self.cancels);
+                Ok(ClipboardSubscription::new(move || {
+                    cancels.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+        }
+
+        struct ClipExt {
+            manifest: ExtensionManifest,
+            writer_slot: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
+            reader_slot: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
+            storage_slot: Arc<Mutex<Option<Arc<dyn ExtensionStorage>>>>,
+            sub_slot: Arc<Mutex<Option<ClipboardSubscription>>>,
+            events: Arc<Mutex<Vec<u32>>>,
+            fail_activate: Arc<AtomicBool>,
+            hotkey: Option<HotkeyContribution>,
+        }
+        impl NianlaiExtension for ClipExt {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.manifest
+            }
+            fn declared_hotkeys(&self) -> Vec<HotkeyContribution> {
+                self.hotkey.iter().cloned().collect()
+            }
+            fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+                if let Ok(w) = host.clipboard() {
+                    *self.writer_slot.lock() = Some(w);
+                }
+                if let Ok(r) = host.clipboard_reader() {
+                    *self.reader_slot.lock() = Some(r);
+                }
+                if let Ok(s) = host.storage_handle() {
+                    *self.storage_slot.lock() = Some(s);
+                }
+                if let Some(hk) = &self.hotkey {
+                    host.register_command(CommandContribution {
+                        id: hk.command_id.clone(),
+                        title: "Clip".into(),
+                        description: "".into(),
+                        handler: Arc::new(FnCommand(Arc::new(Mutex::new(Vec::new())))),
+                    })?;
+                    host.register_hotkey(hk.clone())?;
+                }
+                if self.manifest.permissions.contains(&Permission::ClipboardRead) {
+                    let events = Arc::clone(&self.events);
+                    let sub = host.subscribe_clipboard(Arc::new(move |seq| {
+                        events.lock().push(seq);
+                    }))?;
+                    *self.sub_slot.lock() = Some(sub);
+                }
+                if self.fail_activate.load(Ordering::SeqCst) {
+                    return Err(NianlaiError::Other("partial clip failure".into()));
+                }
+                Ok(())
+            }
+            fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+        }
+
+        let (_dir, storage) = open_test_storage();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let pastes = Arc::new(Mutex::new(Vec::new()));
+        let callbacks = Arc::new(Mutex::new(Vec::new()));
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let mut mgr = ExtensionManager::new(storage, EventBus::new());
+        mgr.set_clipboard_backend(Arc::new(FakeClipboard {
+            writes: Arc::clone(&writes),
+            pastes: Arc::clone(&pastes),
+        }));
+        mgr.set_clipboard_monitor(Arc::new(FakeMonitor {
+            callbacks: Arc::clone(&callbacks),
+            cancels: Arc::clone(&cancels),
+        }));
+
+        // Writer-only extension
+        let mut w_manifest = make_manifest("official.clip-writer", ExtensionKind::OfficialExtension);
+        w_manifest.permissions = vec![Permission::ClipboardWrite];
+        let w_slot = Arc::new(Mutex::new(None));
+        let w_reader_slot = Arc::new(Mutex::new(None));
+        let w_storage_slot = Arc::new(Mutex::new(None));
+        mgr.register(Box::new(ClipExt {
+            manifest: w_manifest,
+            writer_slot: Arc::clone(&w_slot),
+            reader_slot: Arc::clone(&w_reader_slot),
+            storage_slot: Arc::clone(&w_storage_slot),
+            sub_slot: Arc::new(Mutex::new(None)),
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_activate: Arc::new(AtomicBool::new(false)),
+            hotkey: None,
+        }))
+        .unwrap();
+
+        // Reader + Storage extension with hotkey
+        let mut r_manifest = make_manifest("official.clip-reader", ExtensionKind::OfficialExtension);
+        r_manifest.permissions = vec![Permission::ClipboardRead, Permission::Storage];
+        let r_writer_slot = Arc::new(Mutex::new(None));
+        let r_slot = Arc::new(Mutex::new(None));
+        let r_storage_slot = Arc::new(Mutex::new(None));
+        let r_sub_slot = Arc::new(Mutex::new(None));
+        let r_events = Arc::new(Mutex::new(Vec::new()));
+        mgr.register(Box::new(ClipExt {
+            manifest: r_manifest,
+            writer_slot: Arc::clone(&r_writer_slot),
+            reader_slot: Arc::clone(&r_slot),
+            storage_slot: Arc::clone(&r_storage_slot),
+            sub_slot: Arc::clone(&r_sub_slot),
+            events: Arc::clone(&r_events),
+            fail_activate: Arc::new(AtomicBool::new(false)),
+            hotkey: Some(HotkeyContribution {
+                id: "official.clip-reader.toggle".into(),
+                command_id: "official.clip-reader.open".into(),
+                default_hotkey: HotkeySpec::parse("Alt+V").unwrap(),
+                description: "打开剪贴板测试".into(),
+            }),
+        }))
+        .unwrap();
+
+        // Flaky extension that fails activate after subscribing
+        let mut f_manifest = make_manifest("official.clip-flaky", ExtensionKind::OfficialExtension);
+        f_manifest.permissions = vec![Permission::ClipboardRead];
+        let f_events = Arc::new(Mutex::new(Vec::new()));
+        let f_sub_slot = Arc::new(Mutex::new(None));
+        mgr.register(Box::new(ClipExt {
+            manifest: f_manifest,
+            writer_slot: Arc::new(Mutex::new(None)),
+            reader_slot: Arc::new(Mutex::new(None)),
+            storage_slot: Arc::new(Mutex::new(None)),
+            sub_slot: Arc::clone(&f_sub_slot),
+            events: Arc::clone(&f_events),
+            fail_activate: Arc::new(AtomicBool::new(true)),
+            hotkey: None,
+        }))
+        .unwrap();
+
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        // Flaky activate rolled back and cancelled its subscription immediately even though guard is held.
+        assert_eq!(cancels.load(Ordering::SeqCst), 1);
+        assert!(f_sub_slot.lock().is_some());
+        (callbacks.lock()[1])(100);
+        assert!(f_events.lock().is_empty());
+
+        // Least-privilege separation: writer-only cannot read or use storage_handle
+        let writer = w_slot.lock().clone().unwrap();
+        assert!(w_reader_slot.lock().is_none());
+        assert!(w_storage_slot.lock().is_none());
+        assert!(mgr.clipboard_reader_for("official.clip-writer").is_none());
+        writer.write_text("hi").unwrap();
+        assert_eq!(
+            writer
+                .write_payload(&ClipboardPayload::Text("payload".into()))
+                .unwrap(),
+            77
+        );
+        assert_eq!(writer.capture_foreground_window(), Some(0x1234));
+        assert!(writer.paste_to_target(Some(0x1234)).unwrap());
+        assert!(matches!(
+            writer.read_current(),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert_eq!(writer.sequence_number(), 0);
+        assert_eq!(writes.lock().len(), 2);
+        assert_eq!(*pastes.lock(), vec![Some(0x1234)]);
+
+        // Least-privilege separation: reader-only cannot write or capture/paste
+        let reader = r_slot.lock().clone().unwrap();
+        assert!(r_writer_slot.lock().is_none());
+        assert!(mgr.clipboard_for("official.clip-reader").is_none());
+        assert!(mgr.clipboard_reader_for("official.clip-reader").is_some());
+        assert_eq!(reader.sequence_number(), 9);
+        assert_eq!(
+            reader.read_current().unwrap(),
+            ClipboardReadResult::Content {
+                payload: ClipboardPayload::Text("secret".into()),
+                sequence: 9,
+            }
+        );
+        assert!(matches!(
+            reader.write_text("nope"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            reader.write_payload(&ClipboardPayload::Text("nope".into())),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert_eq!(reader.capture_foreground_window(), None);
+        assert!(matches!(
+            reader.paste_to_target(Some(1)),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+
+        // Active storage handle works
+        let store_handle = r_storage_slot.lock().clone().unwrap();
+        store_handle
+            .set_setting_json("k", serde_json::json!(123))
+            .unwrap();
+        assert_eq!(
+            store_handle.get_setting_json("k").unwrap(),
+            Some(serde_json::json!(123))
+        );
+        let blob = store_handle
+            .put_blob(ExtBlobBucket::Data, "item.bin", b"abc")
+            .unwrap();
+        assert_eq!(store_handle.get_blob(&blob).unwrap(), Some(b"abc".to_vec()));
+
+        // Active subscription delivers events
+        let reader_cb = Arc::clone(&callbacks.lock()[0]);
+        reader_cb(1);
+        assert_eq!(*r_events.lock(), vec![1]);
+        assert_eq!(mgr.hotkeys().list().len(), 1);
+
+        // Deactivate revokes writer, reader, storage_handle, hotkey, and cancels subscription
+        // even while old returned ClipboardSubscription guard is still retained.
+        mgr.set_enabled("official.clip-writer", false).unwrap();
+        assert!(matches!(
+            writer.write_text("after"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            writer.write_payload(&ClipboardPayload::Text("after".into())),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert_eq!(writer.capture_foreground_window(), None);
+        assert!(matches!(
+            writer.paste_to_target(None),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+
+        mgr.set_enabled("official.clip-reader", false).unwrap();
+        assert_eq!(cancels.load(Ordering::SeqCst), 2);
+        assert!(mgr.hotkeys().list().is_empty());
+        assert!(matches!(
+            reader.read_current(),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert_eq!(reader.sequence_number(), 0);
+        let dummy_blob = BlobRef {
+            bucket: StorageBucket::Data,
+            namespace: "official.clip-reader".into(),
+            key: "item.bin".into(),
+        };
+        assert!(matches!(
+            store_handle.get_setting_json("k"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.set_setting_json("k", serde_json::json!(1)),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.remove_setting("k"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.put_blob(ExtBlobBucket::Data, "x.bin", b"x"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.get_blob(&dummy_blob),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.delete_blob(&dummy_blob),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        reader_cb(2);
+        assert_eq!(*r_events.lock(), vec![1]);
+
+        // Re-enable mints a fresh generation: old handles remain revoked, new subscription & hotkey work without duplicates.
+        mgr.set_enabled("official.clip-reader", true).unwrap();
+        assert_eq!(mgr.hotkeys().list().len(), 1);
+        assert_eq!(
+            mgr.all_hotkey_slots()
+                .iter()
+                .filter(|s| s.id == "official.clip-reader.toggle")
+                .count(),
+            1
+        );
+        assert!(matches!(
+            reader.read_current(),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store_handle.get_setting_json("k"),
+            Err(NianlaiError::PermissionDenied(_))
+        ));
+        reader_cb(3);
+        let fresh_cb = Arc::clone(&callbacks.lock()[2]);
+        fresh_cb(4);
+        assert_eq!(*r_events.lock(), vec![1, 4]);
+
+        // Dropping the caller's returned ClipboardSubscription immediately cancels the underlying OS subscription.
+        let held_sub = r_sub_slot.lock().take().unwrap();
+        drop(held_sub);
+        assert_eq!(cancels.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn official_tray_entries_and_plugin_icon_png_contract() {
+        struct TrayIconExtension {
+            manifest: ExtensionManifest,
+            tray_entry: Option<TrayEntryContribution>,
+            icon_png: Option<&'static [u8]>,
+        }
+
+        impl NianlaiExtension for TrayIconExtension {
+            fn manifest(&self) -> &ExtensionManifest {
+                &self.manifest
+            }
+
+            fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+                if let Some(entry) = &self.tray_entry {
+                    host.register_tray_entry(entry.clone())?;
+                }
+                Ok(())
+            }
+
+            fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+
+            fn icon_png(&self) -> Option<&[u8]> {
+                self.icon_png
+            }
+        }
+
+        const SAMPLE_ICON: &[u8] = b"\x89PNG\r\n\x1a\nfake";
+
+        let (_dir, storage) = open_test_storage();
+        let mut mgr = ExtensionManager::new(storage, EventBus::new());
+
+        mgr.register(Box::new(TrayIconExtension {
+            manifest: make_manifest("core.tray", ExtensionKind::Core),
+            tray_entry: Some(TrayEntryContribution {
+                id: "core.tray.b".into(),
+                command_id: "core.tray.open".into(),
+                label: "Core B".into(),
+                hotkey_hint: None,
+                order: 20,
+            }),
+            icon_png: None,
+        }))
+        .unwrap();
+        mgr.register(Box::new(TrayIconExtension {
+            manifest: make_manifest("official.feature-a", ExtensionKind::OfficialFeature),
+            tray_entry: Some(TrayEntryContribution {
+                id: "official.feature-a.tray".into(),
+                command_id: "official.feature-a.open".into(),
+                label: "Feature A".into(),
+                hotkey_hint: Some("Alt+1".into()),
+                order: 20,
+            }),
+            icon_png: Some(SAMPLE_ICON),
+        }))
+        .unwrap();
+        mgr.register(Box::new(TrayIconExtension {
+            manifest: make_manifest("official.feature-early", ExtensionKind::OfficialFeature),
+            tray_entry: Some(TrayEntryContribution {
+                id: "official.feature-early.tray".into(),
+                command_id: "official.feature-early.open".into(),
+                label: "Feature Early".into(),
+                hotkey_hint: None,
+                order: 10,
+            }),
+            icon_png: None,
+        }))
+        .unwrap();
+        mgr.register(Box::new(TrayIconExtension {
+            manifest: make_manifest("official.ext", ExtensionKind::OfficialExtension),
+            tray_entry: Some(TrayEntryContribution {
+                id: "official.ext.tray".into(),
+                command_id: "official.ext.open".into(),
+                label: "Official Ext".into(),
+                hotkey_hint: None,
+                order: 5,
+            }),
+            icon_png: None,
+        }))
+        .unwrap();
+        mgr.register(Box::new(TrayIconExtension {
+            manifest: make_manifest("third.party", ExtensionKind::ThirdParty),
+            tray_entry: Some(TrayEntryContribution {
+                id: "third.party.tray".into(),
+                command_id: "third.party.open".into(),
+                label: "Third Party".into(),
+                hotkey_hint: None,
+                order: 1,
+            }),
+            icon_png: None,
+        }))
+        .unwrap();
+
+        mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        // Backward-compatible tray_entries() still exposes all registered entries.
+        assert_eq!(mgr.tray_entries().len(), 5);
+
+        // official_tray_entries() filters to active Core/OfficialFeature and sorts by (order, id).
+        let official_ids: Vec<String> = mgr
+            .official_tray_entries()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            official_ids,
+            vec![
+                "official.feature-early.tray",
+                "core.tray.b",
+                "official.feature-a.tray",
+            ]
+        );
+
+        // Disabling an OfficialFeature removes its tray entry immediately.
+        mgr.set_enabled("official.feature-a", false).unwrap();
+        let after_disable_ids: Vec<String> = mgr
+            .official_tray_entries()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(
+            after_disable_ids,
+            vec!["official.feature-early.tray", "core.tray.b"]
+        );
+
+        // plugin_icon_png() returns None by default/unknown and static bytes when overridden.
+        assert_eq!(mgr.plugin_icon_png("core.tray"), None);
+        assert_eq!(mgr.plugin_icon_png("missing.ext"), None);
+        assert_eq!(
+            mgr.plugin_icon_png("official.feature-a"),
+            Some(SAMPLE_ICON.to_vec())
+        );
+    }
 }

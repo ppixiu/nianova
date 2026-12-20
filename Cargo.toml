@@ -13,6 +13,7 @@ members = [
     "crates/extensions/nianlai-ext-calc",
     "crates/extensions/nianlai-ext-preview",
     "crates/extensions/nianlai-ext-context-menu",
+    "crates/extensions/nianlai-ext-clipboard",
     "apps/nianlai-app",
     "apps/nianlai-indexd",
 ]
@@ -37,6 +38,7 @@ nianlai-ui = { path = "crates/nianlai-ui" }
 nianlai-ext-calc = { path = "crates/extensions/nianlai-ext-calc" }
 nianlai-ext-preview = { path = "crates/extensions/nianlai-ext-preview" }
 nianlai-ext-context-menu = { path = "crates/extensions/nianlai-ext-context-menu" }
+nianlai-ext-clipboard = { path = "crates/extensions/nianlai-ext-clipboard" }
 
 # External dependencies
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
@@ -65,3 +67,4 @@ auto-launch = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 windows-sys = { version = "0.101" }
 windows-service = "0.8"
+sha2 = "0.11"

@@ -17,11 +17,12 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, warn};
 
 use crate::arena::{CategoryCounts, IndexMode, IndexStats, IndexStore};
-use crate::engine::{FallbackIndexEngine, StatusCallback};
+use crate::engine::{FallbackIndexEngine, SnapshotCallback, StatusCallback};
 use crate::exclusion::{ExclusionConfig, ExclusionMatcher, RuleDiff, normalize_dir_key};
 use crate::ipc_conv::{
     category_counts_from_dto, exclusion_config_to_dto, index_mode_from_dto, rule_diff_from_dto,
 };
+use crate::snapshot::SnapshotLoadStatus;
 
 const DEFAULT_CONNECT_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -140,6 +141,62 @@ impl HybridIndexEngine {
     /// Registers a callback invoked when index status, mode, counts, or scanning state changes.
     pub fn set_status_callback(&self, cb: StatusCallback) {
         *self.shared.status_callback.lock() = Some(cb);
+    }
+
+    /// Registers a callback invoked off-lock after a local fallback full scan commits fresh data.
+    pub fn set_snapshot_callback(&self, cb: SnapshotCallback) {
+        let cb_shared = Arc::clone(&self.shared);
+        self.shared.local_fallback.set_snapshot_callback(Arc::new(move || {
+            if !cb_shared.connected.load(Ordering::Acquire)
+                && !cb_shared.in_lifecycle_transition.load(Ordering::Acquire)
+            {
+                cb();
+            }
+        }));
+    }
+
+    /// Returns `true` when the local fallback index has unsaved changes (always `false` in service mode).
+    pub fn is_snapshot_dirty(&self) -> bool {
+        if self.shared.connected.load(Ordering::Acquire) {
+            return false;
+        }
+        self.shared.local_fallback.is_snapshot_dirty()
+    }
+
+    /// Exports compact snapshot bytes from the local fallback index (returns `Ok(None)` in service mode).
+    pub fn export_snapshot_bytes(&self) -> Result<Option<Vec<u8>>> {
+        if self.shared.connected.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.shared.local_fallback.export_snapshot_bytes()
+    }
+
+    /// Loads compact snapshot bytes into the local fallback index when disconnected from `nianlai-indexd`.
+    pub fn load_snapshot_bytes(
+        &self,
+        bytes: &[u8],
+        expected_roots: &[PathBuf],
+    ) -> Result<SnapshotLoadStatus> {
+        let status = {
+            let _life = self.shared.lifecycle_lock.lock();
+            let _suppress = TransitionGuard::enter(&self.shared.in_lifecycle_transition);
+            if self.shared.connected.load(Ordering::Acquire) {
+                return Ok(SnapshotLoadStatus::MismatchedConfig);
+            }
+            let status = self
+                .shared
+                .local_fallback
+                .load_snapshot_bytes(bytes, expected_roots)?;
+            if matches!(status, SnapshotLoadStatus::Loaded { .. }) {
+                *self.shared.last_roots.write() = expected_roots.to_vec();
+                self.shared.state_version.fetch_add(1, Ordering::AcqRel);
+            }
+            status
+        };
+        if matches!(status, SnapshotLoadStatus::Loaded { .. }) {
+            notify_status(&self.shared.status_callback);
+        }
+        Ok(status)
     }
 
     /// Sets indexed root directories on `nianlai-indexd` (when connected) or starts a local scan.

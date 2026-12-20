@@ -4,9 +4,9 @@
 //! Every helper returns the underlying `gpui-kit` widget directly wherever possible so callers can
 //! chain layout, sizing, click handlers, IDs, or extra children without wrapper overhead.
 
-use gpui_kit::assets::IconName as LucideIconName;
+use gpui_kit::assets::{IconName as LucideIconName, icon_assets};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
     avatar::Avatar,
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
@@ -20,9 +20,36 @@ use gpui_kit::component::{
     tag::Tag,
 };
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StyleRefinement, Styled as _, div, px,
+    AnyElement, App, AssetSource as _, Div, ElementId, Entity, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString, Stateful,
+    StyleRefinement, Styled as _, StyledImage as _, div, img, px,
 };
+
+icon_assets!(
+    PluginIconAssets,
+    [
+        Search,
+        Calculator,
+        Clipboard,
+        Eye,
+        SquareMenu,
+        Camera,
+        Image,
+        Code,
+        Terminal,
+        FileText,
+        Folder,
+        Settings,
+        Sparkles,
+        Layers,
+        Wrench,
+        Package,
+        Command,
+        Palette,
+        Blocks,
+        Puzzle,
+    ]
+);
 
 use crate::tokens::{CardSurface, DesignTokens, design_tokens};
 
@@ -280,6 +307,113 @@ pub fn avatar_badge(label: impl Into<SharedString>) -> Avatar {
     Avatar::new().name(label).small()
 }
 
+/// Maps an author-configured lowercase plugin icon key to a bundled Lucide icon.
+///
+/// Input is trimmed and ASCII-lowercased; `None` or unrecognized keys fall back to
+/// [`LucideIconName::Puzzle`].
+pub fn resolve_plugin_icon(icon_key: Option<&str>) -> LucideIconName {
+    let Some(raw) = icon_key else {
+        return LucideIconName::Puzzle;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "search" => LucideIconName::Search,
+        "calculator" | "calc" => LucideIconName::Calculator,
+        "clipboard" => LucideIconName::Clipboard,
+        "preview" | "eye" => LucideIconName::Eye,
+        "menu" | "context-menu" => LucideIconName::SquareMenu,
+        "camera" | "capture" | "screenshot" => LucideIconName::Camera,
+        "image" => LucideIconName::Image,
+        "code" => LucideIconName::Code,
+        "terminal" => LucideIconName::Terminal,
+        "file" | "file-text" => LucideIconName::FileText,
+        "folder" => LucideIconName::Folder,
+        "settings" => LucideIconName::Settings,
+        "sparkles" => LucideIconName::Sparkles,
+        "layers" => LucideIconName::Layers,
+        "wrench" | "tool" => LucideIconName::Wrench,
+        "package" => LucideIconName::Package,
+        "command" => LucideIconName::Command,
+        "palette" => LucideIconName::Palette,
+        "blocks" => LucideIconName::Blocks,
+        "puzzle" => LucideIconName::Puzzle,
+        _ => LucideIconName::Puzzle,
+    }
+}
+
+fn plugin_icon_element(icon_name: LucideIconName, icon_px: f32, icon_color: Hsla) -> Icon {
+    // Load from the embedded subset so plugin icons still render when the host registers
+    // `gpui_kit::assets::Assets` instead of `AllAssets`.
+    let icon = match PluginIconAssets.load(icon_name.path().as_ref()) {
+        Ok(Some(bytes)) => Icon::default().data(&bytes),
+        _ => Icon::new(icon_name),
+    };
+    icon.with_size(px(icon_px)).text_color(icon_color)
+}
+
+/// Rounded squircle plugin icon tile governed by [`DesignTokens`] and theme tokens.
+///
+/// Renders `custom_icon` when provided (falling back to the resolved Lucide icon if decoding
+/// fails), otherwise renders the bundled SVG for [`resolve_plugin_icon`]. Custom images derive a
+/// unique element ID from `id` (`(id, "img")`) to avoid accessibility node ID collisions inside
+/// loops.
+pub fn plugin_icon_tile(
+    id: impl Into<ElementId>,
+    icon_key: Option<&str>,
+    custom_icon: Option<ImageSource>,
+    active: bool,
+    tile_px: f32,
+    cx: &App,
+) -> Stateful<Div> {
+    let tile_id = id.into();
+    let img_id = (tile_id.clone(), "img");
+    let theme = cx.theme();
+    let tokens = design_tokens(cx);
+    let (bg, border, icon_color) = if active {
+        (
+            theme.primary.opacity(tokens.accent_tint_opacity),
+            theme
+                .primary
+                .opacity((tokens.accent_tint_opacity + 0.08).min(1.0)),
+            theme.primary,
+        )
+    } else {
+        (theme.muted, theme.border, theme.muted_foreground)
+    };
+
+    let icon_name = resolve_plugin_icon(icon_key);
+    let icon_px = (tile_px * 0.52).round();
+    let img_px = (tile_px - 8.0).max(0.0);
+
+    let tile = div()
+        .id(tile_id)
+        .w(px(tile_px))
+        .h(px(tile_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .rounded(px(tokens.input_radius))
+        .bg(bg)
+        .border_1()
+        .border_color(border);
+
+    if let Some(source) = custom_icon {
+        tile.child(
+            img(source)
+                .id(img_id)
+                .w(px(img_px))
+                .h(px(img_px))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    plugin_icon_element(icon_name, icon_px, icon_color).into_any_element()
+                }),
+        )
+    } else {
+        tile.child(plugin_icon_element(icon_name, icon_px, icon_color))
+    }
+}
+
 /// Linear horizontal progress bar wrapping `gpui_kit::component::progress::Progress`.
 ///
 /// Always pass a unique `id` when multiple progress bars render side by side.
@@ -328,4 +462,55 @@ pub fn nav_item(
         });
     }
     item.child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_plugin_icon_maps_aliases_and_falls_back_to_puzzle() {
+        let cases = [
+            (Some("search"), LucideIconName::Search),
+            (Some("  SEARCH "), LucideIconName::Search),
+            (Some("calculator"), LucideIconName::Calculator),
+            (Some("calc"), LucideIconName::Calculator),
+            (Some("clipboard"), LucideIconName::Clipboard),
+            (Some("preview"), LucideIconName::Eye),
+            (Some("eye"), LucideIconName::Eye),
+            (Some("menu"), LucideIconName::SquareMenu),
+            (Some("context-menu"), LucideIconName::SquareMenu),
+            (Some("camera"), LucideIconName::Camera),
+            (Some("capture"), LucideIconName::Camera),
+            (Some("screenshot"), LucideIconName::Camera),
+            (Some("image"), LucideIconName::Image),
+            (Some("code"), LucideIconName::Code),
+            (Some("terminal"), LucideIconName::Terminal),
+            (Some("file"), LucideIconName::FileText),
+            (Some("file-text"), LucideIconName::FileText),
+            (Some("folder"), LucideIconName::Folder),
+            (Some("settings"), LucideIconName::Settings),
+            (Some("sparkles"), LucideIconName::Sparkles),
+            (Some("layers"), LucideIconName::Layers),
+            (Some("wrench"), LucideIconName::Wrench),
+            (Some("tool"), LucideIconName::Wrench),
+            (Some("package"), LucideIconName::Package),
+            (Some("command"), LucideIconName::Command),
+            (Some("palette"), LucideIconName::Palette),
+            (Some("blocks"), LucideIconName::Blocks),
+            (Some("puzzle"), LucideIconName::Puzzle),
+            (Some("unknown-key"), LucideIconName::Puzzle),
+            (Some(""), LucideIconName::Puzzle),
+            (None, LucideIconName::Puzzle),
+        ];
+
+        for (key, expected) in cases {
+            let actual = resolve_plugin_icon(key);
+            assert_eq!(actual, expected, "key={key:?}");
+            assert!(
+                matches!(PluginIconAssets.load(actual.path().as_ref()), Ok(Some(_))),
+                "missing embedded SVG for {actual:?}"
+            );
+        }
+    }
 }

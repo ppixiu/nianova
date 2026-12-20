@@ -1,0 +1,1200 @@
+//! Optional GPUI popup panel and settings panel owned by `official.clipboard`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, StyledExt as _,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    scroll::ScrollableElement as _,
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Image,
+    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, img, open_window, point, px, size,
+};
+use nianlai_ext_sdk::{NianlaiError, Result};
+use nianlai_ui_sdk::design::{
+    chip, danger_button, design_tokens, empty_state, kbd, outlined_card, primary_button,
+    progress_bar, secondary_button, separator, setting_row, status_badge, surface_card,
+    tonal_button,
+};
+use nianlai_ui_sdk::{
+    ExtensionUiContext, SettingsPanelFactory, WindowAnchorRect, WindowSlotContext,
+    WindowSlotFactory,
+};
+use parking_lot::Mutex;
+
+use crate::model::{
+    CMD_CLIPBOARD_TOGGLE, ClipboardFilter, ClipboardRecord, ClipboardRecordKind,
+    ClipboardSettings, EXT_CLIPBOARD_ID, MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS,
+    MAX_STORAGE_MB_PRESETS, format_bytes, format_short_time,
+};
+use crate::{ClipboardService, store};
+
+const POPUP_WIDTH_DP: f32 = 540.0;
+const POPUP_HEIGHT_DP: f32 = 620.0;
+const POPUP_MARGIN_DP: f32 = 24.0;
+const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(250);
+const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+fn compute_popup_bounds(work: Option<WindowAnchorRect>) -> Bounds<gpui_kit::Pixels> {
+    if let Some(r) = work.filter(|r| r.w > 0.0 && r.h > 0.0) {
+        let w = POPUP_WIDTH_DP.min((r.w - POPUP_MARGIN_DP * 2.0).max(320.0));
+        let h = POPUP_HEIGHT_DP.min((r.h - POPUP_MARGIN_DP * 2.0).max(360.0));
+        let x = r.x + (r.w - w) * 0.5;
+        let y = r.y + (r.h - h) * 0.5;
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    } else {
+        Bounds::new(
+            point(px(160.0), px(120.0)),
+            size(px(POPUP_WIDTH_DP), px(POPUP_HEIGHT_DP)),
+        )
+    }
+}
+
+/// Standalone popup window factory bound to [`CMD_CLIPBOARD_TOGGLE`].
+pub struct ClipboardWindowFactory {
+    service: Arc<ClipboardService>,
+    open_window: Arc<Mutex<Option<AnyWindowHandle>>>,
+    opening: Arc<AtomicBool>,
+}
+
+impl ClipboardWindowFactory {
+    pub fn new(service: Arc<ClipboardService>) -> Self {
+        Self {
+            service,
+            open_window: Arc::new(Mutex::new(None)),
+            opening: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn try_close_existing(&self, cx: &mut App) -> bool {
+        let existing = self.open_window.lock().take();
+        if let Some(handle) = existing {
+            return handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok();
+        }
+        false
+    }
+}
+
+impl WindowSlotFactory for ClipboardWindowFactory {
+    fn command_id(&self) -> &str {
+        CMD_CLIPBOARD_TOGGLE
+    }
+
+    fn extension_id(&self) -> &str {
+        EXT_CLIPBOARD_ID
+    }
+
+    fn open(&self, _payload: Option<&str>, _cx: &mut App) -> Result<()> {
+        Err(NianlaiError::InvalidInput(
+            "clipboard popup requires host window context".into(),
+        ))
+    }
+
+    fn open_with_context(
+        &self,
+        _payload: Option<&str>,
+        ctx: &WindowSlotContext,
+        cx: &mut App,
+    ) -> Result<()> {
+        if self.try_close_existing(cx) {
+            return Ok(());
+        }
+        if self
+            .opening
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let target_hwnd = ctx
+            .ui
+            .clipboard
+            .as_ref()
+            .and_then(|c| c.capture_foreground_window());
+        let work_rect = ctx.window_actions.active_monitor_bounds();
+        let bounds = compute_popup_bounds(work_rect);
+        let display_id = work_rect.and_then(|r| ctx.window_actions.display_id_for_rect(&r, cx));
+
+        let options = WindowOptions {
+            kind: WindowKind::PopUp,
+            titlebar: None,
+            focus: true,
+            show: true,
+            display_id,
+            window_background: WindowBackgroundAppearance::Opaque,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+
+        let service = Arc::clone(&self.service);
+        let window_slot = Arc::clone(&self.open_window);
+        let opening = Arc::clone(&self.opening);
+        let window_actions = Arc::clone(&ctx.window_actions);
+        let allow_blur_hide = ctx.allow_blur_hide;
+        let hotkey_hint = ctx.hotkey_hint.clone();
+
+        cx.spawn(async move |cx| {
+            let task = cx.update(|cx| {
+                let svc_view = Arc::clone(&service);
+                let slot_view = Arc::clone(&window_slot);
+                let actions_view = Arc::clone(&window_actions);
+                let hint_view = hotkey_hint.clone();
+                open_window(options, cx, move |window, cx| {
+                    actions_view.force_foreground_window(window, cx);
+                    cx.new(|cx| {
+                        ClipboardView::new(
+                            svc_view,
+                            slot_view,
+                            target_hwnd,
+                            allow_blur_hide,
+                            hint_view,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            });
+            let opened = task.await;
+            opening.store(false, Ordering::Release);
+            match opened {
+                Ok((handle, _)) => {
+                    *window_slot.lock() = Some(handle);
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to open clipboard popup window");
+                }
+            }
+        })
+        .detach();
+
+        Ok(())
+    }
+
+    fn close_window(&self, cx: &mut App) {
+        let _ = self.try_close_existing(cx);
+    }
+}
+
+/// Interactive clipboard history popup surface.
+pub struct ClipboardView {
+    service: Arc<ClipboardService>,
+    window_slot: Arc<Mutex<Option<AnyWindowHandle>>>,
+    target_hwnd: Option<isize>,
+    allow_blur_hide: bool,
+    hotkey_hint: Option<String>,
+    shown_at: Instant,
+    last_version: u64,
+    initial_close_gen: u64,
+    input_state: Entity<InputState>,
+    query: String,
+    filter: ClipboardFilter,
+    records: Vec<ClipboardRecord>,
+    selected_idx: usize,
+    expanded_id: Option<String>,
+    image_cache: HashMap<String, Option<ImageSource>>,
+    image_loading: HashSet<String>,
+    closing: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ClipboardView {
+    fn new(
+        service: Arc<ClipboardService>,
+        window_slot: Arc<Mutex<Option<AnyWindowHandle>>>,
+        target_hwnd: Option<isize>,
+        allow_blur_hide: bool,
+        hotkey_hint: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索剪切板历史"));
+        input_state.update(cx, |state, cx| state.focus(window, cx));
+        let input_for_frame = input_state.clone();
+        window.on_next_frame(move |window, cx| {
+            input_for_frame.update(cx, |state, cx| state.focus(window, cx));
+        });
+
+        let sub_input = cx.subscribe_in(&input_state, window, |this, state, event: &InputEvent, window, cx| {
+            match event {
+                InputEvent::Change => {
+                    this.query = state.read(cx).value().to_string();
+                    this.refresh_records(cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.activate_selected(window, cx);
+                }
+                _ => {}
+            }
+        });
+
+        let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !this.allow_blur_hide || this.closing {
+                return;
+            }
+            if !window.is_window_active() && this.shown_at.elapsed() >= BLUR_GRACE_PERIOD {
+                this.close_self(window, cx);
+            }
+        });
+
+        let last_version = service.version();
+        let initial_close_gen = service.ui_close_generation();
+        let records = service.snapshot_records(ClipboardFilter::All, "");
+
+        let weak = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        let svc_poll = Arc::clone(&service);
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(REFRESH_POLL_INTERVAL).await;
+                let close_gen = svc_poll.ui_close_generation();
+                let ver = svc_poll.version();
+                let result = weak.update(cx, |this, cx| {
+                    if this.closing {
+                        return (false, false);
+                    }
+                    if close_gen != this.initial_close_gen {
+                        this.closing = true;
+                        let _ = this.window_slot.lock().take();
+                        return (false, true);
+                    }
+                    if ver != this.last_version {
+                        this.last_version = ver;
+                        this.refresh_records(cx);
+                    }
+                    (true, false)
+                });
+                match result {
+                    Ok((true, false)) => {}
+                    Ok((_, true)) => {
+                        let _ = win_handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+
+        let mut view = Self {
+            service,
+            window_slot,
+            target_hwnd,
+            allow_blur_hide,
+            hotkey_hint,
+            shown_at: Instant::now(),
+            last_version,
+            initial_close_gen,
+            input_state,
+            query: String::new(),
+            filter: ClipboardFilter::All,
+            records,
+            selected_idx: 0,
+            expanded_id: None,
+            image_cache: HashMap::new(),
+            image_loading: HashSet::new(),
+            closing: false,
+            _subscriptions: vec![sub_input, sub_activation],
+        };
+        view.prefetch_visible_images(cx);
+        view
+    }
+
+    fn close_self(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        let _ = self.window_slot.lock().take();
+        window.remove_window();
+    }
+
+    fn refresh_records(&mut self, cx: &mut Context<Self>) {
+        self.last_version = self.service.version();
+        self.records = self.service.snapshot_records(self.filter, &self.query);
+        if self.records.is_empty() {
+            self.selected_idx = 0;
+            self.expanded_id = None;
+        } else {
+            self.selected_idx = self.selected_idx.min(self.records.len() - 1);
+            if let Some(exp) = &self.expanded_id
+                && !self.records.iter().any(|r| &r.id == exp)
+            {
+                self.expanded_id = None;
+            }
+        }
+        let alive_ids: HashSet<&str> = self.records.iter().map(|r| r.id.as_str()).collect();
+        self.image_cache.retain(|k, _| alive_ids.contains(k.as_str()));
+        self.prefetch_visible_images(cx);
+        cx.notify();
+    }
+
+    fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
+        for rec in self.records.iter().take(40) {
+            if !matches!(rec.kind, ClipboardRecordKind::Image { .. }) {
+                continue;
+            }
+            if self.image_cache.contains_key(&rec.id) || self.image_loading.contains(&rec.id) {
+                continue;
+            }
+            self.image_loading.insert(rec.id.clone());
+            let rec_clone = rec.clone();
+            let svc = Arc::clone(&self.service);
+            let rec_id = rec.id.clone();
+            cx.spawn(async move |this, cx| {
+                let raw_bytes = cx
+                    .background_executor()
+                    .spawn(async move { svc.read_preview_image(&rec_clone) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let decoded = raw_bytes.map(|bytes| {
+                        ImageSource::Image(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+                    });
+                    view.image_loading.remove(&rec_id);
+                    view.image_cache.insert(rec_id, decoded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn trigger_copy_or_paste(
+        &mut self,
+        record_id: String,
+        paste: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let svc = Arc::clone(&self.service);
+        let target_hwnd = self.target_hwnd;
+        if paste && let Some(win) = window {
+            self.close_self(win, cx);
+        }
+        let _ = std::thread::Builder::new()
+            .name("nianlai-clipboard-apply".into())
+            .spawn(move || {
+                if let Err(err) = svc.copy_or_paste_record(&record_id, paste, target_hwnd) {
+                    tracing::warn!(error = %err, paste, "clipboard apply action failed");
+                }
+            });
+    }
+
+    fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rec) = self.records.get(self.selected_idx) else {
+            return;
+        };
+        let paste = self.service.settings().paste_after_select;
+        let rec_id = rec.id.clone();
+        self.trigger_copy_or_paste(rec_id, paste, Some(window), cx);
+    }
+
+    fn toggle_pin_by_id(&mut self, record_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.service.toggle_pin(record_id) {
+            tracing::warn!(error = %err, "failed to toggle clipboard pin");
+            return;
+        }
+        self.refresh_records(cx);
+    }
+
+    fn delete_by_id(&mut self, record_id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.service.delete_record(record_id) {
+            tracing::warn!(error = %err, "failed to delete clipboard record");
+            return;
+        }
+        self.refresh_records(cx);
+    }
+}
+
+impl Render for ClipboardView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let surface = theme.secondary;
+        let tokens = design_tokens(cx);
+        let (total_count, _, _) = self.service.stats();
+        let paste_default = self.service.settings().paste_after_select;
+
+        let mut filter_row = div().flex().items_center().gap_1p5().flex_wrap();
+        for &filter in ClipboardFilter::all() {
+            let selected = self.filter == filter;
+            filter_row = filter_row.child(
+                div()
+                    .id(SharedString::from(format!("clip-filter-{}", filter.label())))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.filter = filter;
+                        this.refresh_records(cx);
+                    }))
+                    .child(chip(filter.label(), selected, cx)),
+            );
+        }
+
+        let mut list_content = div().w_full().flex().flex_col().gap_2();
+        if self.records.is_empty() {
+            let title = if self.query.trim().is_empty() {
+                "暂无剪切板记录"
+            } else {
+                "未找到匹配记录"
+            };
+            let desc = if self.query.trim().is_empty() {
+                "复制文本、图片或文件后将自动出现在这里"
+            } else {
+                "尝试更换关键词或切换筛选标签"
+            };
+            list_content = list_content.child(
+                div()
+                    .w_full()
+                    .py_10()
+                    .flex()
+                    .justify_center()
+                    .child(empty_state(title, desc)),
+            );
+        } else {
+            for (idx, rec) in self.records.iter().enumerate() {
+                let is_selected = idx == self.selected_idx;
+                let is_expanded = self.expanded_id.as_deref() == Some(rec.id.as_str());
+                let rec_id = rec.id.clone();
+                let rec_id_click = rec_id.clone();
+                let rec_id_paste = rec_id.clone();
+                let rec_id_copy = rec_id.clone();
+                let rec_id_pin = rec_id.clone();
+                let rec_id_del = rec_id.clone();
+                let time_label = format_short_time(rec.updated_at);
+                let meta_label = rec.kind.detail_meta();
+                let summary = rec.kind.summary(88);
+                let kind_label = rec.kind.kind_label();
+                let cached_img = self.image_cache.get(&rec.id).cloned().flatten();
+
+                let mut header = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(status_badge(kind_label, cx))
+                            .when(rec.pinned, |el| el.child(chip("已固定", true, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(meta_label)
+                                    .id(SharedString::from(format!("clip-meta-{rec_id}")))
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .child(
+                                Label::new(time_label)
+                                    .id(SharedString::from(format!("clip-time-{rec_id}")))
+                                    .text_xs()
+                                    .text_color(muted),
+                            ),
+                    );
+
+                if let ClipboardRecordKind::Image { .. } = &rec.kind
+                    && let Some(src) = cached_img.clone()
+                    && !is_expanded
+                {
+                    header = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            img(src)
+                                .id(SharedString::from(format!("clip-thumb-{rec_id}")))
+                                .w(px(56.0))
+                                .h(px(40.0))
+                                .rounded(px(6.0))
+                                .object_fit(ObjectFit::Contain)
+                                .with_fallback({
+                                    let fb_id = format!("clip-thumb-fb-{rec_id}");
+                                    move || {
+                                        Label::new("图片")
+                                            .id(SharedString::from(fb_id.clone()))
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .into_any_element()
+                                    }
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().child(header));
+                }
+
+                let mut body = div().w_full().flex().flex_col().gap_2().child(header).child(
+                    Label::new(summary)
+                        .id(SharedString::from(format!("clip-summary-{rec_id}")))
+                        .text_sm()
+                        .text_color(fg)
+                        .whitespace_normal(),
+                );
+
+                if is_expanded {
+                    body = body.child(separator());
+                    match &rec.kind {
+                        ClipboardRecordKind::Text { text, .. } => {
+                            let preview_text = if text.chars().count() > 2000 {
+                                let head: String = text.chars().take(2000).collect();
+                                format!("{head}\n…")
+                            } else {
+                                text.clone()
+                            };
+                            body = body.child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(180.0))
+                                    .overflow_hidden()
+                                    .p_2()
+                                    .rounded(px(8.0))
+                                    .bg(surface)
+                                    .child(
+                                        Label::new(preview_text)
+                                            .id(SharedString::from(format!(
+                                                "clip-fulltext-{rec_id}"
+                                            )))
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .whitespace_normal(),
+                                    ),
+                            );
+                        }
+                        ClipboardRecordKind::Image { .. } => {
+                            if let Some(src) = cached_img {
+                                body = body.child(
+                                    div()
+                                        .w_full()
+                                        .h(px(180.0))
+                                        .rounded(px(8.0))
+                                        .bg(surface)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .child(
+                                            img(src)
+                                                .id(SharedString::from(format!(
+                                                    "clip-preview-{rec_id}"
+                                                )))
+                                                .max_w_full()
+                                                .max_h_full()
+                                                .object_fit(ObjectFit::Contain)
+                                                .with_fallback({
+                                                    let fb_id = format!("clip-preview-fb-{rec_id}");
+                                                    move || {
+                                                        Label::new("图片预览不可用")
+                                                            .id(SharedString::from(fb_id.clone()))
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .into_any_element()
+                                                    }
+                                                }),
+                                        ),
+                                );
+                            } else {
+                                body = body.child(
+                                    Label::new("正在加载图片预览…")
+                                        .id(SharedString::from(format!(
+                                            "clip-img-loading-{rec_id}"
+                                        )))
+                                        .text_xs()
+                                        .text_color(muted),
+                                );
+                            }
+                        }
+                        ClipboardRecordKind::Files { paths } => {
+                            let mut file_list = div().w_full().flex().flex_col().gap_1();
+                            for (fi, path) in paths.iter().take(12).enumerate() {
+                                file_list = file_list.child(
+                                    Label::new(path.clone())
+                                        .id(SharedString::from(format!(
+                                            "clip-file-{rec_id}-{fi}"
+                                        )))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .whitespace_normal(),
+                                );
+                            }
+                            if paths.len() > 12 {
+                                file_list = file_list.child(
+                                    Label::new(format!("… 其余 {} 个项目", paths.len() - 12))
+                                        .id(SharedString::from(format!(
+                                            "clip-file-more-{rec_id}"
+                                        )))
+                                        .text_xs()
+                                        .text_color(muted),
+                                );
+                            }
+                            body = body.child(file_list);
+                        }
+                    }
+
+                    let pin_label = if rec.pinned { "取消固定" } else { "固定" };
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                primary_button(
+                                    SharedString::from(format!("clip-act-paste-{rec_id}")),
+                                    "粘贴",
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.trigger_copy_or_paste(
+                                            rec_id_paste.clone(),
+                                            true,
+                                            Some(window),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                tonal_button(
+                                    SharedString::from(format!("clip-act-copy-{rec_id}")),
+                                    "复制",
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_copy_or_paste(
+                                        rec_id_copy.clone(),
+                                        false,
+                                        None,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                secondary_button(
+                                    SharedString::from(format!("clip-act-pin-{rec_id}")),
+                                    pin_label,
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_pin_by_id(&rec_id_pin, cx);
+                                })),
+                            )
+                            .child(
+                                danger_button(
+                                    SharedString::from(format!("clip-act-del-{rec_id}")),
+                                    "删除",
+                                    cx,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_by_id(&rec_id_del, cx);
+                                })),
+                            ),
+                    );
+                }
+
+                let card_id = SharedString::from(format!("clip-card-{rec_id}"));
+                let card = if is_selected || is_expanded {
+                    outlined_card(cx).id(card_id)
+                } else {
+                    surface_card(cx).id(card_id)
+                };
+
+                list_content = list_content.child(
+                    div()
+                        .id(SharedString::from(format!("clip-row-{rec_id}")))
+                        .w_full()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_idx = idx;
+                            if this.expanded_id.as_deref() == Some(rec_id_click.as_str()) {
+                                this.expanded_id = None;
+                            } else {
+                                this.expanded_id = Some(rec_id_click.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(card.child(body)),
+                );
+            }
+        }
+
+        let footer_action = if paste_default {
+            "Enter 粘贴"
+        } else {
+            "Enter 复制"
+        };
+
+        div()
+            .id("clipboard-popup-root")
+            .role(Role::Group)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(bg)
+            .text_color(fg)
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let ctrl = ev.keystroke.modifiers.control;
+                match key {
+                    "escape" => {
+                        if this.expanded_id.is_some() {
+                            this.expanded_id = None;
+                            cx.notify();
+                        } else if !this.query.is_empty() {
+                            this.query.clear();
+                            this.input_state
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.refresh_records(cx);
+                        } else {
+                            this.close_self(window, cx);
+                        }
+                    }
+                    "up" => {
+                        if this.selected_idx > 0 {
+                            this.selected_idx -= 1;
+                            cx.notify();
+                        }
+                    }
+                    "down" => {
+                        if this.selected_idx + 1 < this.records.len() {
+                            this.selected_idx += 1;
+                            cx.notify();
+                        }
+                    }
+                    "enter" => {
+                        this.activate_selected(window, cx);
+                    }
+                    "delete" if ctrl || this.query.is_empty() => {
+                        if let Some(rec) = this.records.get(this.selected_idx).cloned() {
+                            this.delete_by_id(&rec.id, cx);
+                        }
+                    }
+                    "p" if ctrl => {
+                        if let Some(rec) = this.records.get(this.selected_idx).cloned() {
+                            this.toggle_pin_by_id(&rec.id, cx);
+                        }
+                    }
+                    "c" if ctrl && this.query.is_empty() => {
+                        if let Some(rec) = this.records.get(this.selected_idx).cloned() {
+                            this.trigger_copy_or_paste(rec.id, false, None, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(38.0))
+                                    .px_3()
+                                    .rounded(px(tokens.input_radius))
+                                    .bg(surface)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Input::new(&self.input_state)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .cleanable(true),
+                                    ),
+                            )
+                            .child(status_badge(format!("{total_count} 条"), cx)),
+                    )
+                    .child(filter_row),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("clipboard-history-scroll")
+                            .size_full()
+                            .p_3()
+                            .overflow_y_scrollbar()
+                            .child(list_content),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(kbd(footer_action))
+                            .child(kbd("Ctrl+P 固定"))
+                            .child(kbd("Esc 关闭")),
+                    )
+                    .child(
+                        Label::new(
+                            self.hotkey_hint
+                                .clone()
+                                .unwrap_or_else(|| "未绑定".to_owned()),
+                        )
+                        .id("clipboard-footer-hotkey")
+                        .text_xs()
+                        .text_color(muted),
+                    ),
+            )
+    }
+}
+
+/// Plugin-owned settings panel for `official.clipboard`.
+pub struct ClipboardSettingsPanel {
+    service: Arc<ClipboardService>,
+    confirm_clear: Arc<AtomicBool>,
+}
+
+impl ClipboardSettingsPanel {
+    pub fn new(service: Arc<ClipboardService>) -> Self {
+        Self {
+            service,
+            confirm_clear: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+fn persist_settings(ctx: &ExtensionUiContext, next: &ClipboardSettings, cx: &mut App) {
+    if let Err(err) = store::save_settings(ctx.storage.as_ref(), next) {
+        if let Some(notifier) = &ctx.notifier {
+            notifier.notify(&format!("保存剪切板设置失败：{err}"));
+        }
+        return;
+    }
+    ctx.notify_settings_changed(cx);
+    cx.refresh_windows();
+}
+
+impl SettingsPanelFactory for ClipboardSettingsPanel {
+    fn extension_id(&self) -> &str {
+        EXT_CLIPBOARD_ID
+    }
+
+    fn render_panel(
+        &self,
+        ctx: &ExtensionUiContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let settings = store::load_settings(ctx.storage.as_ref());
+        let (total, pinned, used_bytes) = self.service.stats();
+        let max_bytes = settings.max_storage_bytes().max(1);
+        let pct = ((used_bytes as f64 / max_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+
+        let mut items_presets = div().flex().items_center().gap_1p5();
+        for &preset in MAX_ITEMS_PRESETS {
+            let ctx_c = ctx.clone();
+            let next = ClipboardSettings {
+                max_items: preset,
+                ..settings.clone()
+            };
+            items_presets = items_presets.child(
+                div()
+                    .id(SharedString::from(format!("clip-set-items-{preset}")))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        persist_settings(&ctx_c, &next, cx);
+                    })
+                    .child(chip(format!("{preset} 条"), settings.max_items == preset, cx)),
+            );
+        }
+
+        let mut storage_presets = div().flex().items_center().gap_1p5();
+        for &preset in MAX_STORAGE_MB_PRESETS {
+            let ctx_c = ctx.clone();
+            let next = ClipboardSettings {
+                max_storage_mb: preset,
+                ..settings.clone()
+            };
+            storage_presets = storage_presets.child(
+                div()
+                    .id(SharedString::from(format!("clip-set-storage-{preset}")))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        persist_settings(&ctx_c, &next, cx);
+                    })
+                    .child(chip(
+                        format!("{preset} MB"),
+                        settings.max_storage_mb == preset,
+                        cx,
+                    )),
+            );
+        }
+
+        let mut image_presets = div().flex().items_center().gap_1p5();
+        for &preset in MAX_IMAGE_MB_PRESETS {
+            let ctx_c = ctx.clone();
+            let next = ClipboardSettings {
+                max_image_mb: preset,
+                ..settings.clone()
+            };
+            image_presets = image_presets.child(
+                div()
+                    .id(SharedString::from(format!("clip-set-image-{preset}")))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        persist_settings(&ctx_c, &next, cx);
+                    })
+                    .child(chip(
+                        format!("{preset} MB"),
+                        settings.max_image_mb == preset,
+                        cx,
+                    )),
+            );
+        }
+
+        let ctx_paste = ctx.clone();
+        let s_paste = settings.clone();
+        let paste_switch = Switch::new("clip-set-paste-switch")
+            .checked(settings.paste_after_select)
+            .on_change(move |checked: &bool, _, cx| {
+                let next = ClipboardSettings {
+                    paste_after_select: *checked,
+                    ..s_paste.clone()
+                };
+                persist_settings(&ctx_paste, &next, cx);
+            });
+
+        let ctx_sens = ctx.clone();
+        let s_sens = settings.clone();
+        let sensitive_switch = Switch::new("clip-set-sensitive-switch")
+            .checked(settings.skip_sensitive)
+            .on_change(move |checked: &bool, _, cx| {
+                let next = ClipboardSettings {
+                    skip_sensitive: *checked,
+                    ..s_sens.clone()
+                };
+                persist_settings(&ctx_sens, &next, cx);
+            });
+
+        let ctx_dedup = ctx.clone();
+        let s_dedup = settings.clone();
+        let dedup_switch = Switch::new("clip-set-dedup-switch")
+            .checked(settings.dedup_update_time)
+            .on_change(move |checked: &bool, _, cx| {
+                let next = ClipboardSettings {
+                    dedup_update_time: *checked,
+                    ..s_dedup.clone()
+                };
+                persist_settings(&ctx_dedup, &next, cx);
+            });
+
+        let confirming = self.confirm_clear.load(Ordering::Acquire);
+        let unpinned_count = total.saturating_sub(pinned);
+        let clear_control = if confirming {
+            let confirm_flag = Arc::clone(&self.confirm_clear);
+            let confirm_flag_cancel = Arc::clone(&self.confirm_clear);
+            let svc_clear = Arc::clone(&self.service);
+            let ctx_clear = ctx.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    danger_button("clip-clear-confirm", "确认清空", cx).on_click(
+                        move |_, _, cx| {
+                            confirm_flag.store(false, Ordering::Release);
+                            match svc_clear.clear_unpinned() {
+                                Ok(removed) => {
+                                    if let Some(notifier) = &ctx_clear.notifier {
+                                        notifier.notify(&format!(
+                                            "已清空 {removed} 条未固定剪切板记录"
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(notifier) = &ctx_clear.notifier {
+                                        notifier.notify(&format!("清空失败：{err}"));
+                                    }
+                                }
+                            }
+                            cx.refresh_windows();
+                        },
+                    ),
+                )
+                .child(
+                    secondary_button("clip-clear-cancel", "取消", cx).on_click(
+                        move |_, _, cx| {
+                            confirm_flag_cancel.store(false, Ordering::Release);
+                            cx.refresh_windows();
+                        },
+                    ),
+                )
+                .into_any_element()
+        } else {
+            let confirm_flag = Arc::clone(&self.confirm_clear);
+            secondary_button("clip-clear-trigger", "清空未固定历史", cx)
+                .disabled(unpinned_count == 0)
+                .on_click(move |_, _, cx| {
+                    confirm_flag.store(true, Ordering::Release);
+                    cx.refresh_windows();
+                })
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(format!(
+                                    "当前 {total} 条 · 已固定 {pinned} 条"
+                                ))
+                                .id("clip-stats-count")
+                                .text_sm()
+                                .font_medium()
+                                .text_color(fg),
+                            )
+                            .child(
+                                Label::new(format!(
+                                    "{} / {} MB",
+                                    format_bytes(used_bytes),
+                                    settings.max_storage_mb
+                                ))
+                                .id("clip-stats-bytes")
+                                .text_xs()
+                                .text_color(muted),
+                            ),
+                    )
+                    .child(progress_bar("clipboard-storage-progress", pct)),
+            )
+            .child(separator())
+            .child(setting_row(
+                "clip-row-max-items",
+                "最大历史条数",
+                Some(SharedString::from("超出时仅淘汰最早的未固定记录")),
+                items_presets,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-max-storage",
+                "总存储上限",
+                Some(SharedString::from("包含历史文本与图片原图占用")),
+                storage_presets,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-max-image",
+                "单图上限",
+                Some(SharedString::from("超过此体积的图片将自动跳过不入库")),
+                image_presets,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-paste",
+                "选中后自动粘贴",
+                Some(SharedString::from("按下回车后关闭面板并粘贴至先前窗口")),
+                paste_switch,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-sensitive",
+                "跳过敏感内容",
+                Some(SharedString::from(
+                    "遵守系统剪贴板隐私标记，跳过密码管理器等敏感复制",
+                )),
+                sensitive_switch,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-dedup-time",
+                "重复复制更新时间戳",
+                Some(SharedString::from("再次复制相同内容时将其置顶到最新位置")),
+                dedup_switch,
+                cx,
+            ))
+            .child(separator())
+            .child(setting_row(
+                "clip-row-clear",
+                "清空历史记录",
+                Some(SharedString::from("保留已收藏固定的记录及其图片文件")),
+                clear_control,
+                cx,
+            ))
+            .into_any_element()
+    }
+}

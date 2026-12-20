@@ -4793,6 +4793,7 @@ dependencies = [
  "gpui-kit",
  "nianlai-core",
  "nianlai-ext-calc",
+ "nianlai-ext-clipboard",
  "nianlai-ext-context-menu",
  "nianlai-ext-preview",
  "nianlai-ext-sdk",
@@ -4843,6 +4844,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nianlai-ext-clipboard"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "gpui-kit",
+ "image",
+ "nianlai-core",
+ "nianlai-ext-sdk",
+ "nianlai-store",
+ "nianlai-ui-sdk",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "nianlai-ext-context-menu"
 version = "0.1.0"
 dependencies = [
@@ -4887,6 +4907,7 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "parking_lot",
+ "postcard",
  "rayon",
  "serde",
  "tempfile",

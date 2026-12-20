@@ -500,4 +500,68 @@ mod tests {
         assert_eq!(chunks.back().unwrap().next_offset, 60);
         assert!(chunks.back().unwrap().eof);
     }
+
+    #[test]
+    fn window_slot_context_and_platform_actions_smoke() {
+        use std::sync::Arc;
+        use nianlai_ext_sdk::{BlobRef, ExtBlobBucket, ExtensionStorage, NianlaiError};
+        use nianlai_ui_sdk::{ExtensionUiContext, HostWindowActions, WindowSlotContext};
+        use runtime::PlatformHostWindowActions;
+
+        struct StubStorage;
+        impl ExtensionStorage for StubStorage {
+            fn get_setting_json(&self, _key: &str) -> nianlai_ext_sdk::Result<Option<Value>> {
+                Ok(None)
+            }
+            fn set_setting_json(&self, _key: &str, _value: Value) -> nianlai_ext_sdk::Result<()> {
+                Ok(())
+            }
+            fn remove_setting(&self, _key: &str) -> nianlai_ext_sdk::Result<()> {
+                Ok(())
+            }
+            fn put_blob(
+                &self,
+                _bucket: ExtBlobBucket,
+                _key: &str,
+                _bytes: &[u8],
+            ) -> nianlai_ext_sdk::Result<BlobRef> {
+                Err(NianlaiError::InvalidInput("unused".into()))
+            }
+            fn get_blob(&self, _blob: &BlobRef) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn delete_blob(&self, _blob: &BlobRef) -> nianlai_ext_sdk::Result<()> {
+                Ok(())
+            }
+        }
+
+        let actions: Arc<dyn HostWindowActions> = Arc::new(PlatformHostWindowActions);
+        if let Some(bounds) = actions.active_monitor_bounds() {
+            assert!(bounds.w > 0.0);
+            assert!(bounds.h > 0.0);
+            assert!(bounds.dpi > 0);
+        }
+
+        let ui = ExtensionUiContext::new(
+            "alpha.tool",
+            Arc::new(StubStorage),
+            None,
+            None,
+            Arc::new(|_| {}),
+        );
+        let ctx = WindowSlotContext::new(ui, actions, false);
+        assert_eq!(ctx.ui.extension_id, "alpha.tool");
+        assert!(!ctx.allow_blur_hide);
+    }
+
+    #[test]
+    fn compute_tray_popover_height_scales_and_caps_at_four_entries() {
+        use tray_popover::{POPOVER_HEIGHT_DP, compute_tray_popover_height};
+
+        assert_eq!(compute_tray_popover_height(0), POPOVER_HEIGHT_DP);
+        assert_eq!(compute_tray_popover_height(1), 360.0);
+        assert_eq!(compute_tray_popover_height(2), 400.0);
+        assert_eq!(compute_tray_popover_height(4), 480.0);
+        assert_eq!(compute_tray_popover_height(10), 480.0);
+    }
 }

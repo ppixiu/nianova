@@ -30,9 +30,19 @@ pub fn register_builtin_extensions(
         nianlai_ext_context_menu::ContextMenuExtension::new(),
     ))?;
 
+    let clipboard_ext = nianlai_ext_clipboard::ClipboardExtension::new();
+    let clipboard_svc = clipboard_ext.service();
+    manager.register(Box::new(clipboard_ext))?;
+
     ui_registry.register_settings_panel(Arc::new(nianlai_ext_calc::ui::CalcSettingsPanel::new()))?;
     ui_registry.register_settings_panel(Arc::new(
         nianlai_ext_preview::ui::PreviewSettingsPanel::new(),
+    ))?;
+    ui_registry.register_window_factory(Arc::new(
+        nianlai_ext_clipboard::ui::ClipboardWindowFactory::new(Arc::clone(&clipboard_svc)),
+    ))?;
+    ui_registry.register_settings_panel(Arc::new(
+        nianlai_ext_clipboard::ui::ClipboardSettingsPanel::new(clipboard_svc),
     ))?;
     Ok(())
 }

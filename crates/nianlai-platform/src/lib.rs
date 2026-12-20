@@ -25,7 +25,9 @@ pub use ipc::{
     validate_pipe_name, validate_sid_string,
 };
 pub use traits::{
-    AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
+    AppDirsBackend, ClipboardBackend, ClipboardListenerGuard, ClipboardPayload,
+    ClipboardReadOutcome, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard,
+    ThumbnailProvider,
 };
 pub use tray::TrayBackend;
 pub use types::{
@@ -41,23 +43,23 @@ pub use usn::{
 
 #[cfg(target_os = "windows")]
 pub use windows::{
-    WindowsAppDirs as PlatformAppDirs, WindowsFileOps as PlatformFileOps,
-    WindowsThumbnailProvider as PlatformThumbnails, WindowsWindowShim as PlatformWindow,
-    try_acquire_single_instance,
+    WindowsAppDirs as PlatformAppDirs, WindowsClipboard as PlatformClipboard,
+    WindowsFileOps as PlatformFileOps, WindowsThumbnailProvider as PlatformThumbnails,
+    WindowsWindowShim as PlatformWindow, try_acquire_single_instance,
 };
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    MacosAppDirs as PlatformAppDirs, MacosFileOps as PlatformFileOps,
-    MacosThumbnailProvider as PlatformThumbnails, MacosWindowShim as PlatformWindow,
-    try_acquire_single_instance,
+    MacosAppDirs as PlatformAppDirs, MacosClipboard as PlatformClipboard,
+    MacosFileOps as PlatformFileOps, MacosThumbnailProvider as PlatformThumbnails,
+    MacosWindowShim as PlatformWindow, try_acquire_single_instance,
 };
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    LinuxAppDirs as PlatformAppDirs, LinuxFileOps as PlatformFileOps,
-    LinuxThumbnailProvider as PlatformThumbnails, LinuxWindowShim as PlatformWindow,
-    try_acquire_single_instance,
+    LinuxAppDirs as PlatformAppDirs, LinuxClipboard as PlatformClipboard,
+    LinuxFileOps as PlatformFileOps, LinuxThumbnailProvider as PlatformThumbnails,
+    LinuxWindowShim as PlatformWindow, try_acquire_single_instance,
 };
 
 #[cfg(test)]

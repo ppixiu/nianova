@@ -81,6 +81,77 @@ pub trait ThumbnailProvider: Send + Sync {
     fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>>;
 }
 
+/// Cross-platform clipboard content representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Text(String),
+    ImagePng {
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Files(Vec<PathBuf>),
+}
+
+/// Result of inspecting the system clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardReadOutcome {
+    Empty,
+    SensitiveSkipped,
+    Unsupported,
+    Content {
+        payload: ClipboardPayload,
+        sequence: u32,
+    },
+}
+
+/// Drop-guard that stops and joins the background clipboard listener thread.
+pub struct ClipboardListenerGuard {
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ClipboardListenerGuard {
+    pub(crate) fn new(stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            stop: Some(Box::new(stop)),
+        }
+    }
+}
+
+impl Drop for ClipboardListenerGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+/// Cross-platform clipboard access, change monitoring, and optional paste synthesis.
+pub trait ClipboardBackend: Send + Sync {
+    /// Returns the OS clipboard change sequence number (or `0` if unsupported).
+    fn sequence_number(&self) -> u32;
+
+    /// Reads the current clipboard content while respecting OS sensitive-content markers.
+    fn read(&self) -> Result<ClipboardReadOutcome>;
+
+    /// Writes `payload` to the system clipboard and returns the OS sequence number after closing.
+    fn write(&self, payload: &ClipboardPayload) -> Result<u32>;
+
+    /// Returns the currently focused window handle integer, if available.
+    fn foreground_window(&self) -> Option<isize>;
+
+    /// Attempts to focus `target_hwnd` (if provided) and synthesize a paste shortcut.
+    ///
+    /// Returns `Ok(false)` when blocked by privilege isolation, focus rules, or platform limits.
+    fn paste_to_window(&self, target_hwnd: Option<isize>) -> Result<bool>;
+
+    /// Starts a dedicated OS listener that invokes `on_change(sequence)` on clipboard updates.
+    fn start_listener(
+        &self,
+        on_change: Box<dyn Fn(u32) + Send + Sync>,
+    ) -> Result<ClipboardListenerGuard>;
+}
+
 /// Drop-guard holding an OS single-instance lock scoped to a normalized data root path.
 pub struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]

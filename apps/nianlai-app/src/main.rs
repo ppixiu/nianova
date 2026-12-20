@@ -11,21 +11,24 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
-use gpui_kit::{ClipboardItem, QuitMode};
+use gpui_kit::QuitMode;
 use nianlai_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN,
     CMD_FILE_RENAME, CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN,
     CoreCommandCallback, CoreEvent, EventBus, ExtensionManager,
 };
 use nianlai_ext_sdk::{
-    BlobRef, FileCategory, FileEntry, HostClipboard, HostNotifier, HostThumbnailProvider,
-    NianlaiError, StorageBucket,
+    BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
+    HostClipboard, HostClipboardMonitor, HostNotifier, HostThumbnailProvider, NianlaiError,
+    StorageBucket,
 };
-use nianlai_index::{DEFAULT_PIPE_NAME, HybridIndexEngine};
+use nianlai_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
 use nianlai_platform::{
-    AppDirsBackend, AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, HotkeyEvent,
-    PlatformAppDirs, PlatformFileOps, PlatformThumbnails, ThumbnailProvider, TrayBackend,
-    TrayEvent, TrayMouseButton, try_acquire_single_instance,
+    AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
+    ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
+    GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
+    PlatformThumbnails, ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton,
+    try_acquire_single_instance,
 };
 use nianlai_store::{AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths};
 use nianlai_ui::{
@@ -56,23 +59,102 @@ enum CoreCommandMsg {
         cmd_id: String,
         payload: Option<String>,
     },
-    WriteClipboardText {
-        text: String,
-    },
     NotifyStatus {
         message: String,
     },
 }
 
-struct ChannelHostClipboard(async_channel::Sender<CoreCommandMsg>);
+struct NativeHostClipboard(Arc<PlatformClipboard>);
 
-impl HostClipboard for ChannelHostClipboard {
+fn to_platform_payload(payload: &ClipboardPayload) -> PlatformClipboardPayload {
+    match payload {
+        ClipboardPayload::Text(text) => PlatformClipboardPayload::Text(text.clone()),
+        ClipboardPayload::ImagePng {
+            png_bytes,
+            width,
+            height,
+        } => PlatformClipboardPayload::ImagePng {
+            png_bytes: png_bytes.clone(),
+            width: *width,
+            height: *height,
+        },
+        ClipboardPayload::Files(paths) => {
+            PlatformClipboardPayload::Files(paths.iter().map(PathBuf::from).collect())
+        }
+    }
+}
+
+fn from_platform_outcome(outcome: ClipboardReadOutcome) -> ClipboardReadResult {
+    match outcome {
+        ClipboardReadOutcome::Empty => ClipboardReadResult::Empty,
+        ClipboardReadOutcome::SensitiveSkipped => ClipboardReadResult::SensitiveSkipped,
+        ClipboardReadOutcome::Unsupported => ClipboardReadResult::Unsupported,
+        ClipboardReadOutcome::Content { payload, sequence } => ClipboardReadResult::Content {
+            payload: match payload {
+                PlatformClipboardPayload::Text(text) => ClipboardPayload::Text(text),
+                PlatformClipboardPayload::ImagePng {
+                    png_bytes,
+                    width,
+                    height,
+                } => ClipboardPayload::ImagePng {
+                    png_bytes,
+                    width,
+                    height,
+                },
+                PlatformClipboardPayload::Files(paths) => ClipboardPayload::Files(
+                    paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                ),
+            },
+            sequence,
+        },
+    }
+}
+
+impl HostClipboard for NativeHostClipboard {
     fn write_text(&self, text: &str) -> nianlai_ext_sdk::Result<()> {
         self.0
-            .try_send(CoreCommandMsg::WriteClipboardText {
-                text: text.to_owned(),
-            })
-            .map_err(|err| NianlaiError::Platform(format!("failed to enqueue clipboard write: {err}")))
+            .write(&PlatformClipboardPayload::Text(text.to_owned()))
+            .map(|_| ())
+    }
+
+    fn write_payload(&self, payload: &ClipboardPayload) -> nianlai_ext_sdk::Result<u32> {
+        self.0.write(&to_platform_payload(payload))
+    }
+
+    fn read_current(&self) -> nianlai_ext_sdk::Result<ClipboardReadResult> {
+        self.0.read().map(from_platform_outcome)
+    }
+
+    fn sequence_number(&self) -> u32 {
+        self.0.sequence_number()
+    }
+
+    fn capture_foreground_window(&self) -> Option<isize> {
+        self.0.foreground_window()
+    }
+
+    fn paste_to_target(&self, target_hwnd: Option<isize>) -> nianlai_ext_sdk::Result<bool> {
+        self.0.paste_to_window(target_hwnd)
+    }
+}
+
+struct NativeHostClipboardMonitor(Arc<PlatformClipboard>);
+
+impl HostClipboardMonitor for NativeHostClipboardMonitor {
+    fn subscribe(
+        &self,
+        on_change: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> nianlai_ext_sdk::Result<ClipboardSubscription> {
+        let guard: ClipboardListenerGuard = self
+            .0
+            .start_listener(Box::new(move |seq| on_change(seq)))?;
+        let slot = Arc::new(Mutex::new(Some(guard)));
+        Ok(ClipboardSubscription::new(move || {
+            let _ = slot.lock().take();
+        }))
     }
 }
 
@@ -87,6 +169,25 @@ impl HostNotifier for ChannelHostNotifier {
 }
 
 const THUMBNAIL_CACHE_NAMESPACE: &str = "thumbnails";
+const INDEX_CACHE_NAMESPACE: &str = "index";
+const INDEX_SNAPSHOT_KEY: &str = "fallback-snapshot.bin";
+
+fn save_index_snapshot_once(engine: &HybridIndexEngine, store: &dyn BlobStore) {
+    match engine.export_snapshot_bytes() {
+        Ok(Some(bytes)) => match store.put(INDEX_SNAPSHOT_KEY, &bytes) {
+            Ok(_) => {
+                tracing::info!(bytes = bytes.len(), "saved fallback index snapshot");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to write fallback index snapshot");
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to export fallback index snapshot");
+        }
+    }
+}
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
@@ -395,6 +496,48 @@ fn run(cli: CliArgs) -> Result<()> {
         let _ = tx_idx.try_send(AppSignal::IndexStatusChanged);
     }));
 
+    let index_cache_store: Option<Arc<dyn BlobStore>> = match storage
+        .blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE)
+    {
+        Ok(store) => Some(Arc::from(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "index cache bucket unavailable; snapshot disabled");
+            None
+        }
+    };
+    if !cli.smoke_test
+        && let Some(cache_store) = index_cache_store.clone()
+    {
+        let engine_for_snap = Arc::clone(&index_engine);
+        let save_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        index_engine.set_snapshot_callback(Arc::new(move || {
+            if save_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let engine_bg = Arc::clone(&engine_for_snap);
+            let store_bg = Arc::clone(&cache_store);
+            let flag_bg = Arc::clone(&save_in_flight);
+            if let Err(err) = std::thread::Builder::new()
+                .name("nianlai-index-snap".into())
+                .spawn(move || {
+                    loop {
+                        save_index_snapshot_once(&engine_bg, store_bg.as_ref());
+                        flag_bg.store(false, std::sync::atomic::Ordering::Release);
+                        if !engine_bg.is_snapshot_dirty() {
+                            break;
+                        }
+                        if flag_bg.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            break;
+                        }
+                    }
+                })
+            {
+                save_in_flight.store(false, std::sync::atomic::Ordering::Release);
+                tracing::warn!(error = %err, "failed to spawn index snapshot thread");
+            }
+        }));
+    }
+
     let cmd_tx_cb = cmd_tx.clone();
     let core_callback: CoreCommandCallback = Arc::new(move |cmd_id, payload| {
         cmd_tx_cb
@@ -407,7 +550,11 @@ fn run(cli: CliArgs) -> Result<()> {
             })
     });
 
-    let host_clipboard: Arc<dyn HostClipboard> = Arc::new(ChannelHostClipboard(cmd_tx.clone()));
+    let platform_clipboard = Arc::new(PlatformClipboard);
+    let host_clipboard: Arc<dyn HostClipboard> =
+        Arc::new(NativeHostClipboard(Arc::clone(&platform_clipboard)));
+    let host_clipboard_monitor: Arc<dyn HostClipboardMonitor> =
+        Arc::new(NativeHostClipboardMonitor(platform_clipboard));
     let host_notifier: Arc<dyn HostNotifier> = Arc::new(ChannelHostNotifier(cmd_tx));
     let thumbnail_cache: Option<Arc<dyn BlobStore>> = match storage
         .blobs(StorageBucket::Cache, THUMBNAIL_CACHE_NAMESPACE)
@@ -429,6 +576,7 @@ fn run(cli: CliArgs) -> Result<()> {
         host_notifier,
         host_thumbnails,
     );
+    manager.set_clipboard_monitor(host_clipboard_monitor);
     manager.set_context_menu_policy(settings.context_menu_policy.clone());
     manager.set_preview_routes(settings.preview_routes.clone());
     let mut ui_contributions = UiContributionRegistry::new();
@@ -455,6 +603,43 @@ fn run(cli: CliArgs) -> Result<()> {
     if !cli.smoke_test {
         let roots: Vec<PathBuf> = settings.index_roots.iter().map(PathBuf::from).collect();
         if !roots.is_empty() {
+            if let Some(ref cache_store) = index_cache_store {
+                let snap_ref = BlobRef {
+                    bucket: StorageBucket::Cache,
+                    namespace: INDEX_CACHE_NAMESPACE.to_owned(),
+                    key: INDEX_SNAPSHOT_KEY.to_owned(),
+                };
+                match cache_store.get(&snap_ref) {
+                    Ok(Some(bytes)) => match index_engine.load_snapshot_bytes(&bytes, &roots) {
+                        Ok(SnapshotLoadStatus::Loaded {
+                            file_count,
+                            dir_count,
+                            saved_at_ts,
+                        }) => {
+                            tracing::info!(
+                                file_count,
+                                dir_count,
+                                saved_at_ts,
+                                bytes = bytes.len(),
+                                "hydrated fallback index snapshot"
+                            );
+                        }
+                        Ok(SnapshotLoadStatus::MismatchedConfig) => {
+                            tracing::info!("fallback index snapshot skipped: roots or exclusions changed");
+                        }
+                        Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
+                            tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to load fallback index snapshot");
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to read fallback index snapshot");
+                    }
+                }
+            }
             tracing::info!(roots = ?roots, "starting initial directory scan");
             index_engine.start_full_scan(roots);
         }
@@ -470,6 +655,7 @@ fn run(cli: CliArgs) -> Result<()> {
     GlobalHotkeyBackend::set_event_handler(hotkey_tx);
     TrayBackend::set_event_handler(tray_tx);
 
+    let index_for_exit = Arc::clone(&index_engine);
     let storage_ui = storage;
     let ext_ui = ext_manager;
     let ui_contrib_ui = ui_contributions;
@@ -570,11 +756,6 @@ fn run(cli: CliArgs) -> Result<()> {
                                 dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx)
                             });
                         }
-                        CoreCommandMsg::WriteClipboardText { text } => {
-                            cx.update(|cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            });
-                        }
                         CoreCommandMsg::NotifyStatus { message } => {
                             cx.update(|cx| {
                                 ctrl_cmd.set_search_status(message, cx);
@@ -609,6 +790,13 @@ fn run(cli: CliArgs) -> Result<()> {
                 tracing::info!("Nianlai ready (idle in system tray)");
             }
         });
+
+    if !smoke_mode
+        && index_for_exit.is_snapshot_dirty()
+        && let Some(ref cache_store) = index_cache_store
+    {
+        save_index_snapshot_once(&index_for_exit, cache_store.as_ref());
+    }
 
     NATIVE_HANDLES.with(|slot| {
         *slot.borrow_mut() = None;
@@ -679,6 +867,10 @@ mod tests {
     #[test]
     fn registry_registers_builtin_modules_and_routes_callbacks() {
         use nianlai_ext_calc::EXT_CALC_ID;
+        use nianlai_ext_clipboard::{
+            ACTION_CLIPBOARD_COPY_FILE, CMD_CLIPBOARD_TOGGLE, EXT_CLIPBOARD_ID,
+            HOTKEY_CLIPBOARD_TOGGLE,
+        };
         use nianlai_ext_context_menu::{CMD_COPY_NAME, EXT_CONTEXT_MENU_ID};
         use nianlai_ext_preview::EXT_PREVIEW_ID;
         use nianlai_ext_sdk::{
@@ -747,12 +939,24 @@ mod tests {
         assert!(manager.is_enabled(EXT_CALC_ID));
         assert!(manager.is_enabled(EXT_PREVIEW_ID));
         assert!(manager.is_enabled(EXT_CONTEXT_MENU_ID));
+        assert!(manager.is_enabled(EXT_CLIPBOARD_ID));
         assert!(manager.has_capability(HostCapability::PreviewPanel));
         assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
 
         // Plugin-owned settings panels registered only for extensions with private settings.
         assert!(ui_contributions.settings_panel_for(EXT_CALC_ID).is_some());
         assert!(ui_contributions.settings_panel_for(EXT_PREVIEW_ID).is_some());
+        assert!(ui_contributions.settings_panel_for(EXT_CLIPBOARD_ID).is_some());
+        assert_eq!(
+            ui_contributions.window_commands_for(EXT_CLIPBOARD_ID),
+            vec![CMD_CLIPBOARD_TOGGLE.to_owned()]
+        );
+        assert!(
+            manager
+                .all_hotkey_slots()
+                .iter()
+                .any(|s| s.id == HOTKEY_CLIPBOARD_TOGGLE && s.default.display() == "Alt+V")
+        );
         assert!(
             ui_contributions
                 .settings_panel_for(EXT_CONTEXT_MENU_ID)
@@ -819,11 +1023,12 @@ mod tests {
         let pdf_entry = build_file_entry_from_path(&dir.path().join("doc.pdf").to_string_lossy());
         assert_eq!(manager.preview_for(&pdf_entry).unwrap(), None);
 
-        // Context menu returns 5 core + 3 advanced and respects host policy pinning.
+        // Context menu returns 5 core + 4 advanced (3 context-menu + 1 clipboard copy_file) and respects host policy pinning.
         let (core, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
         assert_eq!(core.len(), 5);
         assert!(pinned.is_empty());
-        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped.len(), 4);
+        assert!(grouped.iter().any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE));
         manager.set_context_menu_policy(ContextMenuPolicy {
             pinned_action_ids: vec![CMD_COPY_NAME.into()],
             sort_mode: ContextActionSort::Order,
@@ -831,7 +1036,7 @@ mod tests {
         let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[0].action.id, CMD_COPY_NAME);
-        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.len(), 3);
         manager
             .execute_command(CMD_COPY_NAME, Some(&txt_entry.path))
             .unwrap();
@@ -843,7 +1048,7 @@ mod tests {
         assert!(manager.search_providers().is_empty());
         assert!(manager.preview_for(&txt_entry).unwrap().is_some());
         let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
-        assert_eq!(pinned.len() + grouped.len(), 3);
+        assert_eq!(pinned.len() + grouped.len(), 4);
 
         manager.set_enabled(EXT_CONTEXT_MENU_ID, false).unwrap();
         assert!(!manager.has_capability(HostCapability::AdvancedContextMenu));
@@ -866,7 +1071,7 @@ mod tests {
         assert_eq!(manager.search_providers().len(), 1);
         let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
         assert_eq!(pinned.len(), 1);
-        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.len(), 3);
         assert!(manager.preview_for(&txt_entry).unwrap().is_some());
     }
 

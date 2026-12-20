@@ -6,6 +6,7 @@ pub mod engine;
 pub mod exclusion;
 pub mod ipc_conv;
 pub mod search;
+pub mod snapshot;
 pub mod usn_store;
 
 pub use arena::{
@@ -14,7 +15,7 @@ pub use arena::{
 };
 pub use client::HybridIndexEngine;
 pub use nianlai_ipc::{DEFAULT_PIPE_NAME, VolumeBackendStatusDto};
-pub use engine::{FallbackIndexEngine, StatusCallback, sync_scan_into_store};
+pub use engine::{FallbackIndexEngine, SnapshotCallback, StatusCallback, sync_scan_into_store};
 pub use exclusion::{
     ExclusionConfig, ExclusionMatcher, ExclusionRule, ExclusionRuleKind, RuleDiff,
     preset_rule_packs,
@@ -26,6 +27,7 @@ pub use ipc_conv::{
     rule_diff_from_dto, rule_diff_to_dto,
 };
 pub use search::SearchEngine;
+pub use snapshot::{MAX_SNAPSHOT_BYTES, SnapshotLoadStatus, exclusion_config_hash};
 pub use usn_store::UsnVolumeIndex;
 
 #[cfg(test)]

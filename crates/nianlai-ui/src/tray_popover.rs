@@ -6,6 +6,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, labe
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_core::CMD_SEARCH_TOGGLE;
+use nianlai_ext_sdk::TrayEntryContribution;
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 
 use crate::assets::nianlai_mascot_source;
@@ -17,13 +18,22 @@ use crate::runtime::{SearchMode, SettingsTab, UiController};
 
 pub const POPOVER_WIDTH_DP: f32 = 300.0;
 pub const POPOVER_HEIGHT_DP: f32 = 320.0;
+const OFFICIAL_ENTRY_ROW_DP: f32 = 40.0;
+const MAX_HEIGHT_OFFICIAL_ENTRIES: usize = 4;
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(150);
+
+/// Computes tray popover height in logical dp for `official_entry_count` active official entries.
+pub fn compute_tray_popover_height(official_entry_count: usize) -> f32 {
+    POPOVER_HEIGHT_DP
+        + (official_entry_count.min(MAX_HEIGHT_OFFICIAL_ENTRIES) as f32 * OFFICIAL_ENTRY_ROW_DP)
+}
 
 /// Custom frameless tray popover with core official quick actions and live index stats.
 pub struct TrayPopoverView {
     controller: UiController,
     focus_handle: FocusHandle,
     quick_hotkey_hint: Option<String>,
+    official_entries: Vec<(TrayEntryContribution, Option<String>)>,
     closing_by_action: bool,
     status_error: Option<String>,
     _activation_sub: Subscription,
@@ -39,6 +49,26 @@ fn read_quick_hotkey_hint(controller: &UiController) -> Option<String> {
         .into_iter()
         .find(|b| b.id == CMD_SEARCH_TOGGLE)
         .map(|b| b.current.display())
+}
+
+fn read_official_tray_entries(
+    controller: &UiController,
+) -> Vec<(TrayEntryContribution, Option<String>)> {
+    let (entries, bindings) = {
+        let mgr = controller.services().ext_manager.read();
+        (mgr.official_tray_entries(), mgr.hotkeys().list())
+    };
+    entries
+        .into_iter()
+        .map(|entry| {
+            let live_hint = bindings
+                .iter()
+                .find(|b| b.command_id == entry.command_id)
+                .map(|b| b.current.display())
+                .or_else(|| entry.hotkey_hint.clone());
+            (entry, live_hint)
+        })
+        .collect()
 }
 
 impl TrayPopoverView {
@@ -104,11 +134,13 @@ impl TrayPopoverView {
         });
 
         let quick_hotkey_hint = read_quick_hotkey_hint(&controller);
+        let official_entries = read_official_tray_entries(&controller);
 
         Self {
             controller,
             focus_handle,
             quick_hotkey_hint,
+            official_entries,
             closing_by_action: false,
             status_error: None,
             _activation_sub: activation_sub,
@@ -117,6 +149,7 @@ impl TrayPopoverView {
 
     pub fn refresh_hotkeys(&mut self, cx: &mut Context<Self>) {
         self.quick_hotkey_hint = read_quick_hotkey_hint(&self.controller);
+        self.official_entries = read_official_tray_entries(&self.controller);
         cx.notify();
     }
 
@@ -156,6 +189,8 @@ impl Render for TrayPopoverView {
         };
         let autolaunch_available = self.controller.services().autolaunch.is_some();
         let quick_hotkey_hint = self.quick_hotkey_hint.clone();
+        self.official_entries = read_official_tray_entries(&self.controller);
+        let official_entries = self.official_entries.clone();
 
         div()
             .id("tray-popover-root")
@@ -260,6 +295,37 @@ impl Render for TrayPopoverView {
                                 this.close_without_blur(window);
                                 ctrl.open_or_toggle_search(false, Some(SearchMode::Full), cx);
                             })),
+                    )
+                    .children(
+                        official_entries
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (entry, hotkey_hint))| {
+                                let cmd_id = entry.command_id;
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        tonal_button(("tray-official-entry", idx), entry.label, cx)
+                                            .flex_1()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let ctrl = this.controller.clone();
+                                                let cmd = cmd_id.clone();
+                                                this.close_without_blur(window);
+                                                if let Err(err) =
+                                                    ctrl.execute_command(&cmd, None, cx)
+                                                {
+                                                    tracing::warn!(
+                                                        cmd_id = %cmd,
+                                                        error = %err,
+                                                        "tray entry command failed"
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                    .when_some(hotkey_hint, |el, hint| el.child(kbd(hint)))
+                            }),
                     ),
             )
             .when_some(self.status_error.clone(), |el, msg| {

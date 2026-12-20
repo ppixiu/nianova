@@ -9,6 +9,7 @@ nianlai-ext-sdk.workspace = true
 nianlai-ipc.workspace = true
 nianlai-platform.workspace = true
 serde.workspace = true
+postcard.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true

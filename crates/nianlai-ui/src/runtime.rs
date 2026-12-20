@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Pixels,
-    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
     open_window, px, size,
 };
 use nianlai_core::{
@@ -25,10 +25,13 @@ use nianlai_index::{
 };
 use nianlai_platform::{
     AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
-    PlatformWindowShim as _, compute_search_rects, compute_tray_popover_rect,
+    PlatformWindowShim as _, compute_search_rects, compute_tray_popover_rect, dp_to_px,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
-use nianlai_ui_sdk::UiContributionRegistry;
+use nianlai_ui_sdk::{
+    ExtensionUiContext, HostWindowActions, UiContributionRegistry, WindowAnchorRect,
+    WindowSlotContext,
+};
 use parking_lot::RwLock;
 
 use crate::assets::apply_theme_with_typography;
@@ -37,7 +40,7 @@ use crate::format::{
 };
 use crate::search_window::SearchView;
 use crate::settings_window::SettingsView;
-use crate::tray_popover::{POPOVER_HEIGHT_DP, POPOVER_WIDTH_DP, TrayPopoverView};
+use crate::tray_popover::{POPOVER_WIDTH_DP, TrayPopoverView, compute_tray_popover_height};
 
 const TRAY_BLUR_DEBOUNCE: Duration = Duration::from_millis(150);
 const SETTINGS_WIDTH_DP: f32 = 920.0;
@@ -204,6 +207,46 @@ fn find_display_for_rect(target_phys: PhysRect, target_dpi: u32, cx: &App) -> Op
         .map(|d| (d.id(), d.visible_bounds(), d.bounds()))
         .collect();
     select_display_id(&displays, target_logical).or_else(|| cx.primary_display().map(|d| d.id()))
+}
+
+pub(crate) struct PlatformHostWindowActions;
+
+impl HostWindowActions for PlatformHostWindowActions {
+    fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
+        if work.w <= 0 || work.h <= 0 {
+            return None;
+        }
+        let effective_dpi = if dpi == 0 { 96 } else { dpi };
+        let logical = physical_to_logical_bounds(work, effective_dpi);
+        Some(WindowAnchorRect {
+            x: f32::from(logical.origin.x),
+            y: f32::from(logical.origin.y),
+            w: f32::from(logical.size.width),
+            h: f32::from(logical.size.height),
+            dpi: effective_dpi,
+        })
+    }
+
+    fn force_foreground_window(&self, window: &Window, cx: &mut App) {
+        if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
+            cx.spawn(async move |_| {
+                PlatformWindow::force_foreground(hwnd);
+            })
+            .detach();
+        }
+    }
+
+    fn display_id_for_rect(&self, rect: &WindowAnchorRect, cx: &App) -> Option<DisplayId> {
+        let effective_dpi = if rect.dpi == 0 { 96 } else { rect.dpi };
+        let phys = PhysRect {
+            x: dp_to_px(rect.x, effective_dpi),
+            y: dp_to_px(rect.y, effective_dpi),
+            w: dp_to_px(rect.w, effective_dpi).max(1),
+            h: dp_to_px(rect.h, effective_dpi).max(1),
+        };
+        find_display_for_rect(phys, effective_dpi, cx)
+    }
 }
 
 struct UiControllerInner {
@@ -515,12 +558,19 @@ impl UiController {
         } else {
             PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0)
         };
+        let official_count = self
+            .services
+            .ext_manager
+            .read()
+            .official_tray_entries()
+            .len();
+        let popover_h = compute_tray_popover_height(official_count);
         let target_phys = compute_tray_popover_rect(
             icon_rect,
             work,
             dpi,
             POPOVER_WIDTH_DP,
-            POPOVER_HEIGHT_DP,
+            popover_h,
         );
         let logical_bounds = physical_to_logical_bounds(target_phys, dpi);
 
@@ -713,6 +763,16 @@ impl UiController {
             .ext_manager
             .write()
             .set_enabled(ext_id, enabled)?;
+        if !enabled {
+            let factories = self
+                .services
+                .ui_contributions
+                .read()
+                .window_factories_for(ext_id);
+            for factory in factories {
+                factory.close_window(cx);
+            }
+        }
         {
             let mut settings = self.services.settings.write();
             if enabled {
@@ -1124,6 +1184,48 @@ impl UiController {
         Ok(())
     }
 
+    fn build_extension_ui_context(&self, ext_id: &str) -> Option<ExtensionUiContext> {
+        let storage = match self.services.storage.for_extension(ext_id) {
+            Ok(storage) => storage,
+            Err(err) => {
+                tracing::warn!(
+                    ext_id,
+                    error = %err,
+                    "failed to open scoped extension storage for UI context"
+                );
+                return None;
+            }
+        };
+        let ext_storage: Arc<dyn nianlai_ext_sdk::ExtensionStorage> = Arc::from(storage);
+        let (clipboard, notifier) = {
+            let mgr = self.services.ext_manager.read();
+            (mgr.clipboard_for(ext_id), mgr.notifier_for(ext_id))
+        };
+        let mgr_arc = Arc::clone(&self.services.ext_manager);
+        let ext_id_cb = ext_id.to_owned();
+        Some(ExtensionUiContext::new(
+            ext_id.to_owned(),
+            ext_storage,
+            clipboard,
+            notifier,
+            Arc::new(move |app| {
+                mgr_arc.write().notify_settings_changed(&ext_id_cb);
+                app.refresh_windows();
+            }),
+        ))
+    }
+
+    fn hotkey_hint_for_command(&self, cmd_id: &str) -> Option<String> {
+        self.services
+            .ext_manager
+            .read()
+            .hotkeys()
+            .list()
+            .into_iter()
+            .find(|b| b.command_id == cmd_id)
+            .map(|b| b.current.display())
+    }
+
     /// Dispatches a core command directly or delegates extension commands to [`ExtensionManager`].
     pub fn execute_command(
         &self,
@@ -1154,14 +1256,24 @@ impl UiController {
                     .ui_contributions
                     .read()
                     .window_factory_for(other);
-                if let Some(factory) = window_factory
-                    && self
-                        .services
-                        .ext_manager
-                        .read()
-                        .is_active(factory.extension_id())
-                {
-                    return factory.open(payload, cx).map_err(|err| anyhow!("{err}"));
+                if let Some(factory) = window_factory {
+                    let ext_id = factory.extension_id();
+                    let is_active = self.services.ext_manager.read().is_active(ext_id);
+                    if is_active {
+                        if let Some(ui) = self.build_extension_ui_context(ext_id) {
+                            let hotkey_hint = self.hotkey_hint_for_command(other);
+                            let slot_ctx = WindowSlotContext::new(
+                                ui,
+                                Arc::new(PlatformHostWindowActions),
+                                !self.smoke_mode(),
+                            )
+                            .with_hotkey_hint(hotkey_hint);
+                            return factory
+                                .open_with_context(payload, &slot_ctx, cx)
+                                .map_err(|err| anyhow!("{err}"));
+                        }
+                        return Err(anyhow!("无法为插件 {ext_id} 初始化窗口上下文"));
+                    }
                 }
                 self.services
                     .ext_manager
@@ -1172,9 +1284,13 @@ impl UiController {
         }
     }
 
-    /// Unregisters OS hotkeys, stops background indexing, and terminates the application.
+    /// Unregisters OS hotkeys, closes plugin windows, stops background indexing, and quits.
     pub fn quit(&self, cx: &mut App) {
         self.inner.borrow_mut().hotkey_capture_active = false;
+        let factories = self.services.ui_contributions.read().all_window_factories();
+        for factory in factories {
+            factory.close_window(cx);
+        }
         if let Some(backend) = self.services.hotkeys.clone() {
             let specs: Vec<HotkeySpec> = self
                 .inner
@@ -1347,6 +1463,36 @@ pub fn run_smoke_sequence(controller: UiController, cx: &mut App) {
         }
         cx.update(|cx| controller.close_settings(cx));
         timer(250).await;
+
+        // Step 5b: Dynamically open & close standalone windows for all active plugin factories.
+        let all_factories = controller
+            .services()
+            .ui_contributions
+            .read()
+            .all_window_factories();
+        let plugin_factories: Vec<_> = {
+            let mgr = controller.services().ext_manager.read();
+            all_factories
+                .into_iter()
+                .filter(|f| mgr.is_active(f.extension_id()))
+                .collect()
+        };
+        for factory in plugin_factories {
+            let cmd_id = factory.command_id().to_owned();
+            cx.update(|cx| {
+                if let Err(err) = controller.execute_command(&cmd_id, None, cx) {
+                    tracing::error!(
+                        cmd_id = %cmd_id,
+                        error = %err,
+                        "SMOKE: failed to open plugin window"
+                    );
+                }
+            });
+            timer(250).await;
+            cx.update(|cx| factory.close_window(cx));
+            timer(150).await;
+            tracing::info!("SMOKE: plugin window opened/closed cmd_id={cmd_id}");
+        }
 
         // Step 6: Open & close TrayPopover.
         tracing::info!("SMOKE: step 6 - open & close TrayPopover");

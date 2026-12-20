@@ -1,7 +1,10 @@
 //! Windows implementations of Nianlai platform traits.
 
+pub mod clipboard;
 pub mod ipc;
 pub mod usn;
+
+pub use clipboard::WindowsClipboard;
 
 use std::collections::HashSet;
 use std::ffi::{OsString, c_void};

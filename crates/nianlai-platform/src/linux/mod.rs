@@ -9,7 +9,9 @@ use nianlai_ext_sdk::{FileEntry, NianlaiError, Result};
 use raw_window_handle::HasWindowHandle;
 
 use crate::traits::{
-    AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
+    AppDirsBackend, ClipboardBackend, ClipboardListenerGuard, ClipboardPayload,
+    ClipboardReadOutcome, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard,
+    ThumbnailProvider,
 };
 use crate::types::PhysRect;
 use crate::usn::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnUnavailableReason};
@@ -112,6 +114,42 @@ pub struct LinuxThumbnailProvider;
 impl ThumbnailProvider for LinuxThumbnailProvider {
     fn thumbnail_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
         crate::thumbnail::fallback_thumbnail_png(path, size_px)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinuxClipboard;
+
+impl ClipboardBackend for LinuxClipboard {
+    fn sequence_number(&self) -> u32 {
+        0
+    }
+
+    fn read(&self) -> Result<ClipboardReadOutcome> {
+        Ok(ClipboardReadOutcome::Unsupported)
+    }
+
+    fn write(&self, _payload: &ClipboardPayload) -> Result<u32> {
+        Err(NianlaiError::Platform(
+            "clipboard not implemented on this platform".into(),
+        ))
+    }
+
+    fn foreground_window(&self) -> Option<isize> {
+        None
+    }
+
+    fn paste_to_window(&self, _target_hwnd: Option<isize>) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn start_listener(
+        &self,
+        _on_change: Box<dyn Fn(u32) + Send + Sync>,
+    ) -> Result<ClipboardListenerGuard> {
+        Err(NianlaiError::Platform(
+            "clipboard not implemented on this platform".into(),
+        ))
     }
 }
 

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{NianlaiError, Result};
 use crate::file::{FileCategory, FileEntry, FilePredicate};
 use crate::hotkey::HotkeySpec;
 
@@ -80,9 +80,107 @@ pub trait HostNotifier: Send + Sync {
     fn notify(&self, message: &str);
 }
 
-/// Controlled host clipboard service exposed to extensions declaring `ClipboardWrite`.
+/// Structured clipboard content exchanged between host and extensions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardPayload {
+    Text(String),
+    ImagePng {
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Files(Vec<String>),
+}
+
+/// Outcome returned when inspecting the current system clipboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardReadResult {
+    Empty,
+    SensitiveSkipped,
+    Unsupported,
+    Content {
+        payload: ClipboardPayload,
+        sequence: u32,
+    },
+}
+
+/// RAII subscription handle that cancels a clipboard listener when dropped.
+pub struct ClipboardSubscription {
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ClipboardSubscription {
+    /// Creates a subscription that invokes `cancel` once when dropped.
+    pub fn new(cancel: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cancel: Some(Box::new(cancel)),
+        }
+    }
+
+    /// Creates a no-op subscription that does nothing on drop.
+    pub fn noop() -> Self {
+        Self { cancel: None }
+    }
+}
+
+impl fmt::Debug for ClipboardSubscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClipboardSubscription")
+            .field("active", &self.cancel.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ClipboardSubscription {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+/// Controlled clipboard change monitor exposed by the host.
+pub trait HostClipboardMonitor: Send + Sync {
+    /// Subscribes to OS clipboard updates and returns a handle that stops delivery on drop.
+    fn subscribe(&self, on_change: Arc<dyn Fn(u32) + Send + Sync>) -> Result<ClipboardSubscription>;
+}
+
+/// Controlled host clipboard service exposed to extensions declaring `ClipboardRead` or `ClipboardWrite`.
 pub trait HostClipboard: Send + Sync {
     fn write_text(&self, text: &str) -> Result<()>;
+
+    /// Writes a typed payload to the clipboard and returns the new OS sequence number when available.
+    fn write_payload(&self, payload: &ClipboardPayload) -> Result<u32> {
+        match payload {
+            ClipboardPayload::Text(text) => {
+                self.write_text(text)?;
+                Ok(0)
+            }
+            ClipboardPayload::ImagePng { .. } | ClipboardPayload::Files(_) => Err(
+                NianlaiError::Platform("clipboard payload unsupported".into()),
+            ),
+        }
+    }
+
+    /// Reads the current clipboard payload while respecting OS privacy hints.
+    fn read_current(&self) -> Result<ClipboardReadResult> {
+        Ok(ClipboardReadResult::Unsupported)
+    }
+
+    /// Returns the current OS clipboard sequence number, or `0` if unavailable.
+    fn sequence_number(&self) -> u32 {
+        0
+    }
+
+    /// Captures the currently focused OS window handle, if supported.
+    fn capture_foreground_window(&self) -> Option<isize> {
+        None
+    }
+
+    /// Attempts to paste into `target_hwnd`, returning `Ok(false)` when blocked or unsupported.
+    fn paste_to_target(&self, _target_hwnd: Option<isize>) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Execution handler backing a registered command.

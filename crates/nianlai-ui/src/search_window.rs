@@ -1047,6 +1047,7 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        tracing::debug!(action_id, path = %entry.path, "executing context menu action");
         if action_id == CMD_FILE_RENAME {
             let current_name = entry.name.clone();
             self.rename_target = Some(entry.clone());
@@ -1066,6 +1067,12 @@ impl SearchView {
                 }
             }
             Err(err) => {
+                tracing::warn!(
+                    action_id,
+                    path = %entry.path,
+                    error = %err,
+                    "context menu action failed"
+                );
                 self.status_message = Some(err.to_string());
             }
         }

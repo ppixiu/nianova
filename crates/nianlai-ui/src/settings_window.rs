@@ -1,6 +1,6 @@
 //! Standalone 6-tab settings window coexisting with the search window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
@@ -22,7 +22,9 @@ use nianlai_index::{
     preset_rule_packs,
 };
 
-use crate::assets::{nianlai_icon_source, nianlai_mascot_source, theme_preview_colors};
+use crate::assets::{
+    image_source_from_png_bytes, nianlai_icon_source, nianlai_mascot_source, theme_preview_colors,
+};
 use crate::design::{
     chip, design_tokens, empty_state, ghost_button, nav_item, primary_button, scroll_area,
     secondary_button, section_header, separator, status_badge, surface_card, tonal_button,
@@ -95,6 +97,7 @@ pub struct SettingsView {
     active_tab: SettingsTab,
     pub(crate) active_feature_page: Option<FeatureSubPage>,
     pub(crate) active_plugin_id: Option<String>,
+    pub(crate) plugin_icon_cache: HashMap<String, Option<ImageSource>>,
     window_focus: FocusHandle,
     // General typography state
     font_select: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -216,11 +219,26 @@ impl SettingsView {
             }
         });
 
+        let plugin_icon_cache = {
+            let mgr = controller.services().ext_manager.read();
+            mgr.list_statuses()
+                .into_iter()
+                .map(|status| {
+                    let id = status.manifest.id;
+                    let source = mgr
+                        .plugin_icon_png(&id)
+                        .map(|bytes| image_source_from_png_bytes(&bytes));
+                    (id, source)
+                })
+                .collect()
+        };
+
         Self {
             controller,
             active_tab: initial_tab,
             active_feature_page: None,
             active_plugin_id: None,
+            plugin_icon_cache,
             window_focus,
             font_select,
             draft_roots,

@@ -11,7 +11,7 @@ use nianlai_ext_sdk::{ActionGroup, HostCapability};
 use nianlai_ui_sdk::ExtensionUiContext;
 
 use crate::design::{
-    avatar_badge, breadcrumb_back, chip, empty_state, section_header, separator, setting_row,
+    breadcrumb_back, chip, empty_state, plugin_icon_tile, section_header, separator, setting_row,
     status_badge, surface_card, tonal_button,
 };
 use crate::settings_hotkeys::render_hotkey_slot_card;
@@ -57,8 +57,11 @@ impl SettingsView {
                 let manifest = status.manifest;
                 let toggle_id = manifest.id.clone();
                 let detail_id = manifest.id.clone();
-                let display_name = manifest.display_name.clone();
                 let display_name_for_msg = manifest.display_name.clone();
+                let custom_icon = self
+                    .plugin_icon_cache
+                    .get(&manifest.id)
+                    .and_then(Clone::clone);
                 let can_disable = manifest.can_disable;
                 let enabled = status.enabled;
 
@@ -75,7 +78,14 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(avatar_badge(display_name))
+                                .child(plugin_icon_tile(
+                                    ("plugin-icon-tile", idx),
+                                    manifest.icon_key.as_deref(),
+                                    custom_icon,
+                                    enabled,
+                                    40.0,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -203,8 +213,11 @@ impl SettingsView {
         let manifest = status.manifest;
         let ext_id = manifest.id.clone();
         let toggle_id = manifest.id.clone();
-        let display_name = manifest.display_name.clone();
         let display_name_for_msg = manifest.display_name.clone();
+        let custom_icon = self
+            .plugin_icon_cache
+            .get(&ext_id)
+            .and_then(Clone::clone);
         let can_disable = manifest.can_disable;
         let enabled = status.enabled;
         let active = status.active;
@@ -320,7 +333,14 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(avatar_badge(display_name))
+                                .child(plugin_icon_tile(
+                                    "plugin-detail-icon-tile",
+                                    manifest.icon_key.as_deref(),
+                                    custom_icon,
+                                    enabled,
+                                    48.0,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()

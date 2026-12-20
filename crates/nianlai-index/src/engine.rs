@@ -18,6 +18,9 @@ use crate::exclusion::{
     ExclusionConfig, ExclusionMatcher, RuleDiff, normalize_dir_key, normalize_path_for_match,
 };
 use crate::search::SearchEngine;
+use crate::snapshot::{
+    DecodeOutcome, SnapshotLoadStatus, decode_snapshot, encode_snapshot, exclusion_config_hash,
+};
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -48,6 +51,9 @@ struct ScannedDir {
 /// Callback invoked on background threads when index status, scanning state, or counts change.
 pub type StatusCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Callback invoked off-lock after a full background scan commits fresh data to the index store.
+pub type SnapshotCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct ScanGuard {
     active_scans: Arc<AtomicUsize>,
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
@@ -64,6 +70,13 @@ impl Drop for ScanGuard {
 }
 
 fn notify_status(callback_slot: &Mutex<Option<StatusCallback>>) {
+    let cb = callback_slot.lock().clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn notify_snapshot(callback_slot: &Mutex<Option<SnapshotCallback>>) {
     let cb = callback_slot.lock().clone();
     if let Some(cb) = cb {
         cb();
@@ -116,11 +129,14 @@ pub struct FallbackIndexEngine {
     stop_flag: Arc<AtomicBool>,
     scan_gen: Arc<AtomicU64>,
     query_gen: Arc<AtomicU64>,
+    data_gen: Arc<AtomicU64>,
+    saved_gen: Arc<AtomicU64>,
     last_updated_ts: Arc<AtomicI64>,
     roots: Arc<RwLock<Vec<PathBuf>>>,
     search_engine: SearchEngine,
     watcher: Mutex<Option<RecommendedWatcher>>,
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
+    snapshot_callback: Arc<Mutex<Option<SnapshotCallback>>>,
 }
 
 impl FallbackIndexEngine {
@@ -137,17 +153,92 @@ impl FallbackIndexEngine {
             stop_flag: Arc::new(AtomicBool::new(false)),
             scan_gen: Arc::new(AtomicU64::new(0)),
             query_gen: Arc::new(AtomicU64::new(0)),
+            data_gen: Arc::new(AtomicU64::new(0)),
+            saved_gen: Arc::new(AtomicU64::new(0)),
             last_updated_ts: Arc::new(AtomicI64::new(0)),
             roots: Arc::new(RwLock::new(Vec::new())),
             search_engine: SearchEngine::new(),
             watcher: Mutex::new(None),
             status_callback: Arc::new(Mutex::new(None)),
+            snapshot_callback: Arc::new(Mutex::new(None)),
         })
     }
 
     /// Registers a callback invoked whenever index status, scanning state, or counts change.
     pub fn set_status_callback(&self, cb: StatusCallback) {
         *self.status_callback.lock() = Some(cb);
+    }
+
+    /// Registers a callback invoked off-lock after a full background scan commits new data.
+    pub fn set_snapshot_callback(&self, cb: SnapshotCallback) {
+        *self.snapshot_callback.lock() = Some(cb);
+    }
+
+    /// Returns `true` when indexed files or exclusion state changed since the last snapshot export or load.
+    pub fn is_snapshot_dirty(&self) -> bool {
+        self.data_gen.load(Ordering::Acquire) != self.saved_gen.load(Ordering::Acquire)
+    }
+
+    /// Serializes the current index store and canonical config metadata into compact binary bytes.
+    ///
+    /// Returns `Ok(None)` if no roots are configured or the index contains zero files and zero dirs.
+    pub fn export_snapshot_bytes(&self) -> Result<Option<Vec<u8>>> {
+        let (snap, captured_gen, saved_at_ts, roots, exclusion_hash) = {
+            let store = self.store.read();
+            let roots = self.roots.read().clone();
+            if roots.is_empty() || (store.is_empty() && store.dir_count() == 0) {
+                return Ok(None);
+            }
+            let exclusion_hash = exclusion_config_hash(&self.config.read());
+            let snap = store.export_snapshot()?;
+            let captured_gen = self.data_gen.load(Ordering::Acquire);
+            let saved_at_ts = self.last_updated_ts.load(Ordering::Acquire);
+            (snap, captured_gen, saved_at_ts, roots, exclusion_hash)
+        };
+
+        let bytes = encode_snapshot(saved_at_ts, &roots, exclusion_hash, snap)?;
+        self.saved_gen.fetch_max(captured_gen, Ordering::AcqRel);
+        Ok(Some(bytes))
+    }
+
+    /// Validates and hydrates the index store from compact snapshot bytes while preserving `apps`.
+    pub fn load_snapshot_bytes(
+        &self,
+        bytes: &[u8],
+        expected_roots: &[PathBuf],
+    ) -> Result<SnapshotLoadStatus> {
+        let (file_count, dir_count, saved_at_ts) = {
+            let mut store = self.store.write();
+            let payload = match decode_snapshot(bytes, expected_roots, &self.config.read()) {
+                DecodeOutcome::Payload(p) => p,
+                DecodeOutcome::MismatchedConfig => {
+                    return Ok(SnapshotLoadStatus::MismatchedConfig);
+                }
+                DecodeOutcome::InvalidOrCorrupt => {
+                    return Ok(SnapshotLoadStatus::InvalidOrCorrupt);
+                }
+            };
+            let saved_at_ts = payload.saved_at_ts;
+            let (file_count, dir_count) = match store.load_snapshot(payload.store) {
+                Ok(counts) => counts,
+                Err(err) => {
+                    warn!("rejected corrupt index snapshot: {err}");
+                    return Ok(SnapshotLoadStatus::InvalidOrCorrupt);
+                }
+            };
+            *self.roots.write() = dedup_roots(expected_roots.to_vec());
+            let cur_gen = self.data_gen.load(Ordering::Acquire);
+            self.saved_gen.store(cur_gen, Ordering::Release);
+            self.last_updated_ts.store(saved_at_ts, Ordering::Release);
+            (file_count, dir_count, saved_at_ts)
+        };
+
+        notify_status(&self.status_callback);
+        Ok(SnapshotLoadStatus::Loaded {
+            file_count,
+            dir_count,
+            saved_at_ts,
+        })
     }
 
     /// Starts a background full scan across `roots` and attaches a recursive `notify` watcher.
@@ -178,8 +269,10 @@ impl FallbackIndexEngine {
         let active_scans = Arc::clone(&self.active_scans);
         let stop_flag = Arc::clone(&self.stop_flag);
         let scan_gen = Arc::clone(&self.scan_gen);
+        let data_gen = Arc::clone(&self.data_gen);
         let last_updated_ts = Arc::clone(&self.last_updated_ts);
         let status_callback = Arc::clone(&self.status_callback);
+        let snapshot_callback = Arc::clone(&self.snapshot_callback);
         let watch_roots = roots.clone();
 
         let spawn_res = std::thread::Builder::new()
@@ -225,10 +318,12 @@ impl FallbackIndexEngine {
                 let preserved_apps = target.apps();
                 fresh.replace_apps(preserved_apps);
                 *target = fresh;
+                data_gen.fetch_add(1, Ordering::AcqRel);
                 drop(target);
 
                 last_updated_ts.store(now_unix_ts(), Ordering::Release);
                 guard.merged = true;
+                notify_snapshot(&snapshot_callback);
             });
 
         if let Err(err) = spawn_res {
@@ -245,18 +340,32 @@ impl FallbackIndexEngine {
     /// Applies updated exclusion rules incrementally, pruning in memory and rescanning only as needed.
     pub fn apply_exclusion_config(&self, next: ExclusionConfig) -> Result<RuleDiff> {
         let new_matcher = Arc::new(ExclusionMatcher::compile(&next)?);
-        let mut diff = self.config.read().diff(&next);
+        let next_hash = exclusion_config_hash(&next);
+        let (diff, pruned) = {
+            let mut store = self.store.write();
+            let prev_cfg = self.config.read().clone();
+            let prev_hash = exclusion_config_hash(&prev_cfg);
+            let mut diff = prev_cfg.diff(&next);
 
-        *self.config.write() = next;
-        *self.matcher.write() = Arc::clone(&new_matcher);
+            *self.config.write() = next;
+            *self.matcher.write() = Arc::clone(&new_matcher);
 
-        if diff.has_additions {
-            let pruned = self.store.write().prune(&new_matcher);
-            diff.newly_excluded_count = pruned;
-            self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
-            if pruned > 0 {
-                notify_status(&self.status_callback);
+            let pruned = if diff.has_additions {
+                let pruned = store.prune(&new_matcher);
+                diff.newly_excluded_count = pruned;
+                self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
+                pruned
+            } else {
+                0
+            };
+
+            if pruned > 0 || prev_hash != next_hash {
+                self.data_gen.fetch_add(1, Ordering::AcqRel);
             }
+            (diff, pruned)
+        };
+        if pruned > 0 {
+            notify_status(&self.status_callback);
         }
 
         if self.paused.load(Ordering::Acquire) {
@@ -446,6 +555,8 @@ impl FallbackIndexEngine {
         let mut fresh = IndexStore::new();
         fresh.replace_apps(preserved_apps);
         *store = fresh;
+        let cur_gen = self.data_gen.load(Ordering::Acquire);
+        self.saved_gen.store(cur_gen, Ordering::Release);
         drop(store);
         self.last_updated_ts.store(0, Ordering::Release);
     }
@@ -457,6 +568,7 @@ impl FallbackIndexEngine {
         let active_scans = Arc::clone(&self.active_scans);
         let stop_flag = Arc::clone(&self.stop_flag);
         let scan_gen = Arc::clone(&self.scan_gen);
+        let data_gen = Arc::clone(&self.data_gen);
         let expected_gen = scan_gen.load(Ordering::Acquire);
         let last_updated_ts = Arc::clone(&self.last_updated_ts);
         let status_callback = Arc::clone(&self.status_callback);
@@ -513,6 +625,7 @@ impl FallbackIndexEngine {
                 if !Arc::ptr_eq(&scan_matcher, &current_matcher) {
                     target.prune(&current_matcher);
                 }
+                data_gen.fetch_add(1, Ordering::AcqRel);
                 drop(target);
                 last_updated_ts.store(now_unix_ts(), Ordering::Release);
                 guard.merged = true;
@@ -534,6 +647,7 @@ impl FallbackIndexEngine {
         let pending_rescan = Arc::clone(&self.pending_rescan);
         let stop_flag = Arc::clone(&self.stop_flag);
         let scan_gen = Arc::clone(&self.scan_gen);
+        let data_gen = Arc::clone(&self.data_gen);
         let last_updated_ts = Arc::clone(&self.last_updated_ts);
         let status_callback = Arc::clone(&self.status_callback);
         let configured_root_keys: Vec<String> =
@@ -563,6 +677,7 @@ impl FallbackIndexEngine {
                 &stop_flag,
                 &paused,
                 &scan_gen,
+                Some(&data_gen),
                 &configured_root_keys,
                 &event,
             ) {
@@ -597,12 +712,14 @@ impl Drop for FallbackIndexEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_notify_event(
     store: &Arc<RwLock<IndexStore>>,
     matcher_slot: &Arc<RwLock<Arc<ExclusionMatcher>>>,
     stop_flag: &AtomicBool,
     paused: &AtomicBool,
     scan_gen: &AtomicU64,
+    data_gen: Option<&AtomicU64>,
     configured_root_keys: &[String],
     event: &Event,
 ) -> bool {
@@ -622,7 +739,13 @@ fn apply_notify_event(
             for path in &event.paths {
                 target.remove_path(path);
             }
-            (target.len(), target.dir_count()) != before
+            let changed = (target.len(), target.dir_count()) != before;
+            if changed
+                && let Some(dg) = data_gen
+            {
+                dg.fetch_add(1, Ordering::AcqRel);
+            }
+            changed
         }
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
             let scan_matcher = Arc::clone(&matcher_slot.read());
@@ -656,7 +779,13 @@ fn apply_notify_event(
                 &current_matcher,
                 is_root,
             );
-            removed || synced
+            let changed = removed || synced;
+            if changed
+                && let Some(dg) = data_gen
+            {
+                dg.fetch_add(1, Ordering::AcqRel);
+            }
+            changed
         }
         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any => {
             if event.paths.is_empty() {
@@ -701,6 +830,11 @@ fn apply_notify_event(
                     &current_matcher,
                     is_root,
                 );
+            }
+            if changed
+                && let Some(dg) = data_gen
+            {
+                dg.fetch_add(1, Ordering::AcqRel);
             }
             changed
         }
@@ -1411,6 +1545,7 @@ mod tests {
             &stop_flag,
             &paused,
             &scan_gen,
+            None,
             &[],
             &dir_event,
         ));
@@ -1442,6 +1577,7 @@ mod tests {
                     &stop_flag,
                     &paused,
                     &scan_gen,
+                    None,
                     &[],
                     &file_event,
                 ));

@@ -3,10 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use nianlai_ext_sdk::{FileCategory, FileEntry};
+use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exclusion::{ExclusionMatcher, normalize_dir_key, normalize_path_for_match};
+use crate::snapshot::{
+    DirNodeSnap, FileNodeSnap, IndexStoreSnapshot, category_from_u8, category_to_u8,
+};
 
 /// Sentinel parent ID indicating a root directory node.
 pub const NO_PARENT: u32 = u32::MAX;
@@ -581,6 +584,300 @@ impl IndexStore {
                 .sum::<usize>()
     }
 
+    /// Exports a compacted, tombstone-free snapshot of alive directories and files (excluding apps).
+    pub(crate) fn export_snapshot(&self) -> Result<IndexStoreSnapshot> {
+        // 0 = unknown, 1 = visiting, 2 = reachable alive & acyclic, 3 = dead/unreachable/cyclic.
+        let dir_len = self.dirs.len();
+        let mut state = vec![0u8; dir_len];
+        let mut chain = Vec::new();
+        for start in 0..dir_len {
+            if state[start] >= 2 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = start;
+            let valid = loop {
+                if !self.dirs[cur].alive {
+                    break false;
+                }
+                match state[cur] {
+                    2 => break true,
+                    3 | 1 => break false,
+                    _ => {
+                        state[cur] = 1;
+                        chain.push(cur);
+                        let parent = self.dirs[cur].parent;
+                        if parent == NO_PARENT {
+                            break true;
+                        }
+                        let parent_idx = parent as usize;
+                        if parent_idx >= dir_len {
+                            break false;
+                        }
+                        cur = parent_idx;
+                    }
+                }
+            };
+            let final_state = if valid { 2 } else { 3 };
+            for idx in chain.drain(..) {
+                state[idx] = final_state;
+            }
+        }
+
+        let mut dir_remap = vec![NO_PARENT; dir_len];
+        let mut dirs = Vec::with_capacity(self.alive_dirs);
+        let mut pool = String::new();
+        let mut ext_map: HashMap<&str, (u32, u16)> = HashMap::with_capacity(self.ext_intern.len());
+
+        for (idx, dir) in self.dirs.iter().enumerate() {
+            if state[idx] != 2 {
+                continue;
+            }
+            let new_id = u32::try_from(dirs.len()).map_err(|_| {
+                NianlaiError::InvalidInput("snapshot directory count exceeds u32::MAX".into())
+            })?;
+            if new_id == NO_PARENT {
+                return Err(NianlaiError::InvalidInput(
+                    "snapshot directory count collides with NO_PARENT".into(),
+                ));
+            }
+            dir_remap[idx] = new_id;
+            dirs.push(DirNodeSnap {
+                parent: NO_PARENT, // Remapped in the second pass below.
+                name_off: 0,
+                name_len: 0,
+                flags: dir.flags,
+            });
+        }
+
+        for (idx, dir) in self.dirs.iter().enumerate() {
+            let new_id = dir_remap[idx];
+            if new_id == NO_PARENT {
+                continue;
+            }
+            let parent = if dir.parent == NO_PARENT {
+                NO_PARENT
+            } else {
+                dir_remap[dir.parent as usize]
+            };
+            let name = slice_str(&self.pool, dir.name_off, dir.name_len);
+            let (name_off, name_len) = push_compact_str(&mut pool, name)?;
+            let snap_dir = &mut dirs[new_id as usize];
+            snap_dir.parent = parent;
+            snap_dir.name_off = name_off;
+            snap_dir.name_len = name_len;
+        }
+
+        let mut files = Vec::with_capacity(self.alive_files);
+        for node in &self.files {
+            if !node.alive {
+                continue;
+            }
+            let parent = if node.parent == NO_PARENT {
+                NO_PARENT
+            } else {
+                let p_idx = node.parent as usize;
+                if p_idx >= dir_len || dir_remap[p_idx] == NO_PARENT {
+                    continue;
+                }
+                dir_remap[p_idx]
+            };
+            let name = slice_str(&self.pool, node.name_off, node.name_len);
+            let (name_off, name_len) = push_compact_str(&mut pool, name)?;
+            let (ext_off, ext_len) = if node.ext_len == 0 {
+                (0, 0)
+            } else {
+                let ext = slice_str(&self.pool, node.ext_off, node.ext_len);
+                if let Some(&loc) = ext_map.get(ext) {
+                    loc
+                } else {
+                    let loc = push_compact_str(&mut pool, ext)?;
+                    ext_map.insert(ext, loc);
+                    loc
+                }
+            };
+            files.push(FileNodeSnap {
+                id: node.id,
+                parent,
+                name_off,
+                name_len,
+                ext_off,
+                ext_len,
+                category: category_to_u8(node.category),
+                size_bytes: node.size_bytes,
+                modified_ts: node.modified_ts,
+                flags: node.flags,
+            });
+        }
+
+        let mut explicit_root_keys: Vec<String> = self.explicit_root_keys.iter().cloned().collect();
+        explicit_root_keys.sort();
+
+        Ok(IndexStoreSnapshot {
+            pool,
+            dirs,
+            files,
+            explicit_root_keys,
+            next_id: self.next_id,
+        })
+    }
+
+    /// Validates and replaces arena contents from `snap`, rebuilding lookup maps while preserving
+    /// existing launcher `apps`. Returns `(file_count, dir_count)` on success.
+    pub(crate) fn load_snapshot(&mut self, snap: IndexStoreSnapshot) -> Result<(usize, usize)> {
+        if snap.dirs.len() >= NO_PARENT as usize {
+            return Err(NianlaiError::InvalidInput(
+                "snapshot directory count exceeds addressable range".into(),
+            ));
+        }
+
+        for dir in &snap.dirs {
+            if dir.parent != NO_PARENT && (dir.parent as usize) >= snap.dirs.len() {
+                return Err(NianlaiError::InvalidInput(
+                    "snapshot directory parent index out of bounds".into(),
+                ));
+            }
+            validate_span(&snap.pool, dir.name_off, dir.name_len)?;
+        }
+
+        // O(N) iterative 3-color cycle detection.
+        let mut state = vec![0u8; snap.dirs.len()];
+        let mut chain = Vec::new();
+        for start in 0..snap.dirs.len() {
+            if state[start] == 2 {
+                continue;
+            }
+            chain.clear();
+            let mut cur = start;
+            loop {
+                match state[cur] {
+                    2 => break,
+                    1 => {
+                        return Err(NianlaiError::InvalidInput(
+                            "snapshot contains cyclic directory parent chain".into(),
+                        ));
+                    }
+                    _ => {
+                        state[cur] = 1;
+                        chain.push(cur);
+                        let parent = snap.dirs[cur].parent;
+                        if parent == NO_PARENT {
+                            break;
+                        }
+                        cur = parent as usize;
+                    }
+                }
+            }
+            for idx in chain.drain(..) {
+                state[idx] = 2;
+            }
+        }
+
+        let mut dirs = Vec::with_capacity(snap.dirs.len());
+        for dir in &snap.dirs {
+            dirs.push(DirNode {
+                parent: dir.parent,
+                name_off: dir.name_off,
+                name_len: dir.name_len,
+                flags: dir.flags,
+                alive: true,
+            });
+        }
+
+        let mut files = Vec::with_capacity(snap.files.len());
+        let mut ext_intern = HashMap::new();
+        let mut max_file_id = 0u64;
+        for file in &snap.files {
+            if file.parent != NO_PARENT && (file.parent as usize) >= dirs.len() {
+                return Err(NianlaiError::InvalidInput(
+                    "snapshot file parent index out of bounds".into(),
+                ));
+            }
+            validate_span(&snap.pool, file.name_off, file.name_len)?;
+            validate_span(&snap.pool, file.ext_off, file.ext_len)?;
+            let category = category_from_u8(file.category).ok_or_else(|| {
+                NianlaiError::InvalidInput(format!(
+                    "snapshot contains invalid file category tag {}",
+                    file.category
+                ))
+            })?;
+            if file.ext_len > 0 {
+                let ext = slice_str(&snap.pool, file.ext_off, file.ext_len);
+                ext_intern
+                    .entry(ext.to_owned())
+                    .or_insert((file.ext_off, file.ext_len));
+            }
+            max_file_id = max_file_id.max(file.id);
+            files.push(FileNode {
+                id: file.id,
+                parent: file.parent,
+                name_off: file.name_off,
+                name_len: file.name_len,
+                ext_off: file.ext_off,
+                ext_len: file.ext_len,
+                category,
+                size_bytes: file.size_bytes,
+                modified_ts: file.modified_ts,
+                flags: file.flags,
+                alive: true,
+            });
+        }
+
+        let mut dir_paths: Vec<Option<String>> = vec![None; dirs.len()];
+        let mut dir_map = HashMap::with_capacity(dirs.len());
+        let mut stack = Vec::new();
+        for i in 0..dirs.len() {
+            if dir_paths[i].is_some() {
+                continue;
+            }
+            let mut cur = i;
+            while dir_paths[cur].is_none() {
+                stack.push(cur);
+                let p = dirs[cur].parent;
+                if p == NO_PARENT {
+                    break;
+                }
+                cur = p as usize;
+            }
+            while let Some(id) = stack.pop() {
+                let d = dirs[id];
+                let name = slice_str(&snap.pool, d.name_off, d.name_len);
+                let full = if d.parent == NO_PARENT {
+                    name.to_owned()
+                } else {
+                    let parent_path = dir_paths[d.parent as usize].as_deref().unwrap_or("");
+                    let mut s = String::with_capacity(parent_path.len() + 1 + name.len());
+                    join_into(&mut s, parent_path, name);
+                    s
+                };
+                dir_map.insert(normalize_dir_key(&full), id as u32);
+                dir_paths[id] = Some(full);
+            }
+        }
+
+        let explicit_root_keys: HashSet<String> = snap.explicit_root_keys.into_iter().collect();
+        let max_app_id = self.apps.iter().map(|a| a.id).max().unwrap_or(0);
+        let next_id = snap
+            .next_id
+            .max(max_file_id.saturating_add(1))
+            .max(max_app_id.saturating_add(1))
+            .max(1);
+        let alive_dirs = dirs.len();
+        let alive_files = files.len();
+
+        self.pool = snap.pool;
+        self.dirs = dirs;
+        self.files = files;
+        self.dir_map = dir_map;
+        self.explicit_root_keys = explicit_root_keys;
+        self.ext_intern = ext_intern;
+        self.next_id = next_id;
+        self.alive_dirs = alive_dirs;
+        self.alive_files = alive_files;
+
+        Ok((alive_files, alive_dirs))
+    }
+
     pub(crate) fn files(&self) -> &[FileNode] {
         &self.files
     }
@@ -842,6 +1139,32 @@ fn slice_str(pool: &str, off: u32, len: u16) -> &str {
     let start = off as usize;
     let end = start + len as usize;
     &pool[start..end]
+}
+
+fn push_compact_str(pool: &mut String, s: &str) -> Result<(u32, u16)> {
+    let truncated = truncate_utf8_bytes(s, u16::MAX as usize);
+    let off = u32::try_from(pool.len())
+        .map_err(|_| NianlaiError::InvalidInput("snapshot string pool exceeds u32::MAX".into()))?;
+    if off.checked_add(truncated.len() as u32).is_none() {
+        return Err(NianlaiError::InvalidInput(
+            "snapshot string pool offset overflow".into(),
+        ));
+    }
+    pool.push_str(truncated);
+    Ok((off, truncated.len() as u16))
+}
+
+fn validate_span(pool: &str, off: u32, len: u16) -> Result<()> {
+    let start = off as usize;
+    let end = start
+        .checked_add(len as usize)
+        .ok_or_else(|| NianlaiError::InvalidInput("snapshot string span overflow".into()))?;
+    if end > pool.len() || !pool.is_char_boundary(start) || !pool.is_char_boundary(end) {
+        return Err(NianlaiError::InvalidInput(
+            "snapshot string span out of bounds or misaligned UTF-8".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn join_into(out: &mut String, dir_path: &str, name: &str) {

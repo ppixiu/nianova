@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use gpui_kit::{AnyElement, App, Window};
+use gpui_kit::{AnyElement, App, DisplayId, Window};
 pub use nianlai_design as design;
 use nianlai_ext_sdk::{
     ExtensionStorage, FileEntry, HostClipboard, HostNotifier, NianlaiError, Result,
@@ -115,6 +115,69 @@ pub trait PreviewViewFactory: Send + Sync {
     ) -> AnyElement;
 }
 
+/// Monitor work-area bounds in logical pixels paired with the monitor's effective DPI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowAnchorRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub dpi: u32,
+}
+
+/// OS-agnostic host window helpers supplied to standalone plugin windows.
+pub trait HostWindowActions: Send + Sync {
+    /// Returns the work-area bounds and effective DPI of the active target monitor, if available.
+    fn active_monitor_bounds(&self) -> Option<WindowAnchorRect>;
+
+    /// Brings `window` to the foreground using the host platform's safe focus path.
+    ///
+    /// Host implementations defer native focus operations outside GPUI borrows (via `cx.spawn`),
+    /// so callers may safely invoke this from window creation or update callbacks.
+    fn force_foreground_window(&self, _window: &Window, _cx: &mut App) {}
+
+    /// Maps `rect` to the closest GPUI [`DisplayId`] known to `cx`, if available.
+    fn display_id_for_rect(&self, _rect: &WindowAnchorRect, _cx: &App) -> Option<DisplayId> {
+        None
+    }
+}
+
+/// Scoped host context passed to [`WindowSlotFactory::open_with_context`].
+#[derive(Clone)]
+pub struct WindowSlotContext {
+    pub ui: ExtensionUiContext,
+    pub window_actions: Arc<dyn HostWindowActions>,
+    pub allow_blur_hide: bool,
+    pub hotkey_hint: Option<String>,
+}
+
+impl WindowSlotContext {
+    /// Creates a new standalone window slot context.
+    pub fn new(
+        ui: ExtensionUiContext,
+        window_actions: Arc<dyn HostWindowActions>,
+        allow_blur_hide: bool,
+    ) -> Self {
+        Self {
+            ui,
+            window_actions,
+            allow_blur_hide,
+            hotkey_hint: None,
+        }
+    }
+
+    /// Attaches the currently bound global hotkey display label for the launched command.
+    pub fn with_hotkey_hint(mut self, hotkey_hint: Option<String>) -> Self {
+        self.hotkey_hint = hotkey_hint;
+        self
+    }
+
+    /// Returns the currently bound global hotkey display label, if any.
+    pub fn hotkey_hint(&self) -> Option<&str> {
+        self.hotkey_hint.as_deref()
+    }
+}
+
 /// Plugin-owned standalone window launcher bound to a command ID.
 ///
 /// Used by plugins that manage dedicated surfaces (e.g. clipboard panel, screenshot
@@ -123,6 +186,23 @@ pub trait WindowSlotFactory: Send + Sync {
     fn command_id(&self) -> &str;
     fn extension_id(&self) -> &str;
     fn open(&self, payload: Option<&str>, cx: &mut App) -> Result<()>;
+
+    /// Opens the standalone window with scoped host UI context and window helpers.
+    ///
+    /// Defaults to [`Self::open`] for backward compatibility with existing factories.
+    fn open_with_context(
+        &self,
+        payload: Option<&str>,
+        _ctx: &WindowSlotContext,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.open(payload, cx)
+    }
+
+    /// Closes this factory's standalone window, if open.
+    ///
+    /// Defaults to a no-op for backward compatibility.
+    fn close_window(&self, _cx: &mut App) {}
 }
 
 /// Registry holding optional UI factories contributed by plugins.
@@ -275,6 +355,20 @@ impl UiContributionRegistry {
             .filter(|(_, f)| f.extension_id() == ext_id)
             .map(|(cmd_id, _)| cmd_id.clone())
             .collect()
+    }
+
+    /// Returns all standalone window launchers owned by `ext_id`, ordered by ascending command ID.
+    pub fn window_factories_for(&self, ext_id: &str) -> Vec<Arc<dyn WindowSlotFactory>> {
+        self.window_factories
+            .values()
+            .filter(|f| f.extension_id() == ext_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all registered standalone window launchers ordered by ascending command ID.
+    pub fn all_window_factories(&self) -> Vec<Arc<dyn WindowSlotFactory>> {
+        self.window_factories.values().cloned().collect()
     }
 }
 
@@ -462,7 +556,7 @@ mod tests {
             .unwrap();
         reg.register_window_factory(Arc::new(DummyWindow("official.capture.area", "official.capture")))
             .unwrap();
-        reg.register_window_factory(Arc::new(DummyWindow("official.clip.panel", "official.clipboard")))
+        reg.register_window_factory(Arc::new(DummyWindow("official.notes.panel", "official.notes")))
             .unwrap();
 
         assert_eq!(
@@ -473,13 +567,101 @@ mod tests {
             ]
         );
         assert_eq!(
-            reg.window_commands_for("official.clipboard"),
-            vec!["official.clip.panel".to_owned()]
+            reg.window_commands_for("official.notes"),
+            vec!["official.notes.panel".to_owned()]
         );
         assert!(reg.window_commands_for("official.unknown").is_empty());
 
         reg.remove_by_extension("official.capture");
         assert!(reg.window_commands_for("official.capture").is_empty());
+    }
+
+    #[test]
+    fn window_factories_for_and_all_window_factories_are_sorted() {
+        let mut reg = UiContributionRegistry::new();
+        reg.register_window_factory(Arc::new(DummyWindow("zeta.tool.panel", "zeta.tool")))
+            .unwrap();
+        reg.register_window_factory(Arc::new(DummyWindow("alpha.tool.pin", "alpha.tool")))
+            .unwrap();
+        reg.register_window_factory(Arc::new(DummyWindow("alpha.tool.area", "alpha.tool")))
+            .unwrap();
+
+        let alpha_ids: Vec<String> = reg
+            .window_factories_for("alpha.tool")
+            .into_iter()
+            .map(|f| f.command_id().to_owned())
+            .collect();
+        assert_eq!(
+            alpha_ids,
+            vec![
+                "alpha.tool.area".to_owned(),
+                "alpha.tool.pin".to_owned(),
+            ]
+        );
+        assert!(reg.window_factories_for("missing.tool").is_empty());
+
+        let all_ids: Vec<String> = reg
+            .all_window_factories()
+            .into_iter()
+            .map(|f| f.command_id().to_owned())
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "alpha.tool.area".to_owned(),
+                "alpha.tool.pin".to_owned(),
+                "zeta.tool.panel".to_owned(),
+            ]
+        );
+
+        reg.remove_by_extension("alpha.tool");
+        assert!(reg.window_factories_for("alpha.tool").is_empty());
+        let remaining_ids: Vec<String> = reg
+            .all_window_factories()
+            .into_iter()
+            .map(|f| f.command_id().to_owned())
+            .collect();
+        assert_eq!(remaining_ids, vec!["zeta.tool.panel".to_owned()]);
+    }
+
+    #[test]
+    fn window_anchor_and_default_methods_compile() {
+        struct DummyActions(Option<WindowAnchorRect>);
+        impl HostWindowActions for DummyActions {
+            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+                self.0
+            }
+        }
+
+        let rect = WindowAnchorRect {
+            x: 10.0,
+            y: 20.0,
+            w: 1280.0,
+            h: 720.0,
+            dpi: 144,
+        };
+        let actions: Arc<dyn HostWindowActions> = Arc::new(DummyActions(Some(rect)));
+        assert_eq!(actions.active_monitor_bounds(), Some(rect));
+
+        // Verify default methods remain callable on minimal WindowSlotFactory and
+        // HostWindowActions implementations without overriding them.
+        fn _assert_defaults(
+            factory: &dyn WindowSlotFactory,
+            actions: &dyn HostWindowActions,
+            rect: &WindowAnchorRect,
+            ctx: &WindowSlotContext,
+            window: &Window,
+            cx: &mut App,
+        ) {
+            let _ = factory.open_with_context(None, ctx, cx);
+            factory.close_window(cx);
+            actions.force_foreground_window(window, cx);
+            let _ = actions.display_id_for_rect(rect, cx);
+        }
+
+        let _ = WindowSlotContext::new;
+        let _ = WindowSlotContext::with_hotkey_hint;
+        let _ = WindowSlotContext::hotkey_hint;
     }
 
     #[test]
