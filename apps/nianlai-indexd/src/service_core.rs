@@ -22,8 +22,8 @@ use nianlai_ipc::{
 };
 use nianlai_platform::{
     PlatformIpcListener, PlatformIpcStream, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnUnavailableReason,
-    read_ntfs_usn_changes, snapshot_ntfs_volume,
+    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnSnapshot,
+    UsnUnavailableReason, read_ntfs_usn_changes, snapshot_ntfs_volume,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -119,6 +119,8 @@ struct IndexdState {
     usn_last_updated_ts: AtomicI64,
     #[cfg(test)]
     rebuild_count: AtomicUsize,
+    #[cfg(test)]
+    disable_usn_for_test: AtomicBool,
     usn_workers: Mutex<HashMap<String, UsnWorker>>,
     volumes: RwLock<VolumeLayout>,
     fallback_engine: FallbackIndexEngine,
@@ -156,11 +158,24 @@ impl IndexdState {
             usn_last_updated_ts: AtomicI64::new(0),
             #[cfg(test)]
             rebuild_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            disable_usn_for_test: AtomicBool::new(false),
             usn_workers: Mutex::new(HashMap::new()),
             volumes: RwLock::new(VolumeLayout::default()),
             fallback_engine,
             search_engine: SearchEngine::new(),
         })
+    }
+
+    fn capture_ntfs_snapshot(
+        &self,
+        volume_root: &str,
+    ) -> std::result::Result<UsnSnapshot, UsnUnavailableReason> {
+        #[cfg(test)]
+        if self.disable_usn_for_test.load(Ordering::Acquire) {
+            return Err(UsnUnavailableReason::AccessDenied);
+        }
+        snapshot_ntfs_volume(volume_root, Some(&self.stop_flag))
     }
 
     fn store_usn_counts(&self, files: usize, dirs: usize) {
@@ -586,7 +601,7 @@ impl IndexdState {
             }
             match vol_opt {
                 Some(volume_root) => {
-                    match snapshot_ntfs_volume(&volume_root, Some(&self.stop_flag)) {
+                    match self.capture_ntfs_snapshot(&volume_root) {
                         Ok(snapshot) => {
                             info!(
                                 volume = %volume_root,
@@ -761,7 +776,7 @@ impl IndexdState {
             {
                 return;
             }
-            match snapshot_ntfs_volume(&volume_root, Some(&self.stop_flag)) {
+            match self.capture_ntfs_snapshot(&volume_root) {
                 Ok(snapshot) => rebuilt.push((volume_root, vol_roots, snapshot)),
                 Err(reason) => failed.push((volume_root, vol_roots, reason)),
             }
@@ -1091,6 +1106,17 @@ pub struct IndexdServer {
 }
 
 impl IndexdServer {
+    /// Forces the directory-fallback backend in unit tests so elevated runners
+    /// (e.g. GitHub Actions `windows-latest`) do not enumerate the entire `C:\`
+    /// `$MFT` when indexing a small `TempDir`.
+    #[cfg(test)]
+    pub(crate) fn without_usn(self) -> Self {
+        self.state
+            .disable_usn_for_test
+            .store(true, Ordering::Release);
+        self
+    }
+
     /// Binds a new IPC listener using `config`.
     pub fn bind(config: IndexdConfig) -> Result<Self> {
         let listener = PlatformIpcListener::bind(&config.pipe_name, config.allowed_sid.as_deref())
@@ -1689,6 +1715,7 @@ mod tests {
             allowed_sid: None,
         })
         .unwrap()
+        .without_usn()
         .start_background()
         .unwrap();
 
@@ -1860,6 +1887,7 @@ mod tests {
             allowed_sid: None,
         })
         .unwrap()
+        .without_usn()
         .start_background()
         .unwrap();
         let reconnect_deadline = Instant::now() + Duration::from_secs(5);
@@ -2043,6 +2071,7 @@ mod tests {
             allowed_sid: None,
         })
         .unwrap()
+        .without_usn()
         .start_background()
         .unwrap();
 
