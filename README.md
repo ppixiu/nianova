@@ -5,7 +5,7 @@
   <p>基于 Rust 与 <code>gpui-kit 1.0</code> 构建的轻量级 Windows 桌面启动器与效率工具，支持中文拼音模糊搜索、可选 NTFS/USN 极速索引、插件化架构与安装/便携双模式交付。</p>
 
   <p>
-    <a href="https://github.com/ppixiu/nianlai/releases"><img src="https://img.shields.io/badge/release-v0.1.0-0f766e?style=flat-square" alt="Release v0.1.0" /></a>
+    <a href="https://github.com/ppixiu/nianlai/releases"><img src="https://img.shields.io/badge/release-v0.1.1-0f766e?style=flat-square" alt="Release v0.1.1" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-b7410e?style=flat-square" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/UI-gpui--kit%201.0-175e60?style=flat-square" alt="UI gpui-kit 1.0" />
@@ -17,11 +17,11 @@
 
 ## 界面预览
 
-| 快搜模式（青绿主题） | 完整搜索与预览（深邃主题） |
-| :---: | :---: |
+|                                   快搜模式（青绿主题）                                   |                                  完整搜索与预览（深邃主题）                                   |
+| :--------------------------------------------------------------------------------------: | :-------------------------------------------------------------------------------------------: |
 | <img src="assets/screenshots/search-quick.png" alt="快搜模式（青绿主题）" width="440" /> | <img src="assets/screenshots/search-full.png" alt="完整搜索与预览（深邃主题）" width="440" /> |
-| **设置界面（6 页签 · 索引管理）** | **原生 GUI 安装向导** |
-| <img src="assets/screenshots/settings.png" alt="设置界面（索引管理）" width="440" /> | <img src="assets/screenshots/installer.png" alt="原生 GUI 安装向导" width="440" /> |
+|                            **设置界面（6 页签 · 索引管理）**                             |                                     **原生 GUI 安装向导**                                     |
+|   <img src="assets/screenshots/settings.png" alt="设置界面（索引管理）" width="440" />   |      <img src="assets/screenshots/installer.png" alt="原生 GUI 安装向导" width="440" />       |
 
 ---
 
