@@ -70,3 +70,9 @@ windows-sys = { version = "0.101" }
 windows-service = "0.8"
 sha2 = "0.11"
 flate2 = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

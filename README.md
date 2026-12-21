@@ -15,6 +15,16 @@
 
 ---
 
+## 界面预览
+
+| 快搜模式（青绿主题） | 完整搜索与预览（深邃主题） |
+| :---: | :---: |
+| <img src="assets/screenshots/search-quick.png" alt="快搜模式（青绿主题）" width="440" /> | <img src="assets/screenshots/search-full.png" alt="完整搜索与预览（深邃主题）" width="440" /> |
+| **设置界面（6 页签 · 索引管理）** | **原生 GUI 安装向导** |
+| <img src="assets/screenshots/settings.png" alt="设置界面（索引管理）" width="440" /> | <img src="assets/screenshots/installer.png" alt="原生 GUI 安装向导" width="440" /> |
+
+---
+
 ## 核心特性
 
 - **双模搜索与中文拼音匹配**
@@ -44,11 +54,11 @@
 
 前往 [GitHub Releases](https://github.com/ppixiu/nianlai/releases) 下载对应版本：
 
-| 发行版 | 文件名 | 适用场景 |
-| :--- | :--- | :--- |
-| **安装版（推荐）** | `nianlai-<version>-x64-setup.exe` | 包含图形化安装/卸载向导、快捷方式、开机自启与可选 Windows 索引服务（`NianlaiIndexd`） |
-| **便携版** | `nianlai-<version>-x64-portable.zip` | 解压后双击 `nianlai-app.exe` 即可运行；不自动注册提权服务，所有数据随目录迁移 |
-| **校验文件** | `SHA256SUMS.txt` | 用于核对安装包与便携包的 SHA-256 哈希 |
+| 发行版             | 文件名                               | 适用场景                                                                              |
+| :----------------- | :----------------------------------- | :------------------------------------------------------------------------------------ |
+| **安装版（推荐）** | `nianlai-<version>-x64-setup.exe`    | 包含图形化安装/卸载向导、快捷方式、开机自启与可选 Windows 索引服务（`NianlaiIndexd`） |
+| **便携版**         | `nianlai-<version>-x64-portable.zip` | 解压后双击 `nianlai-app.exe` 即可运行；不自动注册提权服务，所有数据随目录迁移         |
+| **校验文件**       | `SHA256SUMS.txt`                     | 用于核对安装包与便携包的 SHA-256 哈希                                                 |
 
 ### 完整性与来源校验
 
@@ -62,24 +72,24 @@ gh attestation verify nianlai-0.1.0-x64-setup.exe --repo ppixiu/nianlai
 
 ## 默认快捷键
 
-| 快捷键 | 功能 | 说明 |
-| :--- | :--- | :--- |
-| `Alt+Space` | 呼出 / 切换搜索窗口 | 可在「设置 → 功能 → 快捷键」自定义 |
-| `Alt+V` | 打开 / 隐藏剪切板历史面板 | 实时同步当前绑定至面板底部角标 |
+| 快捷键      | 功能                      | 说明                               |
+| :---------- | :------------------------ | :--------------------------------- |
+| `Alt+Space` | 呼出 / 切换搜索窗口       | 可在「设置 → 功能 → 快捷键」自定义 |
+| `Alt+V`     | 打开 / 隐藏剪切板历史面板 | 实时同步当前绑定至面板底部角标     |
 
 > 如快捷键被系统或其他软件占用，主程序状态栏会给出提示，可在「设置 → 功能 → 快捷键」查看占用状态、更换组合键或点击「重新注册」。
 
 ## 数据存储位置
 
-| 模式 | 默认路径 |
-| :--- | :--- |
-| 安装版（用户态数据） | `%LOCALAPPDATA%\nookloom\nianlai` |
-| 安装版（索引服务系统态数据） | `%ProgramData%\nookloom\nianlai` |
-| 便携版（存在 `portable` 标记文件） | `<程序所在目录>\nianlai-data` |
+| 模式                               | 默认路径                          |
+| :--------------------------------- | :-------------------------------- |
+| 安装版（用户态数据）               | `%LOCALAPPDATA%\nookloom\nianlai` |
+| 安装版（索引服务系统态数据）       | `%ProgramData%\nookloom\nianlai`  |
+| 便携版（存在 `portable` 标记文件） | `<程序所在目录>\nianlai-data`     |
 
 ## 项目结构
 
-本仓库为包含 16 个 crate 的 Cargo Workspace（`poc/gpui-kit-win` 已排除在工作区之外）：
+本仓库为包含 16 个 crate 的 Cargo Workspace：
 
 ```text
 nianlai/
@@ -99,7 +109,6 @@ nianlai/
 │   ├── nianlai-ui-sdk/       # 插件自定义 UI 贡献点契约
 │   ├── nianlai-ui/           # 搜索窗、设置窗与托盘面板宿主
 │   └── extensions/           # 内置功能模块（calc / preview / context-menu / clipboard）
-├── docs/                     # 架构设计、软件说明与插件开发规范
 └── scripts/build-release.ps1 # Windows Release 安装版与便携版构建脚本
 ```
 
@@ -135,19 +144,6 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 - `-SkipTests`：跳过 `cargo test --workspace`
 - `-OutDir <path>`：自定义输出目录（默认 `dist`）
 - `-MinCompatibleVersion <semver>`：写入安装包的最小兼容版本，用于跨大版本/不兼容升级提示
-
-## 文档与开发规范
-
-- 架构设计与技术选型：[docs/architecture.md](docs/architecture.md)
-- 插件开发规范：[docs/plugin-dev-guide.md](docs/plugin-dev-guide.md)
-- 软件功能说明：[docs/拈来 软件说明.html](docs/拈来%20软件说明.html)
-
-## 后续规划
-
-- 截图、标注与贴图扩展模块
-- `nianlai-indexd`（NTFS/USN 服务）索引快照与游标续传
-- macOS / Linux 平台后端实现
-- 更多视觉设计预设与外部插件能力拓展
 
 ## 开源协议
 
