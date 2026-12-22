@@ -1,7 +1,7 @@
 //! Bounded empty-query ranking and keyset pagination over the current arena.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use nianlai_ext_sdk::{FileCategory, FileEntry, SearchResultItem};
 use serde::{Deserialize, Serialize};
@@ -128,7 +128,14 @@ pub fn browse_stores_filtered(
         )
     });
 
-    let mut consider = |score: i64, key: String, row: Candidate| {
+    let mut consider = |score: i64, key: &dyn Fn() -> String, row: Candidate| {
+        if heap.len() > limit && heap.peek().is_some_and(|last| last.score > score) {
+            return;
+        }
+        if after.is_some_and(|(Reverse(time), _)| score > time) {
+            return;
+        }
+        let key = key();
         if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
             keep(&mut heap, limit + 1, Ranked { score, key, row });
         }
@@ -159,14 +166,14 @@ pub fn browse_stores_filtered(
                     continue;
                 }
                 counts.inc(kind);
-                consider(score, key, Candidate::File(source, idx));
+                consider(score, &|| key.clone(), Candidate::File(source, idx));
                 continue;
             }
             counts.inc(kind);
             if req.category == kind
                 || (req.category == FileCategory::All && file.flags & FLAG_IS_DIR == 0)
             {
-                consider(score, key(), Candidate::File(source, idx));
+                consider(score, &key, Candidate::File(source, idx));
             }
         }
         for (idx, app) in store.apps_slice().iter().enumerate() {
@@ -174,7 +181,7 @@ pub fn browse_stores_filtered(
             if req.category == FileCategory::App {
                 consider(
                     app.modified_ts.max(0),
-                    normalize_dir_key(&app.path),
+                    &|| normalize_dir_key(&app.path),
                     Candidate::App(source, idx),
                 );
             }
@@ -258,39 +265,61 @@ pub fn recommendation_candidates(
         .collect();
     let epoch = u64::try_from(context.now_ms.max(0) / 1000).unwrap_or(0);
     let cutoff = epoch.saturating_sub((30 * DAY_MS / 1000) as u64);
-    let mut select =
-        |candidate, key: String, kind: FileCategory, created: Option<u64>, modified| {
-            if category != FileCategory::All && category != kind {
-                return;
-            }
-            let usage = context.usage.get(&key).map_or(0, |stats| {
-                frequency_bonus(stats.open_count)
-                    + opened_bonus(stats.last_opened_at_ms, context.now_ms)
-            });
-            let (group, score) = if kind == FileCategory::App {
-                if usage > 0 {
-                    (UsedApp, usage)
-                } else {
-                    (App, 0)
-                }
-            } else if let Some(created) = created.filter(|ts| *ts >= cutoff) {
-                (NewFile, created.min(epoch) as i64)
-            } else if usage > 0 {
-                (UsedFile, usage)
+    let mut select = |candidate,
+                      path: &dyn Fn() -> String,
+                      kind: FileCategory,
+                      created: Option<u64>,
+                      modified,
+                      usage: i64| {
+        if category != FileCategory::All && category != kind {
+            return;
+        }
+        let (group, score) = if kind == FileCategory::App {
+            if usage > 0 {
+                (UsedApp, usage)
             } else {
-                (ModifiedFile, modified)
-            };
-            keep(
-                &mut heaps[group as usize],
-                50,
-                Ranked {
-                    score,
-                    key,
-                    row: candidate,
-                },
-            );
+                (App, 0)
+            }
+        } else if let Some(created) = created.filter(|ts| *ts >= cutoff) {
+            (NewFile, created.min(epoch) as i64)
+        } else if usage > 0 {
+            (UsedFile, usage)
+        } else {
+            (ModifiedFile, modified)
         };
+        let heap = &mut heaps[group as usize];
+        if heap.len() == 50 && heap.peek().is_some_and(|worst| worst.score > score) {
+            return;
+        }
+        let key = path();
+        if matches!(candidate, Candidate::File(_, _))
+            && (own.contains(&key) || app_paths.contains(&key))
+        {
+            return;
+        }
+        keep(
+            heap,
+            50,
+            Ranked {
+                score,
+                key,
+                row: candidate,
+            },
+        );
+    };
+    let boosts: HashMap<_, _> = context
+        .usage
+        .iter()
+        .map(|(path, stats)| {
+            (
+                path.clone(),
+                frequency_bonus(stats.open_count)
+                    + opened_bonus(stats.last_opened_at_ms, context.now_ms),
+            )
+        })
+        .collect();
     for (source, store) in stores.iter().enumerate() {
+        let file_boosts = crate::search::indexed_boosts(store, &boosts);
         for (idx, file) in store.files().iter().enumerate() {
             if idx % 1024 == 0 && cancelled() {
                 return None;
@@ -301,26 +330,31 @@ pub fn recommendation_candidates(
             {
                 continue;
             }
-            let key = normalize_dir_key(
-                &store.materialize_path(file.parent, store.pool_str(file.name_off, file.name_len)),
+            let path =
+                || {
+                    normalize_dir_key(&store.materialize_path(
+                        file.parent,
+                        store.pool_str(file.name_off, file.name_len),
+                    ))
+                };
+            select(
+                Candidate::File(source, idx),
+                &path,
+                file.category,
+                store.created_ts(idx),
+                file.modified_ts,
+                file_boosts.get(&idx).copied().unwrap_or(0),
             );
-            if !own.contains(&key) && !app_paths.contains(&key) {
-                select(
-                    Candidate::File(source, idx),
-                    key,
-                    file.category,
-                    store.created_ts(idx),
-                    file.modified_ts,
-                );
-            }
         }
         for (idx, app) in store.apps_slice().iter().enumerate() {
+            let key = normalize_dir_key(&app.path);
             select(
                 Candidate::App(source, idx),
-                normalize_dir_key(&app.path),
+                &|| key.clone(),
                 app.category,
                 None,
                 app.modified_ts,
+                boosts.get(&key).copied().unwrap_or(0),
             );
         }
     }
@@ -395,6 +429,113 @@ pub fn select_recommendations(candidates: Vec<Recommendation>) -> Vec<SearchResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranking_quick_empty_quota_and_cold_start() {
+        let mut store = IndexStore::new();
+        let parent = store.insert_dir(crate::NO_PARENT, "suggestions", false, false);
+        let mut context = RankingContext {
+            now_ms: 1_750_000_000_000,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            let app = format!("app{i:02}.exe");
+            store.insert_file(parent, &app, "exe", FileCategory::App, 1, 100, false, false);
+            let key = normalize_dir_key(&store.materialize_path(parent, &app));
+            context.usage.insert(
+                key,
+                crate::ranking::UsageStats {
+                    open_count: 5,
+                    last_opened_at_ms: Some(context.now_ms),
+                },
+            );
+            store.insert_file(
+                parent,
+                &format!("file{i:02}.txt"),
+                "txt",
+                FileCategory::Document,
+                1,
+                100,
+                false,
+                false,
+            );
+            store.set_last_created_ts(Some(context.now_ms as u64 / 1000));
+        }
+        let rows = select_recommendations(
+            recommendation_candidates(
+                &[&store],
+                FileCategory::All,
+                &context,
+                &HashSet::new(),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(rows.len(), 50);
+        assert!(
+            rows[..30]
+                .iter()
+                .all(|item| item.file_entry.as_ref().unwrap().category == FileCategory::App)
+        );
+        assert!(
+            rows[30..]
+                .iter()
+                .all(|item| item.file_entry.as_ref().unwrap().category == FileCategory::Document)
+        );
+        let cold = select_recommendations(
+            recommendation_candidates(
+                &[&store],
+                FileCategory::All,
+                &RankingContext::default(),
+                &HashSet::new(),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cold.len(), 50);
+    }
+
+    #[test]
+    #[ignore = "synthetic 2M entry benchmark; run explicitly in release mode"]
+    fn bench_browse_page() {
+        let mut store = IndexStore::new();
+        for group in 0..2000 {
+            let parent =
+                store.insert_dir(crate::NO_PARENT, &format!("group-{group:04}"), false, false);
+            for idx in 0..1000 {
+                let time = ((idx * 27 + group * 13) % 10_000) as i64;
+                store.insert_file(
+                    parent,
+                    &format!("fixture-{idx:04}.txt"),
+                    "txt",
+                    FileCategory::Document,
+                    1,
+                    time,
+                    false,
+                    false,
+                );
+            }
+        }
+        let request = BrowseRequest {
+            category: FileCategory::All,
+            page_size: 100,
+            cursor: None,
+        };
+        let time_page = || {
+            let start = std::time::Instant::now();
+            let page =
+                browse_stores(&[&store], &request, SearchRevision::default(), &|| false).unwrap();
+            assert_eq!(page.items.len(), 100);
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let _ = time_page();
+        let mut times: Vec<_> = (0..20).map(|_| time_page()).collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "browse first page, 2M entries: p50={:.2}ms p95={:.2}ms",
+            times[9], times[18]
+        );
+    }
 
     #[test]
     fn browse_all_1205_entries() {

@@ -108,9 +108,9 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> (Option<i64>, Vec<(u32, UsnVolu
     )
 }
 
-pub(crate) fn parse_usn_records(
-    buf: &[u8],
-) -> (Option<i64>, Vec<(u32, UsnVolumeEntry, Option<u64>)>) {
+type TimestampedUsnRecord = (u32, UsnVolumeEntry, Option<u64>);
+
+pub(crate) fn parse_usn_records(buf: &[u8]) -> (Option<i64>, Vec<TimestampedUsnRecord>) {
     if buf.len() < 8 {
         return (None, Vec::new());
     }

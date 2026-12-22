@@ -858,10 +858,7 @@ impl SearchView {
                 }
                 this.result_item_sizes =
                     Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
-                let selected = this
-                    .results
-                    .get(this.selected_idx)
-                    .map(|row| row.id.as_str());
+                let selected = this.results.get(this.selected_idx).map(result_key);
                 this.selected_idx = selected_index(&items, selected.as_deref(), this.selected_idx);
                 this.results = items;
                 this.category_counts = counts;
@@ -928,10 +925,7 @@ impl SearchView {
                         if !this.browse.accept(generation, page.next_cursor) {
                             return;
                         }
-                        let previous = this
-                            .results
-                            .get(this.selected_idx)
-                            .map(|row| row.id.clone());
+                        let previous = this.results.get(this.selected_idx).map(result_key);
                         if reset {
                             this.results = page.items;
                             this.category_counts = page.counts;

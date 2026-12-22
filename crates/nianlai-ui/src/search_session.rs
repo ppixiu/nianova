@@ -55,7 +55,7 @@ pub(crate) fn selected_index(
     fallback: usize,
 ) -> usize {
     previous
-        .and_then(|previous| rows.iter().position(|item| item.id == previous))
+        .and_then(|previous| rows.iter().position(|item| result_key(item) == previous))
         .unwrap_or_else(|| fallback.min(rows.len().saturating_sub(1)))
 }
 

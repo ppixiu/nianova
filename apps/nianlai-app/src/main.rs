@@ -1262,6 +1262,65 @@ mod tests {
     }
 
     #[test]
+    fn browse_release_contract() {
+        use nianlai_index::browse::BrowseRequest;
+        use nianlai_index::client::RankedQuery;
+        use nianlai_index::ranking::RankingContext;
+        let tmp = TempDir::new().unwrap();
+        for i in 0..1205 {
+            std::fs::write(tmp.path().join(format!("fixture-{i:04}.txt")), b"content").unwrap();
+        }
+        let mut settings = AppSettings::default();
+        nianlai_core::settings::migrate_builtin_scopes(&mut settings, false);
+        let locations = nianlai_platform::DefaultSearchLocations {
+            user_roots: vec![tmp.path().to_owned()],
+            ..Default::default()
+        };
+        let scope = nianlai_ui::runtime::resolve_search_scope(&settings, &locations);
+        assert_eq!(scope.file_roots, vec![tmp.path().to_owned()]);
+        let engine = HybridIndexEngine::new(Default::default(), None).unwrap();
+        engine.apply_roots(scope.file_roots);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.stats().is_scanning {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut request = BrowseRequest {
+            category: nianlai_ext_sdk::FileCategory::All,
+            page_size: 100,
+            cursor: None,
+        };
+        let mut paths = std::collections::HashSet::new();
+        loop {
+            let page = engine.browse(&request, engine.next_query_gen()).unwrap();
+            for item in page.items {
+                assert!(paths.insert(item.file_entry.unwrap().path));
+            }
+            request.cursor = page.next_cursor;
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paths.len(), 1205);
+        let search = |limit| {
+            let query = RankedQuery {
+                query: "fixture".into(),
+                category: nianlai_ext_sdk::FileCategory::All,
+                limit,
+                context: Arc::new(RankingContext::default()),
+            };
+            engine
+                .search_ranked(&query, engine.next_query_gen())
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(50), search(200)[..50]);
+    }
+
+    #[test]
     fn shutdown_joins_writer_before_flushing_pending_cache_deletion() {
         let dir = TempDir::new().unwrap();
         let storage = SqliteAppStorage::open(AppDataPaths {

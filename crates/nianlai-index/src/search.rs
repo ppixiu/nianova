@@ -891,7 +891,10 @@ fn lookup_boost(raw: &HashMap<String, i64>, norm: &HashMap<String, i64>, path: &
         .unwrap_or(0)
 }
 
-fn indexed_boosts(store: &IndexStore, mru_boost: &HashMap<String, i64>) -> HashMap<usize, i64> {
+pub(crate) fn indexed_boosts(
+    store: &IndexStore,
+    mru_boost: &HashMap<String, i64>,
+) -> HashMap<usize, i64> {
     let mut map: HashMap<usize, i64> = HashMap::new();
     for (path_str, &boost) in mru_boost {
         if boost == 0 {
