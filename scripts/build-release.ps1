@@ -252,7 +252,14 @@ if ($outRootTrimmed.Equals($repoRoot.TrimEnd('\', '/'), [System.StringComparison
 
 $buildPortable = $Target -in @('all', 'portable')
 $buildInstalled = $Target -in @('all', 'installed')
-$releaseDir = Join-Path $repoRoot 'target\release'
+$targetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    Join-Path $repoRoot 'target'
+} elseif ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+    [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+} else {
+    [System.IO.Path]::GetFullPath((Join-Path $repoRoot $env:CARGO_TARGET_DIR))
+}
+$releaseDir = Join-Path $targetRoot 'release'
 $stagingRoot = Join-Path $outRoot '_staging'
 $artifacts = @()
 

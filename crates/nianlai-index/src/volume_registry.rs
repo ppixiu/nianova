@@ -52,6 +52,7 @@ pub fn relative_volume_path(path: &Path) -> bool {
 pub struct VolumeDelta {
     pub online_roots: Vec<PathBuf>,
     pub offline_roots: Vec<PathBuf>,
+    pub replaced_roots: Vec<PathBuf>,
     pub changed: bool,
     pub epoch: u64,
 }
@@ -83,6 +84,18 @@ impl VolumeRegistry {
                 offline.push(root.configured_path.clone());
             }
         }
+        let replaced_roots = online
+            .iter()
+            .filter_map(|(path, identity)| {
+                let key = crate::engine::normalize_root_key(path);
+                self.online
+                    .iter()
+                    .any(|(old, old_id)| {
+                        old_id != identity && crate::engine::normalize_root_key(old) == key
+                    })
+                    .then(|| path.clone())
+            })
+            .collect();
         let changed = self.online != online || self.offline != offline;
         if changed {
             self.epoch = self.epoch.wrapping_add(1);
@@ -92,6 +105,7 @@ impl VolumeRegistry {
         VolumeDelta {
             online_roots: self.online.iter().map(|(path, _)| path.clone()).collect(),
             offline_roots: self.offline.clone(),
+            replaced_roots,
             changed,
             epoch: self.epoch,
         }
@@ -147,6 +161,26 @@ mod tests {
                 .online_roots,
             vec![f.join("docs")]
         );
+    }
+
+    #[test]
+    fn volume_explicit_replacement_retires_coverage_at_same_path() {
+        let path = std::env::temp_dir().join("mounted");
+        let a = volume("A", 1, path.clone());
+        let b = volume("B", 2, path.clone());
+        let mut registry = VolumeRegistry::default();
+        registry.replace(vec![BoundRoot::bind(
+            path.clone(),
+            std::slice::from_ref(&a),
+        )]);
+        registry.reconcile(&[a]);
+        registry.replace(vec![BoundRoot::bind(
+            path.clone(),
+            std::slice::from_ref(&b),
+        )]);
+        let replaced = registry.reconcile(&[b]);
+        assert_eq!(replaced.online_roots, vec![path.clone()]);
+        assert_eq!(replaced.replaced_roots, vec![path]);
     }
 
     #[test]

@@ -1111,6 +1111,24 @@ impl UiController {
         roots: Vec<String>,
         cx: &mut App,
     ) -> Result<async_channel::Receiver<Result<()>>> {
+        self.save_index_roots_with_binding(roots, None, cx)
+    }
+
+    pub fn rebind_index_root(
+        &self,
+        root: String,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<()>>> {
+        let roots = self.services.settings.read().index_roots.clone();
+        self.save_index_roots_with_binding(roots, Some(root), cx)
+    }
+
+    fn save_index_roots_with_binding(
+        &self,
+        roots: Vec<String>,
+        rebind: Option<String>,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<()>>> {
         let cleaned: Vec<String> = roots
             .into_iter()
             .map(|r| r.trim().to_owned())
@@ -1135,8 +1153,13 @@ impl UiController {
                 .and_then(|observed| {
                     let mut next = services.settings.read().clone();
                     next.index_roots = cleaned;
-                    next.index_root_bindings
-                        .retain(|_, binding| binding.is_some());
+                    if let Some(path) = rebind {
+                        let binding = BoundRoot::bind(PathBuf::from(&path), &observed);
+                        if binding.volume.is_none() {
+                            anyhow::bail!("该目录所在的卷当前不可用");
+                        }
+                        next.index_root_bindings.remove(&path);
+                    }
                     let bound =
                         effective_bound_roots(&mut next, &services.search_locations, &observed);
                     next.save(storage.as_ref())?;
@@ -1632,16 +1655,16 @@ impl UiController {
                 let storage = Arc::clone(&self.services.storage);
                 let index = self.services.index_engine.clone();
                 let path = PathBuf::from(&entry.path);
+                let identity = index.expected_volume_key(&path);
                 let path_str = entry.path.clone();
                 let name = entry.name.clone();
                 let category_label = entry.category.label();
                 std::thread::Builder::new()
                     .name("nianlai-shell-open".into())
                     .spawn(move || {
-                        if !index.verify_volume_path(&path) { return; }
-                        let identity = index.volume_path_key(&path);
+                        if !index.verify_expected_volume(&path, identity.as_ref()) { return; }
                         match file_ops.open_path(&path) {
-                            Ok(()) if index.verify_volume_path(&path) && identity == index.volume_path_key(&path) => {
+                            Ok(()) if index.verify_expected_volume(&path, identity.as_ref()) => {
                                 let (volume, key) = identity.as_ref().map_or((None, path_str.as_str()), |(volume, key)| (Some(volume.as_str()), key.as_str()));
                                 if let Err(err) = storage.db().record_mru_with_volume(&path_str, &name, category_label, volume, key) {
                                     tracing::warn!(error = %err, "failed to record MRU open");
@@ -1682,21 +1705,29 @@ impl UiController {
             CMD_FILE_DELETE => {
                 let file_ops = Arc::clone(&self.services.file_ops);
                 let path = PathBuf::from(&entry.path);
+                let index = self.services.index_engine.clone();
+                let expected = index.expected_volume_key(&path);
                 let path_str = entry.path.clone();
                 let (done_tx, done_rx) = async_channel::bounded::<bool>(1);
                 std::thread::Builder::new()
                     .name("nianlai-shell-trash".into())
-                    .spawn(move || match file_ops.move_to_trash(&path) {
-                        Ok(()) => {
-                            let _ = done_tx.try_send(true);
-                        }
-                        Err(err) => {
-                            tracing::error!(
-                                path = %path_str,
-                                error = %err,
-                                "failed to move path to trash"
-                            );
+                    .spawn(move || {
+                        if !index.verify_expected_volume(&path, expected.as_ref()) {
                             let _ = done_tx.try_send(false);
+                            return;
+                        }
+                        match file_ops.move_to_trash(&path) {
+                            Ok(()) => {
+                                let _ = done_tx.try_send(true);
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    path = %path_str,
+                                    error = %err,
+                                    "failed to move path to trash"
+                                );
+                                let _ = done_tx.try_send(false);
+                            }
                         }
                     })
                     .with_context(|| format!("无法启动回收站线程：{}", entry.name))?;
@@ -1745,7 +1776,12 @@ impl UiController {
         cx: &App,
     ) -> gpui_kit::Task<Result<PathBuf>> {
         let ops = self.services.file_ops.clone();
+        let index = self.services.index_engine.clone();
+        let expected = index.expected_volume_key(Path::new(&entry.path));
         cx.background_executor().spawn(async move {
+            if !index.verify_expected_volume(Path::new(&entry.path), expected.as_ref()) {
+                anyhow::bail!("文件所在的卷已更改，请重新搜索");
+            }
             ops.rename_path(Path::new(&entry.path), &new_name)
                 .with_context(|| format!("重命名失败：{} -> {new_name}", entry.name))
         })

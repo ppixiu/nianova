@@ -623,10 +623,18 @@ impl SettingsView {
     }
 
     fn save_roots(&mut self, cx: &mut Context<Self>) {
-        match self
+        let result = self
             .controller
-            .save_index_roots(self.draft_roots.clone(), cx)
-        {
+            .save_index_roots(self.draft_roots.clone(), cx);
+        self.track_root_save(result, cx);
+    }
+
+    fn track_root_save(
+        &mut self,
+        result: anyhow::Result<async_channel::Receiver<anyhow::Result<()>>>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             Ok(result) => {
                 self.set_feedback("正在保存索引目录…", false);
                 cx.spawn(async move |weak, cx| {
@@ -1584,6 +1592,7 @@ impl SettingsView {
                             .flex_col()
                             .gap_2()
                             .children(self.draft_roots.iter().enumerate().map(|(idx, root)| {
+                                let root_path = root.clone();
                                 div()
                                     .id(("root-row", idx))
                                     .px_3()
@@ -1602,6 +1611,13 @@ impl SettingsView {
                                             .text_xs()
                                             .text_color(fg),
                                     )
+                                    .when(stats.offline_roots > 0, |row| row.child(
+                                        ghost_button(("rebind-root-btn", idx), "重新绑定当前卷", cx).small()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let result = this.controller.rebind_index_root(root_path.clone(), cx);
+                                                this.track_root_save(result, cx);
+                                            }))
+                                    ))
                                     .child(
                                         ghost_button(("rm-root-btn", idx), "移除", cx)
                                             .small()

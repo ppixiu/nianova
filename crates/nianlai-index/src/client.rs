@@ -389,9 +389,13 @@ impl HybridIndexEngine {
         .resolve(&volumes)
     }
 
-    /// Returns a freshly checked identity for shell operations on a selected mount.
-    pub fn verify_volume_path(&self, path: &Path) -> bool {
-        let expected = self.volume_path_key(path);
+    /// Captures the mount identity used to render a path before queuing a shell request.
+    pub fn expected_volume_key(&self, path: &Path) -> Option<(String, String)> {
+        self.volume_path_key(path)
+    }
+
+    /// Confirms that a queued operation still targets its original volume.
+    pub fn verify_expected_volume(&self, path: &Path, expected: Option<&(String, String)>) -> bool {
         if expected.is_none() {
             return self
                 .shared
@@ -412,10 +416,11 @@ impl HybridIndexEngine {
             .volumes()
             .ok()
             .and_then(|volumes| {
-                bind_root(path, &volumes).map(|(volume, relative)| {
-                    (volume.key(), normalize_dir_key(&relative.to_string_lossy()))
+                bind_root(path, &volumes).map(|(id, relative)| {
+                    (id.key(), normalize_dir_key(&relative.to_string_lossy()))
                 })
             })
+            .as_ref()
             == expected
     }
 
@@ -1184,8 +1189,24 @@ fn reconcile_volumes_locked(shared: &ClientShared, force: bool) -> crate::RootCh
     shared.query_gen.fetch_add(1, Ordering::AcqRel);
     let first = !shared.roots_initialized.swap(true, Ordering::AcqRel);
     let roots = dedup_roots(delta.online_roots);
+    let replaced_roots = delta.replaced_roots;
     *shared.last_roots.write() = roots.clone();
     let config = resolved_exclusions(shared, shared.current_config.read().clone());
+    if !shared.connected.load(Ordering::Acquire) && !replaced_roots.is_empty() {
+        let retained: Vec<_> = roots
+            .iter()
+            .filter(|path| {
+                !replaced_roots.iter().any(|old| {
+                    let old = crate::engine::normalize_root_key(old);
+                    let path = crate::engine::normalize_root_key(path);
+                    crate::engine::is_same_or_descendant(&path, &old)
+                        || crate::engine::is_same_or_descendant(&old, &path)
+                })
+            })
+            .cloned()
+            .collect();
+        shared.local_fallback.apply_roots(retained);
+    }
     let outcome = if shared.connected.load(Ordering::Acquire) {
         let req = IndexRequest::SetExclusions {
             config: exclusion_config_to_dto(&config),
@@ -1225,7 +1246,9 @@ fn reconcile_volumes_locked(shared: &ClientShared, force: bool) -> crate::RootCh
 
 fn try_connect_and_sync(shared: &ClientShared) -> bool {
     // Only an explicit empty list means “clear the service”. Startup has no list yet.
-    if !shared.roots_initialized.load(Ordering::Acquire) || shared.stop_flag.load(Ordering::Acquire)
+    if !shared.roots_initialized.load(Ordering::Acquire)
+        || shared.stop_flag.load(Ordering::Acquire)
+        || shared.apps_store.read().apps_slice().len() > 50_000
     {
         return false;
     }
@@ -1316,6 +1339,10 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
     let Some((committed_ver, status)) = synced else {
         return false;
     };
+
+    if status.is_scanning && shared.local_fallback.stats().file_count > status.file_count {
+        return false;
+    }
 
     let committed = {
         let _life = shared.lifecycle_lock.lock();

@@ -503,12 +503,27 @@ impl IndexdState {
             .map(|registry| registry.reconcile(&observed));
         if let Some(delta) = delta {
             let mounts = self.authorized_mounts.read();
-            let roots = delta
+            let roots: Vec<_> = delta
                 .online_roots
                 .into_iter()
                 .filter(|path| mounts.contains(path))
                 .collect();
             drop(mounts);
+            if !delta.replaced_roots.is_empty() {
+                let retained = roots
+                    .iter()
+                    .filter(|path| {
+                        let path = normalize_match_key(&path.to_string_lossy());
+                        !delta.replaced_roots.iter().any(|root| {
+                            let root = normalize_match_key(&root.to_string_lossy());
+                            is_same_or_descendant(&path, &root)
+                                || is_same_or_descendant(&root, &path)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                self.apply_roots(retained);
+            }
             self.apply_roots(roots);
         }
     }

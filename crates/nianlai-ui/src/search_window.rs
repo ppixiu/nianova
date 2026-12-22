@@ -599,12 +599,20 @@ impl SearchView {
 
     /// Updates cached index stats and re-runs the active search/empty view while visible.
     pub fn refresh_index_status(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.index_stats.clone();
         self.index_stats = self.controller.services().index_engine.stats();
         if self.visible {
             if self.index_stats.is_scanning {
                 self.ensure_scan_poll(cx);
             }
-            self.schedule_search(false, cx);
+            if !(self.mode == SearchMode::Full
+                && self.query_text.trim().is_empty()
+                && self.browse.loading()
+                && previous.offline_roots == self.index_stats.offline_roots
+                && previous.file_count <= self.index_stats.file_count)
+            {
+                self.schedule_search(false, cx);
+            }
         }
         cx.notify();
     }
