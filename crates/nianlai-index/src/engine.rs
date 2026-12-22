@@ -1346,7 +1346,7 @@ fn system_time_to_unix_secs(t: SystemTime) -> i64 {
         .unwrap_or_else(|e| -(e.duration().as_secs() as i64))
 }
 
-fn is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {
+pub(crate) fn is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {
     if candidate_norm == ancestor_norm {
         return true;
     }

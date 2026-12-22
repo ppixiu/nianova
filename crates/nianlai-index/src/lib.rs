@@ -5,6 +5,7 @@ pub mod client;
 pub mod engine;
 pub mod exclusion;
 pub mod ipc_conv;
+pub mod root_delta;
 pub mod search;
 pub mod snapshot;
 pub mod usn_store;
@@ -26,6 +27,7 @@ pub use ipc_conv::{
     rule_diff_from_dto, rule_diff_to_dto,
 };
 pub use nianlai_ipc::{DEFAULT_PIPE_NAME, VolumeBackendStatusDto};
+pub use root_delta::{RootChangeOutcome, RootDelta, ScanRegion, plan_root_change};
 pub use search::SearchEngine;
 pub use snapshot::{MAX_SNAPSHOT_BYTES, SnapshotLoadStatus, exclusion_config_hash};
 pub use usn_store::UsnVolumeIndex;

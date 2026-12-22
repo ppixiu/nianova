@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn incremental_file_count_excludes_directories() {
+    let root = std::env::temp_dir().join("count");
+    let kept = root.join("keep");
+    let gone = root.join("gone");
+    let mut store = IndexStore::new();
+    for dir in [&kept, &gone] {
+        let file = dir.join("note.txt");
+        store.upsert_entry(&make_entry(
+            &file.to_string_lossy(),
+            "note.txt",
+            &dir.to_string_lossy(),
+            "txt",
+            false,
+        ));
+        store.upsert_entry(&make_entry(
+            &dir.to_string_lossy(),
+            &dir.file_name().unwrap().to_string_lossy(),
+            &root.to_string_lossy(),
+            "",
+            true,
+        ));
+    }
+    assert_eq!(store.file_count(), 2);
+    store.retain_roots(std::slice::from_ref(&kept));
+    assert_eq!(store.file_count(), 1);
+    assert!(!store.files().iter().filter(|f| f.alive).any(|f| {
+        store
+            .materialize_path(f.parent, store.pool_str(f.name_off, f.name_len))
+            .contains("gone")
+    }));
+    store.remove_path(&kept);
+    assert_eq!(store.file_count(), 0);
+}
+
+#[test]
 fn arena_materializes_nested_paths_upserts_removes_and_prunes() {
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, r"C:\", false, false);

@@ -208,6 +208,7 @@ pub struct IndexStore {
     next_id: u64,
     alive_dirs: usize,
     alive_files: usize,
+    alive_regular_files: usize,
 }
 
 impl Default for IndexStore {
@@ -231,6 +232,7 @@ impl IndexStore {
             next_id: 1,
             alive_dirs: 0,
             alive_files: 0,
+            alive_regular_files: 0,
         }
     }
 
@@ -247,6 +249,7 @@ impl IndexStore {
         self.next_id = 1;
         self.alive_dirs = 0;
         self.alive_files = 0;
+        self.alive_regular_files = 0;
     }
 
     /// Replaces the set of explicitly configured root directories preserved during pruning.
@@ -362,6 +365,7 @@ impl IndexStore {
                 .push(&self.files[self.files.len() - 1], &self.pool);
         }
         self.alive_files += 1;
+        self.alive_regular_files += usize::from(!is_dir);
         id
     }
 
@@ -457,6 +461,7 @@ impl IndexStore {
             {
                 node.alive = false;
                 self.alive_files -= 1;
+                self.alive_regular_files -= usize::from(node.flags & FLAG_IS_DIR == 0);
             }
         }
     }
@@ -579,6 +584,7 @@ impl IndexStore {
             if excluded {
                 node.alive = false;
                 self.alive_files -= 1;
+                self.alive_regular_files -= usize::from(node.flags & FLAG_IS_DIR == 0);
                 pruned_files += 1;
             }
         }
@@ -646,6 +652,53 @@ impl IndexStore {
             }
         }
         out
+    }
+
+    /// Keeps entries under the new roots and the ancestors needed to build their paths.
+    /// Discovered application entries are managed separately.
+    pub fn retain_roots(&mut self, roots: &[PathBuf]) -> usize {
+        use crate::engine::{is_same_or_descendant, normalize_root_key};
+
+        let old_len = self.len();
+        let keys: Vec<_> = roots.iter().map(|root| normalize_root_key(root)).collect();
+        let covered = |path: &str| keys.iter().any(|key| is_same_or_descendant(path, key));
+        let needed =
+            |path: &str| covered(path) || keys.iter().any(|key| is_same_or_descendant(key, path));
+        let mut covered_dirs = vec![false; self.dirs.len()];
+        for (key, &id) in &self.dir_map {
+            let dir = &mut self.dirs[id as usize];
+            if dir.alive {
+                covered_dirs[id as usize] = covered(key);
+                if !needed(key) {
+                    dir.alive = false;
+                    self.alive_dirs -= 1;
+                }
+            }
+        }
+        for i in 0..self.files.len() {
+            let node = self.files[i];
+            if !node.alive || (node.parent != NO_PARENT && covered_dirs[node.parent as usize]) {
+                continue;
+            }
+            // A folder result is stored under its parent, including a selected root.
+            let name = self.pool_str(node.name_off, node.name_len);
+            let keep = (node.parent == NO_PARENT || node.flags & FLAG_IS_DIR != 0)
+                && covered(&normalize_root_key(Path::new(
+                    &self.materialize_path(node.parent, name),
+                )));
+            if !keep {
+                self.files[i].alive = false;
+                self.alive_files -= 1;
+                self.alive_regular_files -= usize::from(node.flags & FLAG_IS_DIR == 0);
+            }
+        }
+        self.set_explicit_roots(roots);
+        old_len - self.len()
+    }
+
+    /// Counts indexed files, excluding directory results and discovered applications.
+    pub fn file_count(&self) -> usize {
+        self.alive_regular_files
     }
 
     /// Returns the number of alive file (and folder) entries in the arena.
@@ -962,6 +1015,10 @@ impl IndexStore {
             .max(1);
         let alive_dirs = dirs.len();
         let alive_files = files.len();
+        let alive_regular_files = files
+            .iter()
+            .filter(|file| file.flags & FLAG_IS_DIR == 0)
+            .count();
 
         self.pool = snap.pool;
         self.dirs = dirs;
@@ -973,6 +1030,7 @@ impl IndexStore {
         self.next_id = next_id;
         self.alive_dirs = alive_dirs;
         self.alive_files = alive_files;
+        self.alive_regular_files = alive_regular_files;
 
         Ok((alive_files, alive_dirs))
     }
@@ -1107,6 +1165,7 @@ impl IndexStore {
             if in_subtree || is_root_folder_entry {
                 node.alive = false;
                 self.alive_files -= 1;
+                self.alive_regular_files -= usize::from(node.flags & FLAG_IS_DIR == 0);
             }
         }
     }
@@ -1130,6 +1189,7 @@ impl IndexStore {
         if !self.files[index].alive {
             self.files[index].alive = true;
             self.alive_files += 1;
+            self.alive_regular_files += usize::from(!is_dir);
         }
         Some(index)
     }
