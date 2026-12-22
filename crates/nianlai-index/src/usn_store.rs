@@ -548,6 +548,18 @@ impl UsnVolumeIndex {
         self.frn_to_idx.contains_key(&frn)
     }
 
+    /// Restricts journal events to the currently published scope on this volume.
+    pub fn update_roots(&mut self, roots: &[PathBuf]) {
+        if self.roots == roots {
+            return;
+        }
+        self.root_keys = roots
+            .iter()
+            .map(|root| normalize_dir_key(&root.to_string_lossy()))
+            .collect();
+        self.roots = roots.to_vec();
+    }
+
     /// Configured root directories tracked on this volume.
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots

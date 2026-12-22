@@ -482,6 +482,115 @@ fn idempotent_set_roots_and_exclusions_do_not_rebuild_and_status_matches() {
     );
 }
 
+#[cfg(windows)]
+fn incremental_service_fixture() -> Arc<IndexdState> {
+    let state = Arc::new(IndexdState::new().unwrap());
+    let roots = [PathBuf::from(r"R:\documents"), PathBuf::from(r"S:\work")];
+    *state.roots.write() = roots.to_vec();
+    for (root, name) in roots.iter().zip(["alpha.txt", "beta.txt"]) {
+        let volume = extract_windows_drive_root(&root.to_string_lossy()).unwrap();
+        let mut store = state.usn_store.write();
+        let parent = {
+            let volume_dir = store.insert_dir(nianlai_index::NO_PARENT, &volume, false, false);
+            store.insert_dir(
+                volume_dir,
+                &root.file_name().unwrap().to_string_lossy(),
+                false,
+                false,
+            )
+        };
+        store.insert_file(
+            parent,
+            name,
+            "txt",
+            FileCategory::Document,
+            0,
+            0,
+            false,
+            false,
+        );
+        state.store_usn_counts(store.file_count(), store.dir_count());
+        let mut layout = state.volumes.write();
+        layout
+            .usn_volumes
+            .insert(volume.clone(), vec![root.clone()]);
+        layout
+            .statuses
+            .push(VolumeBackendStatusDto::UsnMft { volume });
+    }
+    state
+}
+
+#[cfg(windows)]
+fn set_service_roots(state: &Arc<IndexdState>, roots: &[&str]) {
+    assert_eq!(
+        state.handle_request(IndexRequest::SetRoots {
+            roots: roots.iter().map(|root| (*root).to_owned()).collect(),
+        }),
+        IndexResponse::Ack
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn incremental_service_preserves_other_volume() {
+    let state = incremental_service_fixture();
+    let (entered, resume) = gate(&state);
+    set_service_roots(&state, &[r"R:\", r"S:\work"]);
+    entered.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(state.status_snapshot().file_count, 2);
+    assert_eq!(
+        state
+            .execute_query("beta.txt", FileCategory::Document, 10, vec![])
+            .0
+            .len(),
+        1
+    );
+    resume.send(()).unwrap();
+    wait_until("partial rebuild", || !state.status_snapshot().is_scanning);
+    assert!(state.volumes.read().usn_volumes.contains_key(r"S:\"));
+    assert_eq!(
+        state
+            .execute_query("beta.txt", FileCategory::Document, 10, vec![])
+            .0
+            .len(),
+        1
+    );
+    state.stop_all();
+}
+
+#[cfg(windows)]
+#[test]
+fn incremental_service_root_filter_without_mft_rebuild() {
+    let state = incremental_service_fixture();
+    set_service_roots(&state, &[r"R:\documents\sub", r"S:\work"]);
+    assert_eq!(state.status_snapshot().file_count, 1);
+    assert!(!state.status_snapshot().is_scanning);
+    assert!(
+        state
+            .execute_query("alpha.txt", FileCategory::Document, 10, vec![])
+            .0
+            .is_empty()
+    );
+    assert_eq!(state.rebuild_count.load(Ordering::Acquire), 0);
+    state.stop_all();
+}
+
+#[cfg(windows)]
+#[test]
+fn incremental_service_unknown_size_stays_excluded() {
+    let state = incremental_service_fixture();
+    state.handle_request(IndexRequest::SetPaused { paused: true });
+    set_service_roots(&state, &[r"R:\", r"S:\work"]);
+    assert_eq!(state.status_snapshot().file_count, 2);
+    let mut limits = config();
+    limits.max_file_size_bytes = Some(1);
+    state.apply_exclusions(limits);
+    assert_eq!(state.status_snapshot().file_count, 0);
+    assert!(state.usn_store.read().is_empty());
+    state.stop_all();
+}
+
 #[test]
 fn size_limit_invalidates_unknown_usn_lengths_and_resumes_with_metadata() {
     let tmp = TempDir::new().unwrap();
