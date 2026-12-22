@@ -111,6 +111,10 @@ pub trait FileOpsBackend: Send + Sync {
 
     /// Discovers user-launchable installed applications.
     fn discover_installed_apps(&self) -> Vec<FileEntry>;
+
+    fn discover_apps(&self, _options: &AppDiscoveryOptions) -> Vec<DiscoveredApp> {
+        Vec::new()
+    }
 }
 
 /// Extracts OS thumbnails and shell icons as PNG bytes.

@@ -70,6 +70,7 @@ use crate::types::PhysRect;
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const MAX_APP_SCAN_DEPTH: usize = 4;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
@@ -615,120 +616,125 @@ impl FileOpsBackend for WindowsFileOps {
     }
 
     fn discover_installed_apps(&self) -> Vec<FileEntry> {
-        let mut roots = Vec::with_capacity(2);
-        if let Some(roaming) = dirs::data_dir() {
-            roots.push(
-                roaming
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
-        }
-        if let Some(program_data) = WindowsAppDirs.machine_data_base_dir() {
-            roots.push(
-                program_data
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs"),
-            );
-        }
+        let locations = WindowsAppDirs.default_search_locations();
+        self.discover_apps(&crate::AppDiscoveryOptions {
+            start_menu: locations.start_menu,
+            ..Default::default()
+        })
+        .into_iter()
+        .map(|app| app.entry)
+        .collect()
+    }
 
-        let mut seen_stems = HashSet::new();
+    fn discover_apps(&self, options: &crate::AppDiscoveryOptions) -> Vec<crate::DiscoveredApp> {
         let mut entries = Vec::new();
-        for root in roots {
-            scan_start_menu_dir(&root, 0, &mut seen_stems, &mut entries);
+        let mut seen = HashSet::new();
+        for (roots, kind) in [
+            (&options.start_menu[..], AppDirectory::StartMenu),
+            (&options.install_roots[..], AppDirectory::Install),
+            (options.system_dir.as_slice(), AppDirectory::System),
+        ] {
+            for root in roots {
+                let mut found = Vec::new();
+                scan_app_directory(root, 0, kind, &mut seen, &mut found);
+                entries.extend(found.into_iter().map(|entry| crate::DiscoveredApp {
+                    entry,
+                    scope: if matches!(kind, AppDirectory::System) {
+                        crate::BuiltinAppScope::SystemTools
+                    } else {
+                        crate::BuiltinAppScope::InstalledApps
+                    },
+                    root: root.clone(),
+                }));
+            }
         }
-
-        entries.sort_by_key(|a| a.name.to_lowercase());
-        for (idx, entry) in entries.iter_mut().enumerate() {
-            entry.id = (idx as u64) + 1;
+        entries.sort_by_key(|a| (a.entry.name.to_lowercase(), a.entry.path.to_lowercase()));
+        for (idx, app) in entries.iter_mut().enumerate() {
+            app.entry.id = idx as u64 + 1;
         }
         entries
     }
 }
 
-fn scan_start_menu_dir(
+#[derive(Clone, Copy)]
+enum AppDirectory {
+    StartMenu,
+    Install,
+    System,
+}
+
+fn scan_app_directory(
     dir: &Path,
     depth: usize,
-    seen_stems: &mut HashSet<String>,
+    kind: AppDirectory,
+    seen: &mut HashSet<String>,
     out: &mut Vec<FileEntry>,
 ) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
     };
-
     for item in read_dir.flatten() {
         let path = item.path();
-        let Ok(file_type) = item.file_type() else {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if file_type.is_dir() {
-            if depth < MAX_APP_SCAN_DEPTH {
-                scan_start_menu_dir(&path, depth + 1, seen_stems, out);
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        if meta.is_dir() {
+            let leaf = item.file_name().to_string_lossy().to_lowercase();
+            if !matches!(kind, AppDirectory::System)
+                && depth < MAX_APP_SCAN_DEPTH
+                && !matches!(
+                    leaf.as_str(),
+                    "cache" | "caches" | "updater" | "updates" | "temp"
+                )
+            {
+                scan_app_directory(&path, depth + 1, kind, seen, out);
             }
             continue;
         }
-        if !file_type.is_file() {
+        if !meta.is_file() {
             continue;
         }
-
-        let Some(ext_os) = path.extension() else {
-            continue;
-        };
-        let ext = ext_os.to_string_lossy().to_ascii_lowercase();
-        if !matches!(ext.as_str(), "lnk" | "url" | "exe") {
-            continue;
-        }
-
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| item.file_name().to_string_lossy().into_owned());
-        let stem_lower = stem.to_lowercase();
-        if stem_lower.contains("uninstall") || stem_lower.contains("卸载") {
+        let ext = path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if ext != "exe"
+            && !(matches!(kind, AppDirectory::StartMenu) && matches!(ext.as_str(), "lnk" | "url"))
+        {
             continue;
         }
-        if !seen_stems.insert(stem_lower) {
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let lower = stem.to_lowercase();
+        if lower.contains("uninstall")
+            || lower.contains("卸载")
+            || matches!(lower.as_str(), "update" | "updater" | "unins000" | "setup")
+        {
             continue;
         }
-
-        let meta = item.metadata().ok();
-        let (size_bytes, modified_ts, is_hidden, is_system) =
-            meta.map_or((0, 0, false, false), |m| {
-                let attrs = m.file_attributes();
-                let modified_ts = m
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                (
-                    m.len(),
-                    modified_ts,
-                    (attrs & FILE_ATTRIBUTE_HIDDEN) != 0,
-                    (attrs & FILE_ATTRIBUTE_SYSTEM) != 0,
-                )
-            });
-
-        let parent_dir = path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-
+        if !seen.insert(normalize_data_root(&path)) {
+            continue;
+        }
         out.push(FileEntry {
             id: 0,
-            name: stem,
+            name: stem.into_owned(),
             path: path.to_string_lossy().into_owned(),
-            parent_dir,
+            parent_dir: dir.to_string_lossy().into_owned(),
             extension: ext,
             category: FileCategory::App,
-            size_bytes,
-            modified_ts,
+            size_bytes: meta.len(),
+            modified_ts: meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64),
             is_dir: false,
-            is_hidden,
-            is_system,
+            is_hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+            is_system: attrs & FILE_ATTRIBUTE_SYSTEM != 0,
         });
     }
 }
@@ -1380,7 +1386,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
         fs::write(root.join("Alpha.lnk"), b"").unwrap();
-        fs::write(root.join("alpha.exe"), b"").unwrap(); // dup stem (case-insensitive)
+        fs::write(root.join("alpha.exe"), b"").unwrap(); // distinct executable using the same stem
         fs::write(root.join("Beta.url"), b"").unwrap();
         fs::write(root.join("Readme.txt"), b"").unwrap();
         fs::write(root.join("Uninstall Alpha.lnk"), b"").unwrap();
@@ -1397,11 +1403,11 @@ mod tests {
 
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        scan_start_menu_dir(root, 0, &mut seen, &mut entries);
+        scan_app_directory(root, 0, AppDirectory::StartMenu, &mut seen, &mut entries);
 
         let mut names: Vec<String> = entries.iter().map(|e| e.name.to_lowercase()).collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["alpha", "atlimit", "beta"]);
+        assert_eq!(names, vec!["alpha", "alpha", "atlimit", "beta"]);
         assert!(entries.iter().all(|e| e.category == FileCategory::App));
     }
 
@@ -1413,6 +1419,41 @@ mod tests {
         assert_eq!(a, r"c:\users\test\data");
         assert_eq!(a, b);
         assert_eq!(a, c);
+    }
+
+    #[test]
+    fn scope_app_same_name_and_exclusions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let one = tmp.path().join("one");
+        let two = tmp.path().join("two");
+        let install = tmp.path().join("install");
+        let system = tmp.path().join("system");
+        for dir in [&one, &two, &install, &system] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(one.join("Editor.lnk"), []).unwrap();
+        fs::write(two.join("Editor.lnk"), []).unwrap();
+        fs::write(install.join("uninstall.exe"), []).unwrap();
+        fs::create_dir_all(install.join("a/b/c/d/e")).unwrap();
+        fs::write(install.join("a/b/c/d/e/deep.exe"), []).unwrap();
+        fs::write(system.join("tool.exe"), []).unwrap();
+        let apps = WindowsFileOps.discover_apps(&crate::AppDiscoveryOptions {
+            start_menu: vec![one.clone(), one, two],
+            install_roots: vec![install],
+            system_dir: Some(system),
+        });
+        assert_eq!(
+            apps.iter().filter(|app| app.entry.name == "Editor").count(),
+            2
+        );
+        assert!(
+            !apps
+                .iter()
+                .any(|app| app.entry.name == "uninstall" || app.entry.name == "deep")
+        );
+        assert!(apps.iter().any(
+            |app| app.entry.name == "tool" && app.scope == crate::BuiltinAppScope::SystemTools
+        ));
     }
 
     #[test]

@@ -110,6 +110,7 @@ pub struct AppServices {
     pub index_engine: Arc<HybridIndexEngine>,
     pub settings: RwLock<AppSettings>,
     pub file_ops: Arc<dyn FileOpsBackend>,
+    pub search_locations: nianlai_platform::DefaultSearchLocations,
     pub thumbnails: Arc<dyn ThumbnailProvider>,
     pub autolaunch: Option<Arc<AutoLaunchBackend>>,
     pub hotkeys: Option<Rc<GlobalHotkeyBackend>>,
@@ -193,6 +194,26 @@ pub fn resolve_search_scope(
             },
         },
     }
+}
+
+pub fn discover_scope_apps(
+    file_ops: &dyn FileOpsBackend,
+    opts: &nianlai_platform::AppDiscoveryOptions,
+    config: &ExclusionConfig,
+) -> Vec<FileEntry> {
+    let Ok(matcher) = ExclusionMatcher::compile(config) else {
+        return Vec::new();
+    };
+    file_ops
+        .discover_apps(opts)
+        .into_iter()
+        .filter(|app| {
+            let root_name = app.root.file_name().unwrap_or_default().to_string_lossy();
+            !matcher.should_exclude_root_dir(&app.root, &root_name)
+                && !matcher.should_exclude_entry(&app.entry)
+        })
+        .map(|app| app.entry)
+        .collect()
 }
 
 pub fn effective_bound_roots(
@@ -924,6 +945,58 @@ impl UiController {
         rx
     }
 
+    pub fn set_builtin_search_scope(
+        &self,
+        cx: &mut App,
+        edit: impl FnOnce(&mut nianlai_core::settings::BuiltinScopeSettings),
+    ) -> Result<()> {
+        self.persist_settings(|settings| {
+            let scope = settings
+                .builtin_scopes
+                .get_or_insert_with(nianlai_core::settings::BuiltinScopeSettings::enabled);
+            edit(scope);
+        })?;
+        self.refresh_search_scope(cx);
+        Ok(())
+    }
+
+    pub fn refresh_search_scope(&self, cx: &mut App) {
+        let previous = self.inner.borrow_mut().index_update.take();
+        let services = self.services.clone();
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let observed = cx
+                .background_executor()
+                .spawn(async move { PlatformVolumes.volumes() })
+                .await
+                .unwrap_or_default();
+            let mut settings = services.settings.read().clone();
+            let scope = resolve_search_scope(&settings, &services.search_locations);
+            let roots = effective_bound_roots(&mut settings, &services.search_locations, &observed);
+            let config = effective_exclusions(
+                services.storage.as_ref(),
+                load_exclusion_config(services.storage.as_ref(), &settings),
+            );
+            let engine = services.index_engine.clone();
+            let file_ops = services.file_ops.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    #[cfg(windows)]
+                    engine.apply_bound_roots(roots);
+                    #[cfg(not(windows))]
+                    engine
+                        .apply_roots(roots.into_iter().map(|root| root.configured_path).collect());
+                    engine.set_apps(discover_scope_apps(file_ops.as_ref(), &scope.apps, &config));
+                })
+                .await;
+            services.events.publish(&CoreEvent::IndexStatusChanged);
+            cx.update(|cx| cx.refresh_windows());
+        });
+        self.inner.borrow_mut().index_update = Some(task);
+    }
+
     /// Updates index pause state and persists it to [`AppSettings`].
     pub fn set_index_paused(&self, paused: bool, cx: &mut App) -> Result<()> {
         self.persist_settings(|s| s.index_paused = paused)?;
@@ -1004,10 +1077,21 @@ impl UiController {
                 Ok(bound) => {
                     let effective = effective_exclusions(services.storage.as_ref(), config);
                     let engine = services.index_engine.clone();
+                    let scope =
+                        resolve_search_scope(&services.settings.read(), &services.search_locations);
+                    let ops = services.file_ops.clone();
                     cx.background_executor()
                         .spawn(async move {
                             engine.set_bound_exclusions(bound);
-                            engine.apply_exclusion_config(effective)
+                            let result = engine.apply_exclusion_config(effective.clone());
+                            if result.is_ok() {
+                                engine.set_apps(discover_scope_apps(
+                                    ops.as_ref(),
+                                    &scope.apps,
+                                    &effective,
+                                ));
+                            }
+                            result
                         })
                         .await
                 }
@@ -1053,13 +1137,8 @@ impl UiController {
                     next.index_roots = cleaned;
                     next.index_root_bindings
                         .retain(|_, binding| binding.is_some());
-                    let bound = effective_bound_roots(
-                        &mut next,
-                        &nianlai_platform::AppDirsBackend::default_search_locations(
-                            &nianlai_platform::PlatformAppDirs,
-                        ),
-                        &observed,
-                    );
+                    let bound =
+                        effective_bound_roots(&mut next, &services.search_locations, &observed);
                     next.save(storage.as_ref())?;
                     *services.settings.write() = next;
                     Ok(bound)

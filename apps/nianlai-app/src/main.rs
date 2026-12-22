@@ -609,7 +609,7 @@ fn run(cli: CliArgs) -> Result<()> {
     // to connect and falls back automatically per `docs/architecture.md` §5.9.1.
     let index_engine = Arc::new(
         HybridIndexEngine::new(
-            exclusion_config,
+            exclusion_config.clone(),
             (!cli.smoke_test).then(|| DEFAULT_PIPE_NAME.to_owned()),
         )
         .map_err(|err| anyhow!("{err}"))?,
@@ -716,10 +716,15 @@ fn run(cli: CliArgs) -> Result<()> {
     let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
     let index_for_apps = Arc::clone(&index_engine);
     let ops_for_apps = Arc::clone(&file_ops);
+    let options = nianlai_ui::runtime::resolve_search_scope(&settings, &search_locations).apps;
     if let Err(err) = std::thread::Builder::new()
         .name("nianlai-app-discovery".into())
         .spawn(move || {
-            let apps = ops_for_apps.discover_installed_apps();
+            let apps = nianlai_ui::runtime::discover_scope_apps(
+                ops_for_apps.as_ref(),
+                &options,
+                &exclusion_config,
+            );
             tracing::info!(count = apps.len(), "installed applications discovered");
             index_for_apps.set_apps(apps);
         })
@@ -855,6 +860,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 index_engine: index_ui,
                 settings: RwLock::new(settings),
                 file_ops: file_ops_ui,
+                search_locations,
                 thumbnails: ui_thumbnails,
                 autolaunch,
                 hotkeys,

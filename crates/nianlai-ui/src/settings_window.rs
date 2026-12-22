@@ -110,6 +110,7 @@ pub struct SettingsView {
     font_select: Entity<SelectState<SearchableVec<SharedString>>>,
     // Indexing draft state
     draft_roots: Vec<String>,
+    builtin_scope_expanded: bool,
     root_input: Entity<InputState>,
     preset_pack_names: Vec<String>,
     draft_exclusions: ExclusionConfig,
@@ -256,6 +257,7 @@ impl SettingsView {
             window_focus,
             font_select,
             draft_roots,
+            builtin_scope_expanded: false,
             root_input,
             preset_pack_names,
             draft_exclusions,
@@ -1358,6 +1360,99 @@ impl SettingsView {
             )
     }
 
+    fn render_builtin_scope(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use nianlai_core::settings::BuiltinScopeSettings;
+        let scope = self
+            .controller
+            .services()
+            .settings
+            .read()
+            .builtin_scopes
+            .unwrap_or_else(BuiltinScopeSettings::enabled);
+        surface_card(cx)
+            .id("builtin-scope-card")
+            .child(
+                secondary_button(
+                    "builtin-scope-expand",
+                    if self.builtin_scope_expanded {
+                        "收起内置搜索范围"
+                    } else {
+                        "内置搜索范围"
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.builtin_scope_expanded = !this.builtin_scope_expanded;
+                    cx.notify();
+                })),
+            )
+            .when(self.builtin_scope_expanded, |card| {
+                card.child(
+                    Switch::new("builtin-personal")
+                        .label("常用个人目录")
+                        .checked(scope.user_locations)
+                        .on_click(cx.listener(|this, value, _, cx| {
+                            let value = *value;
+                            if let Err(err) =
+                                this.controller.set_builtin_search_scope(cx, move |scope| {
+                                    scope.user_locations = value
+                                })
+                            {
+                                this.set_feedback(err.to_string(), true);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Switch::new("builtin-apps")
+                        .label("已安装程序")
+                        .checked(scope.installed_apps)
+                        .on_click(cx.listener(|this, value, _, cx| {
+                            let value = *value;
+                            if let Err(err) =
+                                this.controller.set_builtin_search_scope(cx, move |scope| {
+                                    scope.installed_apps = value;
+                                    scope.start_menu_only = false;
+                                })
+                            {
+                                this.set_feedback(err.to_string(), true);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Switch::new("builtin-tools")
+                        .label("系统工具")
+                        .checked(scope.system_tools)
+                        .on_click(cx.listener(|this, value, _, cx| {
+                            let value = *value;
+                            if let Err(err) =
+                                this.controller.set_builtin_search_scope(cx, move |scope| {
+                                    scope.system_tools = value
+                                })
+                            {
+                                this.set_feedback(err.to_string(), true);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    secondary_button("builtin-reset", "恢复默认范围", cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Err(err) =
+                                this.controller.set_builtin_search_scope(cx, |scope| {
+                                    *scope = BuiltinScopeSettings::enabled()
+                                })
+                            {
+                                this.set_feedback(err.to_string(), true);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+    }
+
     fn render_indexing(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let bg = theme.background;
@@ -1442,6 +1537,7 @@ impl SettingsView {
                         )
                     }),
             )
+            .child(self.render_builtin_scope(cx))
             // Index roots card
             .child(
                 surface_card(cx)
