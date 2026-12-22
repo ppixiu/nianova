@@ -835,7 +835,7 @@ impl UiController {
             .collect();
         self.persist_settings(|s| s.index_roots = cleaned.clone())?;
         let path_roots: Vec<PathBuf> = cleaned.into_iter().map(PathBuf::from).collect();
-        self.enqueue_index_update(cx, move |engine| engine.start_full_scan(path_roots));
+        self.enqueue_index_update(cx, move |engine| engine.apply_roots(path_roots));
         cx.refresh_windows();
         Ok(())
     }

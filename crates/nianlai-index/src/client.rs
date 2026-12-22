@@ -247,6 +247,45 @@ impl HybridIndexEngine {
         });
     }
 
+    /// Applies the selected roots incrementally when the local index is active.
+    pub fn apply_roots(&self, roots: Vec<PathBuf>) -> crate::RootChangeOutcome {
+        let roots = dedup_roots(roots);
+        self.transition(|shared| {
+            let delta = crate::plan_root_change(&shared.last_roots.read(), &roots);
+            *shared.last_roots.write() = roots.clone();
+            let first = !shared.roots_initialized.swap(true, Ordering::AcqRel);
+            if first {
+                wake_health(shared);
+            }
+            if !shared.connected.load(Ordering::Acquire) {
+                return shared.local_fallback.apply_roots(roots);
+            }
+            if first || delta.changed {
+                let req = IndexRequest::SetRoots {
+                    roots: roots
+                        .iter()
+                        .map(|root| root.to_string_lossy().into_owned())
+                        .collect(),
+                };
+                if !matches!(send_on_remote(&shared.remote, &req), Ok(IndexResponse::Ack))
+                    || !refresh_remote_status(shared)
+                {
+                    disconnect_locked(shared);
+                }
+            }
+            crate::RootChangeOutcome {
+                changed: delta.changed,
+                scheduled_regions: if shared.paused.load(Ordering::Acquire) {
+                    0
+                } else {
+                    delta.scan.len()
+                },
+                pending: shared.paused.load(Ordering::Acquire) && !delta.scan.is_empty(),
+            }
+        })
+        .unwrap_or_default()
+    }
+
     /// Serialize state mutation with handshake publication and disconnection.
     /// Never invoke the public status callback under the lifecycle mutex.
     fn transition<T>(&self, update: impl FnOnce(&ClientShared) -> T) -> Option<T> {

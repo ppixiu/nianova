@@ -861,7 +861,7 @@ mod tests {
             SnapshotLoadStatus::Loaded { .. }
         ));
         engine.start_full_scan(same);
-        assert_eq!(engine.stats().file_count, 3);
+        assert_eq!(engine.stats().file_count, 1);
         engine.start_full_scan(vec![tmp.path().join("b")]);
         assert_eq!(engine.stats().file_count, 0);
         assert!(engine.export_snapshot_bytes().unwrap().is_none());
@@ -923,7 +923,7 @@ mod tests {
         assert!(engine.export_snapshot_bytes().unwrap().is_none());
         engine.set_paused(false);
         wait_scan_idle(&engine);
-        assert_eq!(engine.stats().file_count, 2);
+        assert_eq!(engine.stats().file_count, 1);
         assert!(engine.export_snapshot_bytes().unwrap().is_some());
     }
 
