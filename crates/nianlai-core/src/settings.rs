@@ -98,6 +98,7 @@ pub struct AppSettings {
     pub index_paused: bool,
     pub index_roots: Vec<String>,
     pub hotkey_overrides: BTreeMap<String, HotkeySpec>,
+    pub enabled_extensions: BTreeSet<String>,
     pub disabled_extensions: BTreeSet<String>,
     pub exclude_hidden: bool,
     pub exclude_system: bool,
@@ -118,6 +119,7 @@ impl Default for AppSettings {
             index_paused: false,
             index_roots: Vec::new(),
             hotkey_overrides: BTreeMap::new(),
+            enabled_extensions: BTreeSet::new(),
             disabled_extensions: BTreeSet::new(),
             exclude_hidden: false,
             exclude_system: true,
@@ -145,11 +147,16 @@ impl AppSettings {
 
     /// Loads settings from `storage.kv("core")`, falling back to defaults when absent.
     pub fn load(storage: &dyn AppStorage) -> Result<Self> {
+        Ok(Self::load_optional(storage)?.unwrap_or_default())
+    }
+
+    /// Distinguishes a first launch from an explicitly saved empty root list.
+    pub fn load_optional(storage: &dyn AppStorage) -> Result<Option<Self>> {
         let kv = storage.kv(SETTINGS_KV_NAMESPACE)?;
         let Some(value) = kv.get_json(SETTINGS_KV_KEY)? else {
-            return Ok(Self::default());
+            return Ok(None);
         };
-        serde_json::from_value(value).map_err(|err| {
+        serde_json::from_value(value).map(Some).map_err(|err| {
             NianlaiError::Storage(format!("failed to deserialize app settings: {err}"))
         })
     }

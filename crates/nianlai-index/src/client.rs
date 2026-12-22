@@ -9,15 +9,15 @@ use std::time::Duration;
 
 use nianlai_ext_sdk::{FileCategory, FileEntry, Result, SearchResultItem};
 use nianlai_ipc::{
-    CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
-    PROTOCOL_VERSION, SearchHitDto, VolumeBackendStatusDto, read_frame, write_frame,
+    CategoryCountsDto, IndexRequest, IndexResponse, IndexStatusDto, PROTOCOL_VERSION, SearchHitDto,
+    VolumeBackendStatusDto, read_frame, write_frame,
 };
 use nianlai_platform::PlatformIpcStream;
 use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, warn};
 
 use crate::arena::{CategoryCounts, IndexMode, IndexStats, IndexStore};
-use crate::engine::{FallbackIndexEngine, SnapshotCallback, StatusCallback};
+use crate::engine::{FallbackIndexEngine, SnapshotCallback, StatusCallback, dedup_roots};
 use crate::exclusion::{ExclusionConfig, ExclusionMatcher, RuleDiff, normalize_dir_key};
 use crate::ipc_conv::{
     category_counts_from_dto, exclusion_config_to_dto, index_mode_from_dto, rule_diff_from_dto,
@@ -40,8 +40,10 @@ struct ClientShared {
     stop_flag: AtomicBool,
     query_gen: AtomicU64,
     state_version: AtomicU64,
+    connection_epoch: AtomicU64,
     lifecycle_lock: Mutex<()>,
     current_config: RwLock<ExclusionConfig>,
+    roots_initialized: AtomicBool,
     last_roots: RwLock<Vec<PathBuf>>,
     remote: Mutex<Option<PlatformIpcStream>>,
     remote_status: RwLock<Option<IndexStatusDto>>,
@@ -49,6 +51,8 @@ struct ClientShared {
     apps_store: Arc<RwLock<IndexStore>>,
     local_fallback: Arc<FallbackIndexEngine>,
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
+    snapshot_callback: Mutex<Option<SnapshotCallback>>,
+    snapshot_pending: AtomicBool,
     wake_flag: Mutex<bool>,
     wake_cvar: Condvar,
 }
@@ -92,8 +96,10 @@ impl HybridIndexEngine {
             stop_flag: AtomicBool::new(false),
             query_gen: AtomicU64::new(0),
             state_version: AtomicU64::new(0),
+            connection_epoch: AtomicU64::new(0),
             lifecycle_lock: Mutex::new(()),
             current_config: RwLock::new(config),
+            roots_initialized: AtomicBool::new(false),
             last_roots: RwLock::new(Vec::new()),
             remote: Mutex::new(None),
             remote_status: RwLock::new(None),
@@ -101,20 +107,33 @@ impl HybridIndexEngine {
             apps_store: Arc::new(RwLock::new(IndexStore::new())),
             local_fallback,
             status_callback: Arc::new(Mutex::new(None)),
+            snapshot_callback: Mutex::new(None),
+            snapshot_pending: AtomicBool::new(false),
             wake_flag: Mutex::new(false),
             wake_cvar: Condvar::new(),
         });
 
         // Register a single forwarding callback on local_fallback; suppresses events while
         // connected or inside lifecycle transitions so callbacks never fire under lifecycle_lock.
-        let cb_shared = Arc::clone(&shared);
+        let weak = Arc::downgrade(&shared);
         shared.local_fallback.set_status_callback(Arc::new(move || {
-            if !cb_shared.connected.load(Ordering::Acquire)
+            if let Some(cb_shared) = weak.upgrade()
+                && !cb_shared.connected.load(Ordering::Acquire)
                 && !cb_shared.in_lifecycle_transition.load(Ordering::Acquire)
             {
                 notify_status(&cb_shared.status_callback);
             }
         }));
+
+        let weak = Arc::downgrade(&shared);
+        shared
+            .local_fallback
+            .set_snapshot_callback(Arc::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.snapshot_pending.store(true, Ordering::Release);
+                    flush_snapshot_notification(&shared);
+                }
+            }));
 
         let health_thread = if pipe_name.is_some() {
             let thread_shared = Arc::clone(&shared);
@@ -143,16 +162,17 @@ impl HybridIndexEngine {
         *self.shared.status_callback.lock() = Some(cb);
     }
 
-    /// Registers a callback invoked off-lock after a local fallback full scan commits fresh data.
+    /// Registers a callback invoked after a local fallback cache change.
     pub fn set_snapshot_callback(&self, cb: SnapshotCallback) {
-        let cb_shared = Arc::clone(&self.shared);
-        self.shared.local_fallback.set_snapshot_callback(Arc::new(move || {
-            if !cb_shared.connected.load(Ordering::Acquire)
-                && !cb_shared.in_lifecycle_transition.load(Ordering::Acquire)
-            {
-                cb();
-            }
-        }));
+        *self.shared.snapshot_callback.lock() = Some(cb);
+    }
+
+    /// Save only a dirty local generation. None requests removal of stale cache bytes.
+    pub fn persist_snapshot(&self, write: impl FnOnce(Option<&[u8]>) -> Result<()>) -> Result<()> {
+        if self.shared.connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.shared.local_fallback.persist_snapshot(write)
     }
 
     /// Returns `true` when the local fallback index has unsaved changes (always `false` in service mode).
@@ -180,7 +200,9 @@ impl HybridIndexEngine {
         let status = {
             let _life = self.shared.lifecycle_lock.lock();
             let _suppress = TransitionGuard::enter(&self.shared.in_lifecycle_transition);
-            if self.shared.connected.load(Ordering::Acquire) {
+            if self.shared.stop_flag.load(Ordering::Acquire)
+                || self.shared.connected.load(Ordering::Acquire)
+            {
                 return Ok(SnapshotLoadStatus::MismatchedConfig);
             }
             let status = self
@@ -188,7 +210,7 @@ impl HybridIndexEngine {
                 .local_fallback
                 .load_snapshot_bytes(bytes, expected_roots)?;
             if matches!(status, SnapshotLoadStatus::Loaded { .. }) {
-                *self.shared.last_roots.write() = expected_roots.to_vec();
+                *self.shared.last_roots.write() = dedup_roots(expected_roots.to_vec());
                 self.shared.state_version.fetch_add(1, Ordering::AcqRel);
             }
             status
@@ -201,141 +223,90 @@ impl HybridIndexEngine {
 
     /// Sets indexed root directories on `nianlai-indexd` (when connected) or starts a local scan.
     pub fn start_full_scan(&self, roots: Vec<PathBuf>) {
-        *self.shared.last_roots.write() = roots.clone();
-        self.shared.state_version.fetch_add(1, Ordering::AcqRel);
-
-        if self.shared.connected.load(Ordering::Acquire) {
-            let root_strings: Vec<String> = roots
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
+        let roots = dedup_roots(roots);
+        self.transition(|shared| {
+            *shared.last_roots.write() = roots.clone();
+            if !shared.roots_initialized.swap(true, Ordering::AcqRel) {
+                wake_health(shared);
+            }
+            if !shared.connected.load(Ordering::Acquire) {
+                shared.local_fallback.start_full_scan(roots);
+                return;
+            }
             let req = IndexRequest::SetRoots {
-                roots: root_strings,
+                roots: roots
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
             };
-            let res = send_on_remote(&self.shared.remote, &req);
-            match res {
-                Ok(IndexResponse::Ack) => {
-                    if let Ok(IndexResponse::Status(status)) =
-                        send_on_remote(&self.shared.remote, &IndexRequest::GetStatus)
-                    {
-                        *self.shared.remote_status.write() = Some(status);
-                    }
-                    notify_status(&self.shared.status_callback);
-                    return;
-                }
-                Ok(other) => {
-                    warn!("unexpected SetRoots response from indexd: {other:?}");
-                }
-                Err(err) => {
-                    debug!("SetRoots IPC failed: {err}");
-                }
-            }
-            let did_disconnect = handle_disconnect(&self.shared);
-            if !self.shared.stop_flag.load(Ordering::Acquire)
-                && !self.shared.connected.load(Ordering::Acquire)
+            if !matches!(send_on_remote(&shared.remote, &req), Ok(IndexResponse::Ack))
+                || !refresh_remote_status(shared)
             {
-                let latest_roots = self.shared.last_roots.read().clone();
-                if !did_disconnect
-                    || latest_roots.is_empty()
-                    || self.shared.paused.load(Ordering::Acquire)
-                {
-                    self.shared.local_fallback.start_full_scan(latest_roots);
-                }
+                disconnect_locked(shared);
             }
-            return;
-        }
-
-        self.shared.local_fallback.start_full_scan(roots);
+        });
     }
 
-    /// Applies updated exclusion rules via IPC when connected, or incrementally on local fallback.
-    pub fn apply_exclusion_config(&self, next: ExclusionConfig) -> Result<RuleDiff> {
-        let _ = ExclusionMatcher::compile(&next)?;
-
-        let prev = {
-            let mut guard = self.shared.current_config.write();
-            let prev = guard.clone();
-            *guard = next.clone();
-            prev
+    /// Serialize state mutation with handshake publication and disconnection.
+    /// Never invoke the public status callback under the lifecycle mutex.
+    fn transition<T>(&self, update: impl FnOnce(&ClientShared) -> T) -> Option<T> {
+        let shared = &self.shared;
+        let result = {
+            let _life = shared.lifecycle_lock.lock();
+            if shared.stop_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
+            let result = update(shared);
+            shared.state_version.fetch_add(1, Ordering::AcqRel);
+            result
         };
-        self.shared.state_version.fetch_add(1, Ordering::AcqRel);
+        flush_snapshot_notification(shared);
+        notify_status(&shared.status_callback);
+        Some(result)
+    }
 
-        if self.shared.connected.load(Ordering::Acquire) {
+    /// Applies updated exclusion rules via IPC or incrementally on the local fallback.
+    pub fn apply_exclusion_config(&self, next: ExclusionConfig) -> Result<RuleDiff> {
+        ExclusionMatcher::compile(&next)?;
+        self.transition(|shared| {
+            let diff = shared.current_config.read().diff(&next);
+            *shared.current_config.write() = next.clone();
+            if !shared.connected.load(Ordering::Acquire) {
+                return shared.local_fallback.apply_exclusion_config(next);
+            }
             let req = IndexRequest::SetExclusions {
                 config: exclusion_config_to_dto(&next),
             };
-            match send_on_remote(&self.shared.remote, &req) {
-                Ok(IndexResponse::ExclusionsApplied(dto)) => {
-                    let _ = self.shared.local_fallback.sync_config_only(next);
-                    if let Ok(IndexResponse::Status(status)) =
-                        send_on_remote(&self.shared.remote, &IndexRequest::GetStatus)
-                    {
-                        *self.shared.remote_status.write() = Some(status);
-                    }
-                    notify_status(&self.shared.status_callback);
-                    return Ok(rule_diff_from_dto(dto));
-                }
-                Ok(other) => {
-                    warn!("unexpected SetExclusions response from indexd: {other:?}");
-                }
-                Err(err) => {
-                    debug!("SetExclusions IPC failed: {err}");
-                }
-            }
-            let diff = prev.diff(&next);
-            let did_disconnect = handle_disconnect(&self.shared);
-            if !did_disconnect
-                && !self.shared.connected.load(Ordering::Acquire)
-                && !self.shared.stop_flag.load(Ordering::Acquire)
+            if let Ok(IndexResponse::ExclusionsApplied(dto)) = send_on_remote(&shared.remote, &req)
+                && refresh_remote_status(shared)
             {
-                let latest_cfg = self.shared.current_config.read().clone();
-                return self.shared.local_fallback.apply_exclusion_config(latest_cfg);
+                shared.local_fallback.sync_config_only(next)?;
+                return Ok(rule_diff_from_dto(dto));
             }
-            return Ok(diff);
-        }
-
-        self.shared.local_fallback.apply_exclusion_config(next)
+            disconnect_locked(shared);
+            Ok(diff)
+        })
+        .unwrap_or_else(|| Ok(RuleDiff::default()))
     }
 
     /// Pauses or resumes indexing consumption.
     pub fn set_paused(&self, paused: bool) {
-        let prev = self.shared.paused.swap(paused, Ordering::AcqRel);
-        self.shared.state_version.fetch_add(1, Ordering::AcqRel);
-
-        if self.shared.connected.load(Ordering::Acquire) {
-            self.shared.local_fallback.sync_paused_only(paused);
-            match send_on_remote(&self.shared.remote, &IndexRequest::SetPaused { paused }) {
-                Ok(IndexResponse::Ack) => {
-                    if let Some(status) = self.shared.remote_status.write().as_mut() {
-                        status.is_paused = paused;
-                        status.mode = if paused {
-                            IndexModeDto::Paused
-                        } else {
-                            IndexModeDto::ServiceConnected
-                        };
-                    }
-                    if prev != paused {
-                        notify_status(&self.shared.status_callback);
-                    }
-                    return;
-                }
-                Ok(other) => {
-                    warn!("unexpected SetPaused response from indexd: {other:?}");
-                }
-                Err(err) => {
-                    debug!("SetPaused IPC failed: {err}");
-                }
+        self.transition(|shared| {
+            shared.paused.store(paused, Ordering::Release);
+            if !shared.connected.load(Ordering::Acquire) {
+                shared.local_fallback.set_paused(paused);
+                return;
             }
-            let did_disconnect = handle_disconnect(&self.shared);
-            if !did_disconnect
-                && !self.shared.connected.load(Ordering::Acquire)
-                && !self.shared.stop_flag.load(Ordering::Acquire)
+            shared.local_fallback.sync_paused_only(paused);
+            if !matches!(
+                send_on_remote(&shared.remote, &IndexRequest::SetPaused { paused }),
+                Ok(IndexResponse::Ack)
+            ) || !refresh_remote_status(shared)
             {
-                self.shared.local_fallback.set_paused(paused);
+                disconnect_locked(shared);
             }
-        } else {
-            self.shared.local_fallback.set_paused(paused);
-        }
+        });
     }
 
     /// Returns whether indexing is currently paused.
@@ -405,7 +376,9 @@ impl HybridIndexEngine {
         mru_boost: &HashMap<String, i64>,
         my_gen: u64,
     ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
-        if self.shared.query_gen.load(Ordering::Relaxed) != my_gen {
+        if self.shared.stop_flag.load(Ordering::Acquire)
+            || self.shared.query_gen.load(Ordering::Relaxed) != my_gen
+        {
             return None;
         }
 
@@ -415,18 +388,23 @@ impl HybridIndexEngine {
 
         let (app_hits, app_counts) = {
             let apps = self.shared.apps_store.read();
-            self.shared.local_fallback.search_engine().search_with_scores(
-                &apps,
-                query,
-                category,
-                limit,
-                mru_boost,
-                &self.shared.query_gen,
-                my_gen,
-            )?
+            self.shared
+                .local_fallback
+                .search_engine()
+                .search_with_scores(
+                    &apps,
+                    query,
+                    category,
+                    limit,
+                    mru_boost,
+                    &self.shared.query_gen,
+                    my_gen,
+                )?
         };
 
-        if self.shared.query_gen.load(Ordering::Relaxed) != my_gen {
+        if self.shared.stop_flag.load(Ordering::Acquire)
+            || self.shared.query_gen.load(Ordering::Relaxed) != my_gen
+        {
             return None;
         }
 
@@ -439,7 +417,19 @@ impl HybridIndexEngine {
             mru_boost: mru_vec,
         };
 
-        let response = send_on_remote(&self.shared.remote, &req);
+        let epoch = self.shared.connection_epoch.load(Ordering::Acquire);
+        let response = {
+            let mut remote = self.shared.remote.lock();
+            if self.shared.query_gen.load(Ordering::Acquire) != my_gen
+                || self.shared.stop_flag.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            match remote.as_mut() {
+                Some(stream) => send_round_trip(stream, &req),
+                None => Err("IPC stream disconnected".to_owned()),
+            }
+        };
         match response {
             Ok(IndexResponse::QueryResult {
                 request_id,
@@ -449,16 +439,18 @@ impl HybridIndexEngine {
                 if request_id != my_gen || self.shared.query_gen.load(Ordering::Relaxed) != my_gen {
                     return None;
                 }
-                Some(merge_search_results(hits, counts, app_hits, app_counts, limit))
+                Some(merge_search_results(
+                    hits, counts, app_hits, app_counts, limit,
+                ))
             }
             Ok(other) => {
                 warn!("unexpected Query response from indexd: {other:?}");
-                handle_disconnect(&self.shared);
+                handle_disconnect(&self.shared, epoch);
                 self.fallback_search(query, category, limit, mru_boost, my_gen)
             }
             Err(err) => {
                 debug!("Query IPC failed: {err}");
-                handle_disconnect(&self.shared);
+                handle_disconnect(&self.shared, epoch);
                 self.fallback_search(query, category, limit, mru_boost, my_gen)
             }
         }
@@ -467,6 +459,9 @@ impl HybridIndexEngine {
     /// Stops background health polling, local fallback scanning, and closes any active IPC stream.
     pub fn stop(&self) {
         self.shared.stop_flag.store(true, Ordering::Release);
+        self.shared.query_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared.status_callback.lock().take();
+        self.shared.snapshot_callback.lock().take();
         {
             let _life = self.shared.lifecycle_lock.lock();
             let _suppress = TransitionGuard::enter(&self.shared.in_lifecycle_transition);
@@ -499,7 +494,10 @@ impl HybridIndexEngine {
 
     #[cfg(test)]
     pub(crate) fn trigger_disconnect_for_test(&self) -> bool {
-        handle_disconnect(&self.shared)
+        handle_disconnect(
+            &self.shared,
+            self.shared.connection_epoch.load(Ordering::Acquire),
+        )
     }
 
     fn fallback_search(
@@ -510,14 +508,19 @@ impl HybridIndexEngine {
         mru_boost: &HashMap<String, i64>,
         my_gen: u64,
     ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
-        if self.shared.query_gen.load(Ordering::Relaxed) != my_gen {
+        if self.shared.stop_flag.load(Ordering::Acquire)
+            || self.shared.query_gen.load(Ordering::Relaxed) != my_gen
+        {
             return None;
         }
-        let local_gen = self.shared.local_fallback.next_query_gen();
-        let result = self
-            .shared
-            .local_fallback
-            .search(query, category, limit, mru_boost, local_gen);
+        let result = self.shared.local_fallback.search_with_cancellation(
+            query,
+            category,
+            limit,
+            mru_boost,
+            &self.shared.query_gen,
+            my_gen,
+        );
         if self.shared.query_gen.load(Ordering::Relaxed) == my_gen {
             result
         } else {
@@ -535,9 +538,17 @@ impl Drop for HybridIndexEngine {
 fn health_loop(shared: Arc<ClientShared>) {
     while !shared.stop_flag.load(Ordering::Acquire) {
         if shared.connected.load(Ordering::Acquire) {
+            let epoch = shared.connection_epoch.load(Ordering::Acquire);
+            let version = shared.state_version.load(Ordering::Acquire);
             match send_on_remote(&shared.remote, &IndexRequest::GetStatus) {
                 Ok(IndexResponse::Status(status)) => {
                     let changed = {
+                        let _life = shared.lifecycle_lock.lock();
+                        if !shared.connected.load(Ordering::Acquire)
+                            || shared.state_version.load(Ordering::Acquire) != version
+                        {
+                            continue;
+                        }
                         let mut guard = shared.remote_status.write();
                         let diff = guard.as_ref() != Some(&status);
                         *guard = Some(status);
@@ -549,11 +560,11 @@ fn health_loop(shared: Arc<ClientShared>) {
                 }
                 Ok(other) => {
                     warn!("unexpected GetStatus response from indexd: {other:?}");
-                    handle_disconnect(&shared);
+                    handle_disconnect(&shared, epoch);
                 }
                 Err(err) => {
                     debug!("indexd health check failed: {err}");
-                    handle_disconnect(&shared);
+                    handle_disconnect(&shared, epoch);
                 }
             }
             wait_or_wake(&shared, shared.poll_interval);
@@ -568,7 +579,9 @@ fn health_loop(shared: Arc<ClientShared>) {
 }
 
 fn try_connect_and_sync(shared: &ClientShared) -> bool {
-    if shared.stop_flag.load(Ordering::Acquire) {
+    // Only an explicit empty list means “clear the service”. Startup has no list yet.
+    if !shared.roots_initialized.load(Ordering::Acquire) || shared.stop_flag.load(Ordering::Acquire)
+    {
         return false;
     }
     let Some(pipe_name) = shared.pipe_name.as_deref() else {
@@ -641,7 +654,12 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         if !matches!(
-            send_round_trip(&mut stream, &IndexRequest::SetRoots { roots: root_strings }),
+            send_round_trip(
+                &mut stream,
+                &IndexRequest::SetRoots {
+                    roots: root_strings
+                }
+            ),
             Ok(IndexResponse::Ack)
         ) {
             return false;
@@ -677,6 +695,7 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             *shared.remote.lock() = Some(stream);
             *shared.remote_status.write() = Some(status);
             *shared.service_version.write() = Some(service_version);
+            shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
             shared.connected.store(true, Ordering::Release);
             true
         }
@@ -688,46 +707,47 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
     committed
 }
 
-fn handle_disconnect(shared: &ClientShared) -> bool {
-    let disconnected = {
+fn refresh_remote_status(shared: &ClientShared) -> bool {
+    let Ok(IndexResponse::Status(status)) =
+        send_on_remote(&shared.remote, &IndexRequest::GetStatus)
+    else {
+        return false;
+    };
+    *shared.remote_status.write() = Some(status);
+    true
+}
+
+fn handle_disconnect(shared: &ClientShared, epoch: u64) -> bool {
+    {
         let _life = shared.lifecycle_lock.lock();
         let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
-        if !shared.connected.swap(false, Ordering::AcqRel) {
+        if !shared.connected.load(Ordering::Acquire)
+            || shared.connection_epoch.load(Ordering::Acquire) != epoch
+        {
             return false;
         }
-
-        *shared.remote.lock() = None;
-        *shared.remote_status.write() = None;
-        *shared.service_version.write() = None;
-
-        if !shared.stop_flag.load(Ordering::Acquire) {
-            let cfg = shared.current_config.read().clone();
-            let paused = shared.paused.load(Ordering::Acquire);
-            let roots = shared.last_roots.read().clone();
-
-            // Sync paused state silently while pruning stale entries so apply_exclusion_config
-            // does not trigger a redundant scan or spurious status notification.
-            shared.local_fallback.sync_paused_only(true);
-            if let Err(err) = shared.local_fallback.apply_exclusion_config(cfg) {
-                warn!("failed to apply exclusion config on disconnect: {err}");
-            }
-            shared.local_fallback.sync_paused_only(paused);
-            if !roots.is_empty() {
-                if paused {
-                    shared.local_fallback.set_roots_pending(roots);
-                } else {
-                    shared.local_fallback.start_full_scan(roots);
-                }
-            }
-        }
-        true
-    };
-
-    if disconnected {
-        wake_health(shared);
-        notify_status(&shared.status_callback);
+        disconnect_locked(shared);
     }
-    disconnected
+    flush_snapshot_notification(shared);
+    notify_status(&shared.status_callback);
+    true
+}
+
+fn disconnect_locked(shared: &ClientShared) {
+    shared.connected.store(false, Ordering::Release);
+    *shared.remote.lock() = None;
+    *shared.remote_status.write() = None;
+    *shared.service_version.write() = None;
+    if shared.stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    let fallback = &shared.local_fallback;
+    if let Err(err) = fallback.sync_config_only(shared.current_config.read().clone()) {
+        warn!("failed to apply exclusion config on disconnect: {err}");
+    }
+    fallback.sync_paused_only(shared.paused.load(Ordering::Acquire));
+    fallback.start_full_scan(shared.last_roots.read().clone());
+    wake_health(shared);
 }
 
 struct TransitionGuard<'a>(&'a AtomicBool);
@@ -775,6 +795,16 @@ fn wait_or_wake(shared: &ClientShared, duration: Duration) {
 fn wake_health(shared: &ClientShared) {
     *shared.wake_flag.lock() = true;
     shared.wake_cvar.notify_all();
+}
+
+fn flush_snapshot_notification(shared: &ClientShared) {
+    if !shared.in_lifecycle_transition.load(Ordering::Acquire)
+        && shared.snapshot_pending.swap(false, Ordering::AcqRel)
+        && !shared.connected.load(Ordering::Acquire)
+        && !shared.stop_flag.load(Ordering::Acquire)
+    {
+        notify_status(&shared.snapshot_callback);
+    }
 }
 
 fn notify_status(callback_slot: &Mutex<Option<StatusCallback>>) {
@@ -840,7 +870,13 @@ fn merge_search_results(
     merged.sort_by(|(a_item, a_score), (b_item, b_score)| {
         b_score
             .cmp(a_score)
-            .then_with(|| a_item.title.chars().count().cmp(&b_item.title.chars().count()))
+            .then_with(|| {
+                a_item
+                    .title
+                    .chars()
+                    .count()
+                    .cmp(&b_item.title.chars().count())
+            })
             .then_with(|| a_item.title.cmp(&b_item.title))
     });
     merged.truncate(limit);
@@ -877,5 +913,58 @@ fn dec_category(counts: &mut CategoryCounts, category: Option<FileCategory>) {
         FileCategory::Archive => counts.archive = counts.archive.saturating_sub(1),
         FileCategory::Folder => counts.folder = counts.folder.saturating_sub(1),
         FileCategory::Other => counts.other = counts.other.saturating_sub(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_startup_distinguishes_unconfigured_and_explicit_empty_roots() {
+        let engine = HybridIndexEngine::new(ExclusionConfig::default(), None).unwrap();
+        engine.set_paused(true);
+        assert!(!engine.shared.roots_initialized.load(Ordering::Acquire));
+        engine.start_full_scan(Vec::new());
+        assert!(engine.shared.roots_initialized.load(Ordering::Acquire));
+        assert!(*engine.shared.wake_flag.lock());
+    }
+
+    #[test]
+    fn dropping_hybrid_releases_forwarder_and_snapshot_callback() {
+        let engine = HybridIndexEngine::new(ExclusionConfig::default(), None).unwrap();
+        let shared = Arc::downgrade(&engine.shared);
+        let marker = Arc::new(());
+        let weak = Arc::downgrade(&marker);
+        engine.set_snapshot_callback(Arc::new(move || {
+            let _ = &marker;
+        }));
+        drop(engine);
+        assert!(shared.upgrade().is_none());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn stopped_engine_ignores_late_disconnect_and_scan_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = HybridIndexEngine::new(ExclusionConfig::default(), None).unwrap();
+        engine.simulate_connected_paused_for_test(vec![tmp.path().to_owned()]);
+        engine.stop();
+        assert!(!engine.trigger_disconnect_for_test());
+        engine.start_full_scan(vec![tmp.path().to_owned()]);
+        engine.set_paused(false);
+        assert!(engine.is_paused());
+        assert!(!engine.stats().is_scanning);
+        assert!(
+            engine
+                .search(
+                    "",
+                    FileCategory::All,
+                    5,
+                    &HashMap::new(),
+                    engine.next_query_gen()
+                )
+                .is_none()
+        );
     }
 }

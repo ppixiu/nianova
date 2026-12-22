@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, label::Label, switch::Switch};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, label::Label, switch::Switch,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_core::CMD_SEARCH_TOGGLE;
@@ -118,6 +120,11 @@ impl TrayPopoverView {
             .detach();
         }
 
+        let close_controller = controller.clone();
+        window.on_window_should_close(cx, move |_, _| {
+            close_controller.on_popover_closed(None);
+            true
+        });
         let ctrl_for_sub = controller.clone();
         let activation_sub = cx.observe_window_activation(window, move |this, window, _| {
             if !window.is_window_active() {
@@ -127,8 +134,8 @@ impl TrayPopoverView {
                 if opened_at.elapsed() < BLUR_GRACE_PERIOD {
                     return;
                 }
-                ctrl_for_sub.on_popover_closed(Some(Instant::now()));
                 if allow_blur_close {
+                    ctrl_for_sub.on_popover_closed(Some(Instant::now()));
                     window.remove_window();
                 }
             }
@@ -227,6 +234,8 @@ impl Render for TrayPopoverView {
                             .gap_2p5()
                             .child(
                                 img(nianlai_mascot_source())
+                                    .id("tray-brand-mascot")
+                                    .with_fallback(|| div().size(px(40.0)).into_any_element())
                                     .w(px(40.0))
                                     .h(px(40.0))
                                     .object_fit(ObjectFit::Contain),
@@ -297,37 +306,32 @@ impl Render for TrayPopoverView {
                                 ctrl.open_or_toggle_search(false, Some(SearchMode::Full), cx);
                             })),
                     )
-                    .children(
-                        official_entries
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, (entry, hotkey_hint))| {
-                                let cmd_id = entry.command_id;
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        tonal_button(("tray-official-entry", idx), entry.label, cx)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let ctrl = this.controller.clone();
-                                                let cmd = cmd_id.clone();
-                                                this.close_without_blur(window);
-                                                if let Err(err) =
-                                                    ctrl.execute_command(&cmd, None, cx)
-                                                {
-                                                    tracing::warn!(
-                                                        cmd_id = %cmd,
-                                                        error = %err,
-                                                        "tray entry command failed"
-                                                    );
-                                                }
-                                            })),
-                                    )
-                                    .when_some(hotkey_hint, |el, hint| el.child(kbd(hint)))
-                            }),
-                    ),
+                    .children(official_entries.into_iter().enumerate().map(
+                        |(idx, (entry, hotkey_hint))| {
+                            let cmd_id = entry.command_id;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    tonal_button(("tray-official-entry", idx), entry.label, cx)
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let ctrl = this.controller.clone();
+                                            let cmd = cmd_id.clone();
+                                            this.close_without_blur(window);
+                                            if let Err(err) = ctrl.execute_command(&cmd, None, cx) {
+                                                tracing::warn!(
+                                                    cmd_id = %cmd,
+                                                    error = %err,
+                                                    "tray entry command failed"
+                                                );
+                                            }
+                                        })),
+                                )
+                                .when_some(hotkey_hint, |el, hint| el.child(kbd(hint)))
+                        },
+                    )),
             )
             .when_some(self.status_error.clone(), |el, msg| {
                 el.child(

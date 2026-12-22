@@ -354,7 +354,10 @@ mod tests {
         // Disable removes search provider cleanly; re-enable restores it.
         mgr.set_enabled(EXT_CALC_ID, false).unwrap();
         assert!(mgr.search_providers().is_empty());
-        assert!(mgr.execute_command(CMD_CALC_COPY_RESULT, Some("1")).is_err());
+        assert!(
+            mgr.execute_command(CMD_CALC_COPY_RESULT, Some("1"))
+                .is_err()
+        );
 
         mgr.set_enabled(EXT_CALC_ID, true).unwrap();
         assert_eq!(mgr.search_providers().len(), 1);

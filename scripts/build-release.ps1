@@ -272,7 +272,7 @@ try {
     $pushedLocation = $true
 
     if (-not $SkipTests) {
-        $testArgs = @('test', '--workspace')
+        $testArgs = @('test', '--workspace', '--locked')
         if ($Offline) {
             $testArgs += '--offline'
         }
@@ -283,7 +283,7 @@ try {
         Write-Host '>>> Skipping workspace tests (-SkipTests).'
     }
 
-    $buildArgs = @('build', '--release', '-p', 'nianlai-app', '-p', 'nianlai-indexd')
+    $buildArgs = @('build', '--release', '--locked', '-p', 'nianlai-app', '-p', 'nianlai-indexd')
     if ($buildInstalled) {
         $buildArgs += @('-p', 'nianlai-installer')
     }

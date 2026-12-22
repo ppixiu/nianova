@@ -107,12 +107,7 @@ pub trait PreviewViewFactory: Send + Sync {
     fn supported_extensions(&self) -> Vec<String> {
         Vec::new()
     }
-    fn render_preview(
-        &self,
-        entry: &FileEntry,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement;
+    fn render_preview(&self, entry: &FileEntry, window: &mut Window, cx: &mut App) -> AnyElement;
 }
 
 /// Monitor work-area bounds in logical pixels paired with the monitor's effective DPI.
@@ -218,7 +213,10 @@ impl UiContributionRegistry {
         Self::default()
     }
 
-    pub fn register_settings_panel(&mut self, factory: Arc<dyn SettingsPanelFactory>) -> Result<()> {
+    pub fn register_settings_panel(
+        &mut self,
+        factory: Arc<dyn SettingsPanelFactory>,
+    ) -> Result<()> {
         let ext_id = factory.extension_id().to_owned();
         validate_namespaced_id(&ext_id)?;
         if self.settings_panels.contains_key(&ext_id) {
@@ -259,8 +257,7 @@ impl UiContributionRegistry {
     /// Removes all UI contributions owned by `ext_id`.
     pub fn remove_by_extension(&mut self, ext_id: &str) {
         self.settings_panels.remove(ext_id);
-        self.preview_views
-            .retain(|_, f| f.extension_id() != ext_id);
+        self.preview_views.retain(|_, f| f.extension_id() != ext_id);
         self.window_factories
             .retain(|_, f| f.extension_id() != ext_id);
     }
@@ -426,7 +423,10 @@ mod tests {
             }
         }
         fn supported_extensions(&self) -> Vec<String> {
-            self.supported_exts.iter().map(|s| (*s).to_owned()).collect()
+            self.supported_exts
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
         }
         fn render_preview(
             &self,
@@ -552,12 +552,21 @@ mod tests {
     #[test]
     fn window_commands_for_returns_sorted_owner_commands() {
         let mut reg = UiContributionRegistry::new();
-        reg.register_window_factory(Arc::new(DummyWindow("official.capture.pin", "official.capture")))
-            .unwrap();
-        reg.register_window_factory(Arc::new(DummyWindow("official.capture.area", "official.capture")))
-            .unwrap();
-        reg.register_window_factory(Arc::new(DummyWindow("official.notes.panel", "official.notes")))
-            .unwrap();
+        reg.register_window_factory(Arc::new(DummyWindow(
+            "official.capture.pin",
+            "official.capture",
+        )))
+        .unwrap();
+        reg.register_window_factory(Arc::new(DummyWindow(
+            "official.capture.area",
+            "official.capture",
+        )))
+        .unwrap();
+        reg.register_window_factory(Arc::new(DummyWindow(
+            "official.notes.panel",
+            "official.notes",
+        )))
+        .unwrap();
 
         assert_eq!(
             reg.window_commands_for("official.capture"),
@@ -593,10 +602,7 @@ mod tests {
             .collect();
         assert_eq!(
             alpha_ids,
-            vec![
-                "alpha.tool.area".to_owned(),
-                "alpha.tool.pin".to_owned(),
-            ]
+            vec!["alpha.tool.area".to_owned(), "alpha.tool.pin".to_owned(),]
         );
         assert!(reg.window_factories_for("missing.tool").is_empty());
 
@@ -705,7 +711,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            reg.preview_view_by_id("gamma.pdf.exact").unwrap().extension_name(),
+            reg.preview_view_by_id("gamma.pdf.exact")
+                .unwrap()
+                .extension_name(),
             "Gamma PDF"
         );
         assert!(reg.preview_view_by_id("missing.view").is_none());
@@ -714,7 +722,11 @@ mod tests {
         let info_ids: Vec<&str> = infos.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(
             info_ids,
-            vec!["delta.pdf.exact_high", "gamma.pdf.exact", "alpha.pdf.default"]
+            vec![
+                "delta.pdf.exact_high",
+                "gamma.pdf.exact",
+                "alpha.pdf.default"
+            ]
         );
         let default_info = infos.iter().find(|i| i.id == "alpha.pdf.default").unwrap();
         assert_eq!(default_info.extension_name, "alpha.pdf");
@@ -740,7 +752,8 @@ mod tests {
             matches[0].0.id
         );
 
-        let filtered = reg.matching_preview_views(&entry, |id| id != "delta.pdf" && id != "gamma.pdf");
+        let filtered =
+            reg.matching_preview_views(&entry, |id| id != "delta.pdf" && id != "gamma.pdf");
         assert_eq!(filtered[0].0.id, "alpha.pdf.default");
         assert_eq!(filtered[0].1, 10);
 

@@ -7,18 +7,18 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, StyledExt as _,
-    input::{Input, InputEvent, InputState},
+    input::{Copy as CopyInput, Delete, DeleteToNextWordEnd, Input, InputEvent, InputState},
     label::Label,
     scroll::ScrollableElement as _,
     switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Image,
-    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, img, open_window, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, div, img, open_window, point, px, size,
 };
 use nianlai_ext_sdk::{NianlaiError, Result};
 use nianlai_ui_sdk::design::{
@@ -32,12 +32,12 @@ use nianlai_ui_sdk::{
 };
 use parking_lot::Mutex;
 
+use crate::ClipboardService;
 use crate::model::{
-    CMD_CLIPBOARD_TOGGLE, ClipboardFilter, ClipboardRecord, ClipboardRecordKind,
-    ClipboardSettings, EXT_CLIPBOARD_ID, MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS,
-    MAX_STORAGE_MB_PRESETS, format_bytes, format_short_time,
+    CMD_CLIPBOARD_TOGGLE, ClipboardFilter, ClipboardRecord, ClipboardRecordKind, ClipboardSettings,
+    EXT_CLIPBOARD_ID, MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS, MAX_STORAGE_MB_PRESETS,
+    format_bytes, format_short_time,
 };
-use crate::{ClipboardService, store};
 
 const POPUP_WIDTH_DP: f32 = 540.0;
 const POPUP_HEIGHT_DP: f32 = 620.0;
@@ -121,6 +121,7 @@ impl WindowSlotFactory for ClipboardWindowFactory {
             return Ok(());
         }
 
+        let generation = self.service.ui_close_generation();
         let target_hwnd = ctx
             .ui
             .clipboard
@@ -176,7 +177,11 @@ impl WindowSlotFactory for ClipboardWindowFactory {
             opening.store(false, Ordering::Release);
             match opened {
                 Ok((handle, _)) => {
-                    *window_slot.lock() = Some(handle);
+                    if generation != service.ui_close_generation() || !service.is_active() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        *window_slot.lock() = Some(handle);
+                    }
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "failed to open clipboard popup window");
@@ -191,6 +196,52 @@ impl WindowSlotFactory for ClipboardWindowFactory {
     fn close_window(&self, cx: &mut App) {
         let _ = self.try_close_existing(cx);
     }
+}
+
+const IMAGE_PREFETCH: usize = 8;
+const MAX_IMAGE_TASKS: usize = 4;
+
+fn thumbnail_range(count: usize, first: usize, last: usize) -> std::ops::Range<usize> {
+    let start = first.saturating_sub(IMAGE_PREFETCH).min(count);
+    let end = last.saturating_add(IMAGE_PREFETCH + 1).min(count);
+    start..end.min(start.saturating_add(40))
+}
+
+/// Preserve click order across popup recreation and settings operations. Only the
+/// final task is retained, and every disk write runs on the background executor.
+#[derive(Default)]
+struct ClipboardWrites(Option<Task<()>>);
+impl Global for ClipboardWrites {}
+
+fn enqueue_write<T: Send + 'static>(
+    service: Arc<ClipboardService>,
+    cx: &mut App,
+    work: impl FnOnce(&ClipboardService) -> Result<T> + Send + 'static,
+    done: impl FnOnce(Result<T>, &mut App) + 'static,
+) {
+    let generation = service.ui_close_generation();
+    let previous = cx.default_global::<ClipboardWrites>().0.take();
+    let task = cx.spawn(async move |cx| {
+        if let Some(previous) = previous {
+            previous.await;
+        }
+        let worker = Arc::clone(&service);
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                if !worker.is_active() || worker.ui_close_generation() != generation {
+                    return None;
+                }
+                Some(work(&worker))
+            })
+            .await;
+        if let Some(result) = result
+            && service.ui_close_generation() == generation
+        {
+            cx.update(|cx| done(result, cx));
+        }
+    });
+    cx.default_global::<ClipboardWrites>().0 = Some(task);
 }
 
 /// Interactive clipboard history popup surface.
@@ -208,8 +259,9 @@ pub struct ClipboardView {
     filter: ClipboardFilter,
     records: Vec<ClipboardRecord>,
     selected_idx: usize,
+    scroll: ScrollHandle,
     expanded_id: Option<String>,
-    image_cache: HashMap<String, Option<ImageSource>>,
+    image_cache: HashMap<String, Option<Arc<Image>>>,
     image_loading: HashSet<String>,
     closing: bool,
     _subscriptions: Vec<Subscription>,
@@ -225,26 +277,28 @@ impl ClipboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索剪切板历史"));
+        let input_state = cx.new(|cx| InputState::new(window, cx).placeholder("搜索剪切板历史"));
         input_state.update(cx, |state, cx| state.focus(window, cx));
         let input_for_frame = input_state.clone();
         window.on_next_frame(move |window, cx| {
             input_for_frame.update(cx, |state, cx| state.focus(window, cx));
         });
 
-        let sub_input = cx.subscribe_in(&input_state, window, |this, state, event: &InputEvent, window, cx| {
-            match event {
+        let sub_input = cx.subscribe_in(
+            &input_state,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.query = state.read(cx).value().to_string();
+                    this.reset_selection();
                     this.refresh_records(cx);
                 }
                 InputEvent::PressEnter { .. } => {
                     this.activate_selected(window, cx);
                 }
                 _ => {}
-            }
-        });
+            },
+        );
 
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
             if !this.allow_blur_hide || this.closing {
@@ -280,6 +334,7 @@ impl ClipboardView {
                         this.last_version = ver;
                         this.refresh_records(cx);
                     }
+                    this.prefetch_visible_images(cx);
                     (true, false)
                 });
                 match result {
@@ -296,6 +351,11 @@ impl ClipboardView {
         })
         .detach();
 
+        let close_slot = Arc::clone(&window_slot);
+        window.on_window_should_close(cx, move |_, _| {
+            close_slot.lock().take();
+            true
+        });
         let mut view = Self {
             service,
             window_slot,
@@ -310,12 +370,19 @@ impl ClipboardView {
             filter: ClipboardFilter::All,
             records,
             selected_idx: 0,
+            scroll: ScrollHandle::new(),
             expanded_id: None,
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             closing: false,
             _subscriptions: vec![sub_input, sub_activation],
         };
+        cx.on_release(|view, cx| {
+            for source in view.image_cache.values().flatten() {
+                Arc::clone(source).release_asset(cx);
+            }
+        })
+        .detach();
         view.prefetch_visible_images(cx);
         view
     }
@@ -327,6 +394,12 @@ impl ClipboardView {
         self.closing = true;
         let _ = self.window_slot.lock().take();
         window.remove_window();
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected_idx = 0;
+        self.expanded_id = None;
+        self.scroll.set_offset(Default::default());
     }
 
     fn refresh_records(&mut self, cx: &mut Context<Self>) {
@@ -343,16 +416,40 @@ impl ClipboardView {
                 self.expanded_id = None;
             }
         }
-        let alive_ids: HashSet<&str> = self.records.iter().map(|r| r.id.as_str()).collect();
-        self.image_cache.retain(|k, _| alive_ids.contains(k.as_str()));
         self.prefetch_visible_images(cx);
         cx.notify();
     }
 
     fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
-        for rec in self.records.iter().take(40) {
-            if !matches!(rec.kind, ClipboardRecordKind::Image { .. }) {
-                continue;
+        let range = thumbnail_range(
+            self.records.len(),
+            self.scroll.top_item(),
+            self.scroll.bottom_item(),
+        );
+        let visible = self.records[range].iter();
+        let expanded = self
+            .expanded_id
+            .as_ref()
+            .and_then(|id| self.records.iter().find(|rec| &rec.id == id));
+        let selected = self.records.get(self.selected_idx);
+        let wanted = expanded
+            .into_iter()
+            .chain(selected)
+            .chain(visible)
+            .filter(|rec| matches!(rec.kind, ClipboardRecordKind::Image { .. }));
+        let ids: HashSet<_> = wanted.clone().map(|rec| rec.id.as_str()).collect();
+        self.image_cache.retain(|id, source| {
+            if ids.contains(id.as_str()) {
+                return true;
+            }
+            if let Some(source) = source {
+                Arc::clone(source).release_asset(cx);
+            }
+            false
+        });
+        for rec in wanted {
+            if self.image_loading.len() >= MAX_IMAGE_TASKS {
+                break;
             }
             if self.image_cache.contains_key(&rec.id) || self.image_loading.contains(&rec.id) {
                 continue;
@@ -367,11 +464,16 @@ impl ClipboardView {
                     .spawn(async move { svc.read_preview_image(&rec_clone) })
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    let decoded = raw_bytes.map(|bytes| {
-                        ImageSource::Image(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
-                    });
                     view.image_loading.remove(&rec_id);
-                    view.image_cache.insert(rec_id, decoded);
+                    if !view.closing && view.records.iter().any(|r| r.id == rec_id) {
+                        let decoded = raw_bytes.map(|bytes| {
+                            let image = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
+                            image.claim_asset(cx);
+                            image
+                        });
+                        view.image_cache.insert(rec_id, decoded);
+                        view.prefetch_visible_images(cx);
+                    }
                     cx.notify();
                 });
             })
@@ -386,18 +488,28 @@ impl ClipboardView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        if self.closing {
+            return;
+        }
         let svc = Arc::clone(&self.service);
+        let notifier = svc.state.read().notifier.clone();
         let target_hwnd = self.target_hwnd;
         if paste && let Some(win) = window {
             self.close_self(win, cx);
         }
-        let _ = std::thread::Builder::new()
-            .name("nianlai-clipboard-apply".into())
-            .spawn(move || {
-                if let Err(err) = svc.copy_or_paste_record(&record_id, paste, target_hwnd) {
+        enqueue_write(
+            svc,
+            cx,
+            move |svc| svc.copy_or_paste_record(&record_id, paste, target_hwnd),
+            move |result, _| {
+                if let Err(err) = result {
                     tracing::warn!(error = %err, paste, "clipboard apply action failed");
+                    if let Some(notifier) = notifier {
+                        notifier.notify(&format!("剪切板操作失败：{err}"));
+                    }
                 }
-            });
+            },
+        );
     }
 
     fn activate_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,20 +521,46 @@ impl ClipboardView {
         self.trigger_copy_or_paste(rec_id, paste, Some(window), cx);
     }
 
-    fn toggle_pin_by_id(&mut self, record_id: &str, cx: &mut Context<Self>) {
-        if let Err(err) = self.service.toggle_pin(record_id) {
-            tracing::warn!(error = %err, "failed to toggle clipboard pin");
-            return;
+    fn delete_selected_if_empty(&mut self, cx: &mut Context<Self>) {
+        if self.query.is_empty()
+            && self.input_state.read(cx).value().is_empty()
+            && let Some(id) = self.records.get(self.selected_idx).map(|r| r.id.clone())
+        {
+            cx.stop_propagation();
+            self.delete_by_id(&id, cx);
         }
-        self.refresh_records(cx);
+    }
+
+    fn edit_record(
+        &mut self,
+        id: &str,
+        action: fn(&ClipboardService, &str) -> Result<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = id.to_owned();
+        let weak = cx.weak_entity();
+        let notifier = self.service.state.read().notifier.clone();
+        enqueue_write(
+            Arc::clone(&self.service),
+            cx,
+            move |svc| action(svc, &id),
+            move |result, cx| {
+                if let Err(err) = result
+                    && let Some(notifier) = notifier
+                {
+                    notifier.notify(&format!("修改剪切板记录失败：{err}"));
+                }
+                let _ = weak.update(cx, |this, cx| this.refresh_records(cx));
+            },
+        );
+    }
+
+    fn toggle_pin_by_id(&mut self, record_id: &str, cx: &mut Context<Self>) {
+        self.edit_record(record_id, ClipboardService::toggle_pin, cx);
     }
 
     fn delete_by_id(&mut self, record_id: &str, cx: &mut Context<Self>) {
-        if let Err(err) = self.service.delete_record(record_id) {
-            tracing::warn!(error = %err, "failed to delete clipboard record");
-            return;
-        }
-        self.refresh_records(cx);
+        self.edit_record(record_id, ClipboardService::delete_record, cx);
     }
 }
 
@@ -443,17 +581,29 @@ impl Render for ClipboardView {
             let selected = self.filter == filter;
             filter_row = filter_row.child(
                 div()
-                    .id(SharedString::from(format!("clip-filter-{}", filter.label())))
+                    .id(SharedString::from(format!(
+                        "clip-filter-{}",
+                        filter.label()
+                    )))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = filter;
+                        this.reset_selection();
                         this.refresh_records(cx);
                     }))
                     .child(chip(filter.label(), selected, cx)),
             );
         }
 
-        let mut list_content = div().w_full().flex().flex_col().gap_2();
+        let mut list_content = div()
+            .id("clipboard-history-scroll")
+            .size_full()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll);
         if self.records.is_empty() {
             let title = if self.query.trim().is_empty() {
                 "暂无剪切板记录"
@@ -552,13 +702,19 @@ impl Render for ClipboardView {
                         .child(div().flex_1().min_w_0().child(header));
                 }
 
-                let mut body = div().w_full().flex().flex_col().gap_2().child(header).child(
-                    Label::new(summary)
-                        .id(SharedString::from(format!("clip-summary-{rec_id}")))
-                        .text_sm()
-                        .text_color(fg)
-                        .whitespace_normal(),
-                );
+                let mut body = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(header)
+                    .child(
+                        Label::new(summary)
+                            .id(SharedString::from(format!("clip-summary-{rec_id}")))
+                            .text_sm()
+                            .text_color(fg)
+                            .whitespace_normal(),
+                    );
 
                 if is_expanded {
                     body = body.child(separator());
@@ -623,12 +779,14 @@ impl Render for ClipboardView {
                                 );
                             } else {
                                 body = body.child(
-                                    Label::new("正在加载图片预览…")
-                                        .id(SharedString::from(format!(
-                                            "clip-img-loading-{rec_id}"
-                                        )))
-                                        .text_xs()
-                                        .text_color(muted),
+                                    Label::new(if self.image_cache.contains_key(&rec_id) {
+                                        "图片预览不可用"
+                                    } else {
+                                        "正在加载图片预览…"
+                                    })
+                                    .id(SharedString::from(format!("clip-img-loading-{rec_id}")))
+                                    .text_xs()
+                                    .text_color(muted),
                                 );
                             }
                         }
@@ -637,9 +795,7 @@ impl Render for ClipboardView {
                             for (fi, path) in paths.iter().take(12).enumerate() {
                                 file_list = file_list.child(
                                     Label::new(path.clone())
-                                        .id(SharedString::from(format!(
-                                            "clip-file-{rec_id}-{fi}"
-                                        )))
+                                        .id(SharedString::from(format!("clip-file-{rec_id}-{fi}")))
                                         .text_xs()
                                         .text_color(muted)
                                         .whitespace_normal(),
@@ -648,9 +804,7 @@ impl Render for ClipboardView {
                             if paths.len() > 12 {
                                 file_list = file_list.child(
                                     Label::new(format!("… 其余 {} 个项目", paths.len() - 12))
-                                        .id(SharedString::from(format!(
-                                            "clip-file-more-{rec_id}"
-                                        )))
+                                        .id(SharedString::from(format!("clip-file-more-{rec_id}")))
                                         .text_xs()
                                         .text_color(muted),
                                 );
@@ -675,6 +829,7 @@ impl Render for ClipboardView {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.trigger_copy_or_paste(
                                             rec_id_paste.clone(),
                                             true,
@@ -690,14 +845,17 @@ impl Render for ClipboardView {
                                     "复制",
                                     cx,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_copy_or_paste(
-                                        rec_id_copy.clone(),
-                                        false,
-                                        None,
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trigger_copy_or_paste(
+                                            rec_id_copy.clone(),
+                                            false,
+                                            None,
+                                            cx,
+                                        );
+                                    },
+                                )),
                             )
                             .child(
                                 secondary_button(
@@ -705,9 +863,12 @@ impl Render for ClipboardView {
                                     pin_label,
                                     cx,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_pin_by_id(&rec_id_pin, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_pin_by_id(&rec_id_pin, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 danger_button(
@@ -715,9 +876,12 @@ impl Render for ClipboardView {
                                     "删除",
                                     cx,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_by_id(&rec_id_del, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_by_id(&rec_id_del, cx);
+                                    },
+                                )),
                             ),
                     );
                 }
@@ -732,6 +896,7 @@ impl Render for ClipboardView {
                 list_content = list_content.child(
                     div()
                         .id(SharedString::from(format!("clip-row-{rec_id}")))
+                        .flex_none()
                         .w_full()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -740,6 +905,7 @@ impl Render for ClipboardView {
                                 this.expanded_id = None;
                             } else {
                                 this.expanded_id = Some(rec_id_click.clone());
+                                this.prefetch_visible_images(cx);
                             }
                             cx.notify();
                         }))
@@ -765,6 +931,24 @@ impl Render for ClipboardView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
+            // GPUI dispatches Input actions before raw key handlers. Preserve text
+            // editing while filtering and handle Enter only via PressEnter.
+            .capture_action(
+                cx.listener(|this, _: &Delete, _, cx| this.delete_selected_if_empty(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &DeleteToNextWordEnd, _, cx| {
+                    this.delete_selected_if_empty(cx)
+                }),
+            )
+            .capture_action(cx.listener(|this, _: &CopyInput, _, cx| {
+                if this.query.is_empty()
+                    && let Some(rec) = this.records.get(this.selected_idx)
+                {
+                    cx.stop_propagation();
+                    this.trigger_copy_or_paste(rec.id.clone(), false, None, cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let ctrl = ev.keystroke.modifiers.control;
@@ -785,31 +969,22 @@ impl Render for ClipboardView {
                     "up" => {
                         if this.selected_idx > 0 {
                             this.selected_idx -= 1;
+                            this.scroll.scroll_to_item(this.selected_idx);
+                            this.prefetch_visible_images(cx);
                             cx.notify();
                         }
                     }
                     "down" => {
                         if this.selected_idx + 1 < this.records.len() {
                             this.selected_idx += 1;
+                            this.scroll.scroll_to_item(this.selected_idx);
+                            this.prefetch_visible_images(cx);
                             cx.notify();
-                        }
-                    }
-                    "enter" => {
-                        this.activate_selected(window, cx);
-                    }
-                    "delete" if ctrl || this.query.is_empty() => {
-                        if let Some(rec) = this.records.get(this.selected_idx).cloned() {
-                            this.delete_by_id(&rec.id, cx);
                         }
                     }
                     "p" if ctrl => {
                         if let Some(rec) = this.records.get(this.selected_idx).cloned() {
                             this.toggle_pin_by_id(&rec.id, cx);
-                        }
-                    }
-                    "c" if ctrl && this.query.is_empty() => {
-                        if let Some(rec) = this.records.get(this.selected_idx).cloned() {
-                            this.trigger_copy_or_paste(rec.id, false, None, cx);
                         }
                     }
                     _ => {}
@@ -860,14 +1035,7 @@ impl Render for ClipboardView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("clipboard-history-scroll")
-                            .size_full()
-                            .p_3()
-                            .overflow_y_scrollbar()
-                            .child(list_content),
-                    ),
+                    .child(list_content.vertical_scrollbar(&self.scroll)),
             )
             .child(
                 div()
@@ -918,15 +1086,36 @@ impl ClipboardSettingsPanel {
     }
 }
 
-fn persist_settings(ctx: &ExtensionUiContext, next: &ClipboardSettings, cx: &mut App) {
-    if let Err(err) = store::save_settings(ctx.storage.as_ref(), next) {
-        if let Some(notifier) = &ctx.notifier {
-            notifier.notify(&format!("保存剪切板设置失败：{err}"));
-        }
-        return;
-    }
-    ctx.notify_settings_changed(cx);
-    cx.refresh_windows();
+fn persist_settings(
+    service: &Arc<ClipboardService>,
+    ctx: &ExtensionUiContext,
+    cx: &mut App,
+    edit: impl FnOnce(&mut ClipboardSettings) + Send + 'static,
+) {
+    let ctx = ctx.clone();
+    let storage = Arc::clone(&ctx.storage);
+    let applied = Arc::clone(service);
+    enqueue_write(
+        Arc::clone(service),
+        cx,
+        move |svc| {
+            // Apply a field delta to the most recently committed values. Consecutive
+            // clicks can arrive before GPUI has rendered the previous settings change.
+            svc.update_settings(storage.as_ref(), edit)
+        },
+        move |result, cx| {
+            if let Err(err) = result {
+                if let Some(notifier) = &ctx.notifier {
+                    notifier.notify(&format!("保存剪切板设置失败：{err}"));
+                }
+            } else {
+                applied.settings_applied.store(true, Ordering::Release);
+                ctx.notify_settings_changed(cx);
+                applied.settings_applied.store(false, Ordering::Release);
+            }
+            cx.refresh_windows();
+        },
+    );
 }
 
 impl SettingsPanelFactory for ClipboardSettingsPanel {
@@ -940,7 +1129,7 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let settings = store::load_settings(ctx.storage.as_ref());
+        let settings = self.service.settings();
         let (total, pinned, used_bytes) = self.service.stats();
         let max_bytes = settings.max_storage_bytes().max(1);
         let pct = ((used_bytes as f64 / max_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32;
@@ -950,34 +1139,32 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
         let mut items_presets = div().flex().items_center().gap_1p5();
         for &preset in MAX_ITEMS_PRESETS {
             let ctx_c = ctx.clone();
-            let next = ClipboardSettings {
-                max_items: preset,
-                ..settings.clone()
-            };
+            let svc = Arc::clone(&self.service);
             items_presets = items_presets.child(
                 div()
                     .id(SharedString::from(format!("clip-set-items-{preset}")))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
-                        persist_settings(&ctx_c, &next, cx);
+                        persist_settings(&svc, &ctx_c, cx, move |s| s.max_items = preset);
                     })
-                    .child(chip(format!("{preset} 条"), settings.max_items == preset, cx)),
+                    .child(chip(
+                        format!("{preset} 条"),
+                        settings.max_items == preset,
+                        cx,
+                    )),
             );
         }
 
         let mut storage_presets = div().flex().items_center().gap_1p5();
         for &preset in MAX_STORAGE_MB_PRESETS {
             let ctx_c = ctx.clone();
-            let next = ClipboardSettings {
-                max_storage_mb: preset,
-                ..settings.clone()
-            };
+            let svc = Arc::clone(&self.service);
             storage_presets = storage_presets.child(
                 div()
                     .id(SharedString::from(format!("clip-set-storage-{preset}")))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
-                        persist_settings(&ctx_c, &next, cx);
+                        persist_settings(&svc, &ctx_c, cx, move |s| s.max_storage_mb = preset);
                     })
                     .child(chip(
                         format!("{preset} MB"),
@@ -990,16 +1177,13 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
         let mut image_presets = div().flex().items_center().gap_1p5();
         for &preset in MAX_IMAGE_MB_PRESETS {
             let ctx_c = ctx.clone();
-            let next = ClipboardSettings {
-                max_image_mb: preset,
-                ..settings.clone()
-            };
+            let svc = Arc::clone(&self.service);
             image_presets = image_presets.child(
                 div()
                     .id(SharedString::from(format!("clip-set-image-{preset}")))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
-                        persist_settings(&ctx_c, &next, cx);
+                        persist_settings(&svc, &ctx_c, cx, move |s| s.max_image_mb = preset);
                     })
                     .child(chip(
                         format!("{preset} MB"),
@@ -1010,39 +1194,23 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
         }
 
         let ctx_paste = ctx.clone();
-        let s_paste = settings.clone();
+        let svc = Arc::clone(&self.service);
         let paste_switch = Switch::new("clip-set-paste-switch")
             .checked(settings.paste_after_select)
             .on_change(move |checked: &bool, _, cx| {
-                let next = ClipboardSettings {
-                    paste_after_select: *checked,
-                    ..s_paste.clone()
-                };
-                persist_settings(&ctx_paste, &next, cx);
-            });
-
-        let ctx_sens = ctx.clone();
-        let s_sens = settings.clone();
-        let sensitive_switch = Switch::new("clip-set-sensitive-switch")
-            .checked(settings.skip_sensitive)
-            .on_change(move |checked: &bool, _, cx| {
-                let next = ClipboardSettings {
-                    skip_sensitive: *checked,
-                    ..s_sens.clone()
-                };
-                persist_settings(&ctx_sens, &next, cx);
+                let checked = *checked;
+                persist_settings(&svc, &ctx_paste, cx, move |s| {
+                    s.paste_after_select = checked
+                });
             });
 
         let ctx_dedup = ctx.clone();
-        let s_dedup = settings.clone();
+        let svc = Arc::clone(&self.service);
         let dedup_switch = Switch::new("clip-set-dedup-switch")
             .checked(settings.dedup_update_time)
             .on_change(move |checked: &bool, _, cx| {
-                let next = ClipboardSettings {
-                    dedup_update_time: *checked,
-                    ..s_dedup.clone()
-                };
-                persist_settings(&ctx_dedup, &next, cx);
+                let checked = *checked;
+                persist_settings(&svc, &ctx_dedup, cx, move |s| s.dedup_update_time = checked);
             });
 
         let confirming = self.confirm_clear.load(Ordering::Acquire);
@@ -1060,32 +1228,34 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
                     danger_button("clip-clear-confirm", "确认清空", cx).on_click(
                         move |_, _, cx| {
                             confirm_flag.store(false, Ordering::Release);
-                            match svc_clear.clear_unpinned() {
-                                Ok(removed) => {
-                                    if let Some(notifier) = &ctx_clear.notifier {
-                                        notifier.notify(&format!(
-                                            "已清空 {removed} 条未固定剪切板记录"
-                                        ));
+                            let notifier = ctx_clear.notifier.clone();
+                            enqueue_write(
+                                Arc::clone(&svc_clear),
+                                cx,
+                                ClipboardService::clear_unpinned,
+                                move |result, cx| {
+                                    if let Some(notifier) = notifier {
+                                        let message = match result {
+                                            Ok(removed) => {
+                                                format!("已清空 {removed} 条未固定剪切板记录")
+                                            }
+                                            Err(err) => format!("清空失败：{err}"),
+                                        };
+                                        notifier.notify(&message);
                                     }
-                                }
-                                Err(err) => {
-                                    if let Some(notifier) = &ctx_clear.notifier {
-                                        notifier.notify(&format!("清空失败：{err}"));
-                                    }
-                                }
-                            }
+                                    cx.refresh_windows();
+                                },
+                            );
                             cx.refresh_windows();
                         },
                     ),
                 )
-                .child(
-                    secondary_button("clip-clear-cancel", "取消", cx).on_click(
-                        move |_, _, cx| {
-                            confirm_flag_cancel.store(false, Ordering::Release);
-                            cx.refresh_windows();
-                        },
-                    ),
-                )
+                .child(secondary_button("clip-clear-cancel", "取消", cx).on_click(
+                    move |_, _, cx| {
+                        confirm_flag_cancel.store(false, Ordering::Release);
+                        cx.refresh_windows();
+                    },
+                ))
                 .into_any_element()
         } else {
             let confirm_flag = Arc::clone(&self.confirm_clear);
@@ -1116,13 +1286,11 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
                             .items_center()
                             .justify_between()
                             .child(
-                                Label::new(format!(
-                                    "当前 {total} 条 · 已固定 {pinned} 条"
-                                ))
-                                .id("clip-stats-count")
-                                .text_sm()
-                                .font_medium()
-                                .text_color(fg),
+                                Label::new(format!("当前 {total} 条 · 已固定 {pinned} 条"))
+                                    .id("clip-stats-count")
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg),
                             )
                             .child(
                                 Label::new(format!(
@@ -1172,11 +1340,11 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
             .child(separator())
             .child(setting_row(
                 "clip-row-sensitive",
-                "跳过敏感内容",
+                "剪贴板隐私保护",
                 Some(SharedString::from(
-                    "遵守系统剪贴板隐私标记，跳过密码管理器等敏感复制",
+                    "带有系统隐私标记的内容不会保存到历史记录",
                 )),
-                sensitive_switch,
+                status_badge("始终开启", cx),
                 cx,
             ))
             .child(separator())
@@ -1196,5 +1364,19 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
                 cx,
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumbnail_range;
+
+    #[test]
+    fn thumbnails_follow_the_viewport_and_remain_bounded_after_filtering() {
+        assert!(thumbnail_range(500, 58, 66).contains(&60));
+        assert_eq!(thumbnail_range(2, 58, 66), 2..2);
+        assert!(thumbnail_range(500, 498, 499).contains(&499));
+        assert!(thumbnail_range(500, 0, 499).len() <= 40);
+        assert!(thumbnail_range(0, 0, 0).is_empty());
     }
 }

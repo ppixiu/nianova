@@ -2,7 +2,9 @@
 
 use async_channel::Sender;
 use nianlai_ext_sdk::{NianlaiError, Result};
-use tray_icon::{Icon, MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 
 use crate::types::{PhysRect, TrayEvent, TrayMouseButton};
 
@@ -29,7 +31,9 @@ impl TrayBackend {
     /// Decodes PNG bytes and creates a tray icon.
     pub fn from_png_bytes(tooltip: &str, png_bytes: &[u8]) -> Result<Self> {
         let decoded = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-            .map_err(|err| NianlaiError::InvalidInput(format!("failed to decode tray PNG: {err}")))?;
+            .map_err(|err| {
+                NianlaiError::InvalidInput(format!("failed to decode tray PNG: {err}"))
+            })?;
         let rgba = decoded.into_rgba8();
         let (width, height) = rgba.dimensions();
         Self::from_rgba(tooltip, rgba.into_raw(), width, height)

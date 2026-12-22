@@ -190,7 +190,9 @@ impl DbHandle {
 
     pub fn record_mru_open(&self, path: &str, title: &str, kind: &str) -> Result<()> {
         if path.is_empty() {
-            return Err(NianlaiError::InvalidInput("mru path cannot be empty".into()));
+            return Err(NianlaiError::InvalidInput(
+                "mru path cannot be empty".into(),
+            ));
         }
         let now = now_millis();
         let conn = self.conn.lock();
@@ -340,9 +342,7 @@ fn validate_non_empty(key: &str, label: &str) -> Result<()> {
 
 fn serialize_json(value: &Value, scope: &str, key: &str) -> Result<String> {
     serde_json::to_string(value).map_err(|err| {
-        NianlaiError::Storage(format!(
-            "failed to serialize setting {scope}/{key}: {err}"
-        ))
+        NianlaiError::Storage(format!("failed to serialize setting {scope}/{key}: {err}"))
     })
 }
 

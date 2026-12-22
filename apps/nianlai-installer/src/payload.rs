@@ -365,7 +365,10 @@ pub fn pack_installer(
     let mut entries = Vec::new();
     collect_files_recursive(input_dir, input_dir, &mut entries)?;
     if entries.is_empty() {
-        bail!("input directory contains no regular files: {}", input_dir.display());
+        bail!(
+            "input directory contains no regular files: {}",
+            input_dir.display()
+        );
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -384,7 +387,9 @@ pub fn pack_installer(
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| anyhow::anyhow!("archive size overflow"))?;
         if uncompressed_bytes > MAX_UNCOMPRESSED_BYTES {
-            bail!("archive uncompressed size exceeds safety limit ({MAX_UNCOMPRESSED_BYTES} bytes)");
+            bail!(
+                "archive uncompressed size exceeds safety limit ({MAX_UNCOMPRESSED_BYTES} bytes)"
+            );
         }
         let sha256 = sha256_bytes(&bytes);
         files.push(PayloadFile {
@@ -399,7 +404,8 @@ pub fn pack_installer(
         min_compatible_version: normalized_min_compat.clone(),
         files,
     };
-    let postcard_bytes = postcard::to_stdvec(&archive).context("failed to encode payload archive")?;
+    let postcard_bytes =
+        postcard::to_stdvec(&archive).context("failed to encode payload archive")?;
 
     let out_parent = out_path
         .parent()
@@ -414,8 +420,8 @@ pub fn pack_installer(
         File::open(stub_path)
             .with_context(|| format!("failed to open stub {}", stub_path.display()))?,
     );
-    let payload_offset = io::copy(&mut stub_file, tmp.as_file_mut())
-        .context("failed to copy installer stub")?;
+    let payload_offset =
+        io::copy(&mut stub_file, tmp.as_file_mut()).context("failed to copy installer stub")?;
 
     let hashing = HashingWriter::new(BufWriter::new(tmp.as_file_mut()));
     let mut encoder = GzEncoder::new(hashing, Compression::best());
@@ -424,7 +430,9 @@ pub fn pack_installer(
         .context("failed to compress payload archive")?;
     let hashing = encoder.finish().context("failed to finish gzip stream")?;
     let (mut buf_writer, payload_len, payload_sha256) = hashing.finish();
-    buf_writer.flush().context("failed to flush compressed payload")?;
+    buf_writer
+        .flush()
+        .context("failed to flush compressed payload")?;
     drop(buf_writer);
 
     if payload_len == 0 || payload_len > MAX_COMPRESSED_BYTES {
@@ -439,7 +447,9 @@ pub fn pack_installer(
     tmp.as_file_mut()
         .write_all(&encode_trailer(trailer))
         .context("failed to write bundle trailer")?;
-    tmp.as_file_mut().flush().context("failed to flush bundle")?;
+    tmp.as_file_mut()
+        .flush()
+        .context("failed to flush bundle")?;
     tmp.as_file_mut()
         .sync_all()
         .context("failed to sync bundle")?;
@@ -467,8 +477,8 @@ pub fn pack_installer(
 /// when running as a bare stub or installed `uninstall.exe`). Returns `Err` if the magic
 /// matches but the header version or offsets are corrupted or out of bounds.
 pub fn read_trailer(exe_path: &Path) -> Result<Option<Trailer>> {
-    let mut file = File::open(exe_path)
-        .with_context(|| format!("failed to open {}", exe_path.display()))?;
+    let mut file =
+        File::open(exe_path).with_context(|| format!("failed to open {}", exe_path.display()))?;
     let file_len = file
         .metadata()
         .with_context(|| format!("failed to stat {}", exe_path.display()))?
@@ -520,8 +530,8 @@ pub fn read_and_verify_archive(exe_path: &Path) -> Result<(Trailer, PayloadArchi
     let trailer = read_trailer(exe_path)?
         .ok_or_else(|| anyhow::anyhow!("no embedded Nianlai installer payload found"))?;
 
-    let mut file = File::open(exe_path)
-        .with_context(|| format!("failed to open {}", exe_path.display()))?;
+    let mut file =
+        File::open(exe_path).with_context(|| format!("failed to open {}", exe_path.display()))?;
     file.seek(SeekFrom::Start(trailer.payload_offset))
         .context("failed to seek to bundle payload")?;
 
@@ -606,15 +616,17 @@ pub fn extract_stub_to(exe_path: &Path, out_stub: &Path) -> Result<()> {
 
     let mut tmp = NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temp stub in {}", parent.display()))?;
-    let src = File::open(exe_path)
-        .with_context(|| format!("failed to open {}", exe_path.display()))?;
+    let src =
+        File::open(exe_path).with_context(|| format!("failed to open {}", exe_path.display()))?;
     let copied = io::copy(&mut src.take(copy_len), tmp.as_file_mut())
         .context("failed to copy lean installer stub")?;
     if copied != copy_len {
         bail!("short copy while extracting stub: {copied} != {copy_len}");
     }
     tmp.as_file_mut().flush().context("failed to flush stub")?;
-    tmp.as_file_mut().sync_all().context("failed to sync stub")?;
+    tmp.as_file_mut()
+        .sync_all()
+        .context("failed to sync stub")?;
     tmp.persist(out_stub)
         .map_err(|e| e.error)
         .with_context(|| format!("failed to persist stub to {}", out_stub.display()))?;
@@ -714,7 +726,9 @@ pub fn extract_archive_with_options(
     tmp.as_file_mut()
         .write_all(&manifest_json)
         .context("failed to write installed manifest")?;
-    tmp.as_file_mut().flush().context("failed to flush manifest")?;
+    tmp.as_file_mut()
+        .flush()
+        .context("failed to flush manifest")?;
     tmp.persist(&manifest_path)
         .map_err(|e| e.error)
         .with_context(|| format!("failed to persist manifest {}", manifest_path.display()))?;

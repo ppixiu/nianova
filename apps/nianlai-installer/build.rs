@@ -11,7 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/icons/nianlai.ico");
 
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
 
     let ico_raw = manifest_dir
@@ -39,7 +40,10 @@ fn main() {
     let rc_path = out_dir.join("nianlai.rc");
     let res_path = out_dir.join("nianlai.res");
     fs::write(&rc_path, rc_content).unwrap_or_else(|err| {
-        panic!("failed to write resource script {}: {err}", rc_path.display())
+        panic!(
+            "failed to write resource script {}: {err}",
+            rc_path.display()
+        )
     });
 
     let arch_dir = target_sdk_arch_dir();

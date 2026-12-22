@@ -15,50 +15,36 @@ fn index_blob_ref() -> BlobRef {
     }
 }
 
-/// Loads persisted clipboard settings, defaulting leniently on missing or invalid JSON.
-pub fn load_settings(storage: &dyn ExtensionStorage) -> ClipboardSettings {
-    match storage.get_setting_json(SETTING_CONFIG_KEY) {
-        Ok(Some(value)) => match serde_json::from_value::<ClipboardSettings>(value) {
-            Ok(cfg) => cfg.sanitized(),
-            Err(err) => {
-                tracing::warn!(error = %err, "invalid clipboard settings JSON; using defaults");
-                ClipboardSettings::default()
-            }
-        },
-        Ok(None) => ClipboardSettings::default(),
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to read clipboard settings; using defaults");
-            ClipboardSettings::default()
-        }
-    }
+/// Only missing settings use defaults. A failed read must not reset retention preferences.
+pub fn load_settings(storage: &dyn ExtensionStorage) -> Result<ClipboardSettings> {
+    let Some(value) = storage.get_setting_json(SETTING_CONFIG_KEY)? else {
+        return Ok(ClipboardSettings::default());
+    };
+    serde_json::from_value::<ClipboardSettings>(value)
+        .map(ClipboardSettings::sanitized)
+        .map_err(|err| {
+            nianlai_ext_sdk::NianlaiError::Storage(format!("invalid clipboard settings: {err}"))
+        })
 }
 
 /// Saves sanitized clipboard settings to extension storage.
 pub fn save_settings(storage: &dyn ExtensionStorage, settings: &ClipboardSettings) -> Result<()> {
     let clean = settings.clone().sanitized();
-    let value = serde_json::to_value(clean)
-        .map_err(|err| nianlai_ext_sdk::NianlaiError::Other(format!("serialize settings: {err}")))?;
+    let value = serde_json::to_value(clean).map_err(|err| {
+        nianlai_ext_sdk::NianlaiError::Other(format!("serialize settings: {err}"))
+    })?;
     storage.set_setting_json(SETTING_CONFIG_KEY, value)
 }
 
-/// Loads the history index from `Data/history-index.json`, returning empty on missing/corrupt data.
-pub fn load_index(storage: &dyn ExtensionStorage) -> Vec<ClipboardRecord> {
-    let blob = index_blob_ref();
-    let bytes = match storage.get_blob(&blob) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Vec::new(),
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to read clipboard history index; starting empty");
-            return Vec::new();
-        }
+/// Only a missing index is empty. Abort activation if reading existing history fails
+/// so a later copy cannot overwrite it with a new, empty history.
+pub fn load_index(storage: &dyn ExtensionStorage) -> Result<Vec<ClipboardRecord>> {
+    let Some(bytes) = storage.get_blob(&index_blob_ref())? else {
+        return Ok(Vec::new());
     };
-    match serde_json::from_slice::<Vec<ClipboardRecord>>(&bytes) {
-        Ok(records) => records,
-        Err(err) => {
-            tracing::warn!(error = %err, "corrupt clipboard history index JSON; starting empty");
-            Vec::new()
-        }
-    }
+    serde_json::from_slice(&bytes).map_err(|err| {
+        nianlai_ext_sdk::NianlaiError::Storage(format!("invalid clipboard history index: {err}"))
+    })
 }
 
 /// Persists the full clipboard history index atomically via `ExtensionStorage::put_blob`.
@@ -97,7 +83,10 @@ pub fn put_image_blobs(
 
 /// Reads the thumbnail for an image record, falling back to the original image and best-effort
 /// rebuilding the cache thumbnail if evicted.
-pub fn read_preview_image(storage: &dyn ExtensionStorage, record: &ClipboardRecord) -> Option<Vec<u8>> {
+pub fn read_preview_image(
+    storage: &dyn ExtensionStorage,
+    record: &ClipboardRecord,
+) -> Option<Vec<u8>> {
     let ClipboardRecordKind::Image {
         image_blob,
         thumb_blob,

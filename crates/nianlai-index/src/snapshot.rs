@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use nianlai_ext_sdk::{FileCategory, NianlaiError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::exclusion::{ExclusionConfig, ExclusionRuleKind, normalize_dir_key};
+use crate::exclusion::{
+    ExclusionConfig, ExclusionRuleKind, glob_rule_key, normalize_dir_key, normalize_extension,
+};
 
 /// Magic bytes identifying a Nianlai compact binary index snapshot.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"NLIDX001";
@@ -79,13 +81,41 @@ pub(crate) struct SnapshotPayload {
     pub store: IndexStoreSnapshot,
 }
 
+/// Encode directly into the final buffer, stopping at the cap instead of
+/// allocating an unbounded payload followed by another full-size copy.
+struct SnapshotBuffer<const LIMIT: usize>(Vec<u8>);
+
+impl<const LIMIT: usize> postcard::ser_flavors::Flavor for SnapshotBuffer<LIMIT> {
+    type Output = Vec<u8>;
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        if self.0.len() >= LIMIT {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.0.push(byte);
+        Ok(())
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        if bytes.len() > LIMIT.saturating_sub(self.0.len()) {
+            return Err(postcard::Error::SerializeBufferFull);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finalize(self) -> postcard::Result<Self::Output> {
+        Ok(self.0)
+    }
+}
+
 /// Encodes a validated snapshot payload with magic header and version tag.
 pub(crate) fn encode_snapshot(
     saved_at_ts: i64,
     roots: &[PathBuf],
     exclusion_hash: u64,
     store: IndexStoreSnapshot,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let norm_roots = normalize_root_set(roots);
     if norm_roots.is_empty() {
         return Err(NianlaiError::InvalidInput(
@@ -99,23 +129,19 @@ pub(crate) fn encode_snapshot(
         exclusion_hash,
         store,
     };
-    let encoded_payload = postcard::to_allocvec(&payload)
-        .map_err(|e| NianlaiError::InvalidInput(format!("failed to encode index snapshot: {e}")))?;
-
-    let total_len = HEADER_LEN.checked_add(encoded_payload.len()).ok_or_else(|| {
-        NianlaiError::InvalidInput("encoded index snapshot size overflow".into())
-    })?;
-    if total_len > MAX_SNAPSHOT_BYTES {
-        return Err(NianlaiError::InvalidInput(format!(
-            "encoded index snapshot ({total_len} bytes) exceeds cap ({MAX_SNAPSHOT_BYTES} bytes)"
-        )));
-    }
-
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::with_capacity(4096);
     out.extend_from_slice(SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    out.extend_from_slice(&encoded_payload);
-    Ok(out)
+    match postcard::serialize_with_flavor(&payload, SnapshotBuffer::<MAX_SNAPSHOT_BYTES>(out)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(postcard::Error::SerializeBufferFull) => {
+            tracing::warn!(max_bytes = MAX_SNAPSHOT_BYTES, "index too large to cache");
+            Ok(None)
+        }
+        Err(err) => Err(NianlaiError::InvalidInput(format!(
+            "failed to encode index snapshot: {err}"
+        ))),
+    }
 }
 
 /// Decodes and checks header, size cap, root set, and exclusion hash.
@@ -140,7 +166,8 @@ pub(crate) fn decode_snapshot(
         return DecodeOutcome::InvalidOrCorrupt;
     }
 
-    let Ok((payload, remainder)) = postcard::take_from_bytes::<SnapshotPayload>(&bytes[HEADER_LEN..])
+    let Ok((payload, remainder)) =
+        postcard::take_from_bytes::<SnapshotPayload>(&bytes[HEADER_LEN..])
     else {
         return DecodeOutcome::InvalidOrCorrupt;
     };
@@ -148,12 +175,12 @@ pub(crate) fn decode_snapshot(
         return DecodeOutcome::InvalidOrCorrupt;
     }
 
-    let payload_roots = normalize_string_root_set(&payload.roots);
+    let payload_roots = &payload.roots;
     if payload_roots.is_empty() {
         return DecodeOutcome::InvalidOrCorrupt;
     }
     let expected_root_set = normalize_root_set(expected_roots);
-    if payload_roots != expected_root_set {
+    if *payload_roots != expected_root_set {
         return DecodeOutcome::MismatchedConfig;
     }
     let expected_hash = exclusion_config_hash(expected_config);
@@ -192,10 +219,10 @@ pub fn exclusion_config_hash(config: &ExclusionConfig) -> u64 {
                 }
             }
             ExclusionRuleKind::GlobPattern => {
-                globs.insert(trimmed.replace('\\', "/").to_lowercase());
+                globs.insert(glob_rule_key(rule));
             }
             ExclusionRuleKind::Extension => {
-                let ext = trimmed.trim_start_matches('.').to_ascii_lowercase();
+                let ext = normalize_extension(trimmed);
                 if !ext.is_empty() {
                     exts.insert(ext);
                 }
@@ -204,7 +231,7 @@ pub fn exclusion_config_hash(config: &ExclusionConfig) -> u64 {
     }
 
     let mut hasher = Fnv1a64::new();
-    hasher.update(b"NLIDX-EXCL-V1");
+    hasher.update(b"NLIDX-EXCL-V2");
     hash_str_set(&mut hasher, b'D', &dirs);
     hash_str_set(&mut hasher, b'G', &globs);
     hash_str_set(&mut hasher, b'E', &exts);
@@ -251,26 +278,13 @@ pub(crate) fn category_from_u8(tag: u8) -> Option<FileCategory> {
     }
 }
 
-fn normalize_root_set(roots: &[PathBuf]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for root in roots {
-        let key = normalize_dir_key(&root.to_string_lossy());
-        if !key.is_empty() {
-            set.insert(key);
-        }
-    }
-    set.into_iter().collect()
-}
-
-fn normalize_string_root_set(roots: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for root in roots {
-        let key = normalize_dir_key(root);
-        if !key.is_empty() {
-            set.insert(key);
-        }
-    }
-    set.into_iter().collect()
+pub(crate) fn normalize_root_set(roots: &[PathBuf]) -> Vec<String> {
+    let mut keys: Vec<_> = crate::engine::dedup_roots(roots.to_vec())
+        .iter()
+        .map(|path| crate::engine::normalize_root_key(path))
+        .collect();
+    keys.sort_unstable();
+    keys
 }
 
 fn hash_str_set(hasher: &mut Fnv1a64, tag: u8, values: &BTreeSet<String>) {
@@ -447,7 +461,20 @@ mod tests {
         let diff = engine.apply_exclusion_config(tightened.clone()).unwrap();
         assert_eq!(diff.newly_excluded_count, 2);
 
-        let bytes = engine.export_snapshot_bytes().unwrap().expect("snapshot bytes");
+        let bytes = engine
+            .export_snapshot_bytes()
+            .unwrap()
+            .expect("snapshot bytes");
+        assert!(
+            engine.is_snapshot_dirty(),
+            "export is not a successful write"
+        );
+        engine
+            .persist_snapshot(|snapshot| {
+                assert_eq!(snapshot.unwrap(), bytes);
+                Ok(())
+            })
+            .unwrap();
         assert!(!engine.is_snapshot_dirty());
         println!(
             "snapshot round-trip test exported {} bytes for {} files / {} dirs",
@@ -514,7 +541,12 @@ mod tests {
         let base_cfg = ExclusionConfig {
             rules: vec![
                 rule("d1", ExclusionRuleKind::Directory, r"D:\Skip", true),
-                rule("g1", ExclusionRuleKind::GlobPattern, "node_modules", true),
+                rule(
+                    "g1",
+                    ExclusionRuleKind::GlobPattern,
+                    "nl-snapshot-fixture-skip-*",
+                    true,
+                ),
                 rule("e1", ExclusionRuleKind::Extension, "tmp", true),
             ],
             exclude_hidden: false,
@@ -569,8 +601,12 @@ mod tests {
 
         // Oversized buffer rejected before decoding.
         assert_eq!(
-            decode_snapshot(&vec![0u8; MAX_SNAPSHOT_BYTES + 1], &[root.to_path_buf()], &base_cfg)
-                .status_for_test(),
+            decode_snapshot(
+                &vec![0u8; MAX_SNAPSHOT_BYTES + 1],
+                &[root.to_path_buf()],
+                &base_cfg
+            )
+            .status_for_test(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
 
@@ -612,7 +648,12 @@ mod tests {
             rules: vec![
                 rule("disabled", ExclusionRuleKind::Extension, "xyz", false),
                 rule("e1_alt", ExclusionRuleKind::Extension, ".TMP", true),
-                rule("g1_alt", ExclusionRuleKind::GlobPattern, "NODE_MODULES", true),
+                rule(
+                    "g1_alt",
+                    ExclusionRuleKind::GlobPattern,
+                    "NL-SNAPSHOT-FIXTURE-SKIP-*",
+                    true,
+                ),
                 rule("d1_alt", ExclusionRuleKind::Directory, r"d:/skip/", true),
             ],
             exclude_hidden: false,
@@ -749,10 +790,10 @@ mod tests {
         let engine = Arc::new(FallbackIndexEngine::new(cfg).unwrap());
         let snap_hits = Arc::new(AtomicUsize::new(0));
         let snap_hits_cb = Arc::clone(&snap_hits);
-        let engine_cb = Arc::clone(&engine);
+        let engine_cb = Arc::downgrade(&engine);
         engine.set_snapshot_callback(Arc::new(move || {
             // Confirm no store lock is held when snapshot_callback runs.
-            let _ = engine_cb.stats();
+            let _ = engine_cb.upgrade().unwrap().stats();
             snap_hits_cb.fetch_add(1, Ordering::AcqRel);
         }));
 
@@ -796,8 +837,111 @@ mod tests {
 
         let refreshed = engine.export_snapshot_bytes().unwrap().unwrap();
         assert!(!refreshed.is_empty());
+        assert!(engine.is_snapshot_dirty());
+        engine.persist_snapshot(|_| Ok(())).unwrap();
         assert!(!engine.is_snapshot_dirty());
         engine.stop();
+    }
+
+    #[test]
+    fn paused_root_change_invalidates_results_and_old_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("a");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("old.txt"), b"old").unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        engine.start_full_scan(vec![nested.clone(), root.clone(), root.clone()]);
+        wait_scan_idle(&engine);
+        let bytes = engine.export_snapshot_bytes().unwrap().unwrap();
+        engine.set_paused(true);
+        let same = vec![nested, root.clone(), root.join(".")];
+        assert!(matches!(
+            engine.load_snapshot_bytes(&bytes, &same).unwrap(),
+            SnapshotLoadStatus::Loaded { .. }
+        ));
+        engine.start_full_scan(same);
+        assert_eq!(engine.stats().file_count, 3);
+        engine.start_full_scan(vec![tmp.path().join("b")]);
+        assert_eq!(engine.stats().file_count, 0);
+        assert!(engine.export_snapshot_bytes().unwrap().is_none());
+        engine.start_full_scan(vec![]);
+        engine.set_paused(false);
+        engine
+            .persist_snapshot(|bytes| {
+                assert!(bytes.is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!engine.is_snapshot_dirty());
+        assert!(!engine.stats().is_scanning);
+    }
+
+    #[test]
+    fn durable_ack_preserves_newer_changes_and_write_failure_is_retryable() {
+        let tmp = TempDir::new().unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        engine.start_full_scan(vec![tmp.path().to_owned()]);
+        wait_scan_idle(&engine);
+        engine.set_paused(true);
+        let err =
+            engine.persist_snapshot(|_| Err(NianlaiError::Storage("simulated disk full".into())));
+        assert!(err.is_err());
+        assert!(engine.is_snapshot_dirty());
+        engine
+            .persist_snapshot(|bytes| {
+                assert!(bytes.is_some());
+                engine.start_full_scan(Vec::new());
+                Ok(())
+            })
+            .unwrap();
+        assert!(engine.is_snapshot_dirty());
+        engine
+            .persist_snapshot(|bytes| {
+                assert!(bytes.is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!engine.is_snapshot_dirty());
+    }
+
+    #[test]
+    fn relaxed_rule_cannot_label_partial_snapshot_while_paused() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("file.txt"), b"abc").unwrap();
+        let config = ExclusionConfig {
+            max_file_size_bytes: Some(1),
+            ..ExclusionConfig::default()
+        };
+        let engine = FallbackIndexEngine::new(config).unwrap();
+        engine.start_full_scan(vec![tmp.path().to_owned()]);
+        wait_scan_idle(&engine);
+        engine.set_paused(true);
+        engine
+            .apply_exclusion_config(ExclusionConfig::default())
+            .unwrap();
+        assert!(engine.export_snapshot_bytes().unwrap().is_none());
+        engine.set_paused(false);
+        wait_scan_idle(&engine);
+        assert_eq!(engine.stats().file_count, 2);
+        assert!(engine.export_snapshot_bytes().unwrap().is_some());
+    }
+
+    #[test]
+    fn snapshot_writer_stops_before_exceeding_limit() {
+        use postcard::ser_flavors::Flavor;
+        let mut buffer = SnapshotBuffer::<4>(Vec::new());
+        buffer.try_extend(b"abc").unwrap();
+        assert_eq!(
+            buffer.try_extend(b"de"),
+            Err(postcard::Error::SerializeBufferFull)
+        );
+        buffer.try_push(b'd').unwrap();
+        assert_eq!(
+            buffer.try_push(b'e'),
+            Err(postcard::Error::SerializeBufferFull)
+        );
+        assert_eq!(buffer.finalize().unwrap(), b"abcd");
     }
 
     impl DecodeOutcome {

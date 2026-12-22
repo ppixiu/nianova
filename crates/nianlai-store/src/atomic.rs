@@ -28,6 +28,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|err| NianlaiError::Io(err.error))?;
+    tmp.persist(path)
+        .map_err(|err| NianlaiError::Io(err.error))?;
     Ok(())
 }

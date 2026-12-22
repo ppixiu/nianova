@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use nianlai_ext_sdk::{FileCategory, FileEntry};
 use nianlai_platform::{UsnRecordEvent, UsnSnapshot};
 
-use crate::arena::{IndexStore, NO_PARENT, key_name};
+use crate::arena::{IndexStore, NO_PARENT};
 use crate::exclusion::{ExclusionMatcher, normalize_dir_key};
 
 const NTFS_ROOT_FRN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const NTFS_ROOT_RECORD_NUMBER: u64 = 5;
 const MAX_PARENT_DEPTH: usize = 256;
+// USN_RECORD_V2 has no file length. The service uses a metadata-aware directory
+// walk with size limits. Direct snapshot/event users must also fail closed for
+// any restrictive size cap, never treating an unknown length as an empty file.
+const UNKNOWN_SIZE_UPPER_BOUND: u64 = u64::MAX;
 
 const NODE_FLAG_IS_DIR: u8 = 1 << 0;
 const NODE_FLAG_HIDDEN: u8 = 1 << 1;
@@ -63,6 +67,7 @@ pub struct UsnVolumeIndex {
     pool: String,
     nodes: Vec<CompactUsnNode>,
     frn_to_idx: HashMap<u64, u32>,
+    needs_refresh: bool,
 }
 
 impl UsnVolumeIndex {
@@ -84,7 +89,9 @@ impl UsnVolumeIndex {
             .filter(|k| !k.is_empty())
             .collect();
 
-        store.set_explicit_roots(roots);
+        for root in roots {
+            store.add_explicit_root(root);
+        }
 
         let mut index = Self {
             volume_root,
@@ -93,6 +100,7 @@ impl UsnVolumeIndex {
             pool: String::new(),
             nodes: Vec::new(),
             frn_to_idx: HashMap::new(),
+            needs_refresh: false,
         };
 
         if index.root_keys.is_empty() || snapshot.entries.is_empty() {
@@ -128,14 +136,12 @@ impl UsnVolumeIndex {
             return index;
         }
 
-        let mut existing = (!store.is_empty()).then(|| store.alive_file_key_map());
         let root_store_dir_id = if root_is_explicit {
             let (root_hidden, root_system) = root_entry_flags.unwrap_or((false, false));
             let dir_id = store.insert_dir(NO_PARENT, &index.volume_root, root_hidden, root_system);
             if root_entry_flags.is_some() {
                 insert_store_entry(
                     store,
-                    existing.as_mut(),
                     NO_PARENT,
                     &index.volume_root,
                     true,
@@ -214,7 +220,7 @@ impl UsnVolumeIndex {
                     let excluded = if is_explicit {
                         matcher.should_exclude_root_dir(Path::new(&child_path), &entry.name)
                     } else {
-                        matcher.should_exclude_dir(
+                        matcher.should_exclude_child_dir(
                             Path::new(&child_path),
                             &entry.name,
                             entry.is_hidden,
@@ -249,7 +255,6 @@ impl UsnVolumeIndex {
                     );
                     insert_store_entry(
                         store,
-                        existing.as_mut(),
                         store_parent_id,
                         &entry.name,
                         true,
@@ -272,7 +277,7 @@ impl UsnVolumeIndex {
                         Path::new(&child_path),
                         &entry.name,
                         ext,
-                        0,
+                        UNKNOWN_SIZE_UPPER_BOUND,
                         entry.is_hidden,
                         entry.is_system,
                     ) {
@@ -297,7 +302,6 @@ impl UsnVolumeIndex {
                     };
                     insert_store_entry(
                         store,
-                        existing.as_mut(),
                         store_parent_id,
                         &entry.name,
                         false,
@@ -313,7 +317,8 @@ impl UsnVolumeIndex {
 
     /// Applies incremental USN record events to the compact FRN arena and `store`.
     ///
-    /// Returns `true` if `store` was modified.
+    /// Returns `true` if `store` was modified. Check [`Self::needs_refresh`] after
+    /// each batch for newly visible subtrees missing from the compact snapshot.
     pub fn apply_events(
         &mut self,
         events: &[UsnRecordEvent],
@@ -365,9 +370,7 @@ impl UsnVolumeIndex {
                     } else if let Some(ref p) = new_path {
                         changed |= remove_path_if_present(store, Path::new(p));
                         // Do not retain newly created excluded directories/files if previously absent.
-                        if old_path.is_none()
-                            && !self.is_ancestor_of_any_root_raw(p.as_str())
-                        {
+                        if old_path.is_none() && !self.is_ancestor_of_any_root_raw(p.as_str()) {
                             self.remove_single_node(entry.frn, &mut children);
                         }
                     }
@@ -376,8 +379,7 @@ impl UsnVolumeIndex {
                     let old_path = self.resolve_raw_path(*frn);
                     let old_is_dir = self.get_node(*frn).is_some_and(CompactUsnNode::is_dir);
                     if old_is_dir {
-                        let to_remove =
-                            collect_descendant_frns(*frn, children.ensure(&self.nodes));
+                        let to_remove = collect_descendant_frns(*frn, children.ensure(&self.nodes));
                         for victim_frn in to_remove {
                             self.remove_single_node(victim_frn, &mut children);
                         }
@@ -402,6 +404,9 @@ impl UsnVolumeIndex {
                     let old_path = self.resolve_raw_path(*frn);
                     let old_parent = self.get_node(*frn).map(|n| n.parent_frn);
                     let old_is_dir = self.get_node(*frn).is_some_and(CompactUsnNode::is_dir);
+                    let was_visible = *is_dir
+                        && old_is_dir
+                        && self.resolve_allowed_entry(*frn, matcher).is_some();
                     if let Some(path) = old_path {
                         changed |= remove_path_if_present(store, Path::new(&path));
                     }
@@ -436,8 +441,8 @@ impl UsnVolumeIndex {
                     children.on_insert(old_parent, *frn, *parent_frn);
 
                     if *is_dir {
-                        let child_map = children.ensure(&self.nodes);
-                        changed |= self.reindex_subtree(*frn, child_map, matcher, store);
+                        changed |=
+                            self.reindex_subtree(*frn, was_visible, &mut children, matcher, store);
                     } else if let Some(resolved) = self.resolve_allowed_entry(*frn, matcher) {
                         store.upsert_entry(&resolved);
                         changed = true;
@@ -447,7 +452,8 @@ impl UsnVolumeIndex {
                     if entry.name.len() > u16::MAX as usize {
                         continue;
                     }
-                    let new_flags = build_node_flags(entry.is_dir, entry.is_hidden, entry.is_system);
+                    let new_flags =
+                        build_node_flags(entry.is_dir, entry.is_hidden, entry.is_system);
                     if let Some(existing) = self.get_node(entry.frn)
                         && existing.parent_frn == entry.parent_frn
                         && existing.flags == new_flags
@@ -478,6 +484,9 @@ impl UsnVolumeIndex {
                     let old_meta = self.get_node(entry.frn).map(|n| (n.parent_frn, n.is_dir()));
                     let old_parent = old_meta.map(|(p, _)| p);
                     let was_dir = old_meta.is_some_and(|(_, d)| d);
+                    let was_visible = entry.is_dir
+                        && was_dir
+                        && self.resolve_allowed_entry(entry.frn, matcher).is_some();
 
                     if !self.upsert_compact_node(
                         entry.frn,
@@ -502,9 +511,15 @@ impl UsnVolumeIndex {
                             changed |= remove_path_if_present(store, Path::new(p));
                         }
                         if entry.is_dir {
-                            let child_map = children.ensure(&self.nodes);
-                            changed |= self.reindex_subtree(entry.frn, child_map, matcher, store);
-                        } else if let Some(resolved) = self.resolve_allowed_entry(entry.frn, matcher)
+                            changed |= self.reindex_subtree(
+                                entry.frn,
+                                was_visible,
+                                &mut children,
+                                matcher,
+                                store,
+                            );
+                        } else if let Some(resolved) =
+                            self.resolve_allowed_entry(entry.frn, matcher)
                         {
                             store.upsert_entry(&resolved);
                             changed = true;
@@ -520,6 +535,12 @@ impl UsnVolumeIndex {
         }
 
         changed
+    }
+
+    /// True until a fresh snapshot replaces this index. A journal rename carries
+    /// only the directory record, never the children filtered out during BFS.
+    pub fn needs_refresh(&self) -> bool {
+        self.needs_refresh
     }
 
     /// Returns `true` when `frn` is currently tracked as an alive node in the compact arena.
@@ -679,7 +700,7 @@ impl UsnVolumeIndex {
                     let excluded = if is_explicit_root {
                         matcher.should_exclude_root_dir(Path::new(&current_path), name)
                     } else {
-                        matcher.should_exclude_dir(
+                        matcher.should_exclude_child_dir(
                             Path::new(&current_path),
                             name,
                             node.is_hidden(),
@@ -701,7 +722,7 @@ impl UsnVolumeIndex {
                 if is_explicit_root {
                     matcher.should_exclude_root_dir(Path::new(&current_path), name)
                 } else {
-                    matcher.should_exclude_dir(
+                    matcher.should_exclude_child_dir(
                         Path::new(&current_path),
                         name,
                         node.is_hidden(),
@@ -714,7 +735,7 @@ impl UsnVolumeIndex {
                     Path::new(&current_path),
                     name,
                     ext,
-                    0,
+                    UNKNOWN_SIZE_UPPER_BOUND,
                     node.is_hidden(),
                     node.is_system(),
                 )
@@ -805,9 +826,10 @@ impl UsnVolumeIndex {
     }
 
     fn reindex_subtree(
-        &self,
+        &mut self,
         root_frn: u64,
-        children_by_parent: &HashMap<u64, Vec<u64>>,
+        was_visible: bool,
+        children: &mut ChildrenIndex,
         matcher: &ExclusionMatcher,
         store: &mut IndexStore,
     ) -> bool {
@@ -816,6 +838,11 @@ impl UsnVolumeIndex {
         };
 
         store.upsert_entry(&root_entry);
+        if !was_visible {
+            self.needs_refresh = true;
+            return true;
+        }
+        let children_by_parent = children.ensure(&self.nodes);
         let mut queue = VecDeque::new();
         let mut visited = HashSet::new();
         visited.insert(root_frn);
@@ -887,10 +914,7 @@ impl ChildrenIndex {
     }
 }
 
-fn collect_descendant_frns(
-    root_frn: u64,
-    children_by_parent: &HashMap<u64, Vec<u64>>,
-) -> Vec<u64> {
+fn collect_descendant_frns(root_frn: u64, children_by_parent: &HashMap<u64, Vec<u64>>) -> Vec<u64> {
     let mut visited = HashSet::new();
     let mut order = Vec::new();
     let mut queue = VecDeque::new();
@@ -972,7 +996,6 @@ fn extract_extension(name: &str) -> &str {
 
 fn insert_store_entry(
     store: &mut IndexStore,
-    existing: Option<&mut HashMap<(u32, String, bool), usize>>,
     parent_id: u32,
     name: &str,
     is_dir: bool,
@@ -981,15 +1004,8 @@ fn insert_store_entry(
 ) {
     let ext = if is_dir { "" } else { extract_extension(name) };
     let category = FileCategory::from_extension(ext, is_dir);
-    if let Some(map) = existing {
-        let key = (parent_id, key_name(name), is_dir);
-        if let Some(&idx) = map.get(&key) {
-            store.update_file_node(idx, ext, category, 0, 0, is_hidden, is_system);
-        } else {
-            let idx =
-                store.insert_file_with_index(parent_id, name, ext, category, 0, 0, is_hidden, is_system);
-            map.insert(key, idx);
-        }
+    if let Some(idx) = store.revive_file_index(parent_id, name, is_dir) {
+        store.update_file_node(idx, ext, category, 0, 0, is_hidden, is_system);
     } else {
         store.insert_file(parent_id, name, ext, category, 0, 0, is_hidden, is_system);
     }
@@ -999,4 +1015,133 @@ fn remove_path_if_present(store: &mut IndexStore, path: &Path) -> bool {
     let before = (store.len(), store.dir_count());
     store.remove_path(path);
     (store.len(), store.dir_count()) != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExclusionConfig;
+    use nianlai_platform::{UsnJournalCursor, UsnVolumeEntry};
+
+    fn snapshot(drive: &str) -> UsnSnapshot {
+        UsnSnapshot {
+            volume_root: drive.into(),
+            cursor: UsnJournalCursor {
+                journal_id: 1,
+                next_usn: 1,
+            },
+            entries: vec![
+                UsnVolumeEntry {
+                    frn: 10,
+                    parent_frn: 5,
+                    name: "data".into(),
+                    is_dir: true,
+                    is_hidden: true,
+                    is_system: false,
+                },
+                UsnVolumeEntry {
+                    frn: 11,
+                    parent_frn: 10,
+                    name: "item.txt".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_system: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn only_newly_visible_directories_need_a_fresh_snapshot() {
+        let matcher = ExclusionMatcher::compile(&ExclusionConfig {
+            exclude_hidden: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let roots = [PathBuf::from(r"D:\data")];
+        let mut store = IndexStore::new();
+        let mut snap = snapshot(r"D:\");
+        let mut dir = UsnVolumeEntry {
+            frn: 20,
+            parent_frn: 10,
+            name: "invisible".into(),
+            is_dir: true,
+            is_hidden: true,
+            is_system: false,
+        };
+        snap.entries.push(dir.clone());
+        let mut index = UsnVolumeIndex::from_snapshot(snap, &roots, &matcher, &mut store);
+        assert!(!index.contains_frn(dir.frn));
+        let new_folder = UsnVolumeEntry {
+            frn: 21,
+            name: "new".into(),
+            is_hidden: false,
+            ..dir.clone()
+        };
+        let rename = |frn, parent_frn, name: &str| UsnRecordEvent::Rename {
+            frn,
+            parent_frn,
+            name: name.to_owned(),
+            is_dir: true,
+            is_hidden: false,
+            is_system: false,
+        };
+        index.apply_events(
+            &[
+                UsnRecordEvent::Create(new_folder),
+                rename(21, 10, "existing"),
+                rename(22, 10, "node_modules"),
+                rename(23, 5, "outside"),
+            ],
+            &matcher,
+            &mut store,
+        );
+        assert!(!index.needs_refresh());
+        dir.is_hidden = false;
+        assert!(index.apply_events(
+            &[UsnRecordEvent::BasicInfoChange(dir)],
+            &matcher,
+            &mut store
+        ));
+        assert!(index.needs_refresh());
+    }
+
+    #[test]
+    fn unknown_size_is_not_an_empty_file_in_snapshots_or_events() {
+        let mut store = IndexStore::new();
+        let matcher = ExclusionMatcher::compile(&ExclusionConfig {
+            max_file_size_bytes: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let snapshot = snapshot(r"D:\");
+        let mut entry = snapshot.entries[1].clone();
+        let mut index = UsnVolumeIndex::from_snapshot(
+            snapshot,
+            &[PathBuf::from(r"D:\data")],
+            &matcher,
+            &mut store,
+        );
+        assert!(index.contains_frn(10));
+        assert!(!index.contains_frn(11));
+        entry.frn = 12;
+        assert!(!index.apply_events(&[UsnRecordEvent::Create(entry)], &matcher, &mut store));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn appending_a_volume_preserves_explicit_roots_on_previous_volumes() {
+        let mut store = IndexStore::new();
+        let matcher = ExclusionMatcher::compile(&ExclusionConfig {
+            exclude_hidden: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for drive in [r"D:\", r"E:\"] {
+            let root = PathBuf::from(format!("{drive}data"));
+            UsnVolumeIndex::from_snapshot(snapshot(drive), &[root], &matcher, &mut store);
+        }
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.prune(&matcher), 0);
+    }
 }

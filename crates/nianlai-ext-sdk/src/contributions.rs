@@ -142,7 +142,8 @@ impl Drop for ClipboardSubscription {
 /// Controlled clipboard change monitor exposed by the host.
 pub trait HostClipboardMonitor: Send + Sync {
     /// Subscribes to OS clipboard updates and returns a handle that stops delivery on drop.
-    fn subscribe(&self, on_change: Arc<dyn Fn(u32) + Send + Sync>) -> Result<ClipboardSubscription>;
+    fn subscribe(&self, on_change: Arc<dyn Fn(u32) + Send + Sync>)
+    -> Result<ClipboardSubscription>;
 }
 
 /// Controlled host clipboard service exposed to extensions declaring `ClipboardRead` or `ClipboardWrite`.

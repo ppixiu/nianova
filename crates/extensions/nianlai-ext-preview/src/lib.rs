@@ -25,7 +25,9 @@ use crate::formats::{
     classify_with_specificity, owned_extensions,
 };
 use crate::image_meta::read_image_dimensions;
-use crate::text_reader::{TextReadOutcome, format_preview_text, open_text_stream, read_text_prefix};
+use crate::text_reader::{
+    TextReadOutcome, format_preview_text, open_text_stream, read_text_prefix,
+};
 
 pub const EXT_PREVIEW_ID: &str = "official.preview";
 pub const PREVIEW_TEXT_ID: &str = "official.preview.text";
@@ -142,7 +144,11 @@ impl PreviewProvider for SimpleTextPreviewProvider {
             Some((SimpleFormatKind::Text { language }, _)) => language.map(str::to_owned),
             _ => None,
         };
-        match read_text_prefix(self.reader.as_ref(), Path::new(&entry.path), cfg.max_text_bytes())? {
+        match read_text_prefix(
+            self.reader.as_ref(),
+            Path::new(&entry.path),
+            cfg.max_text_bytes(),
+        )? {
             TextReadOutcome::Text { text, truncated } => Ok(PreviewContent::Text {
                 text: format_preview_text(text, truncated, cfg.max_text_kb),
                 language,
@@ -198,7 +204,11 @@ impl PreviewProvider for SimpleMarkdownPreviewProvider {
             .config
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match read_text_prefix(self.reader.as_ref(), Path::new(&entry.path), cfg.max_text_bytes())? {
+        match read_text_prefix(
+            self.reader.as_ref(),
+            Path::new(&entry.path),
+            cfg.max_text_bytes(),
+        )? {
             TextReadOutcome::Text { text, truncated } => Ok(PreviewContent::Markdown(
                 format_preview_text(text, truncated, cfg.max_text_kb),
             )),
@@ -428,7 +438,8 @@ mod tests {
                     eof: offset >= total_size,
                 });
             }
-            let start = usize::try_from(offset).map_err(|_| NianlaiError::InvalidInput("offset".into()))?;
+            let start =
+                usize::try_from(offset).map_err(|_| NianlaiError::InvalidInput("offset".into()))?;
             let end = start.saturating_add(max_bytes).min(self.bytes.len());
             Ok(FileChunkRead {
                 bytes: self.bytes[start..end].to_vec(),
@@ -589,7 +600,11 @@ mod tests {
         let text_provider = mgr.preview_provider_for(&text_entry).unwrap();
         assert_eq!(text_provider.id(), PREVIEW_TEXT_ID);
         assert_eq!(text_provider.supports_specificity(&text_entry), Some(20));
-        assert!(text_provider.supported_extensions().contains(&"rs".to_owned()));
+        assert!(
+            text_provider
+                .supported_extensions()
+                .contains(&"rs".to_owned())
+        );
 
         let makefile_entry = entry_for(Path::new("Makefile"), false);
         assert_eq!(
@@ -605,13 +620,21 @@ mod tests {
         let md_provider = mgr.preview_provider_for(&md_entry).unwrap();
         assert_eq!(md_provider.id(), PREVIEW_MARKDOWN_ID);
         assert_eq!(md_provider.supports_specificity(&md_entry), Some(20));
-        assert!(md_provider.supported_extensions().contains(&"md".to_owned()));
+        assert!(
+            md_provider
+                .supported_extensions()
+                .contains(&"md".to_owned())
+        );
 
         let img_entry = entry_for(Path::new("photo.png"), false);
         let img_provider = mgr.preview_provider_for(&img_entry).unwrap();
         assert_eq!(img_provider.id(), PREVIEW_IMAGE_ID);
         assert_eq!(img_provider.supports_specificity(&img_entry), Some(20));
-        assert!(img_provider.supported_extensions().contains(&"png".to_owned()));
+        assert!(
+            img_provider
+                .supported_extensions()
+                .contains(&"png".to_owned())
+        );
     }
 
     #[test]
@@ -656,7 +679,9 @@ mod tests {
             assert!(*reader.max_requested.lock().unwrap() <= 4096.max(chunk_size));
 
             // Offset past EOF returns empty chunk with eof = true.
-            let past = source.read_chunk(utf8_bytes.len() as u64 + 100, chunk_size).unwrap();
+            let past = source
+                .read_chunk(utf8_bytes.len() as u64 + 100, chunk_size)
+                .unwrap();
             assert!(past.text.is_empty());
             assert!(past.eof);
             assert_eq!(past.next_offset, utf8_bytes.len() as u64);
@@ -665,13 +690,9 @@ mod tests {
         // Mid-file unaligned offset skips leading UTF-8 continuation bytes cleanly.
         let chinese = "你好世界";
         let mid_reader = Arc::new(InMemoryFileReader::new(chinese.as_bytes().to_vec()));
-        let mid_source = open_text_stream(
-            mid_reader,
-            PathBuf::from("cn.txt"),
-            Some("Text".into()),
-        )
-        .unwrap()
-        .unwrap();
+        let mid_source = open_text_stream(mid_reader, PathBuf::from("cn.txt"), Some("Text".into()))
+            .unwrap()
+            .unwrap();
         let mid_chunk = mid_source.read_chunk(1, 16).unwrap();
         assert_eq!(mid_chunk.start_offset, 3);
         assert_eq!(mid_chunk.text, "好世界");
@@ -722,18 +743,24 @@ mod tests {
 
         // Binary file containing NUL returns Ok(None).
         let bin_reader = Arc::new(InMemoryFileReader::new(b"hello\0world".to_vec()));
-        assert!(open_text_stream(bin_reader, PathBuf::from("bin.txt"), None)
-            .unwrap()
-            .is_none());
+        assert!(
+            open_text_stream(bin_reader, PathBuf::from("bin.txt"), None)
+                .unwrap()
+                .is_none()
+        );
 
         // Empty file returns Ok(None).
         let empty_reader = Arc::new(InMemoryFileReader::new(Vec::new()));
-        assert!(open_text_stream(empty_reader, PathBuf::from("empty.txt"), None)
-            .unwrap()
-            .is_none());
+        assert!(
+            open_text_stream(empty_reader, PathBuf::from("empty.txt"), None)
+                .unwrap()
+                .is_none()
+        );
 
         // `max_bytes` is strictly enforced for chunk reads on standard aligned requests.
-        let strict_reader = Arc::new(InMemoryFileReader::new("abcdef\n123456\n789012".as_bytes().to_vec()));
+        let strict_reader = Arc::new(InMemoryFileReader::new(
+            "abcdef\n123456\n789012".as_bytes().to_vec(),
+        ));
         let strict_src = open_text_stream(
             Arc::clone(&strict_reader) as Arc<dyn HostFileReader>,
             PathBuf::from("strict.txt"),
@@ -753,8 +780,9 @@ mod tests {
         let fake_thumb = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
 
         // 1. Thumbnail hit returns ImageThumbnail with parsed header dimensions.
-        let (dir_hit, _storage_hit, mgr_hit) =
-            make_manager_with_thumbnails(Arc::new(StaticThumbnailProvider(Some(fake_thumb.clone()))));
+        let (dir_hit, _storage_hit, mgr_hit) = make_manager_with_thumbnails(Arc::new(
+            StaticThumbnailProvider(Some(fake_thumb.clone())),
+        ));
         let png_path = dir_hit.path().join("thumb_hit.png");
         fs::write(&png_path, minimal_png(640, 480)).unwrap();
         assert_eq!(
@@ -773,7 +801,9 @@ mod tests {
         let small_path = dir_miss.path().join("small.png");
         fs::write(&small_path, minimal_png(128, 64)).unwrap();
         assert_eq!(
-            mgr_miss.preview_for(&entry_for(&small_path, false)).unwrap(),
+            mgr_miss
+                .preview_for(&entry_for(&small_path, false))
+                .unwrap(),
             Some(PreviewContent::Image {
                 path: small_path.to_string_lossy().into_owned(),
                 width: Some(128),
@@ -787,7 +817,9 @@ mod tests {
         large_bytes.resize(1024 * 1024 + 1, 0);
         fs::write(&large_path, large_bytes).unwrap();
         assert_eq!(
-            mgr_miss.preview_for(&entry_for(&large_path, false)).unwrap(),
+            mgr_miss
+                .preview_for(&entry_for(&large_path, false))
+                .unwrap(),
             Some(PreviewContent::MetadataOnly)
         );
     }
@@ -953,16 +985,10 @@ mod tests {
         // Complex file returns Ok(None).
         let pdf_path = dir.path().join("report.pdf");
         fs::write(&pdf_path, b"%PDF-1.7").unwrap();
-        assert_eq!(
-            mgr.preview_for(&entry_for(&pdf_path, false)).unwrap(),
-            None
-        );
+        assert_eq!(mgr.preview_for(&entry_for(&pdf_path, false)).unwrap(), None);
 
         // Disabling preview suppresses all previews cleanly.
         mgr.set_enabled(EXT_PREVIEW_ID, false).unwrap();
-        assert_eq!(
-            mgr.preview_for(&entry_for(&txt_path, false)).unwrap(),
-            None
-        );
+        assert_eq!(mgr.preview_for(&entry_for(&txt_path, false)).unwrap(), None);
     }
 }

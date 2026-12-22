@@ -209,9 +209,7 @@ pub(crate) fn validate_new_file_name(new_name: &str) -> Result<&str> {
         )));
     }
     for ch in new_name.chars() {
-        if ch.is_control()
-            || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
-        {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') {
             return Err(NianlaiError::InvalidInput(format!(
                 "new file name contains forbidden character {ch:?}: {new_name:?}"
             )));

@@ -63,7 +63,10 @@ pub fn format_timestamp(ts_secs_or_ms: i64) -> String {
         DateTime::from_timestamp(ts_secs_or_ms, 0)
     };
     match dt {
-        Some(utc) => utc.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+        Some(utc) => utc
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
         None => "—".to_owned(),
     }
 }

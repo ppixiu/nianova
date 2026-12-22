@@ -13,9 +13,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use nianlai_ext_sdk::StorageBucket;
 use nianlai_ipc::DEFAULT_PIPE_NAME;
-use nianlai_platform::{
-    AppDirsBackend, PlatformAppDirs, validate_pipe_name, validate_sid_string,
-};
+use nianlai_platform::{AppDirsBackend, PlatformAppDirs, validate_pipe_name, validate_sid_string};
 use nianlai_store::{StorageScope, resolve_app_data_paths};
 use parking_lot::Mutex;
 use tracing_subscriber::prelude::*;
@@ -308,10 +306,7 @@ mod tests {
         .unwrap();
         assert_eq!(full.mode, DaemonMode::Service);
         assert_eq!(full.pipe_name, "nianlai.custom.pipe");
-        assert_eq!(
-            full.data_dir,
-            Some(PathBuf::from(r"C:\ProgramData\custom"))
-        );
+        assert_eq!(full.data_dir, Some(PathBuf::from(r"C:\ProgramData\custom")));
         assert_eq!(
             full.allowed_sid.as_deref(),
             Some("S-1-5-21-100-200-300-1001")

@@ -28,61 +28,95 @@ const SCORE_PATH_MATCH: i64 = 1_000;
 const APP_BONUS: i64 = 150;
 
 const CANCEL_CHECK_INTERVAL: usize = 1024;
-const PINYIN_NOTATIONS: PinyinNotation = PinyinNotation::Ascii.union(PinyinNotation::AsciiFirstLetter);
+const PINYIN_NOTATIONS: PinyinNotation =
+    PinyinNotation::Ascii.union(PinyinNotation::AsciiFirstLetter);
 
-#[derive(Clone)]
+static PINYIN_DATA: std::sync::LazyLock<PinyinData> =
+    std::sync::LazyLock::new(|| PinyinData::new(PINYIN_NOTATIONS));
+
+fn ascii_letters(text: &str) -> u32 {
+    text.bytes().fold(0, |bits, b| {
+        if b.is_ascii_alphabetic() {
+            bits | (1 << (b.to_ascii_lowercase() - b'a'))
+        } else {
+            bits
+        }
+    })
+}
+
+/// A missing letter can rule out a match. Keep every reading for polyphones.
+/// For other Unicode, let the matcher handle case folding and accent normalization.
+pub(crate) fn name_letters(name: &str) -> u32 {
+    let mut mask = ascii_letters(name);
+    if !name.is_ascii() {
+        for c in name.chars().filter(|c| !c.is_ascii()) {
+            if !crate::arena::is_cjk_char(c) {
+                return u32::MAX;
+            }
+            PINYIN_DATA.get_pinyins_and_for_each(c, |py| {
+                mask |= py
+                    .notation(PinyinNotation::Ascii)
+                    .map_or(u32::MAX, ascii_letters);
+            });
+        }
+    }
+    mask
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CandidateRef {
     File(usize),
     App(usize),
 }
 
 #[derive(Clone)]
-struct Ranked {
+struct Ranked<'a> {
     score: i64,
     name_len: usize,
-    name: String,
+    name: &'a str,
     source: CandidateRef,
 }
 
-impl Ranked {
+impl Ranked<'_> {
     fn cmp_best_first(&self, other: &Self) -> Ordering {
         other
             .score
             .cmp(&self.score)
             .then_with(|| self.name_len.cmp(&other.name_len))
-            .then_with(|| self.name.cmp(&other.name))
+            .then_with(|| self.name.cmp(other.name))
+            .then_with(|| self.source.cmp(&other.source))
     }
 }
 
-struct WorstFirst(Ranked);
+struct WorstFirst<'a>(Ranked<'a>);
 
-impl PartialEq for WorstFirst {
+impl PartialEq for WorstFirst<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.0.cmp_best_first(&other.0) == Ordering::Equal
     }
 }
 
-impl Eq for WorstFirst {}
+impl Eq for WorstFirst<'_> {}
 
-impl PartialOrd for WorstFirst {
+impl PartialOrd for WorstFirst<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for WorstFirst {
+impl Ord for WorstFirst<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         // BinaryHeap is a max-heap, so keep the worst item (greatest in best-first order) on top.
         self.0.cmp_best_first(&other.0)
     }
 }
 
-struct TopK {
+struct TopK<'a> {
     limit: usize,
-    heap: BinaryHeap<WorstFirst>,
+    heap: BinaryHeap<WorstFirst<'a>>,
 }
 
-impl TopK {
+impl<'a> TopK<'a> {
     fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -100,7 +134,7 @@ impl TopK {
         self.heap.peek().is_none_or(|worst| score >= worst.0.score)
     }
 
-    fn push(&mut self, item: Ranked) {
+    fn push(&mut self, item: Ranked<'a>) {
         if self.limit == 0 {
             return;
         }
@@ -122,19 +156,19 @@ impl TopK {
         }
     }
 
-    fn into_sorted_vec(self) -> Vec<Ranked> {
-        let mut out: Vec<Ranked> = self.heap.into_iter().map(|w| w.0).collect();
+    fn into_sorted_vec(self) -> Vec<Ranked<'a>> {
+        let mut out: Vec<Ranked<'a>> = self.heap.into_iter().map(|w| w.0).collect();
         out.sort_by(|a, b| a.cmp_best_first(b));
         out
     }
 }
 
-struct ChunkAcc {
-    top: TopK,
+struct ChunkAcc<'a> {
+    top: TopK<'a>,
     counts: CategoryCounts,
 }
 
-impl ChunkAcc {
+impl<'a> ChunkAcc<'a> {
     fn new(limit: usize) -> Self {
         Self {
             top: TopK::new(limit),
@@ -151,7 +185,7 @@ impl ChunkAcc {
 
 /// Stateless search runner owning pre-initialized pinyin tables.
 pub struct SearchEngine {
-    pinyin_data: PinyinData,
+    pinyin_data: &'static PinyinData,
 }
 
 impl Default for SearchEngine {
@@ -164,7 +198,7 @@ impl SearchEngine {
     /// Creates a search engine with full-pinyin and initial-letter tables preloaded.
     pub fn new() -> Self {
         Self {
-            pinyin_data: PinyinData::new(PINYIN_NOTATIONS),
+            pinyin_data: &PINYIN_DATA,
         }
     }
 
@@ -202,9 +236,8 @@ impl SearchEngine {
 
         let trimmed = query.trim();
         if trimmed.is_empty() {
-            return self.search_empty_with_scores(
-                store, category, limit, mru_boost, latest_gen, my_gen,
-            );
+            return self
+                .search_empty_with_scores(store, category, limit, mru_boost, latest_gen, my_gen);
         }
 
         let query_lower = trimmed.to_lowercase();
@@ -213,16 +246,16 @@ impl SearchEngine {
         let query_has_sep = trimmed.contains('/') || trimmed.contains('\\');
         let query_sep_norm = query_has_sep.then(|| normalize_dir_key(trimmed));
 
-        let pinyin_matcher = query_is_ascii.then(|| {
+        let pinyin_matcher = (query_is_ascii && !query_has_sep).then(|| {
             PinyinMatcher::builder(query_lower.as_str())
-                .pinyin_data(&self.pinyin_data)
+                .pinyin_data(self.pinyin_data)
                 .pinyin_notations(PINYIN_NOTATIONS)
                 .is_pattern_partial(true)
                 .analyze(true)
                 .build()
         });
 
-        let fuzzy_atom = (query_is_ascii && !query_has_cjk).then(|| {
+        let fuzzy_atom = (query_is_ascii && !query_has_cjk && !query_has_sep).then(|| {
             Atom::new(
                 &query_lower,
                 CaseMatching::Ignore,
@@ -235,18 +268,45 @@ impl SearchEngine {
         let apps = store.apps_slice();
         let app_keys = build_app_key_set(apps);
         let boost_norm = build_normalized_boost_map(mru_boost);
-        let boost_by_dir = build_boost_by_dir(store, mru_boost);
+        let file_boosts = indexed_boosts(store, mru_boost);
 
-        let dir_matches = compute_dir_matches(
-            store,
-            &query_lower,
-            query_is_ascii,
-            query_has_cjk,
-            pinyin_matcher.as_ref(),
-            latest_gen,
-            my_gen,
-        )?;
+        // Split path queries at their final separator. Each directory path is
+        // already normalized by the arena, so no per-file path assembly is needed.
+        let (dir_matches, prefix_matches, leaf_prefix) = if let Some(q) = query_sep_norm.as_deref()
+        {
+            let split = q.rsplit_once('/');
+            let (prefix, leaf) = split.unwrap_or((q, ""));
+            let mut complete = vec![false; store.dirs().len()];
+            let mut partial = vec![false; complete.len()];
+            for (i, (key, dir)) in store.directory_keys().enumerate() {
+                if i % CANCEL_CHECK_INTERVAL == 0
+                    && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
+                {
+                    return None;
+                }
+                complete[dir as usize] = key.contains(q);
+                partial[dir as usize] =
+                    split.is_some() && key.trim_end_matches('/').ends_with(prefix);
+            }
+            (complete, partial, Some(leaf))
+        } else {
+            let hits = compute_dir_matches(
+                store,
+                &query_lower,
+                query_is_ascii,
+                query_has_cjk,
+                pinyin_matcher.as_ref(),
+                latest_gen,
+                my_gen,
+            )?;
+            (hits, Vec::new(), None)
+        };
 
+        let required_letters = if query_is_ascii && !query_has_sep {
+            ascii_letters(&query_lower)
+        } else {
+            0
+        };
         let cancelled = AtomicBool::new(false);
         let files = store.files();
 
@@ -254,7 +314,13 @@ impl SearchEngine {
             .par_chunks(CANCEL_CHECK_INTERVAL)
             .enumerate()
             .fold(
-                || (ChunkAcc::new(limit), Matcher::new(Config::DEFAULT.match_paths()), Vec::<char>::new()),
+                || {
+                    (
+                        ChunkAcc::new(limit),
+                        Matcher::new(Config::DEFAULT.match_paths()),
+                        Vec::<char>::new(),
+                    )
+                },
                 |(mut local, mut nucleo, mut char_buf), (chunk_idx, chunk)| {
                     if cancelled.load(AtomicOrdering::Relaxed)
                         || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
@@ -275,29 +341,32 @@ impl SearchEngine {
                         let has_cjk_flag = (node.flags & FLAG_HAS_CJK) != 0;
                         let dir_hit = node.parent != NO_PARENT && dir_matches[node.parent as usize];
 
-                        let mut score = score_name(
-                            name,
-                            is_dir,
-                            has_cjk_flag,
-                            &query_lower,
-                            query_is_ascii,
-                            query_has_cjk,
-                            pinyin_matcher.as_ref(),
-                            fuzzy_atom.as_ref(),
-                            &mut nucleo,
-                            &mut char_buf,
-                        );
-
-                        if score.is_none() {
-                            if dir_hit {
-                                score = Some(SCORE_PATH_MATCH);
-                            } else if let Some(norm_q) = query_sep_norm.as_deref() {
-                                let full_path = store.materialize_path(node.parent, name);
-                                if normalize_dir_key(&full_path).contains(norm_q) {
-                                    score = Some(SCORE_PATH_MATCH);
-                                }
-                            }
-                        }
+                        let score = if node.search_letters & required_letters != required_letters {
+                            dir_hit.then_some(SCORE_PATH_MATCH)
+                        } else if let Some(leaf) = leaf_prefix {
+                            (dir_hit
+                                || (node.parent == NO_PARENT
+                                    && normalize_dir_key(name)
+                                        .contains(query_sep_norm.as_deref().unwrap_or_default()))
+                                || (node.parent != NO_PARENT
+                                    && prefix_matches[node.parent as usize]
+                                    && name_starts_with_key(name, leaf)))
+                            .then_some(SCORE_PATH_MATCH)
+                        } else {
+                            score_name(
+                                name,
+                                is_dir,
+                                has_cjk_flag,
+                                &query_lower,
+                                query_is_ascii,
+                                query_has_cjk,
+                                pinyin_matcher.as_ref(),
+                                fuzzy_atom.as_ref(),
+                                &mut nucleo,
+                                &mut char_buf,
+                            )
+                            .or_else(|| dir_hit.then_some(SCORE_PATH_MATCH))
+                        };
 
                         let Some(mut final_score) = score else {
                             continue;
@@ -310,17 +379,14 @@ impl SearchEngine {
                             }
                         }
 
-                        if !boost_by_dir.is_empty()
-                            && let Some(entries) = boost_by_dir.get(&node.parent)
+                        if !file_boosts.is_empty()
+                            && let Some(&boost) = file_boosts.get(&idx)
                         {
-                            let name_norm = normalize_name_key(name);
-                            if let Some((_, boost)) = entries.iter().find(|(k, _)| *k == name_norm) {
-                                final_score += *boost;
-                            }
+                            final_score = final_score.saturating_add(boost);
                         }
 
                         if node.category == FileCategory::App {
-                            final_score += APP_BONUS;
+                            final_score = final_score.saturating_add(APP_BONUS);
                         }
 
                         local.counts.inc(node.category);
@@ -331,7 +397,7 @@ impl SearchEngine {
                             local.top.push(Ranked {
                                 score: final_score,
                                 name_len: name.chars().count(),
-                                name: name.to_owned(),
+                                name,
                                 source: CandidateRef::File(idx),
                             });
                         }
@@ -353,6 +419,11 @@ impl SearchEngine {
         let mut nucleo = Matcher::new(Config::DEFAULT.match_paths());
         let mut char_buf = Vec::new();
         for (app_idx, app) in apps.iter().enumerate() {
+            if app_idx % CANCEL_CHECK_INTERVAL == 0
+                && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
+            {
+                return None;
+            }
             let mut score = score_name(
                 &app.name,
                 app.is_dir,
@@ -374,8 +445,9 @@ impl SearchEngine {
             let Some(mut final_score) = score else {
                 continue;
             };
-            final_score += APP_BONUS;
-            final_score += lookup_boost(mru_boost, &boost_norm, &app.path);
+            final_score = final_score.saturating_add(APP_BONUS);
+            final_score =
+                final_score.saturating_add(lookup_boost(mru_boost, &boost_norm, &app.path));
 
             acc.counts.inc(app.category);
             if (category == FileCategory::All || app.category == category)
@@ -384,14 +456,14 @@ impl SearchEngine {
                 acc.top.push(Ranked {
                     score: final_score,
                     name_len: app.name.chars().count(),
-                    name: app.name.clone(),
+                    name: &app.name,
                     source: CandidateRef::App(app_idx),
                 });
             }
         }
 
         let items = materialize_ranked_with_scores(store, acc.top.into_sorted_vec());
-        Some((items, acc.counts))
+        (latest_gen.load(AtomicOrdering::Relaxed) == my_gen).then_some((items, acc.counts))
     }
 
     fn search_empty_with_scores(
@@ -410,7 +482,12 @@ impl SearchEngine {
         let boost_norm = build_normalized_boost_map(mru_boost);
 
         for (app_idx, app) in apps.iter().enumerate() {
-            let score = APP_BONUS + lookup_boost(mru_boost, &boost_norm, &app.path);
+            if app_idx % CANCEL_CHECK_INTERVAL == 0
+                && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
+            {
+                return None;
+            }
+            let score = APP_BONUS.saturating_add(lookup_boost(mru_boost, &boost_norm, &app.path));
             counts.inc(app.category);
             if (category == FileCategory::All || app.category == category)
                 && top.would_accept(score)
@@ -418,67 +495,54 @@ impl SearchEngine {
                 top.push(Ranked {
                     score,
                     name_len: app.name.chars().count(),
-                    name: app.name.clone(),
+                    name: &app.name,
                     source: CandidateRef::App(app_idx),
                 });
             }
         }
 
-        if !mru_boost.is_empty() {
-            let boost_by_dir = build_boost_by_dir(store, mru_boost);
-            if !boost_by_dir.is_empty() {
-                for (idx, node) in store.files().iter().enumerate() {
-                    if idx % CANCEL_CHECK_INTERVAL == 0
-                        && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
-                    {
-                        return None;
-                    }
-                    if !node.alive {
-                        continue;
-                    }
-                    let Some(entries) = boost_by_dir.get(&node.parent) else {
-                        continue;
-                    };
-                    let name = store.pool_str(node.name_off, node.name_len);
-                    let name_norm = normalize_name_key(name);
-                    let Some((_, boost)) = entries.iter().find(|(k, _)| *k == name_norm) else {
-                        continue;
-                    };
-                    if node.category == FileCategory::App {
-                        let full = store.materialize_path(node.parent, name);
-                        if app_keys.contains(&normalize_dir_key(&full)) {
-                            continue;
-                        }
-                    }
-                    let mut score = *boost;
-                    if node.category == FileCategory::App {
-                        score += APP_BONUS;
-                    }
-                    counts.inc(node.category);
-                    if (category == FileCategory::All || node.category == category)
-                        && top.would_accept(score)
-                    {
-                        top.push(Ranked {
-                            score,
-                            name_len: name.chars().count(),
-                            name: name.to_owned(),
-                            source: CandidateRef::File(idx),
-                        });
-                    }
+        for (idx, boost) in indexed_boosts(store, mru_boost) {
+            if latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
+                return None;
+            }
+            let node = &store.files()[idx];
+            let name = store.pool_str(node.name_off, node.name_len);
+            if node.category == FileCategory::App {
+                let full = store.materialize_path(node.parent, name);
+                if app_keys.contains(&normalize_dir_key(&full)) {
+                    continue;
                 }
+            }
+            let mut score = boost;
+            if node.category == FileCategory::App {
+                score = score.saturating_add(APP_BONUS);
+            }
+            counts.inc(node.category);
+            if (category == FileCategory::All || node.category == category)
+                && top.would_accept(score)
+            {
+                top.push(Ranked {
+                    score,
+                    name_len: name.chars().count(),
+                    name,
+                    source: CandidateRef::File(idx),
+                });
             }
         }
 
         if latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
             return None;
         }
-        Some((materialize_ranked_with_scores(store, top.into_sorted_vec()), counts))
+        Some((
+            materialize_ranked_with_scores(store, top.into_sorted_vec()),
+            counts,
+        ))
     }
 }
 
 fn materialize_ranked_with_scores(
     store: &IndexStore,
-    ranked: Vec<Ranked>,
+    ranked: Vec<Ranked<'_>>,
 ) -> Vec<(SearchResultItem, i64)> {
     let apps = store.apps_slice();
     ranked
@@ -571,6 +635,10 @@ fn compute_dir_matches(
     loop {
         let mut changed = false;
         for (i, dir) in dirs.iter().enumerate() {
+            if i % CANCEL_CHECK_INTERVAL == 0 && cancel_gen.load(AtomicOrdering::Relaxed) != my_gen
+            {
+                return None;
+            }
             if matches[i] || !dir.alive {
                 continue;
             }
@@ -735,22 +803,15 @@ fn build_normalized_boost_map(mru_boost: &HashMap<String, i64>) -> HashMap<Strin
     map
 }
 
-fn lookup_boost(
-    raw: &HashMap<String, i64>,
-    norm: &HashMap<String, i64>,
-    path: &str,
-) -> i64 {
+fn lookup_boost(raw: &HashMap<String, i64>, norm: &HashMap<String, i64>, path: &str) -> i64 {
     raw.get(path)
         .copied()
         .or_else(|| norm.get(&normalize_dir_key(path)).copied())
         .unwrap_or(0)
 }
 
-fn build_boost_by_dir(
-    store: &IndexStore,
-    mru_boost: &HashMap<String, i64>,
-) -> HashMap<u32, Vec<(String, i64)>> {
-    let mut map: HashMap<u32, Vec<(String, i64)>> = HashMap::new();
+fn indexed_boosts(store: &IndexStore, mru_boost: &HashMap<String, i64>) -> HashMap<usize, i64> {
+    let mut map: HashMap<usize, i64> = HashMap::new();
     for (path_str, &boost) in mru_boost {
         if boost == 0 {
             continue;
@@ -769,22 +830,30 @@ fn build_boost_by_dir(
             }
             _ => NO_PARENT,
         };
-        map.entry(parent_id)
-            .or_default()
-            .push((normalize_name_key(file_name.as_ref()), boost));
+        if let Some(idx) = store
+            .find_file_index(parent_id, &file_name, false)
+            .or_else(|| store.find_file_index(parent_id, &file_name, true))
+        {
+            map.entry(idx)
+                .and_modify(|value| *value = (*value).max(boost))
+                .or_insert(boost);
+        }
     }
     map
 }
 
-#[inline]
-fn normalize_name_key(name: &str) -> String {
+fn name_starts_with_key(name: &str, key: &str) -> bool {
     #[cfg(windows)]
     {
-        name.to_lowercase()
+        if key.is_ascii() {
+            ascii_starts_with_ignore_case(name, key)
+        } else {
+            name.to_lowercase().starts_with(key)
+        }
     }
     #[cfg(not(windows))]
     {
-        name.to_owned()
+        name.starts_with(key)
     }
 }
 
@@ -792,11 +861,11 @@ fn normalize_name_key(name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn ranked(score: i64, name: &str) -> Ranked {
+    fn ranked(score: i64, name: &str) -> Ranked<'_> {
         Ranked {
             score,
             name_len: name.chars().count(),
-            name: name.to_owned(),
+            name,
             source: CandidateRef::File(0),
         }
     }
@@ -821,7 +890,7 @@ mod tests {
         top.push(ranked(10, "a.txt"));
         assert!(!top.would_accept(9));
         top.push(ranked(25, "best.txt"));
-        let names: Vec<String> = top.into_sorted_vec().into_iter().map(|r| r.name).collect();
+        let names: Vec<&str> = top.into_sorted_vec().into_iter().map(|r| r.name).collect();
         assert_eq!(names, vec!["best.txt", "alpha.txt"]);
     }
 
@@ -835,14 +904,124 @@ mod tests {
 
         let mut store = IndexStore::new();
         let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
-        store.insert_file(root, "sample.txt", "txt", FileCategory::Document, 10, 1, false, false);
+        store.insert_file(
+            root,
+            "sample.txt",
+            "txt",
+            FileCategory::Document,
+            10,
+            1,
+            false,
+            false,
+        );
         let engine = SearchEngine::new();
         let cancel = AtomicU64::new(1);
         let mru = HashMap::new();
         let (hits, counts) = engine
-            .search_with_scores(&store, "sample", FileCategory::All, usize::MAX, &mru, &cancel, 1)
+            .search_with_scores(
+                &store,
+                "sample",
+                FileCategory::All,
+                usize::MAX,
+                &mru,
+                &cancel,
+                1,
+            )
             .unwrap();
         assert_eq!(counts.all, 1);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn indexed_mru_honors_deletion_revival_and_snapshot_reload() {
+        let mut store = IndexStore::new();
+        let root = std::env::temp_dir();
+        let id = store.insert_dir(NO_PARENT, &root.to_string_lossy(), false, false);
+        for i in 0..128 {
+            store.insert_file(
+                id,
+                &format!("entry{i}.txt"),
+                "txt",
+                FileCategory::Document,
+                10,
+                1,
+                false,
+                false,
+            );
+        }
+        let saved = store.materialize_entry(9);
+        let mru = HashMap::from([
+            (saved.path.clone(), i64::MAX),
+            (root.join("absent.txt").to_string_lossy().into_owned(), 10),
+        ]);
+        let engine = SearchEngine::new();
+        let generation = AtomicU64::new(1);
+        let lookup = |store: &IndexStore| {
+            engine
+                .search(store, "", FileCategory::All, 10, &mru, &generation, 1)
+                .unwrap()
+        };
+        assert_eq!(lookup(&store).0[0].title, saved.name);
+        store.remove_path(Path::new(&saved.path));
+        assert_eq!(lookup(&store).1.all, 0);
+        store.upsert_entry(&saved);
+        assert_eq!(store.len(), 128);
+        assert_eq!(lookup(&store).1.all, 1);
+        let snapshot = store.export_snapshot().unwrap();
+        store.clear();
+        assert_eq!(lookup(&store).1.all, 0);
+        store.load_snapshot(snapshot).unwrap();
+        assert_eq!(lookup(&store).0[0].title, saved.name);
+        assert_eq!(
+            engine
+                .search(&store, "entry9", FileCategory::All, 1, &mru, &generation, 1)
+                .unwrap()
+                .0[0]
+                .score,
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn separator_query_matches_parent_and_leaf_boundaries() {
+        let mut store = IndexStore::new();
+        let root = store.insert_dir(NO_PARENT, "work", false, false);
+        let docs = store.insert_dir(root, "docs", false, false);
+        store.insert_file(
+            docs,
+            "sample.txt",
+            "txt",
+            FileCategory::Document,
+            0,
+            0,
+            false,
+            false,
+        );
+        store.insert_file(
+            root,
+            "sample.txt",
+            "txt",
+            FileCategory::Document,
+            0,
+            0,
+            false,
+            false,
+        );
+        let engine = SearchEngine::new();
+        for query in ["work/docs", r"ork\docs\sam", "docs/sample", "work//docs/"] {
+            let (hits, counts) = engine
+                .search(
+                    &store,
+                    query,
+                    FileCategory::All,
+                    5,
+                    &HashMap::new(),
+                    &AtomicU64::new(1),
+                    1,
+                )
+                .unwrap();
+            assert_eq!(counts.all, 1, "query {query}");
+            assert_eq!(hits[0].score, SCORE_PATH_MATCH);
+        }
     }
 }

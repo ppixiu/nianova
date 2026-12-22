@@ -72,7 +72,8 @@ struct EventBusNotifier(EventBus);
 
 impl HostNotifier for EventBusNotifier {
     fn notify(&self, message: &str) {
-        self.0.publish(&CoreEvent::StatusMessage(message.to_owned()));
+        self.0
+            .publish(&CoreEvent::StatusMessage(message.to_owned()));
     }
 }
 
@@ -144,6 +145,7 @@ impl HostFileReader for LocalHostFileReader {
 }
 
 struct PermissionCheckedStorage {
+    permitted: bool,
     ext_id: String,
     active: Arc<AtomicBool>,
     inner: Arc<dyn ExtensionStorage>,
@@ -151,6 +153,12 @@ struct PermissionCheckedStorage {
 
 impl PermissionCheckedStorage {
     fn ensure_active(&self) -> Result<()> {
+        if !self.permitted {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} lacks Permission::Storage",
+                self.ext_id
+            )));
+        }
         if !self.active.load(Ordering::Acquire) {
             return Err(NianlaiError::PermissionDenied(format!(
                 "extension {} is not active",
@@ -380,24 +388,6 @@ fn checked_clipboard_reader_for(
     }))
 }
 
-fn checked_storage_for(
-    ext_id: &str,
-    permissions: &HashSet<Permission>,
-    active: &Arc<AtomicBool>,
-    inner: &Arc<dyn ExtensionStorage>,
-) -> Result<Arc<dyn ExtensionStorage>> {
-    if !permissions.contains(&Permission::Storage) {
-        return Err(NianlaiError::PermissionDenied(format!(
-            "extension {ext_id} lacks Permission::Storage"
-        )));
-    }
-    Ok(Arc::new(PermissionCheckedStorage {
-        ext_id: ext_id.to_owned(),
-        active: Arc::clone(active),
-        inner: Arc::clone(inner),
-    }))
-}
-
 fn checked_file_reader_for(
     ext_id: &str,
     permissions: &HashSet<Permission>,
@@ -504,6 +494,17 @@ struct ExtensionRecord {
     owned: OwnedContributions,
 }
 
+impl ExtensionRecord {
+    fn scoped_storage(&self) -> Arc<PermissionCheckedStorage> {
+        Arc::new(PermissionCheckedStorage {
+            permitted: self.permissions.contains(&Permission::Storage),
+            ext_id: self.ext.manifest().id.clone(),
+            active: Arc::clone(&self.active_flag),
+            inner: Arc::clone(&self.storage),
+        })
+    }
+}
+
 struct ScopedExtensionHost<'a> {
     ext_id: &'a str,
     permissions: &'a HashSet<Permission>,
@@ -516,7 +517,7 @@ struct ScopedExtensionHost<'a> {
     registries: &'a mut ContributionRegistries,
     hotkeys: &'a mut HotkeyManager,
     hotkey_overrides: &'a BTreeMap<String, HotkeySpec>,
-    storage: &'a Arc<dyn ExtensionStorage>,
+    storage: Arc<PermissionCheckedStorage>,
     events: &'a EventBus,
     staged: &'a mut OwnedContributions,
     staged_subs: &'a Mutex<Vec<SharedClipboardSub>>,
@@ -559,6 +560,12 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
     }
 
     fn register_hotkey(&mut self, contribution: HotkeyContribution) -> Result<()> {
+        if !self.permissions.contains(&Permission::GlobalHotkey) {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} lacks Permission::GlobalHotkey",
+                self.ext_id
+            )));
+        }
         validate_namespaced_id(&contribution.id)?;
         let label = if contribution.description.trim().is_empty() {
             contribution.command_id.clone()
@@ -681,7 +688,8 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
     }
 
     fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
-        checked_storage_for(self.ext_id, self.permissions, self.active_flag, self.storage)
+        self.storage.ensure_active()?;
+        Ok(self.storage.clone())
     }
 
     fn clipboard(&self) -> Result<Arc<dyn HostClipboard>> {
@@ -770,7 +778,7 @@ struct ReadOnlyExtensionHost<'a> {
     thumbnail_provider: Option<&'a Arc<dyn HostThumbnailProvider>>,
     notifier: &'a Arc<dyn HostNotifier>,
     commands: &'a BTreeMap<String, (String, CommandContribution)>,
-    storage: &'a Arc<dyn ExtensionStorage>,
+    storage: Arc<PermissionCheckedStorage>,
     events: &'a EventBus,
     phase: &'static str,
 }
@@ -841,7 +849,8 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
     }
 
     fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
-        checked_storage_for(self.ext_id, self.permissions, self.active_flag, self.storage)
+        self.storage.ensure_active()?;
+        Ok(self.storage.clone())
     }
 
     fn clipboard(&self) -> Result<Arc<dyn HostClipboard>> {
@@ -905,7 +914,16 @@ fn dispatch_command(
     let (_, command) = commands
         .get(command_id)
         .ok_or_else(|| NianlaiError::NotFound(format!("command not found: {command_id}")))?;
-    command.handler.execute(payload)?;
+    run_command(command.handler.as_ref(), events, command_id, payload)
+}
+
+fn run_command(
+    handler: &dyn nianlai_ext_sdk::CommandHandler,
+    events: &EventBus,
+    command_id: &str,
+    payload: Option<&str>,
+) -> Result<()> {
+    handler.execute(payload)?;
     events.publish(&CoreEvent::CommandExecuted {
         command_id: command_id.to_string(),
     });
@@ -1042,6 +1060,16 @@ impl ExtensionManager {
         disabled: &BTreeSet<String>,
         overrides: &BTreeMap<String, HotkeySpec>,
     ) {
+        self.activate_with_preferences(&BTreeSet::new(), disabled, overrides);
+    }
+
+    /// Explicit opt-ins allow default-off extensions to stay enabled across restarts.
+    pub fn activate_with_preferences(
+        &mut self,
+        enabled: &BTreeSet<String>,
+        disabled: &BTreeSet<String>,
+        overrides: &BTreeMap<String, HotkeySpec>,
+    ) {
         self.hotkey_overrides = overrides.clone();
 
         let mut core_ids = Vec::new();
@@ -1064,7 +1092,8 @@ impl ExtensionManager {
                 let m = rec.ext.manifest();
                 (m.kind == ExtensionKind::Core, m.default_enabled, rec.active)
             };
-            let should_enable = is_core || (default_enabled && !disabled.contains(&id));
+            let should_enable =
+                is_core || ((default_enabled || enabled.contains(&id)) && !disabled.contains(&id));
 
             if should_enable {
                 if !was_active {
@@ -1143,7 +1172,7 @@ impl ExtensionManager {
                 registries: &mut self.registries,
                 hotkeys: &mut self.hotkeys,
                 hotkey_overrides: &self.hotkey_overrides,
-                storage: &rec.storage,
+                storage: rec.scoped_storage(),
                 events: &self.events,
                 staged: &mut staged,
                 staged_subs: &staged_subs,
@@ -1199,7 +1228,7 @@ impl ExtensionManager {
                 thumbnail_provider: None,
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
-                storage: &rec.storage,
+                storage: rec.scoped_storage(),
                 events: &self.events,
                 phase: "deactivation",
             };
@@ -1228,7 +1257,7 @@ impl ExtensionManager {
                 thumbnail_provider: Some(&self.thumbnail_provider),
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
-                storage: &rec.storage,
+                storage: rec.scoped_storage(),
                 events: &self.events,
                 phase: "settings refresh",
             };
@@ -1301,6 +1330,16 @@ impl ExtensionManager {
                 self.preview_routes.remove(&norm_ext);
             }
         }
+    }
+
+    /// A UI factory may render without Storage permission. In that case the
+    /// handle is present but every operation returns PermissionDenied.
+    pub fn ui_storage_for(&self, ext_id: &str) -> Option<Arc<dyn ExtensionStorage>> {
+        let rec = self.extensions.get(ext_id)?;
+        if !rec.active {
+            return None;
+        }
+        Some(rec.scoped_storage())
     }
 
     /// Returns a permission-checked write-only clipboard handle for an active extension, if permitted.
@@ -1417,6 +1456,34 @@ impl ExtensionManager {
         dispatch_command(&self.registries.commands, &self.events, command_id, payload)
     }
 
+    /// Capture the current activation so queued work needs no manager lock and
+    /// cannot run against a different activation after disable / re-enable.
+    pub fn prepare_command(
+        &self,
+        command_id: &str,
+    ) -> Result<impl FnOnce(Option<&str>) -> Result<()> + Send + 'static + use<>> {
+        let (owner, command) =
+            self.registries.commands.get(command_id).ok_or_else(|| {
+                NianlaiError::NotFound(format!("command not found: {command_id}"))
+            })?;
+        let record = self
+            .extensions
+            .get(owner)
+            .ok_or_else(|| NianlaiError::NotFound(format!("extension not found: {owner}")))?;
+        let active = record.active_flag.clone();
+        let handler = command.handler.clone();
+        let events = self.events.clone();
+        let id = command.id.clone();
+        Ok(move |payload: Option<&str>| {
+            if !active.load(Ordering::Acquire) {
+                return Err(NianlaiError::PermissionDenied(format!(
+                    "inactive command: {id}"
+                )));
+            }
+            run_command(handler.as_ref(), &events, &id, payload)
+        })
+    }
+
     /// Returns registered search providers sorted by priority descending.
     pub fn search_providers(&self) -> Vec<Arc<dyn SearchProvider>> {
         let mut providers: Vec<Arc<dyn SearchProvider>> = self
@@ -1425,7 +1492,11 @@ impl ExtensionManager {
             .values()
             .map(|(_, provider)| Arc::clone(provider))
             .collect();
-        providers.sort_by(|a, b| b.priority().cmp(&a.priority()).then_with(|| a.id().cmp(b.id())));
+        providers.sort_by(|a, b| {
+            b.priority()
+                .cmp(&a.priority())
+                .then_with(|| a.id().cmp(b.id()))
+        });
         providers
     }
 
@@ -1442,7 +1513,12 @@ impl ExtensionManager {
     ) {
         let advanced_enabled = self.has_capability(HostCapability::AdvancedContextMenu);
         let mut pinned_order = HashMap::new();
-        for (idx, id) in self.context_menu_policy.pinned_action_ids.iter().enumerate() {
+        for (idx, id) in self
+            .context_menu_policy
+            .pinned_action_ids
+            .iter()
+            .enumerate()
+        {
             pinned_order.entry(id.as_str()).or_insert(idx);
         }
 
@@ -1476,8 +1552,14 @@ impl ExtensionManager {
 
         core_actions.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         pinned_advanced.sort_by(|a, b| {
-            let ia = pinned_order.get(a.action.id.as_str()).copied().unwrap_or(usize::MAX);
-            let ib = pinned_order.get(b.action.id.as_str()).copied().unwrap_or(usize::MAX);
+            let ia = pinned_order
+                .get(a.action.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let ib = pinned_order
+                .get(b.action.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
             ia.cmp(&ib)
                 .then_with(|| a.action.order.cmp(&b.action.order))
                 .then_with(|| a.action.id.cmp(&b.action.id))
@@ -1509,7 +1591,10 @@ impl ExtensionManager {
     pub fn context_actions_for(
         &self,
         entry: &FileEntry,
-    ) -> (Vec<ContextActionContribution>, Vec<ContextActionContribution>) {
+    ) -> (
+        Vec<ContextActionContribution>,
+        Vec<ContextActionContribution>,
+    ) {
         let (core, pinned, grouped) = self.resolved_context_actions_for(entry);
         let advanced = pinned
             .into_iter()
@@ -1623,9 +1708,13 @@ impl ExtensionManager {
                     .supports_specificity(entry)
                     .map(|spec| (provider.id(), spec, provider.priority()))
             });
-        let custom_iter = custom_candidates
-            .iter()
-            .map(|cand| (cand.id.as_str(), custom_specificity(cand, &ext), cand.priority));
+        let custom_iter = custom_candidates.iter().map(|cand| {
+            (
+                cand.id.as_str(),
+                custom_specificity(cand, &ext),
+                cand.priority,
+            )
+        });
 
         static_iter
             .chain(custom_iter)
@@ -1825,8 +1914,22 @@ impl ExtensionManager {
         &mut self.hotkeys
     }
 
+    /// Clear a persisted override before the next reactivation.
+    pub fn clear_hotkey_override(&mut self, binding_id: &str) {
+        self.hotkey_overrides.remove(binding_id);
+    }
+
     /// Records a hotkey override so rebound shortcuts persist across extension disable/re-enable.
     pub fn set_hotkey_override(&mut self, binding_id: &str, spec: HotkeySpec) {
         self.hotkey_overrides.insert(binding_id.to_string(), spec);
+    }
+}
+
+impl Drop for ExtensionManager {
+    fn drop(&mut self) {
+        for record in self.extensions.values_mut() {
+            record.active_flag.store(false, Ordering::Release);
+            record.owned.cancel_subscriptions();
+        }
     }
 }

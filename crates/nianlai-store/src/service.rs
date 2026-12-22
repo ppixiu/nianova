@@ -27,6 +27,18 @@ pub struct StorageInfo {
     pub db_path: PathBuf,
 }
 
+impl StorageInfo {
+    /// Resolve host-owned bucket paths using the same layout as the storage backend.
+    pub fn bucket_dir(&self, bucket: StorageBucket) -> PathBuf {
+        AppDataPaths {
+            mode: self.mode,
+            scope: self.scope,
+            root: self.root_dir.clone(),
+        }
+        .bucket_dir(bucket)
+    }
+}
+
 /// Unified storage entry point for core services and UI.
 pub trait AppStorage: Send + Sync {
     fn info(&self) -> &StorageInfo;
@@ -79,7 +91,8 @@ impl AppStorage for SqliteAppStorage {
         if let Some(existing) = cache.get(namespace) {
             return Ok(Box::new(existing.clone()));
         }
-        let store = FileKeyValueStore::open(&self.paths.bucket_dir(StorageBucket::Config), namespace)?;
+        let store =
+            FileKeyValueStore::open(&self.paths.bucket_dir(StorageBucket::Config), namespace)?;
         cache.insert(namespace.to_string(), store.clone());
         Ok(Box::new(store))
     }
@@ -117,7 +130,11 @@ impl AppStorage for SqliteAppStorage {
         match bucket {
             StorageBucket::Cache | StorageBucket::Temp | StorageBucket::Logs => {
                 let reclaimed = clear_dir_contents(&self.paths.bucket_dir(bucket))?;
-                tracing::debug!(?bucket, reclaimed_bytes = reclaimed, "cleared storage bucket");
+                tracing::debug!(
+                    ?bucket,
+                    reclaimed_bytes = reclaimed,
+                    "cleared storage bucket"
+                );
                 Ok(reclaimed)
             }
             StorageBucket::Config | StorageBucket::Data => Err(NianlaiError::PermissionDenied(

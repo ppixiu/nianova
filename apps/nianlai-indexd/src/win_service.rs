@@ -39,7 +39,9 @@ fn build_launch_arguments(
 ) -> Result<Vec<OsString>> {
     let valid_pipe = validate_pipe_name(pipe_name).map_err(|e| anyhow!("{e}"))?;
     let sid = match allowed_sid {
-        Some(s) => validate_sid_string(s).map_err(|e| anyhow!("{e}"))?.to_owned(),
+        Some(s) => validate_sid_string(s)
+            .map_err(|e| anyhow!("{e}"))?
+            .to_owned(),
         None => current_user_sid_string()
             .context("failed to determine current user SID for service pipe ACL")?,
     };

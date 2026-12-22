@@ -1,25 +1,28 @@
 //! Parallel directory fallback scanner, live `notify` watcher, and engine facade.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nianlai_ext_sdk::{FileCategory, FileEntry, Result, SearchResultItem};
+
 use notify::event::{ModifyKind, RenameMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use tracing::{debug, warn};
 
-use crate::arena::{CategoryCounts, IndexMode, IndexStats, IndexStore, key_name};
+use crate::arena::{CategoryCounts, IndexMode, IndexStats, IndexStore};
 use crate::exclusion::{
     ExclusionConfig, ExclusionMatcher, RuleDiff, normalize_dir_key, normalize_path_for_match,
 };
 use crate::search::SearchEngine;
 use crate::snapshot::{
     DecodeOutcome, SnapshotLoadStatus, decode_snapshot, encode_snapshot, exclusion_config_hash,
+    normalize_root_set,
 };
 
 #[cfg(windows)]
@@ -86,23 +89,17 @@ fn notify_snapshot(callback_slot: &Mutex<Option<SnapshotCallback>>) {
 enum PathSyncPlan {
     Remove,
     UpsertFile(FileEntry),
-    MergeDir {
-        name: String,
-        is_hidden: bool,
-        is_system: bool,
-        scanned: Vec<ScannedDir>,
-    },
+    MergeDir(Vec<ScannedDir>),
     Noop,
 }
 
 /// Scans `roots` in parallel using `rayon::scope` + `std::fs::read_dir` into `store`.
 ///
 /// Excluded directories are pruned immediately without descending into their subtrees.
-pub fn sync_scan_into_store(
-    roots: &[PathBuf],
-    matcher: &ExclusionMatcher,
-    store: &mut IndexStore,
-) {
+pub fn sync_scan_into_store(roots: &[PathBuf], matcher: &ExclusionMatcher, store: &mut IndexStore) {
+    for root in dedup_roots(roots.to_vec()) {
+        store.add_explicit_root(&root);
+    }
     let dummy_stop = AtomicBool::new(false);
     let dummy_paused = AtomicBool::new(false);
     let dummy_gen = AtomicU64::new(0);
@@ -134,7 +131,10 @@ pub struct FallbackIndexEngine {
     last_updated_ts: Arc<AtomicI64>,
     roots: Arc<RwLock<Vec<PathBuf>>>,
     search_engine: SearchEngine,
-    watcher: Mutex<Option<RecommendedWatcher>>,
+    // Serializes root, rule and pause transitions. Worker commits use store.write().
+    lifecycle: Mutex<()>,
+    watcher: Mutex<Option<WatchSession>>,
+    persist_lock: Mutex<()>,
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
     snapshot_callback: Arc<Mutex<Option<SnapshotCallback>>>,
 }
@@ -158,7 +158,9 @@ impl FallbackIndexEngine {
             last_updated_ts: Arc::new(AtomicI64::new(0)),
             roots: Arc::new(RwLock::new(Vec::new())),
             search_engine: SearchEngine::new(),
+            lifecycle: Mutex::new(()),
             watcher: Mutex::new(None),
+            persist_lock: Mutex::new(()),
             status_callback: Arc::new(Mutex::new(None)),
             snapshot_callback: Arc::new(Mutex::new(None)),
         })
@@ -169,44 +171,66 @@ impl FallbackIndexEngine {
         *self.status_callback.lock() = Some(cb);
     }
 
-    /// Registers a callback invoked off-lock after a full background scan commits new data.
+    /// Registers a callback invoked off-lock when the persisted cache needs updating.
     pub fn set_snapshot_callback(&self, cb: SnapshotCallback) {
         *self.snapshot_callback.lock() = Some(cb);
     }
 
-    /// Returns `true` when indexed files or exclusion state changed since the last snapshot export or load.
+    /// Whether changes have not yet been durably stored.
     pub fn is_snapshot_dirty(&self) -> bool {
         self.data_gen.load(Ordering::Acquire) != self.saved_gen.load(Ordering::Acquire)
     }
 
-    /// Serializes the current index store and canonical config metadata into compact binary bytes.
-    ///
-    /// Returns `Ok(None)` if no roots are configured or the index contains zero files and zero dirs.
+    /// Exports bytes without acknowledging a durable write.
     pub fn export_snapshot_bytes(&self) -> Result<Option<Vec<u8>>> {
-        let (snap, captured_gen, saved_at_ts, roots, exclusion_hash) = {
-            let store = self.store.read();
-            let roots = self.roots.read().clone();
-            if roots.is_empty() || (store.is_empty() && store.dir_count() == 0) {
-                return Ok(None);
-            }
-            let exclusion_hash = exclusion_config_hash(&self.config.read());
-            let snap = store.export_snapshot()?;
-            let captured_gen = self.data_gen.load(Ordering::Acquire);
-            let saved_at_ts = self.last_updated_ts.load(Ordering::Acquire);
-            (snap, captured_gen, saved_at_ts, roots, exclusion_hash)
-        };
-
-        let bytes = encode_snapshot(saved_at_ts, &roots, exclusion_hash, snap)?;
-        self.saved_gen.fetch_max(captured_gen, Ordering::AcqRel);
-        Ok(Some(bytes))
+        self.capture_snapshot().map(|(_, bytes)| bytes)
     }
 
-    /// Validates and hydrates the index store from compact snapshot bytes while preserving `apps`.
+    fn capture_snapshot(&self) -> Result<(u64, Option<Vec<u8>>)> {
+        let (generation, saved_at_ts, roots, hash, snapshot) = {
+            let store = self.store.read();
+            let generation = self.data_gen.load(Ordering::Acquire);
+            let roots = self.roots.read().clone();
+            // A relaxed rule may allow entries absent from this generation. Never
+            // publish a partial index with the new configuration's fingerprint.
+            if self.pending_rescan.load(Ordering::Acquire) || roots.is_empty() || store.is_empty() {
+                return Ok((generation, None));
+            }
+            (
+                generation,
+                self.last_updated_ts.load(Ordering::Acquire),
+                roots,
+                exclusion_config_hash(&self.config.read()),
+                store.export_snapshot()?,
+            )
+        };
+        Ok((
+            generation,
+            encode_snapshot(saved_at_ts, &roots, hash, snapshot)?,
+        ))
+    }
+
+    /// Serializes writes, acknowledging only the captured generation on success.
+    /// The writer deletes a stale cache on None, including after roots are cleared.
+    pub fn persist_snapshot(&self, write: impl FnOnce(Option<&[u8]>) -> Result<()>) -> Result<()> {
+        let _writer = self.persist_lock.lock();
+        if !self.is_snapshot_dirty() {
+            return Ok(());
+        }
+        let (generation, bytes) = self.capture_snapshot()?;
+        write(bytes.as_deref())?;
+        self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Hydrates a validated cache before attaching the generation's watcher.
     pub fn load_snapshot_bytes(
         &self,
         bytes: &[u8],
         expected_roots: &[PathBuf],
     ) -> Result<SnapshotLoadStatus> {
+        let life = self.lifecycle.lock();
+        let writer = self.persist_lock.lock();
         let (file_count, dir_count, saved_at_ts) = {
             let mut store = self.store.write();
             let payload = match decode_snapshot(bytes, expected_roots, &self.config.read()) {
@@ -226,13 +250,20 @@ impl FallbackIndexEngine {
                     return Ok(SnapshotLoadStatus::InvalidOrCorrupt);
                 }
             };
-            *self.roots.write() = dedup_roots(expected_roots.to_vec());
-            let cur_gen = self.data_gen.load(Ordering::Acquire);
+            self.scan_gen.fetch_add(1, Ordering::AcqRel);
+            self.watcher.lock().take();
+            self.pending_rescan.store(false, Ordering::Release);
+            let roots = dedup_roots(expected_roots.to_vec());
+            store.set_explicit_roots(&roots);
+            *self.roots.write() = roots;
+            let cur_gen = self.data_gen.fetch_add(1, Ordering::AcqRel) + 1;
             self.saved_gen.store(cur_gen, Ordering::Release);
             self.last_updated_ts.store(saved_at_ts, Ordering::Release);
             (file_count, dir_count, saved_at_ts)
         };
 
+        drop(writer);
+        drop(life);
         notify_status(&self.status_callback);
         Ok(SnapshotLoadStatus::Loaded {
             file_count,
@@ -241,169 +272,122 @@ impl FallbackIndexEngine {
         })
     }
 
-    /// Starts a background full scan across `roots` and attaches a recursive `notify` watcher.
+    /// Starts a background full scan and queues watcher events before traversal.
     pub fn start_full_scan(&self, roots: Vec<PathBuf>) {
-        let roots = dedup_roots(roots);
-        *self.roots.write() = roots.clone();
-        if self.paused.load(Ordering::Acquire) {
-            self.pending_rescan.store(true, Ordering::Release);
-            if !self.paused.load(Ordering::Acquire) {
-                // Re-check in case set_paused(false) raced right after the first load.
-                self.pending_rescan.store(false, Ordering::Release);
-            } else {
-                return;
-            }
-        } else {
-            self.pending_rescan.store(false, Ordering::Release);
+        let life = self.lifecycle.lock();
+        let invalidate = self.start_locked(dedup_roots(roots));
+        drop(life);
+        notify_status(&self.status_callback);
+        if invalidate {
+            notify_snapshot(&self.snapshot_callback);
         }
-        self.stop_flag.store(false, Ordering::Release);
-        let my_scan_gen = self.scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let prev_active = self.active_scans.fetch_add(1, Ordering::AcqRel);
-        if prev_active == 0 {
-            notify_status(&self.status_callback);
-        }
-
-        let store = Arc::clone(&self.store);
-        let matcher_slot = Arc::clone(&self.matcher);
-        let paused = Arc::clone(&self.paused);
-        let active_scans = Arc::clone(&self.active_scans);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let scan_gen = Arc::clone(&self.scan_gen);
-        let data_gen = Arc::clone(&self.data_gen);
-        let last_updated_ts = Arc::clone(&self.last_updated_ts);
-        let status_callback = Arc::clone(&self.status_callback);
-        let snapshot_callback = Arc::clone(&self.snapshot_callback);
-        let watch_roots = roots.clone();
-
-        let spawn_res = std::thread::Builder::new()
-            .name("nianlai-index-scan".into())
-            .spawn(move || {
-                let mut guard = ScanGuard {
-                    active_scans,
-                    status_callback,
-                    merged: false,
-                };
-                let scan_matcher = Arc::clone(&matcher_slot.read());
-                let scanned = parallel_walk(
-                    &roots,
-                    &scan_matcher,
-                    &stop_flag,
-                    &paused,
-                    &scan_gen,
-                    my_scan_gen,
-                    None,
-                );
-
-                if stop_flag.load(Ordering::Acquire)
-                    || paused.load(Ordering::Acquire)
-                    || scan_gen.load(Ordering::Acquire) != my_scan_gen
-                {
-                    return;
-                }
-
-                let mut fresh = IndexStore::new();
-                insert_scanned_dirs(&mut fresh, scanned);
-
-                let current_matcher = Arc::clone(&matcher_slot.read());
-                if !Arc::ptr_eq(&scan_matcher, &current_matcher) {
-                    fresh.prune(&current_matcher);
-                }
-
-                let mut target = store.write();
-                if stop_flag.load(Ordering::Acquire)
-                    || scan_gen.load(Ordering::Acquire) != my_scan_gen
-                {
-                    return;
-                }
-                let preserved_apps = target.apps();
-                fresh.replace_apps(preserved_apps);
-                *target = fresh;
-                data_gen.fetch_add(1, Ordering::AcqRel);
-                drop(target);
-
-                last_updated_ts.store(now_unix_ts(), Ordering::Release);
-                guard.merged = true;
-                notify_snapshot(&snapshot_callback);
-            });
-
-        if let Err(err) = spawn_res {
-            let prev = self.active_scans.fetch_sub(1, Ordering::AcqRel);
-            warn!("failed to spawn index scan thread: {err}");
-            if prev == 1 {
-                notify_status(&self.status_callback);
-            }
-        }
-
-        self.attach_watcher(&watch_roots);
     }
 
-    /// Applies updated exclusion rules incrementally, pruning in memory and rescanning only as needed.
-    pub fn apply_exclusion_config(&self, next: ExclusionConfig) -> Result<RuleDiff> {
-        let new_matcher = Arc::new(ExclusionMatcher::compile(&next)?);
-        let next_hash = exclusion_config_hash(&next);
-        let (diff, pruned) = {
+    fn start_locked(&self, roots: Vec<PathBuf>) -> bool {
+        let changed = normalize_root_set(&self.roots.read()) != normalize_root_set(&roots);
+        let generation = {
             let mut store = self.store.write();
-            let prev_cfg = self.config.read().clone();
-            let prev_hash = exclusion_config_hash(&prev_cfg);
-            let mut diff = prev_cfg.diff(&next);
-
-            *self.config.write() = next;
-            *self.matcher.write() = Arc::clone(&new_matcher);
-
-            let pruned = if diff.has_additions {
-                let pruned = store.prune(&new_matcher);
-                diff.newly_excluded_count = pruned;
-                self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
-                pruned
-            } else {
-                0
-            };
-
-            if pruned > 0 || prev_hash != next_hash {
+            let generation = self.scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            self.stop_flag.store(false, Ordering::Release);
+            if changed || roots.is_empty() {
+                let apps = store.apps();
+                *store = IndexStore::new();
+                store.replace_apps(apps);
                 self.data_gen.fetch_add(1, Ordering::AcqRel);
+                self.last_updated_ts.store(0, Ordering::Release);
+                self.pending_rescan.store(false, Ordering::Release);
             }
-            (diff, pruned)
+            *self.roots.write() = roots.clone();
+            generation
         };
-        if pruned > 0 {
-            notify_status(&self.status_callback);
+        self.watcher.lock().take();
+        if roots.is_empty() || self.paused.load(Ordering::Acquire) {
+            return changed || roots.is_empty();
         }
+        let worker = ScanWorker::new(self, generation, roots);
+        let (session, events) = WatchSession::new(&worker.roots);
+        let queue = session.queue.clone();
+        *self.watcher.lock() = Some(session);
+        let guard = worker.scan_guard();
+        if let Err(err) = std::thread::Builder::new()
+            .name("nianlai-index-scan".into())
+            .spawn(move || {
+                worker.scan(None, guard);
+                while events.recv().is_ok() && !worker.cancelled() {
+                    let batch = std::mem::take(&mut *queue.lock());
+                    worker.process(batch);
+                }
+            })
+        {
+            self.watcher.lock().take();
+            warn!("failed to spawn index worker: {err}");
+        }
+        false
+    }
 
-        if self.paused.load(Ordering::Acquire) {
-            if diff.needs_full_rescan || !diff.removed_dirs.is_empty() {
+    /// Prune restrictions immediately. Queue relaxed directory rules on the
+    /// same worker as filesystem updates so a scan cannot overwrite an event.
+    pub fn apply_exclusion_config(&self, next: ExclusionConfig) -> Result<RuleDiff> {
+        let matcher = Arc::new(ExclusionMatcher::compile(&next)?);
+        let life = self.lifecycle.lock();
+        let roots = self.roots.read().clone();
+        let (diff, changed, restart) = {
+            let mut store = self.store.write();
+            let mut config = self.config.write();
+            let mut diff = config.diff(&next);
+            let changed = exclusion_config_hash(&config) != exclusion_config_hash(&next);
+            *config = next;
+            *self.matcher.write() = Arc::clone(&matcher);
+            if diff.has_additions {
+                diff.newly_excluded_count = store.prune(&matcher);
+            }
+            let restart = self.active_scans.load(Ordering::Acquire) > 0;
+            if diff.has_removals && !roots.is_empty() {
+                if restart {
+                    self.scan_gen.fetch_add(1, Ordering::AcqRel);
+                }
                 self.pending_rescan.store(true, Ordering::Release);
             }
-            return Ok(diff);
-        }
-
-        let roots = self.roots.read().clone();
-        if roots.is_empty() {
-            return Ok(diff);
-        }
-
-        if diff.needs_full_rescan
-            || (!diff.removed_dirs.is_empty() && self.active_scans.load(Ordering::Acquire) > 0)
+            if changed {
+                self.data_gen.fetch_add(1, Ordering::AcqRel);
+                self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
+            }
+            (diff, changed, restart)
+        };
+        if diff.has_removals
+            && !roots.is_empty()
+            && !self.paused.load(Ordering::Acquire)
+            && !self.stop_flag.load(Ordering::Acquire)
         {
-            self.start_full_scan(roots);
-        } else if !diff.removed_dirs.is_empty() {
-            let scoped_dirs: Vec<PathBuf> = diff
-                .removed_dirs
-                .iter()
-                .filter(|dir| is_under_any_root(dir, &roots))
-                .cloned()
-                .collect();
-            if !scoped_dirs.is_empty() {
-                self.spawn_targeted_rescan(scoped_dirs);
+            let targeted = !diff.needs_full_rescan
+                && !restart
+                && self.watcher.lock().as_ref().is_some_and(|watch| {
+                    watch.rescan(
+                        intersect_roots(&diff.removed_dirs, &roots),
+                        ScanGuard::new(self),
+                    )
+                });
+            if !targeted {
+                self.start_locked(roots);
             }
         }
-
+        drop(life);
+        if changed {
+            notify_status(&self.status_callback);
+            if !diff.has_removals {
+                notify_snapshot(&self.snapshot_callback);
+            }
+        }
         Ok(diff)
     }
 
-    /// Compiles and updates exclusion rules without pruning or triggering a local scan.
+    /// Updates the empty local fallback configuration in service mode.
     pub fn sync_config_only(&self, next: ExclusionConfig) -> Result<()> {
-        let new_matcher = Arc::new(ExclusionMatcher::compile(&next)?);
+        let matcher = Arc::new(ExclusionMatcher::compile(&next)?);
+        let _life = self.lifecycle.lock();
+        let _store = self.store.write();
         *self.config.write() = next;
-        *self.matcher.write() = new_matcher;
+        *self.matcher.write() = matcher;
         Ok(())
     }
 
@@ -411,53 +395,47 @@ impl FallbackIndexEngine {
         &self.search_engine
     }
 
-    /// Updates the paused flag (and cancels in-flight scans when pausing) without starting a
-    /// scan or invoking `status_callback`.
     pub fn sync_paused_only(&self, paused: bool) {
-        self.paused.swap(paused, Ordering::AcqRel);
-        if paused {
-            self.scan_gen.fetch_add(1, Ordering::AcqRel);
-        }
+        let _life = self.lifecycle.lock();
+        self.pause_locked(paused);
     }
 
-    /// Records roots for a deferred scan to be executed when indexing is resumed.
-    pub fn set_roots_pending(&self, roots: Vec<PathBuf>) {
-        *self.roots.write() = dedup_roots(roots);
-        self.pending_rescan.store(true, Ordering::Release);
-    }
-
-    /// Pauses or resumes background scanning and live filesystem event ingestion.
-    pub fn set_paused(&self, paused: bool) {
+    fn pause_locked(&self, paused: bool) -> bool {
+        let _store = self.store.write();
         let prev = self.paused.swap(paused, Ordering::AcqRel);
         if paused {
-            if self.active_scans.load(Ordering::Acquire) > 0 {
-                self.pending_rescan.store(true, Ordering::Release);
-            }
             self.scan_gen.fetch_add(1, Ordering::AcqRel);
-            if prev != paused {
-                notify_status(&self.status_callback);
-            }
+            self.watcher.lock().take();
+        }
+        prev != paused
+    }
+
+    /// Defer the root scan until the caller resumes indexing.
+    pub fn set_roots_pending(&self, roots: Vec<PathBuf>) {
+        let life = self.lifecycle.lock();
+        self.pause_locked(true);
+        let invalidate = self.start_locked(dedup_roots(roots));
+        drop(life);
+        notify_status(&self.status_callback);
+        if invalidate {
+            notify_snapshot(&self.snapshot_callback);
+        }
+    }
+
+    /// Always refresh after a pause, including events not delivered by the OS.
+    pub fn set_paused(&self, paused: bool) {
+        let life = self.lifecycle.lock();
+        if !self.pause_locked(paused) {
             return;
         }
-
-        let roots = self.roots.read().clone();
-        let need_rescan = if prev {
-            !roots.is_empty()
-                && (self.pending_rescan.swap(false, Ordering::AcqRel)
-                    || self.watcher.lock().is_none()
-                    || self.store.read().is_empty())
-        } else {
-            !roots.is_empty() && self.pending_rescan.swap(false, Ordering::AcqRel)
-        };
-        if need_rescan {
-            let was_scanning = self.active_scans.load(Ordering::Acquire) > 0;
-            self.start_full_scan(roots);
-            if prev && was_scanning {
-                notify_status(&self.status_callback);
+        if !paused {
+            let roots = self.roots.read().clone();
+            if !roots.is_empty() {
+                self.start_locked(roots);
             }
-        } else if prev {
-            notify_status(&self.status_callback);
         }
+        drop(life);
+        notify_status(&self.status_callback);
     }
 
     /// Returns whether indexing updates are currently paused.
@@ -468,7 +446,6 @@ impl FallbackIndexEngine {
     /// Replaces the launcher app entries exposed in empty-query and `App`-category searches.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
         self.store.write().replace_apps(apps);
-        self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
         notify_status(&self.status_callback);
     }
 
@@ -506,12 +483,24 @@ impl FallbackIndexEngine {
         mru_boost: &HashMap<String, i64>,
         my_gen: u64,
     ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
-        if self.query_gen.load(Ordering::Relaxed) != my_gen {
+        self.search_with_cancellation(query, category, limit, mru_boost, &self.query_gen, my_gen)
+    }
+
+    pub(crate) fn search_with_cancellation(
+        &self,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        mru_boost: &HashMap<String, i64>,
+        cancel: &AtomicU64,
+        my_gen: u64,
+    ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
+        if cancel.load(Ordering::Relaxed) != my_gen {
             return None;
         }
         let store = self.store.read();
         self.search_engine
-            .search(&store, query, category, limit, mru_boost, &self.query_gen, my_gen)
+            .search(&store, query, category, limit, mru_boost, cancel, my_gen)
     }
 
     /// Runs a cancellable search returning `(item, score)` pairs alongside category counts.
@@ -538,171 +527,35 @@ impl FallbackIndexEngine {
         )
     }
 
-    /// Stops background scanning and tears down the filesystem watcher.
+    /// Cancel workers and wait for in-progress commits to leave the store.
     pub fn stop(&self) {
+        let _life = self.lifecycle.lock();
+        self.stop_locked();
+        self.status_callback.lock().take();
+        self.snapshot_callback.lock().take();
+    }
+
+    fn stop_locked(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.scan_gen.fetch_add(1, Ordering::AcqRel);
-        *self.watcher.lock() = None;
+        self.next_query_gen();
+        self.watcher.lock().take();
+        drop(self.store.write());
     }
 
-    /// Stops background scanning/watching and replaces the file arena with a fresh empty store
-    /// (preserving launcher app entries) so heap allocations are reclaimed by the OS.
+    /// Release local file storage in service mode, retaining launcher entries.
     pub fn stop_and_clear_files(&self) {
-        self.stop();
-        self.pending_rescan.store(false, Ordering::Release);
+        let _life = self.lifecycle.lock();
+        self.stop_locked();
         let mut store = self.store.write();
-        let preserved_apps = store.apps();
-        let mut fresh = IndexStore::new();
-        fresh.replace_apps(preserved_apps);
-        *store = fresh;
-        let cur_gen = self.data_gen.load(Ordering::Acquire);
-        self.saved_gen.store(cur_gen, Ordering::Release);
-        drop(store);
+        let apps = store.apps();
+        *store = IndexStore::new();
+        store.replace_apps(apps);
+        self.roots.write().clear();
+        self.pending_rescan.store(false, Ordering::Release);
+        let generation = self.data_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.saved_gen.store(generation, Ordering::Release);
         self.last_updated_ts.store(0, Ordering::Release);
-    }
-
-    fn spawn_targeted_rescan(&self, dirs: Vec<PathBuf>) {
-        let store = Arc::clone(&self.store);
-        let matcher_slot = Arc::clone(&self.matcher);
-        let paused = Arc::clone(&self.paused);
-        let active_scans = Arc::clone(&self.active_scans);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let scan_gen = Arc::clone(&self.scan_gen);
-        let data_gen = Arc::clone(&self.data_gen);
-        let expected_gen = scan_gen.load(Ordering::Acquire);
-        let last_updated_ts = Arc::clone(&self.last_updated_ts);
-        let status_callback = Arc::clone(&self.status_callback);
-        let configured_root_keys: Vec<String> = self
-            .roots
-            .read()
-            .iter()
-            .map(|p| normalize_root_key(p))
-            .collect();
-
-        let prev_active = active_scans.fetch_add(1, Ordering::AcqRel);
-        if prev_active == 0 {
-            notify_status(&self.status_callback);
-        }
-        let spawn_res = std::thread::Builder::new()
-            .name("nianlai-index-rescan".into())
-            .spawn(move || {
-                let mut guard = ScanGuard {
-                    active_scans,
-                    status_callback,
-                    merged: false,
-                };
-                let existing_dirs: Vec<PathBuf> =
-                    dirs.into_iter().filter(|p| p.is_dir()).collect();
-                if existing_dirs.is_empty() {
-                    return;
-                }
-                let scan_matcher = Arc::clone(&matcher_slot.read());
-                let scanned = parallel_walk(
-                    &existing_dirs,
-                    &scan_matcher,
-                    &stop_flag,
-                    &paused,
-                    &scan_gen,
-                    expected_gen,
-                    Some(&configured_root_keys),
-                );
-                if stop_flag.load(Ordering::Acquire)
-                    || paused.load(Ordering::Acquire)
-                    || scan_gen.load(Ordering::Acquire) != expected_gen
-                {
-                    return;
-                }
-
-                let mut target = store.write();
-                if stop_flag.load(Ordering::Acquire)
-                    || paused.load(Ordering::Acquire)
-                    || scan_gen.load(Ordering::Acquire) != expected_gen
-                {
-                    return;
-                }
-                merge_scanned_dirs(&mut target, scanned);
-                let current_matcher = Arc::clone(&matcher_slot.read());
-                if !Arc::ptr_eq(&scan_matcher, &current_matcher) {
-                    target.prune(&current_matcher);
-                }
-                data_gen.fetch_add(1, Ordering::AcqRel);
-                drop(target);
-                last_updated_ts.store(now_unix_ts(), Ordering::Release);
-                guard.merged = true;
-            });
-
-        if let Err(err) = spawn_res {
-            let prev = self.active_scans.fetch_sub(1, Ordering::AcqRel);
-            warn!("failed to spawn targeted rescan thread: {err}");
-            if prev == 1 {
-                notify_status(&self.status_callback);
-            }
-        }
-    }
-
-    fn attach_watcher(&self, roots: &[PathBuf]) {
-        let store = Arc::clone(&self.store);
-        let matcher_slot = Arc::clone(&self.matcher);
-        let paused = Arc::clone(&self.paused);
-        let pending_rescan = Arc::clone(&self.pending_rescan);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        let scan_gen = Arc::clone(&self.scan_gen);
-        let data_gen = Arc::clone(&self.data_gen);
-        let last_updated_ts = Arc::clone(&self.last_updated_ts);
-        let status_callback = Arc::clone(&self.status_callback);
-        let configured_root_keys: Vec<String> =
-            roots.iter().map(|p| normalize_root_key(p)).collect();
-
-        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            let event = match res {
-                Ok(ev) => ev,
-                Err(err) => {
-                    debug!("notify watch error: {err}");
-                    return;
-                }
-            };
-            if matches!(event.kind, EventKind::Access(_)) {
-                return;
-            }
-            if stop_flag.load(Ordering::Acquire) {
-                return;
-            }
-            if paused.load(Ordering::Acquire) {
-                pending_rescan.store(true, Ordering::Release);
-                return;
-            }
-            if apply_notify_event(
-                &store,
-                &matcher_slot,
-                &stop_flag,
-                &paused,
-                &scan_gen,
-                Some(&data_gen),
-                &configured_root_keys,
-                &event,
-            ) {
-                last_updated_ts.store(now_unix_ts(), Ordering::Release);
-                notify_status(&status_callback);
-            }
-        });
-
-        let mut watcher = match watcher_res {
-            Ok(w) => w,
-            Err(err) => {
-                warn!("failed to initialize filesystem watcher: {err}");
-                return;
-            }
-        };
-
-        for root in roots {
-            if root.is_dir()
-                && let Err(err) = watcher.watch(root, RecursiveMode::Recursive)
-            {
-                warn!("failed to watch root {}: {err}", root.display());
-            }
-        }
-
-        *self.watcher.lock() = Some(watcher);
     }
 }
 
@@ -712,276 +565,465 @@ impl Drop for FallbackIndexEngine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_notify_event(
-    store: &Arc<RwLock<IndexStore>>,
-    matcher_slot: &Arc<RwLock<Arc<ExclusionMatcher>>>,
-    stop_flag: &AtomicBool,
-    paused: &AtomicBool,
-    scan_gen: &AtomicU64,
-    data_gen: Option<&AtomicU64>,
-    configured_root_keys: &[String],
-    event: &Event,
-) -> bool {
-    match event.kind {
-        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
-            if event.paths.is_empty()
-                || stop_flag.load(Ordering::Acquire)
-                || paused.load(Ordering::Acquire)
-            {
-                return false;
-            }
-            let mut target = store.write();
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return false;
-            }
-            let before = (target.len(), target.dir_count());
-            for path in &event.paths {
-                target.remove_path(path);
-            }
-            let changed = (target.len(), target.dir_count()) != before;
-            if changed
-                && let Some(dg) = data_gen
-            {
-                dg.fetch_add(1, Ordering::AcqRel);
-            }
-            changed
+impl ScanGuard {
+    fn new(engine: &FallbackIndexEngine) -> Self {
+        engine.active_scans.fetch_add(1, Ordering::AcqRel);
+        Self {
+            active_scans: engine.active_scans.clone(),
+            status_callback: engine.status_callback.clone(),
+            merged: false,
         }
-        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
-            let scan_matcher = Arc::clone(&matcher_slot.read());
-            let expected_gen = scan_gen.load(Ordering::Acquire);
-            let is_root = is_configured_root(&event.paths[1], configured_root_keys);
-            let plan = prepare_sync_path(
-                &event.paths[1],
-                &scan_matcher,
-                stop_flag,
-                paused,
-                scan_gen,
-                expected_gen,
-                is_root,
-            );
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return false;
-            }
-            let mut target = store.write();
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return false;
-            }
-            let before = (target.len(), target.dir_count());
-            target.remove_path(&event.paths[0]);
-            let removed = (target.len(), target.dir_count()) != before;
-            let current_matcher = Arc::clone(&matcher_slot.read());
-            let synced = apply_sync_plan(
-                &mut target,
-                &event.paths[1],
-                plan,
-                &scan_matcher,
-                &current_matcher,
-                is_root,
-            );
-            let changed = removed || synced;
-            if changed
-                && let Some(dg) = data_gen
-            {
-                dg.fetch_add(1, Ordering::AcqRel);
-            }
-            changed
-        }
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any => {
-            if event.paths.is_empty() {
-                return false;
-            }
-            // Perform all filesystem metadata lookups and recursive directory walks
-            // without holding store.write() so queries are never blocked by disk I/O.
-            let scan_matcher = Arc::clone(&matcher_slot.read());
-            let expected_gen = scan_gen.load(Ordering::Acquire);
-            let plans: Vec<(&Path, bool, PathSyncPlan)> = event
-                .paths
-                .iter()
-                .map(|path| {
-                    let is_root = is_configured_root(path, configured_root_keys);
-                    let plan = prepare_sync_path(
-                        path,
-                        &scan_matcher,
-                        stop_flag,
-                        paused,
-                        scan_gen,
-                        expected_gen,
-                        is_root,
-                    );
-                    (path.as_path(), is_root, plan)
-                })
-                .collect();
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return false;
-            }
-            let mut target = store.write();
-            if stop_flag.load(Ordering::Acquire) || paused.load(Ordering::Acquire) {
-                return false;
-            }
-            let current_matcher = Arc::clone(&matcher_slot.read());
-            let mut changed = false;
-            for (path, is_root, plan) in plans {
-                changed |= apply_sync_plan(
-                    &mut target,
-                    path,
-                    plan,
-                    &scan_matcher,
-                    &current_matcher,
-                    is_root,
-                );
-            }
-            if changed
-                && let Some(dg) = data_gen
-            {
-                dg.fetch_add(1, Ordering::AcqRel);
-            }
-            changed
-        }
-        _ => false,
     }
 }
 
-fn prepare_sync_path(
-    path: &Path,
-    matcher: &ExclusionMatcher,
-    stop_flag: &AtomicBool,
-    paused: &AtomicBool,
-    scan_gen: &AtomicU64,
-    expected_gen: u64,
-    is_root: bool,
-) -> PathSyncPlan {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return PathSyncPlan::Remove,
-    };
-
-    if is_symlink_or_reparse(&meta) {
-        return PathSyncPlan::Remove;
-    }
-
-    let name = match path.file_name().map(|s| s.to_string_lossy().into_owned()) {
-        Some(n) if !n.is_empty() => n,
-        _ => path.to_string_lossy().into_owned(),
-    };
-    let (is_hidden, is_system) = entry_attributes(&meta, &name);
-    let modified_ts = meta
-        .modified()
-        .map(system_time_to_unix_secs)
-        .unwrap_or(0);
-
-    if meta.is_dir() {
-        let excluded = if is_root {
-            matcher.should_exclude_root_dir(path, &name)
-        } else {
-            matcher.should_exclude_dir(path, &name, is_hidden, is_system)
-        };
-        if excluded {
-            return PathSyncPlan::Remove;
-        }
-        let explicit_root_keys = if is_root { None } else { Some(&[][..]) };
-        let scanned = parallel_walk(
-            &[path.to_path_buf()],
-            matcher,
-            stop_flag,
-            paused,
-            scan_gen,
-            expected_gen,
-            explicit_root_keys,
-        );
-        if stop_flag.load(Ordering::Acquire)
-            || paused.load(Ordering::Acquire)
-            || scan_gen.load(Ordering::Acquire) != expected_gen
-        {
-            return PathSyncPlan::Noop;
-        }
-        PathSyncPlan::MergeDir {
-            name,
-            is_hidden,
-            is_system,
-            scanned,
-        }
-    } else if meta.is_file() {
-        let ext = extract_extension(&name).to_owned();
-        let size_bytes = meta.len();
-        if matcher.should_exclude_file(path, &name, &ext, size_bytes, is_hidden, is_system) {
-            return PathSyncPlan::Remove;
-        }
-        let parent_dir = path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        PathSyncPlan::UpsertFile(FileEntry {
-            id: 0,
-            category: FileCategory::from_extension(&ext, false),
-            name,
-            path: path.to_string_lossy().into_owned(),
-            parent_dir,
-            extension: ext,
-            size_bytes,
-            modified_ts,
-            is_dir: false,
-            is_hidden,
-            is_system,
-        })
-    } else {
-        PathSyncPlan::Noop
-    }
+#[derive(Default)]
+struct PendingEvents {
+    paths: HashSet<PathBuf>,
+    // A remove followed by a create at the same path must also drop children
+    // that existed only in the old directory.
+    removed: HashSet<PathBuf>,
+    additions: HashSet<PathBuf>,
+    rescan: Option<(Vec<PathBuf>, ScanGuard)>,
+    overflow: bool,
 }
 
-fn apply_sync_plan(
-    store: &mut IndexStore,
-    path: &Path,
-    plan: PathSyncPlan,
-    scan_matcher: &Arc<ExclusionMatcher>,
-    current_matcher: &Arc<ExclusionMatcher>,
-    is_root: bool,
-) -> bool {
-    match plan {
-        PathSyncPlan::Remove => {
-            let before = (store.len(), store.dir_count());
-            store.remove_path(path);
-            (store.len(), store.dir_count()) != before
+impl PendingEvents {
+    fn push(&mut self, event: notify::Result<notify::Event>) {
+        const MAX_PENDING: usize = 8192;
+        if self.overflow {
+            return;
         }
-        PathSyncPlan::UpsertFile(entry) => {
-            if current_matcher.should_exclude_entry(&entry) {
-                let before = (store.len(), store.dir_count());
-                store.remove_path(path);
-                (store.len(), store.dir_count()) != before
-            } else {
-                store.upsert_entry(&entry);
-                true
-            }
-        }
-        PathSyncPlan::MergeDir {
-            name,
-            is_hidden,
-            is_system,
-            scanned,
-        } => {
-            let matcher_changed = !Arc::ptr_eq(scan_matcher, current_matcher);
-            if matcher_changed {
-                let excluded = if is_root {
-                    current_matcher.should_exclude_root_dir(path, &name)
-                } else {
-                    current_matcher.should_exclude_dir(path, &name, is_hidden, is_system)
-                };
-                if excluded {
-                    let before = (store.len(), store.dir_count());
-                    store.remove_path(path);
-                    return (store.len(), store.dir_count()) != before;
+        match event {
+            Ok(e) if !e.need_rescan() && !e.paths.is_empty() => {
+                // Reconcile the final on-disk state, including both sides of a rename.
+                match e.kind {
+                    EventKind::Remove(_)
+                    | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+                        self.removed.extend(e.paths.iter().cloned());
+                    }
+                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                        self.removed.insert(e.paths[0].clone());
+                        self.additions.extend(e.paths.iter().skip(1).cloned());
+                    }
+                    EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Name(_))
+                    | EventKind::Any => {
+                        self.additions.extend(e.paths.iter().cloned());
+                    }
+                    _ => {}
+                }
+                self.paths.extend(e.paths);
+                if self.paths.len() <= MAX_PENDING {
+                    return;
                 }
             }
-            let had_scanned = !scanned.is_empty();
-            merge_scanned_dirs(store, scanned);
-            let pruned = if matcher_changed {
-                store.prune(current_matcher)
-            } else {
-                0
-            };
-            had_scanned || pruned > 0
+            Err(err) => debug!("notify watch error: {err}"),
+            _ => {}
         }
-        PathSyncPlan::Noop => false,
+        self.paths.clear();
+        self.removed.clear();
+        self.additions.clear();
+        self.overflow = true;
+    }
+}
+
+struct WatchSession {
+    _watcher: Option<RecommendedWatcher>,
+    queue: Arc<Mutex<PendingEvents>>,
+    wake: SyncSender<()>,
+}
+
+impl WatchSession {
+    fn new(roots: &[PathBuf]) -> (Self, mpsc::Receiver<()>) {
+        let (wake, events) = mpsc::sync_channel(1);
+        let queue = Arc::new(Mutex::new(PendingEvents::default()));
+        let wake_worker = wake.clone();
+        let pending = queue.clone();
+        let watcher =
+            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if event
+                    .as_ref()
+                    .is_ok_and(|e| matches!(e.kind, EventKind::Access(_)))
+                {
+                    return;
+                }
+                pending.lock().push(event);
+                let _ = wake_worker.try_send(());
+            }) {
+                Ok(mut watcher) => {
+                    for root in roots {
+                        if root.is_dir()
+                            && let Err(err) = watcher.watch(root, RecursiveMode::Recursive)
+                        {
+                            warn!("failed to watch root {}: {err}", root.display());
+                        }
+                    }
+                    Some(watcher)
+                }
+                Err(err) => {
+                    warn!("failed to initialize filesystem watcher: {err}");
+                    None
+                }
+            };
+        (
+            Self {
+                _watcher: watcher,
+                queue,
+                wake,
+            },
+            events,
+        )
+    }
+
+    fn rescan(&self, dirs: Vec<PathBuf>, guard: ScanGuard) -> bool {
+        self.queue.lock().rescan = Some((dirs, guard));
+        !matches!(
+            self.wake.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        )
+    }
+}
+
+/// A single ordered consumer per root generation. Watcher callbacks only enqueue
+/// paths, including while the initial traversal or a targeted rescan is running.
+struct ScanWorker {
+    roots: Vec<PathBuf>,
+    keys: Vec<String>,
+    generation: u64,
+    store: Arc<RwLock<IndexStore>>,
+    matcher: Arc<RwLock<Arc<ExclusionMatcher>>>,
+    paused: Arc<AtomicBool>,
+    pending_rescan: Arc<AtomicBool>,
+    active_scans: Arc<AtomicUsize>,
+    stop_flag: Arc<AtomicBool>,
+    scan_gen: Arc<AtomicU64>,
+    data_gen: Arc<AtomicU64>,
+    last_updated_ts: Arc<AtomicI64>,
+    status_callback: Arc<Mutex<Option<StatusCallback>>>,
+    snapshot_callback: Arc<Mutex<Option<SnapshotCallback>>>,
+}
+
+impl ScanWorker {
+    fn new(engine: &FallbackIndexEngine, generation: u64, roots: Vec<PathBuf>) -> Self {
+        Self {
+            keys: roots.iter().map(|p| normalize_path_for_match(p)).collect(),
+            roots,
+            generation,
+            store: engine.store.clone(),
+            matcher: engine.matcher.clone(),
+            paused: engine.paused.clone(),
+            pending_rescan: engine.pending_rescan.clone(),
+            active_scans: engine.active_scans.clone(),
+            stop_flag: engine.stop_flag.clone(),
+            scan_gen: engine.scan_gen.clone(),
+            data_gen: engine.data_gen.clone(),
+            last_updated_ts: engine.last_updated_ts.clone(),
+            status_callback: engine.status_callback.clone(),
+            snapshot_callback: engine.snapshot_callback.clone(),
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+            || self.paused.load(Ordering::Acquire)
+            || self.scan_gen.load(Ordering::Acquire) != self.generation
+    }
+
+    fn scan_guard(&self) -> ScanGuard {
+        self.active_scans.fetch_add(1, Ordering::AcqRel);
+        ScanGuard {
+            active_scans: self.active_scans.clone(),
+            status_callback: self.status_callback.clone(),
+            merged: false,
+        }
+    }
+
+    fn scan(&self, scoped: Option<Vec<PathBuf>>, mut guard: ScanGuard) {
+        if self.cancelled() {
+            return;
+        }
+        let matcher = self.matcher.read().clone();
+        let scoped = scoped.map(|mut dirs| {
+            dirs.retain(|p| self.ancestors_allowed(p, &matcher));
+            dirs
+        });
+        let scanned = parallel_walk(
+            scoped.as_ref().unwrap_or(&self.roots),
+            &matcher,
+            &self.stop_flag,
+            &self.paused,
+            &self.scan_gen,
+            self.generation,
+            Some(&self.keys),
+        );
+        if self.cancelled() {
+            return;
+        }
+        let mut target = if scoped.is_some() {
+            let mut target = self.store.write();
+            if self.cancelled() {
+                return;
+            }
+            merge_scanned_dirs(&mut target, scanned);
+            target
+        } else {
+            let mut fresh = IndexStore::new();
+            fresh.set_explicit_roots(&self.roots);
+            insert_scanned_dirs(&mut fresh, scanned);
+            let mut target = self.store.write();
+            if self.cancelled() {
+                return;
+            }
+            fresh.replace_apps(target.apps());
+            *target = fresh;
+            target
+        };
+        let current = self.matcher.read().clone();
+        if !Arc::ptr_eq(&matcher, &current) {
+            target.prune(&current);
+        }
+        self.pending_rescan.store(false, Ordering::Release);
+        self.mark_changed();
+        drop(target);
+        guard.merged = true;
+        notify_snapshot(&self.snapshot_callback);
+    }
+
+    fn mark_changed(&self) {
+        self.last_updated_ts.store(now_unix_ts(), Ordering::Release);
+        self.data_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn process(&self, batch: PendingEvents) {
+        if batch.overflow {
+            let guard = batch
+                .rescan
+                .map(|(_, guard)| guard)
+                .unwrap_or_else(|| self.scan_guard());
+            self.scan(None, guard);
+            return;
+        }
+        if let Some((dirs, guard)) = batch.rescan {
+            self.scan(Some(dirs), guard);
+        }
+        let mut changed = false;
+        if !batch.removed.is_empty() {
+            let mut store = self.store.write();
+            if self.cancelled() {
+                return;
+            }
+            let before = (store.len(), store.dir_count());
+            for path in &batch.removed {
+                if !path.ancestors().skip(1).any(|p| batch.removed.contains(p)) {
+                    store.remove_path(path);
+                }
+            }
+            changed = before != (store.len(), store.dir_count());
+            if changed {
+                self.mark_changed();
+            }
+        }
+        for path in batch.paths {
+            if self.cancelled() {
+                return;
+            }
+            let recursive = batch.additions.contains(&path) || batch.removed.contains(&path);
+            changed |= self.reconcile(&path, recursive);
+        }
+        if changed {
+            notify_status(&self.status_callback);
+            notify_snapshot(&self.snapshot_callback);
+        }
+    }
+
+    fn ancestors_allowed(&self, path: &Path, matcher: &ExclusionMatcher) -> bool {
+        let key = normalize_path_for_match(path);
+        if !self
+            .keys
+            .iter()
+            .any(|root| is_same_or_descendant(&key, root))
+        {
+            return false;
+        }
+        if self.keys.contains(&key) {
+            return true;
+        }
+        for parent in path.ancestors().skip(1) {
+            let Ok(meta) = fs::symlink_metadata(parent) else {
+                return false;
+            };
+            if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+                return false;
+            }
+            let name = parent
+                .file_name()
+                .unwrap_or(parent.as_os_str())
+                .to_string_lossy();
+            if self.keys.contains(&normalize_path_for_match(parent)) {
+                return !matcher.should_exclude_root_dir(parent, &name);
+            }
+            let (hidden, system) = entry_attributes(&meta, &name);
+            if matcher.should_exclude_child_dir(parent, &name, hidden, system) {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn reconcile(&self, path: &Path, recursive: bool) -> bool {
+        loop {
+            if self.cancelled() {
+                return false;
+            }
+            let matcher = self.matcher.read().clone();
+            let plan = if self.ancestors_allowed(path, &matcher) {
+                let known_dir = !recursive && {
+                    let store = self.store.read();
+                    store
+                        .dir_id_by_path(&normalize_path_for_match(path))
+                        .is_some_and(|id| store.dirs()[id as usize].alive)
+                };
+                self.prepare_sync_path(
+                    path,
+                    &matcher,
+                    known_dir,
+                    is_configured_root(path, &self.keys),
+                )
+            } else {
+                PathSyncPlan::Remove
+            };
+            let mut target = self.store.write();
+            if self.cancelled() {
+                return false;
+            }
+            if !Arc::ptr_eq(&matcher, &self.matcher.read()) {
+                continue;
+            }
+            let changed = match plan {
+                PathSyncPlan::Remove => {
+                    let before = (target.len(), target.dir_count());
+                    target.remove_path(path);
+                    before != (target.len(), target.dir_count())
+                }
+                PathSyncPlan::UpsertFile(entry) => {
+                    if target
+                        .dir_id_by_path(&normalize_path_for_match(path))
+                        .is_some_and(|id| target.dirs()[id as usize].alive)
+                    {
+                        target.remove_path(path);
+                    }
+                    target.upsert_entry(&entry);
+                    true
+                }
+                PathSyncPlan::MergeDir(scanned) => {
+                    if scanned.is_empty() {
+                        return false;
+                    }
+                    if recursive
+                        || !target
+                            .dir_id_by_path(&normalize_path_for_match(path))
+                            .is_some_and(|id| target.dirs()[id as usize].alive)
+                    {
+                        // A create/rename may replace an existing file or an entire subtree.
+                        target.remove_path(path);
+                    }
+                    merge_scanned_dirs(&mut target, scanned);
+                    true
+                }
+                PathSyncPlan::Noop => false,
+            };
+            if changed {
+                self.mark_changed();
+            }
+            return changed;
+        }
+    }
+
+    fn prepare_sync_path(
+        &self,
+        path: &Path,
+        matcher: &ExclusionMatcher,
+        known_dir: bool,
+        is_root: bool,
+    ) -> PathSyncPlan {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(_) => return PathSyncPlan::Remove,
+        };
+
+        if is_symlink_or_reparse(&meta) {
+            return PathSyncPlan::Remove;
+        }
+
+        let name = match path.file_name().map(|s| s.to_string_lossy().into_owned()) {
+            Some(n) if !n.is_empty() => n,
+            _ => path.to_string_lossy().into_owned(),
+        };
+        let (is_hidden, is_system) = entry_attributes(&meta, &name);
+        let modified_ts = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
+
+        if meta.is_dir() {
+            let excluded = if is_root {
+                matcher.should_exclude_root_dir(path, &name)
+            } else {
+                matcher.should_exclude_child_dir(path, &name, is_hidden, is_system)
+            };
+            if excluded {
+                return PathSyncPlan::Remove;
+            }
+            if known_dir {
+                // Directory metadata changes are common on child writes. The
+                // recursive watcher delivers the affected child path separately.
+                return PathSyncPlan::MergeDir(vec![ScannedDir {
+                    path: path.to_owned(),
+                    name,
+                    modified_ts,
+                    is_hidden,
+                    is_system,
+                    files: Vec::new(),
+                }]);
+            }
+            let explicit_root_keys = if is_root { None } else { Some(&[][..]) };
+            let scanned = parallel_walk(
+                &[path.to_path_buf()],
+                matcher,
+                &self.stop_flag,
+                &self.paused,
+                &self.scan_gen,
+                self.generation,
+                explicit_root_keys,
+            );
+            if self.cancelled() {
+                return PathSyncPlan::Noop;
+            }
+            PathSyncPlan::MergeDir(scanned)
+        } else if meta.is_file() {
+            let ext = extract_extension(&name).to_owned();
+            let size_bytes = meta.len();
+            if matcher.should_exclude_leaf_file(path, &name, &ext, size_bytes, is_hidden, is_system)
+            {
+                return PathSyncPlan::Remove;
+            }
+            let parent_dir = path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            PathSyncPlan::UpsertFile(FileEntry {
+                id: 0,
+                category: FileCategory::from_extension(&ext, false),
+                name,
+                path: path.to_string_lossy().into_owned(),
+                parent_dir,
+                extension: ext,
+                size_bytes,
+                modified_ts,
+                is_dir: false,
+                is_hidden,
+                is_system,
+            })
+        } else {
+            PathSyncPlan::Noop
+        }
     }
 }
 
@@ -1017,15 +1059,12 @@ fn parallel_walk(
             let excluded = if is_explicit_root(root, explicit_root_keys) {
                 matcher.should_exclude_root_dir(root, &name)
             } else {
-                matcher.should_exclude_dir(root, &name, is_hidden, is_system)
+                matcher.should_exclude_child_dir(root, &name, is_hidden, is_system)
             };
             if excluded {
                 continue;
             }
-            let modified_ts = meta
-                .modified()
-                .map(system_time_to_unix_secs)
-                .unwrap_or(0);
+            let modified_ts = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
             let root_clone = root.clone();
             let collected_ref = &collected;
             scope.spawn(move |s| {
@@ -1107,13 +1146,10 @@ fn walk_dir<'scope>(
 
         let name = entry.file_name().to_string_lossy().into_owned();
         let (child_hidden, child_system) = entry_attributes(&meta, &name);
-        let child_mtime = meta
-            .modified()
-            .map(system_time_to_unix_secs)
-            .unwrap_or(0);
+        let child_mtime = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
 
         if meta.is_dir() {
-            if matcher.should_exclude_dir(&child_path, &name, child_hidden, child_system) {
+            if matcher.should_exclude_child_dir(&child_path, &name, child_hidden, child_system) {
                 continue;
             }
             subdirs.push((child_path, name, child_mtime, child_hidden, child_system));
@@ -1214,15 +1250,14 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
     if scanned.is_empty() {
         return;
     }
-    let mut existing = store.alive_file_key_map();
+
     for dir in scanned {
         let parent_id = match dir.path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => store.ensure_dir_chain(parent),
             _ => crate::arena::NO_PARENT,
         };
         let dir_id = store.insert_dir(parent_id, &dir.name, dir.is_hidden, dir.is_system);
-        let dir_key = (parent_id, key_name(&dir.name), true);
-        if let Some(&idx) = existing.get(&dir_key) {
+        if let Some(idx) = store.revive_file_index(parent_id, &dir.name, true) {
             store.update_file_node(
                 idx,
                 "",
@@ -1233,7 +1268,7 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                 dir.is_system,
             );
         } else {
-            let new_idx = store.insert_file_with_index(
+            store.insert_file(
                 parent_id,
                 &dir.name,
                 "",
@@ -1243,12 +1278,10 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                 dir.is_hidden,
                 dir.is_system,
             );
-            existing.insert(dir_key, new_idx);
         }
 
         for file in dir.files {
-            let file_key = (dir_id, key_name(&file.name), false);
-            if let Some(&idx) = existing.get(&file_key) {
+            if let Some(idx) = store.revive_file_index(dir_id, &file.name, false) {
                 store.update_file_node(
                     idx,
                     &file.ext,
@@ -1259,7 +1292,7 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                     file.is_system,
                 );
             } else {
-                let new_idx = store.insert_file_with_index(
+                store.insert_file(
                     dir_id,
                     &file.name,
                     &file.ext,
@@ -1269,7 +1302,6 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                     file.is_hidden,
                     file.is_system,
                 );
-                existing.insert(file_key, new_idx);
             }
         }
     }
@@ -1323,19 +1355,27 @@ fn is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {
         .is_some_and(|rest| ancestor_norm.ends_with('/') || rest.starts_with('/'))
 }
 
-fn is_under_any_root(dir: &Path, roots: &[PathBuf]) -> bool {
-    let dir_norm = normalize_path_for_match(dir);
-    roots.iter().any(|root| {
-        let root_norm = normalize_path_for_match(root);
-        is_same_or_descendant(&dir_norm, &root_norm)
-    })
+fn intersect_roots(dirs: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut scoped = Vec::new();
+    for dir in dirs {
+        let key = normalize_path_for_match(dir);
+        for root in roots {
+            let root_key = normalize_path_for_match(root);
+            if is_same_or_descendant(&root_key, &key) {
+                scoped.push(root.clone());
+            } else if is_same_or_descendant(&key, &root_key) {
+                scoped.push(dir.clone());
+            }
+        }
+    }
+    dedup_roots(scoped)
 }
 
 fn is_configured_root(path: &Path, configured_root_keys: &[String]) -> bool {
     if configured_root_keys.is_empty() {
         return false;
     }
-    let key = normalize_root_key(path);
+    let key = normalize_path_for_match(path);
     configured_root_keys.iter().any(|k| k == &key)
 }
 
@@ -1346,29 +1386,25 @@ fn is_explicit_root(root: &Path, explicit_root_keys: Option<&[String]>) -> bool 
     }
 }
 
-fn normalize_root_key(path: &Path) -> String {
-    let is_link = fs::symlink_metadata(path).is_ok_and(|m| is_symlink_or_reparse(&m));
-    let resolved = if !is_link && let Ok(canon) = fs::canonicalize(path) {
-        canon
-    } else {
-        let mut cleaned = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !matches!(
-                        cleaned.components().next_back(),
-                        Some(Component::Prefix(_)) | Some(Component::RootDir) | None
-                    ) {
-                        cleaned.pop();
-                    }
-                }
-                other => cleaned.push(other.as_os_str()),
+pub(crate) fn normalize_root_key(path: &Path) -> String {
+    // A key must not change just because a directory went offline or a link
+    // target changed. Never dereference roots when comparing a cached scope.
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Normal(_))
+                ) =>
+            {
+                resolved.pop();
             }
+            Component::ParentDir if resolved.has_root() => {}
+            other => resolved.push(other.as_os_str()),
         }
-        cleaned
-    };
-
+    }
     let s = resolved.to_string_lossy();
     let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -1380,10 +1416,7 @@ fn normalize_root_key(path: &Path) -> String {
     normalize_dir_key(&stripped)
 }
 
-fn dedup_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    if roots.len() <= 1 {
-        return roots;
-    }
+pub(crate) fn dedup_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut keyed: Vec<(usize, String, PathBuf)> = roots
         .into_iter()
         .enumerate()
@@ -1399,7 +1432,10 @@ fn dedup_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         if entry.1.is_empty() {
             continue;
         }
-        if kept.iter().any(|(_, anc, _)| is_same_or_descendant(&entry.1, anc)) {
+        if kept
+            .iter()
+            .any(|(_, anc, _)| is_same_or_descendant(&entry.1, anc))
+        {
             continue;
         }
         kept.push(entry);
@@ -1426,7 +1462,12 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::create_dir_all(&sibling).unwrap();
 
-        let deduped = dedup_roots(vec![sub.clone(), work.clone(), sibling.clone(), work.clone()]);
+        let deduped = dedup_roots(vec![
+            sub.clone(),
+            work.clone(),
+            sibling.clone(),
+            work.clone(),
+        ]);
         assert_eq!(deduped, vec![work.clone(), sibling.clone()]);
 
         // Lexical fallback for non-existent overlapping paths and drive roots.
@@ -1484,7 +1525,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_notify_event_removes_stale_entry_replaced_by_symlink_or_junction() {
+    fn reconcile_removes_stale_entry_replaced_by_symlink_or_junction() {
         let tmp = tempfile::TempDir::new().unwrap();
         let target_file = tmp.path().join("target.txt");
         let tracked_file = tmp.path().join("tracked.txt");
@@ -1505,11 +1546,10 @@ mod tests {
         let matcher = Arc::new(ExclusionMatcher::compile(&cfg).unwrap());
         let mut initial = IndexStore::new();
         sync_scan_into_store(&[tmp.path().to_path_buf()], &matcher, &mut initial);
-        let store = Arc::new(RwLock::new(initial));
-        let matcher_slot = Arc::new(RwLock::new(matcher));
-        let stop_flag = AtomicBool::new(false);
-        let paused = AtomicBool::new(false);
-        let scan_gen = AtomicU64::new(0);
+        let engine = FallbackIndexEngine::new(cfg).unwrap();
+        *engine.store.write() = initial;
+        let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
+        let store = &engine.store;
 
         // tmp dir + target.txt + tracked.txt + target_dir + tracked_dir + inside.txt
         assert_eq!(store.read().len(), 6);
@@ -1538,17 +1578,7 @@ mod tests {
         let dir_meta = fs::symlink_metadata(&tracked_dir).unwrap();
         assert!(is_symlink_or_reparse(&dir_meta));
 
-        let dir_event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(tracked_dir.clone());
-        assert!(apply_notify_event(
-            &store,
-            &matcher_slot,
-            &stop_flag,
-            &paused,
-            &scan_gen,
-            None,
-            &[],
-            &dir_event,
-        ));
+        assert!(worker.reconcile(&tracked_dir, true));
         // tracked_dir and inside.txt removed from index even though tracked_dir exists as junction.
         assert_eq!(store.read().len(), 4);
         let _ = fs::remove_dir(&tracked_dir);
@@ -1569,18 +1599,7 @@ mod tests {
             Ok(()) => {
                 let file_meta = fs::symlink_metadata(&tracked_file).unwrap();
                 assert!(is_symlink_or_reparse(&file_meta));
-                let file_event =
-                    Event::new(EventKind::Modify(ModifyKind::Any)).add_path(tracked_file);
-                assert!(apply_notify_event(
-                    &store,
-                    &matcher_slot,
-                    &stop_flag,
-                    &paused,
-                    &scan_gen,
-                    None,
-                    &[],
-                    &file_event,
-                ));
+                assert!(worker.reconcile(&tracked_file, true));
                 assert_eq!(store.read().len(), 3);
             }
             #[cfg(windows)]
@@ -1591,5 +1610,135 @@ mod tests {
             }
             Err(err) => panic!("could not create symlink for test: {err}"),
         }
+    }
+
+    #[test]
+    fn stale_worker_cannot_reinsert_after_a_root_change_or_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stale.txt");
+        fs::write(&path, b"old").unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
+        assert!(worker.reconcile(&path, true));
+        assert_eq!(engine.stats().file_count, 1);
+        engine.set_paused(true);
+        engine.start_full_scan(Vec::new());
+        engine.set_paused(false);
+        assert!(!worker.reconcile(&path, true));
+        worker.scan(None, worker.scan_guard());
+        assert_eq!(engine.stats().file_count, 0);
+        assert!(engine.watcher.lock().is_none());
+    }
+
+    #[test]
+    fn queued_file_notifications_reconcile_final_state_after_scan() {
+        use notify::Event;
+        let tmp = tempfile::tempdir().unwrap();
+        let old = tmp.path().join("old.txt");
+        let new = tmp.path().join("new.txt");
+        fs::write(&old, b"contents").unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
+        let mut pending = PendingEvents::default();
+        let event = Event::new(EventKind::Any)
+            .add_path(old.clone())
+            .add_path(new.clone());
+        pending.push(Ok(event.clone()));
+        pending.push(Ok(event));
+        assert_eq!(pending.paths.len(), 2);
+        worker.scan(None, worker.scan_guard());
+        fs::rename(old, new).unwrap();
+        worker.process(pending);
+        assert_eq!(engine.stats().file_count, 2);
+        let hits = engine
+            .search(
+                "new.txt",
+                FileCategory::All,
+                10,
+                &HashMap::new(),
+                engine.next_query_gen(),
+            )
+            .unwrap()
+            .0;
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn targeted_scan_and_watcher_check_intermediate_directory_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("target").join("project");
+        let excluded = root.join("node_modules").join("nested");
+        fs::create_dir_all(&excluded).unwrap();
+        let file = excluded.join("must-not-leak.txt");
+        fs::write(&file, b"blocked").unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        let worker = ScanWorker::new(&engine, 0, vec![root.clone()]);
+        worker.scan(Some(vec![excluded]), worker.scan_guard());
+        assert!(!worker.reconcile(&file, true));
+        assert_eq!(engine.stats().file_count, 0);
+        let allowed = root.join("allowed.txt");
+        fs::write(&allowed, b"ok").unwrap();
+        assert!(worker.reconcile(&allowed, true));
+        assert_eq!(
+            intersect_roots(&[tmp.path().to_owned()], &worker.roots),
+            vec![root]
+        );
+    }
+
+    #[test]
+    fn reconcile_replaces_both_file_and_directory_at_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same");
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
+        fs::write(&path, b"file").unwrap();
+        assert!(worker.reconcile(&path, true));
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("child"), b"child").unwrap();
+        assert!(worker.reconcile(&path, true));
+        assert_eq!(engine.stats().file_count, 2);
+        fs::remove_file(path.join("child")).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"new").unwrap();
+        assert!(worker.reconcile(&path, true));
+        assert_eq!(engine.stats().file_count, 1);
+    }
+
+    #[test]
+    fn coalesced_directory_replacement_drops_old_descendants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("old.txt"), b"old").unwrap();
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
+        worker.scan(None, worker.scan_guard());
+        fs::remove_file(path.join("old.txt")).unwrap();
+        fs::write(path.join("new.txt"), b"new").unwrap();
+        let mut batch = PendingEvents::default();
+        batch.push(Ok(notify::Event::new(EventKind::Remove(
+            notify::event::RemoveKind::Folder,
+        ))
+        .add_path(path.clone())));
+        batch.push(Ok(notify::Event::new(EventKind::Create(
+            notify::event::CreateKind::Folder,
+        ))
+        .add_path(path)));
+        worker.process(batch);
+        assert_eq!(engine.stats().file_count, 3);
+        assert!(
+            engine
+                .search(
+                    "old.txt",
+                    FileCategory::All,
+                    5,
+                    &HashMap::new(),
+                    engine.next_query_gen()
+                )
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 }

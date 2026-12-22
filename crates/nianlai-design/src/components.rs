@@ -28,26 +28,8 @@ use gpui_kit::{
 icon_assets!(
     PluginIconAssets,
     [
-        Search,
-        Calculator,
-        Clipboard,
-        Eye,
-        SquareMenu,
-        Camera,
-        Image,
-        Code,
-        Terminal,
-        FileText,
-        Folder,
-        Settings,
-        Sparkles,
-        Layers,
-        Wrench,
-        Package,
-        Command,
-        Palette,
-        Blocks,
-        Puzzle,
+        Search, Calculator, Clipboard, Eye, SquareMenu, Camera, Image, Code, Terminal, FileText,
+        Folder, Settings, Sparkles, Layers, Wrench, Package, Command, Palette, Blocks, Puzzle,
     ]
 );
 
@@ -182,10 +164,7 @@ pub fn separator() -> Separator {
 }
 
 /// Centered empty state wrapping `Empty`, `EmptyHeader`, `EmptyTitle`, and `EmptyDescription`.
-pub fn empty_state(
-    title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-) -> Empty {
+pub fn empty_state(title: impl Into<SharedString>, description: impl Into<SharedString>) -> Empty {
     Empty::new().header(
         EmptyHeader::new()
             .title(EmptyTitle::new().child(title.into()))
@@ -217,11 +196,7 @@ pub fn primary_button(
 /// Note: `gpui-component` renders `ButtonCustomVariant::color` at 20% opacity via
 /// `mix_oklab(transparent, 0.2)` at rest, so passing `theme.primary` yields a subtle tonal fill
 /// across all Light and Dark themes without overriding disabled/hover styling.
-pub fn tonal_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Button {
+pub fn tonal_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
     let theme = cx.theme();
     let tokens = design_tokens(cx);
     let variant = ButtonCustomVariant::new(cx)
@@ -249,11 +224,7 @@ pub fn secondary_button(
 }
 
 /// Low-emphasis ghost button styled by [`DesignTokens::button_radius`].
-pub fn ghost_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Button {
+pub fn ghost_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
     let tokens = design_tokens(cx);
     Button::new(id)
         .ghost()
@@ -262,11 +233,7 @@ pub fn ghost_button(
 }
 
 /// Destructive / reset action button styled by [`DesignTokens::button_radius`].
-pub fn danger_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Button {
+pub fn danger_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
     let tokens = design_tokens(cx);
     Button::new(id)
         .danger()
@@ -313,7 +280,9 @@ pub fn status_badge(label: impl Into<SharedString>, cx: &App) -> Tag {
     Tag::custom(
         theme.primary.opacity(tokens.accent_tint_opacity),
         theme.primary,
-        theme.primary.opacity((tokens.accent_tint_opacity + 0.10).min(1.0)),
+        theme
+            .primary
+            .opacity((tokens.accent_tint_opacity + 0.10).min(1.0)),
     )
     .small()
     .rounded(px(tokens.chip_radius))
@@ -488,12 +457,8 @@ pub fn resolve_file_icon(ext: &str, is_dir: bool, is_app: bool) -> (LucideIconNa
         "json" | "toml" | "yaml" | "yml" | "xml" => {
             (LucideIconName::FileBraces, FileIconTone::Info)
         }
-        "ini" | "cfg" | "conf" | "env" | "lock" => {
-            (LucideIconName::FileCog, FileIconTone::Neutral)
-        }
-        "db" | "sqlite" | "sqlite3" | "sqlitedb" => {
-            (LucideIconName::Database, FileIconTone::Info)
-        }
+        "ini" | "cfg" | "conf" | "env" | "lock" => (LucideIconName::FileCog, FileIconTone::Neutral),
+        "db" | "sqlite" | "sqlite3" | "sqlitedb" => (LucideIconName::Database, FileIconTone::Info),
         "md" | "markdown" | "txt" | "log" | "rst" => {
             (LucideIconName::FileText, FileIconTone::Neutral)
         }
@@ -503,9 +468,7 @@ pub fn resolve_file_icon(ext: &str, is_dir: bool, is_app: bool) -> (LucideIconNa
         "xls" | "xlsx" | "csv" | "tsv" | "ods" => {
             (LucideIconName::FileSpreadsheet, FileIconTone::Success)
         }
-        "ppt" | "pptx" | "odp" | "key" => {
-            (LucideIconName::Presentation, FileIconTone::Warning)
-        }
+        "ppt" | "pptx" | "odp" | "key" => (LucideIconName::Presentation, FileIconTone::Warning),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "psd" | "tiff"
         | "heic" => (LucideIconName::FileImage, FileIconTone::Success),
         "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" => {
@@ -726,7 +689,11 @@ mod tests {
                 LucideIconName::AppWindow,
                 FileIconTone::Primary,
             ),
-            (&["bat", "cmd"], LucideIconName::Terminal, FileIconTone::Primary),
+            (
+                &["bat", "cmd"],
+                LucideIconName::Terminal,
+                FileIconTone::Primary,
+            ),
             (
                 &[
                     "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "c", "cpp", "h", "hpp",
@@ -795,7 +762,11 @@ mod tests {
                 LucideIconName::FileArchive,
                 FileIconTone::Warning,
             ),
-            (&["", "   ", "unknownext", "."], LucideIconName::File, FileIconTone::Neutral),
+            (
+                &["", "   ", "unknownext", "."],
+                LucideIconName::File,
+                FileIconTone::Neutral,
+            ),
         ];
 
         for &(exts, expected_icon, expected_tone) in category_cases {

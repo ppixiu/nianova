@@ -29,7 +29,7 @@ use nianlai_ext_sdk::{
 use nianlai_index::{CategoryCounts, IndexStats};
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
 
-use crate::assets::image_source_from_png_bytes;
+use crate::assets::{claim_image, image_source_from_png_bytes, release_image};
 use crate::design::{
     chip, design_tokens, empty_state, file_icon_tile, ghost_button, kbd, plugin_icon_tile,
     primary_button, progress_bar, separator, tonal_button,
@@ -82,7 +82,11 @@ pub(crate) fn group_actions_by_extension(
         {
             list.push(item);
         } else {
-            groups.push((item.extension_id.clone(), item.extension_name.clone(), vec![item]));
+            groups.push((
+                item.extension_id.clone(),
+                item.extension_name.clone(),
+                vec![item],
+            ));
         }
     }
     groups
@@ -203,6 +207,33 @@ fn read_search_hotkey_hint(services: &AppServices) -> String {
         .unwrap_or_else(|| "Alt+Space".to_owned())
 }
 
+/// A popup menu can outlive its originating row. Guard every action with the
+/// generation that published the row, including during input debounce.
+#[derive(Default)]
+struct ResultGeneration {
+    requested: u64,
+    published: Option<u64>,
+}
+
+impl ResultGeneration {
+    fn request(&mut self, generation: u64) {
+        self.requested = generation;
+        self.published = None;
+    }
+
+    fn publish(&mut self, generation: u64) -> bool {
+        if self.requested != generation {
+            return false;
+        }
+        self.published = Some(generation);
+        true
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        self.published == Some(generation)
+    }
+}
+
 /// Dual-mode search view sharing one `Entity<SearchView>` across Quick and Full modes.
 pub struct SearchView {
     controller: UiController,
@@ -233,7 +264,7 @@ pub struct SearchView {
     app_icon_inflight: HashSet<String>,
     text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
-    active_query_gen: u64,
+    query_gen: ResultGeneration,
     latest_query_gen: Arc<AtomicU64>,
     preview_gen: u64,
     latest_preview_gen: Arc<AtomicU64>,
@@ -255,9 +286,8 @@ impl SearchView {
         allow_blur_hide: bool,
     ) -> Self {
         let hwnd = PlatformWindow::extract_hwnd(window);
-        let input_state = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索文件、应用或输入拼音…")
-        });
+        let input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件、应用或输入拼音…"));
         let rename_input_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新文件名"));
 
@@ -306,28 +336,27 @@ impl SearchView {
             tracing::error!("failed to extract native window handle from GPUI Window");
         }
 
-        let input_sub = cx.subscribe_in(&input_state, window, |this, entity, ev, _, cx| {
-            match ev {
-                InputEvent::Change => {
-                    this.query_text = entity.read(cx).value().to_string();
-                    this.status_message = None;
-                    this.selected_idx = 0;
-                    this.schedule_search(true, cx);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } if this.rename_target.is_none() => {
-                    this.activate_selected(cx);
-                }
-                _ => {}
+        let input_sub = cx.subscribe_in(&input_state, window, |this, entity, ev, _, cx| match ev {
+            InputEvent::Change => {
+                this.query_text = entity.read(cx).value().to_string();
+                this.rename_target = None;
+                this.status_message = None;
+                this.selected_idx = 0;
+                this.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.schedule_search(true, cx);
+                cx.notify();
             }
+            InputEvent::PressEnter { .. } if this.rename_target.is_none() => {
+                this.activate_selected(cx);
+            }
+            _ => {}
         });
 
-        let rename_sub =
-            cx.subscribe_in(&rename_input_state, window, |this, _, ev, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && this.rename_target.is_some() {
-                    this.confirm_rename(window, cx);
-                }
-            });
+        let rename_sub = cx.subscribe_in(&rename_input_state, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && this.rename_target.is_some() {
+                this.confirm_rename(window, cx);
+            }
+        });
 
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
@@ -382,7 +411,7 @@ impl SearchView {
             app_icon_inflight: HashSet::new(),
             text_stream: None,
             preview_error: None,
-            active_query_gen: 0,
+            query_gen: ResultGeneration::default(),
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
             latest_preview_gen: Arc::new(AtomicU64::new(0)),
@@ -395,6 +424,17 @@ impl SearchView {
             scan_poll_scheduled: false,
             _subscriptions: vec![input_sub, rename_sub, activation_sub],
         };
+        cx.on_release(|this, cx| {
+            this.invalidate_preview(cx);
+            for source in this.app_icon_cache.values().flatten() {
+                release_image(source, cx);
+            }
+        })
+        .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, cx| this.hide("close", cx)).is_err()
+        });
         view.schedule_search(false, cx);
         view
     }
@@ -454,6 +494,9 @@ impl SearchView {
 
     pub fn hide(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.visible = false;
+        self.invalidate_preview(cx);
+        self.query_gen.published = None;
+        self.latest_query_gen.fetch_add(1, Ordering::Relaxed);
         self.anim = None;
         self.anim_gen = self.anim_gen.wrapping_add(1);
         self.rename_target = None;
@@ -470,19 +513,20 @@ impl SearchView {
         tracing::debug!(reason, "SearchWindow hidden (kept warm)");
     }
 
-    fn clear_preview_state(&mut self) {
+    fn invalidate_preview(&mut self, cx: &mut App) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.latest_preview_gen
+            .store(self.preview_gen, Ordering::Relaxed);
+        if let Some(source) = self.cached_preview_image.take() {
+            release_image(&source, cx);
+        }
         self.active_custom_preview_id = None;
         self.preview_content = None;
-        self.cached_preview_image = None;
         self.text_stream = None;
         self.preview_error = None;
     }
 
     pub fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        self.preview_active = read_preview_active(self.controller.services());
-        if !self.preview_active {
-            self.clear_preview_state();
-        }
         self.schedule_search(false, cx);
         cx.notify();
     }
@@ -564,7 +608,13 @@ impl SearchView {
             frames: 0,
             max_gap_ms: 0.0,
         });
-        tracing::info!(?target, dpi, ?from, ?to, "SearchWindow bounds animation start");
+        tracing::info!(
+            ?target,
+            dpi,
+            ?from,
+            ?to,
+            "SearchWindow bounds animation start"
+        );
         self.schedule_anim_step(window, cx);
         self.schedule_search(false, cx);
         cx.notify();
@@ -611,12 +661,6 @@ impl SearchView {
                             if this.rename_target.is_none() {
                                 this.input_state
                                     .update(cx, |state, cx| state.focus(window, cx));
-                            }
-                            if this.mode == SearchMode::Full
-                                && this.show_preview
-                                && this.preview_active
-                            {
-                                this.schedule_preview(false, cx);
                             }
                         } else {
                             this.schedule_anim_step(window, cx);
@@ -667,8 +711,13 @@ impl SearchView {
     fn schedule_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
         let services = self.controller.services().clone();
         let my_gen = services.index_engine.next_query_gen();
-        self.active_query_gen = my_gen;
+        self.query_gen.request(my_gen);
         self.latest_query_gen.store(my_gen, Ordering::Relaxed);
+        self.invalidate_preview(cx);
+        if !self.visible {
+            return;
+        }
+        self.hovered_idx = None;
 
         let query = self.query_text.clone();
         let category = self.selected_category;
@@ -718,6 +767,9 @@ impl SearchView {
                     let mut top_rows = Vec::new();
                     let mut other_provider_rows = Vec::new();
                     for provider in providers {
+                        if latest_query_gen.load(Ordering::Relaxed) != my_gen {
+                            return None;
+                        }
                         for item in provider.query(&sq) {
                             if item.is_top_row {
                                 top_rows.push(item);
@@ -740,13 +792,11 @@ impl SearchView {
             };
 
             let _ = weak.update(cx, |this, cx| {
-                if this.active_query_gen != my_gen {
+                if !this.visible || !this.query_gen.publish(my_gen) {
                     return;
                 }
-                this.result_item_sizes = Rc::new(vec![
-                    size(px(0.0), px(this.result_row_height));
-                    items.len()
-                ]);
+                this.result_item_sizes =
+                    Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
                 this.results = items;
                 this.category_counts = counts;
                 this.index_stats = stats;
@@ -795,9 +845,11 @@ impl SearchView {
     }
 
     fn schedule_preview(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.invalidate_preview(cx);
+        if !self.visible || self.query_gen.published.is_none() {
+            return;
+        }
         let my_gen = self.preview_gen;
-        self.latest_preview_gen.store(my_gen, Ordering::Relaxed);
 
         let ext_manager = self.controller.services().ext_manager.clone();
         let ui_contributions = self.controller.services().ui_contributions.clone();
@@ -808,12 +860,10 @@ impl SearchView {
             .get(self.selected_idx)
             .and_then(|item| item.file_entry.clone())
         else {
-            self.clear_preview_state();
             return;
         };
 
         if !self.preview_active || self.mode != SearchMode::Full || !self.show_preview {
-            self.clear_preview_state();
             return;
         }
 
@@ -889,42 +939,29 @@ impl SearchView {
                     return;
                 }
                 match result {
-                    Ok(PreviewLoadResult::Custom(id)) => {
-                        this.active_custom_preview_id = Some(id);
-                        this.preview_content = None;
-                        this.cached_preview_image = None;
-                        this.text_stream = None;
-                        this.preview_error = None;
-                    }
+                    Ok(PreviewLoadResult::Custom(id)) => this.active_custom_preview_id = Some(id),
                     Ok(PreviewLoadResult::Stream {
                         source,
                         first_chunk,
                     }) => {
-                        this.active_custom_preview_id = None;
-                        this.preview_content = None;
-                        this.cached_preview_image = None;
                         this.text_stream = Some(TextStreamState::new(source, first_chunk));
-                        this.preview_error = None;
                     }
                     Ok(PreviewLoadResult::Static(content)) => {
-                        this.active_custom_preview_id = None;
-                        this.text_stream = None;
                         this.cached_preview_image = match &content {
                             PreviewContent::ImageThumbnail { png_bytes, .. } => {
                                 Some(image_source_from_png_bytes(png_bytes))
                             }
+                            PreviewContent::Image { path, .. }
+                            | PreviewContent::ImagePath(path) => Some(PathBuf::from(path).into()),
                             _ => None,
                         };
+                        if let Some(source) = &this.cached_preview_image {
+                            claim_image(source, cx);
+                        }
                         this.preview_content = Some(content);
-                        this.preview_error = None;
                     }
-                    Ok(PreviewLoadResult::None) => {
-                        this.clear_preview_state();
-                    }
-                    Err(err) => {
-                        this.clear_preview_state();
-                        this.preview_error = Some(err.to_string());
-                    }
+                    Ok(PreviewLoadResult::None) => {}
+                    Err(err) => this.preview_error = Some(err.to_string()),
                 }
                 cx.notify();
             });
@@ -932,15 +969,15 @@ impl SearchView {
         .detach();
     }
 
-    fn load_next_text_chunk(&mut self, cx: &mut Context<Self>) {
+    fn load_text_chunk(&mut self, restart: bool, cx: &mut Context<Self>) {
         let Some(stream) = self.text_stream.as_mut() else {
             return;
         };
-        if stream.loading_next || stream.is_eof() {
+        if stream.loading_next || (!restart && stream.is_eof()) {
             return;
         }
         let source = Arc::clone(&stream.source);
-        let next_offset = stream.loaded_end();
+        let next_offset = if restart { 0 } else { stream.loaded_end() };
         let my_gen = self.preview_gen;
         let latest_preview_gen = Arc::clone(&self.latest_preview_gen);
         stream.loading_next = true;
@@ -965,55 +1002,10 @@ impl SearchView {
                     stream.loading_next = false;
                     match result {
                         Ok(chunk) => {
-                            stream.push_chunk(chunk);
-                            this.preview_error = None;
-                        }
-                        Err(err) => {
-                            this.preview_error = Some(err.to_string());
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn reload_text_stream_from_start(&mut self, cx: &mut Context<Self>) {
-        let Some(stream) = self.text_stream.as_mut() else {
-            return;
-        };
-        if stream.loading_next {
-            return;
-        }
-        let source = Arc::clone(&stream.source);
-        let my_gen = self.preview_gen;
-        let latest_preview_gen = Arc::clone(&self.latest_preview_gen);
-        stream.chunks.clear();
-        stream.dropped_prefix = false;
-        stream.loading_next = true;
-        self.preview_error = None;
-        cx.notify();
-
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let bg = cx.background_executor().spawn(async move {
-                if latest_preview_gen.load(Ordering::Relaxed) != my_gen {
-                    return None;
-                }
-                Some(source.read_chunk(0, STREAM_CHUNK_BYTES))
-            });
-            let Some(result) = bg.await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.preview_gen != my_gen {
-                    return;
-                }
-                if let Some(stream) = this.text_stream.as_mut() {
-                    stream.loading_next = false;
-                    match result {
-                        Ok(chunk) => {
+                            if restart {
+                                stream.chunks.clear();
+                                stream.dropped_prefix = false;
+                            }
                             stream.push_chunk(chunk);
                             this.preview_error = None;
                         }
@@ -1029,13 +1021,14 @@ impl SearchView {
     }
 
     fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+        if self.results.is_empty() || self.query_gen.published.is_none() {
             return;
         }
         let clamped = idx.min(self.results.len() - 1);
         if clamped != self.selected_idx {
             self.selected_idx = clamped;
-            self.result_scroll.scroll_to_item(clamped, ScrollStrategy::Top);
+            self.result_scroll
+                .scroll_to_item(clamped, ScrollStrategy::Top);
             if self.mode == SearchMode::Full && self.show_preview {
                 self.schedule_preview(true, cx);
             }
@@ -1044,17 +1037,28 @@ impl SearchView {
     }
 
     fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.query_gen.published.is_none() || self.rename_target.is_some() {
+            return;
+        }
         let Some(item) = self.results.get(self.selected_idx).cloned() else {
             return;
         };
         if let Some(cmd_id) = item.command_id {
-            if let Err(err) =
-                self.controller
-                    .execute_command(&cmd_id, item.payload.as_deref(), cx)
-            {
-                self.status_message = Some(err.to_string());
-                cx.notify();
-            }
+            // Core commands may toggle this same window. Leave its update first,
+            // then check that the originating query still owns the action.
+            let controller = self.controller.clone();
+            let generation = self.query_gen.requested;
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let current = weak.read_with(cx, |this, _| this.query_gen.accepts(generation));
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+                if let Err(err) = controller.execute_command(&cmd_id, item.payload.as_deref(), cx) {
+                    let _ =
+                        weak.update(cx, |this, cx| this.set_status_message(err.to_string(), cx));
+                }
+            });
             return;
         }
         if let Some(entry) = item.file_entry
@@ -1069,11 +1073,15 @@ impl SearchView {
 
     fn run_context_action(
         &mut self,
+        generation: u64,
         action_id: &str,
         entry: &FileEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
+            return;
+        }
         tracing::debug!(action_id, path = %entry.path, "executing context menu action");
         if action_id == CMD_FILE_RENAME {
             let current_name = entry.name.clone();
@@ -1111,14 +1119,23 @@ impl SearchView {
             return;
         };
         let new_name = self.rename_input_state.read(cx).value().to_string();
-        match self.controller.rename_file(&entry, new_name.trim(), cx) {
-            Ok(_) => {
-                self.status_message = Some(format!("已重命名为：{}", new_name.trim()));
-            }
-            Err(err) => {
-                self.status_message = Some(err.to_string());
-            }
-        }
+        let new_name = new_name.trim().to_owned();
+        let task = self.controller.rename_file(entry, new_name.clone(), cx);
+        self.status_message = Some("正在重命名…".to_owned());
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.status_message = Some(match result {
+                    Ok(_) => {
+                        this.refresh_search(cx);
+                        format!("已重命名为：{new_name}")
+                    }
+                    Err(err) => err.to_string(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
         self.input_state
             .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -1157,8 +1174,9 @@ impl Render for SearchView {
         };
 
         let selected_entry = self
-            .results
-            .get(self.selected_idx)
+            .query_gen
+            .published
+            .and_then(|_| self.results.get(self.selected_idx))
             .and_then(|item| item.file_entry.clone());
 
         let status_summary = if self.index_stats.is_paused {
@@ -1181,7 +1199,9 @@ impl Render for SearchView {
             )
         };
 
-        let status_left = if let Some(ref msg) = self.status_message {
+        let status_left = if self.query_gen.published.is_none() {
+            "搜索中…".to_owned()
+        } else if let Some(ref msg) = self.status_message {
             msg.clone()
         } else if is_full {
             status_summary
@@ -1191,6 +1211,7 @@ impl Render for SearchView {
 
         let view_entity = cx.entity().clone();
         let item_sizes = self.result_item_sizes.clone();
+        let pending = self.query_gen.published.is_none();
         let is_results_empty = self.results.is_empty();
 
         div()
@@ -1298,13 +1319,13 @@ impl Render for SearchView {
                                     cx,
                                 )
                                 .small()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_preview = !this.show_preview;
-                                    if this.show_preview {
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.show_preview = !this.show_preview;
                                         this.schedule_preview(false, cx);
-                                    }
-                                    cx.notify();
-                                })),
+                                        cx.notify();
+                                    },
+                                )),
                             )
                         })
                     })
@@ -1391,102 +1412,93 @@ impl Render for SearchView {
                                             .text_color(muted),
                                     ),
                                 )
-                                .children(FileCategory::all_filters().iter().copied().map(
-                                    |cat| {
-                                        let active = self.selected_category == cat;
-                                        let count = self.category_counts.get(cat);
-                                        let row_bg = if active {
-                                            accent.opacity(0.14)
-                                        } else {
-                                            bg
-                                        };
-                                        let label_color = if active { accent } else { fg };
-                                        let cat_idx = cat as usize;
-                                        div()
-                                            .id(("cat-filter", cat_idx))
-                                            .px_2p5()
-                                            .py_1p5()
-                                            .rounded_full()
-                                            .bg(row_bg)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.selected_category = cat;
-                                                this.selected_idx = 0;
-                                                this.schedule_search(false, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                Label::new(cat.label())
-                                                    .id(("cat-filter-label", cat_idx))
-                                                    .text_sm()
-                                                    .text_color(label_color),
-                                            )
-                                            .child(
-                                                Label::new(count.to_string())
-                                                    .id(("cat-filter-count", cat_idx))
-                                                    .text_xs()
-                                                    .text_color(muted),
-                                            )
-                                    },
-                                )),
+                                .children(FileCategory::all_filters().iter().copied().map(|cat| {
+                                    let active = self.selected_category == cat;
+                                    let count = self.category_counts.get(cat);
+                                    let row_bg = if active { accent.opacity(0.14) } else { bg };
+                                    let label_color = if active { accent } else { fg };
+                                    let cat_idx = cat as usize;
+                                    div()
+                                        .id(("cat-filter", cat_idx))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(row_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_category = cat;
+                                            this.selected_idx = 0;
+                                            this.rename_target = None;
+                                            this.result_scroll
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            this.schedule_search(false, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Label::new(cat.label())
+                                                .id(("cat-filter-label", cat_idx))
+                                                .text_sm()
+                                                .text_color(label_color),
+                                        )
+                                        .child(
+                                            Label::new(count.to_string())
+                                                .id(("cat-filter-count", cat_idx))
+                                                .text_xs()
+                                                .text_color(muted),
+                                        )
+                                })),
                         )
                     })
                     // Center results column
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .w_full()
-                                    .pt_1p5()
-                                    .when(is_results_empty && is_empty_query, |el| {
-                                        el.child(empty_state(
-                                            "开始搜索",
-                                            "输入关键词或拼音开始搜索文件与应用",
-                                        ))
-                                    })
-                                    .when(is_results_empty && !is_empty_query, |el| {
-                                        el.child(empty_state(
-                                            "未找到匹配项",
-                                            "试试更短的关键词、拼音全拼或首字母",
-                                        ))
-                                    })
-                                    .when(!is_results_empty, |el| {
-                                        el.child(
-                                            v_virtual_list(
-                                                view_entity,
-                                                "search-results-vlist",
-                                                item_sizes,
-                                                move |this, range, _window, cx| {
-                                                    let mut rows = Vec::with_capacity(range.len());
-                                                    for idx in range {
-                                                        if let Some(item) =
-                                                            this.results.get(idx).cloned()
-                                                        {
-                                                            rows.push(this.render_result_row(
-                                                                idx,
-                                                                item,
-                                                                path_max_chars,
-                                                                cx,
-                                                            ));
-                                                        }
+                        div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .pt_1p5()
+                                .when(!pending && is_results_empty && is_empty_query, |el| {
+                                    el.child(empty_state(
+                                        "开始搜索",
+                                        "输入关键词或拼音开始搜索文件与应用",
+                                    ))
+                                })
+                                .when(!pending && is_results_empty && !is_empty_query, |el| {
+                                    el.child(empty_state(
+                                        "未找到匹配项",
+                                        "试试更短的关键词、拼音全拼或首字母",
+                                    ))
+                                })
+                                .when(!pending && !is_results_empty, |el| {
+                                    el.child(
+                                        v_virtual_list(
+                                            view_entity,
+                                            "search-results-vlist",
+                                            item_sizes,
+                                            move |this, range, _window, cx| {
+                                                let mut rows = Vec::with_capacity(range.len());
+                                                for idx in range {
+                                                    if let Some(item) =
+                                                        this.results.get(idx).cloned()
+                                                    {
+                                                        rows.push(this.render_result_row(
+                                                            idx,
+                                                            item,
+                                                            path_max_chars,
+                                                            cx,
+                                                        ));
                                                     }
-                                                    rows
-                                                },
-                                            )
-                                            .track_scroll(&self.result_scroll),
+                                                }
+                                                rows
+                                            },
                                         )
-                                    }),
-                            ),
+                                        .track_scroll(&self.result_scroll),
+                                    )
+                                }),
+                        ),
                     )
                     // Right preview panel (Full mode, auto-hidden when preview module is inactive)
                     .when(preview_visible, |el| {
@@ -1494,35 +1506,44 @@ impl Render for SearchView {
                     }),
             )
             // Bottom status bar
-            .child(
-                StatusBar::new()
-                    .left(status_left)
-                    .when(is_full, |bar| {
-                        bar.right("↑↓ 选择 · Enter 打开 · 右键 菜单 · Esc 收起")
-                    }),
-            )
+            .child(StatusBar::new().left(status_left).when(is_full, |bar| {
+                bar.right("↑↓ 选择 · Enter 打开 · 右键 菜单 · Esc 收起")
+            }))
     }
 }
 
 impl SearchView {
-    fn insert_app_icon_cache(&mut self, path: String, source: Option<ImageSource>) {
+    fn insert_app_icon_cache(&mut self, path: String, source: Option<ImageSource>, cx: &mut App) {
+        if let Some(source) = &source {
+            claim_image(source, cx);
+        }
         if let Some(slot) = self.app_icon_cache.get_mut(&path) {
-            *slot = source;
+            if let Some(previous) = std::mem::replace(slot, source) {
+                release_image(&previous, cx);
+            }
             return;
         }
         while self.app_icon_cache.len() >= APP_ICON_CACHE_MAX_ENTRIES {
             let Some(oldest) = self.app_icon_order.pop_front() else {
+                for source in self.app_icon_cache.values().flatten() {
+                    release_image(source, cx);
+                }
                 self.app_icon_cache.clear();
                 break;
             };
-            self.app_icon_cache.remove(&oldest);
+            if let Some(Some(source)) = self.app_icon_cache.remove(&oldest) {
+                release_image(&source, cx);
+            }
         }
         self.app_icon_order.push_back(path.clone());
         self.app_icon_cache.insert(path, source);
     }
 
     fn queue_app_icon_fetch(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.app_icon_cache.contains_key(&path) || !self.app_icon_inflight.insert(path.clone()) {
+        if self.app_icon_inflight.len() >= 16
+            || self.app_icon_cache.contains_key(&path)
+            || !self.app_icon_inflight.insert(path.clone())
+        {
             return;
         }
         let thumbnails = Arc::clone(&self.controller.services().thumbnails);
@@ -1542,7 +1563,7 @@ impl SearchView {
             };
             let _ = weak.update(cx, |this, cx| {
                 this.app_icon_inflight.remove(&path);
-                this.insert_app_icon_cache(path, loaded);
+                this.insert_app_icon_cache(path, loaded, cx);
                 cx.notify();
             });
         })
@@ -1563,6 +1584,7 @@ impl SearchView {
         let muted = theme.muted_foreground;
         let accent = theme.primary;
 
+        let generation = self.query_gen.requested;
         let selected = idx == self.selected_idx;
         let hovered = self.hovered_idx == Some(idx);
         let row_bg = if selected {
@@ -1632,6 +1654,9 @@ impl SearchView {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if !this.query_gen.accepts(generation) {
+                    return;
+                }
                 this.select_index(idx, cx);
                 if ev.click_count() >= 2 {
                     this.activate_selected(cx);
@@ -1640,6 +1665,9 @@ impl SearchView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
+                    if !this.query_gen.accepts(generation) {
+                        return;
+                    }
                     this.select_index(idx, cx);
                 }),
             )
@@ -1686,13 +1714,12 @@ impl SearchView {
                         let is_delete = cmd == CMD_FILE_DELETE;
                         let entry_c = entry.clone();
                         let weak_c = weak.clone();
-                        let mut popup_item = PopupMenuItem::new(act.label).on_click(
-                            move |_, window, cx| {
+                        let mut popup_item =
+                            PopupMenuItem::new(act.label).on_click(move |_, window, cx| {
                                 let _ = weak_c.update(cx, |this, cx| {
-                                    this.run_context_action(&cmd, &entry_c, window, cx);
+                                    this.run_context_action(generation, &cmd, &entry_c, window, cx);
                                 });
-                            },
-                        );
+                            });
                         if is_delete {
                             popup_item = popup_item.danger();
                         }
@@ -1729,7 +1756,7 @@ impl SearchView {
                             .accessibility_label(a11y_label)
                             .on_click(move |_, window, cx| {
                                 let _ = weak_c.update(cx, |this, cx| {
-                                    this.run_context_action(&cmd, &entry_c, window, cx);
+                                    this.run_context_action(generation, &cmd, &entry_c, window, cx);
                                 });
                             }),
                         );
@@ -1750,7 +1777,9 @@ impl SearchView {
                                     PopupMenuItem::new(resolved.action.label.clone()).on_click(
                                         move |_, window, cx| {
                                             let _ = weak_c.update(cx, |this, cx| {
-                                                this.run_context_action(&cmd, &entry_c, window, cx);
+                                                this.run_context_action(
+                                                    generation, &cmd, &entry_c, window, cx,
+                                                );
                                             });
                                         },
                                     ),
@@ -1782,6 +1811,8 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let generation = self.query_gen.requested;
+        let preview_generation = self.preview_gen;
         let theme = cx.theme();
         let tokens = design_tokens(cx);
         let bg = theme.background;
@@ -1907,30 +1938,34 @@ impl SearchView {
                                     primary_button("preview-open-btn", "打开", cx)
                                         .small()
                                         .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = this.controller.execute_file_action(
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.preview_gen != preview_generation {
+                                                return;
+                                            }
+                                            this.run_context_action(
+                                                generation,
                                                 CMD_FILE_OPEN,
                                                 &open_entry,
+                                                window,
                                                 cx,
-                                            ) {
-                                                this.status_message = Some(err.to_string());
-                                                cx.notify();
-                                            }
+                                            );
                                         })),
                                 )
                                 .child(
                                     tonal_button("preview-reveal-btn", "打开所在位置", cx)
                                         .small()
                                         .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(err) = this.controller.execute_file_action(
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.preview_gen != preview_generation {
+                                                return;
+                                            }
+                                            this.run_context_action(
+                                                generation,
                                                 CMD_FILE_REVEAL,
                                                 &reveal_entry,
+                                                window,
                                                 cx,
-                                            ) {
-                                                this.status_message = Some(err.to_string());
-                                                cx.notify();
-                                            }
+                                            );
                                         })),
                                 ),
                         )
@@ -1977,6 +2012,10 @@ impl SearchView {
             }
         }
 
+        if let Some(ref stream) = self.text_stream {
+            return self.render_text_stream(stream, mono_font, fg, muted, cx);
+        }
+
         if let Some(ref err) = self.preview_error {
             return div()
                 .w_full()
@@ -1990,10 +2029,6 @@ impl SearchView {
                         .text_color(muted),
                 )
                 .into_any_element();
-        }
-
-        if let Some(ref stream) = self.text_stream {
-            return self.render_text_stream(stream, mono_font, fg, muted, cx);
         }
 
         let img_id = SharedString::from(format!("preview-img-{}", self.preview_gen));
@@ -2153,6 +2188,7 @@ impl SearchView {
         muted: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let generation = self.preview_gen;
         let first_offset = stream.first_offset();
         let loaded_end = stream.loaded_end();
         let total_size = stream.total_size;
@@ -2217,8 +2253,11 @@ impl SearchView {
                             ghost_button("preview-stream-top-btn", "回到开头", cx)
                                 .xsmall()
                                 .disabled(loading_next)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reload_text_stream_from_start(cx);
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.preview_gen != generation {
+                                        return;
+                                    }
+                                    this.load_text_chunk(true, cx);
                                 })),
                         ),
                 )
@@ -2252,6 +2291,14 @@ impl SearchView {
                     .flex()
                     .flex_col()
                     .gap_1p5()
+                    .when_some(self.preview_error.as_ref(), |el, error| {
+                        el.child(
+                            Label::new(format!("读取失败：{error}，请重试"))
+                                .id("preview-stream-error")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                    })
                     .when(total_size > 0, |el| {
                         el.child(progress_bar("preview-stream-progress", pct))
                     })
@@ -2268,8 +2315,11 @@ impl SearchView {
                         .small()
                         .w_full()
                         .disabled(loading_next)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.load_next_text_chunk(cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.preview_gen != generation {
+                                return;
+                            }
+                            this.load_text_chunk(false, cx);
                         }))
                         .into_any_element()
                     } else {
@@ -2293,4 +2343,26 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}…", &s[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResultGeneration;
+
+    #[test]
+    fn stale_rows_are_rejected_during_debounce_and_after_replacement() {
+        let mut query = ResultGeneration::default();
+        query.request(10);
+        assert!(query.publish(10));
+        assert!(query.accepts(10));
+        query.request(11);
+        assert!(!query.accepts(10));
+        assert!(!query.accepts(11));
+        assert!(!query.publish(10));
+        assert!(query.publish(11));
+        assert!(!query.accepts(10));
+        assert!(query.accepts(11));
+        assert!(!query.publish(10));
+        assert!(query.accepts(11));
+    }
 }

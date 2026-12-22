@@ -351,14 +351,8 @@ mod tests {
 
     #[test]
     fn path_transforms_handle_drive_roots_and_quotes() {
-        assert_eq!(
-            PathActionKind::Name.transform(r"D:\"),
-            r"D:\"
-        );
-        assert_eq!(
-            PathActionKind::ParentDir.transform(r"D:\"),
-            r"D:\"
-        );
+        assert_eq!(PathActionKind::Name.transform(r"D:\"), r"D:\");
+        assert_eq!(PathActionKind::ParentDir.transform(r"D:\"), r"D:\");
         assert_eq!(
             PathActionKind::QuotedPath.transform(r#"C:\dir\a "b".txt"#),
             r#""C:\dir\a \"b\".txt""#

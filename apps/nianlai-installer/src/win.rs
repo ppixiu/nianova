@@ -19,8 +19,7 @@ pub const SERVICE_NAME: &str = "NianlaiIndexd";
 pub const AUTOLAUNCH_VALUE_NAME: &str = "Nianlai";
 
 #[cfg(windows)]
-const UNINSTALL_REG_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Nianlai";
+const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Nianlai";
 #[cfg(windows)]
 const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
@@ -205,7 +204,10 @@ pub fn paths_equal_case_insensitive(a: &Path, b: &Path) -> bool {
 
 /// Returns `true` iff `candidate` equals `dir` or is located underneath `dir`.
 pub fn path_is_inside_dir(candidate: &Path, dir: &Path) -> bool {
-    is_same_or_descendant(&normalize_for_compare(candidate), &normalize_for_compare(dir))
+    is_same_or_descendant(
+        &normalize_for_compare(candidate),
+        &normalize_for_compare(dir),
+    )
 }
 
 /// Returns `true` when `path` lies inside `%ProgramFiles%`, `%ProgramFiles(x86)%`, or
@@ -337,9 +339,12 @@ pub fn start_menu_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
 }
 
 pub fn remove_shortcuts(scope: InstallScope) {
-    for path in [desktop_shortcut_path(scope), start_menu_shortcut_path(scope)]
-        .into_iter()
-        .flatten()
+    for path in [
+        desktop_shortcut_path(scope),
+        start_menu_shortcut_path(scope),
+    ]
+    .into_iter()
+    .flatten()
     {
         if path.is_file() {
             let _ = fs::remove_file(&path);
@@ -357,7 +362,11 @@ pub fn is_safe_cmd_arg_path(path: &Path) -> bool {
 
 /// Quotes a single Windows command-line argument following `CommandLineToArgvW` rules.
 pub fn quote_win_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"')) {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
         return arg.to_owned();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -819,7 +828,11 @@ mod platform {
         let u16_len = (actual_bytes as usize) / size_of::<u16>();
         let slice = &buf[..u16_len.min(buf.len())];
         let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        Some(OsString::from_wide(&slice[..end]).to_string_lossy().into_owned())
+        Some(
+            OsString::from_wide(&slice[..end])
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     fn detect_install_in_registry(scope: InstallScope) -> Option<ExistingInstall> {
@@ -827,7 +840,13 @@ mod platform {
         let mut hkey: HKEY = ptr::null_mut();
         // SAFETY: opening Uninstall subkey read-only.
         let status = unsafe {
-            RegOpenKeyExW(scope_root_key(scope), subkey_w.as_ptr(), 0, KEY_READ, &mut hkey)
+            RegOpenKeyExW(
+                scope_root_key(scope),
+                subkey_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
         };
         if status != ERROR_SUCCESS {
             return None;
@@ -972,9 +991,7 @@ mod platform {
             RegCloseKey(hkey);
         }
         if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
-            bail!(
-                "RegDeleteValueW({AUTOLAUNCH_VALUE_NAME}) failed with Win32 error {del_status}"
-            );
+            bail!("RegDeleteValueW({AUTOLAUNCH_VALUE_NAME}) failed with Win32 error {del_status}");
         }
         Ok(())
     }
@@ -1559,8 +1576,12 @@ mod tests {
         assert!(is_safe_cmd_arg_path(Path::new(
             r"C:\Users\alice\AppData\Local\Programs\nianlai\uninstall.exe"
         )));
-        assert!(!is_safe_cmd_arg_path(Path::new(r"C:\bad&dir\uninstall.exe")));
-        assert!(!is_safe_cmd_arg_path(Path::new(r"C:\bad%dir\uninstall.exe")));
+        assert!(!is_safe_cmd_arg_path(Path::new(
+            r"C:\bad&dir\uninstall.exe"
+        )));
+        assert!(!is_safe_cmd_arg_path(Path::new(
+            r"C:\bad%dir\uninstall.exe"
+        )));
 
         assert!(is_protected_system_path(Path::new(
             r"C:\Program Files\nianlai"
@@ -1591,14 +1612,21 @@ mod tests {
         let qc_sample = "[SC] QueryServiceConfig SUCCESS\n        BINARY_PATH_NAME   : \"C:\\Program Files\\nianlai\\nianlai-indexd.exe\" --service --pipe-name foo\n";
         assert_eq!(
             parse_sc_qc_binary_path(qc_sample),
-            Some(PathBuf::from(r"C:\Program Files\nianlai\nianlai-indexd.exe"))
+            Some(PathBuf::from(
+                r"C:\Program Files\nianlai\nianlai-indexd.exe"
+            ))
         );
-        let qc_unquoted = "        BINARY_PATH_NAME   : C:\\nianlai\\nianlai-indexd.exe --service\n";
+        let qc_unquoted =
+            "        BINARY_PATH_NAME   : C:\\nianlai\\nianlai-indexd.exe --service\n";
         assert_eq!(
             parse_sc_qc_binary_path(qc_unquoted),
             Some(PathBuf::from(r"C:\nianlai\nianlai-indexd.exe"))
         );
-        assert!(parse_sc_query_is_running("        STATE              : 4  RUNNING\n"));
-        assert!(!parse_sc_query_is_running("        STATE              : 1  STOPPED\n"));
+        assert!(parse_sc_query_is_running(
+            "        STATE              : 4  RUNNING\n"
+        ));
+        assert!(!parse_sc_query_is_running(
+            "        STATE              : 1  STOPPED\n"
+        ));
     }
 }

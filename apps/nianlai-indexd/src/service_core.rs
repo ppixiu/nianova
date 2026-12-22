@@ -16,14 +16,13 @@ use nianlai_index::{
     rule_diff_to_dto,
 };
 use nianlai_ipc::{
-    CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
-    IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto,
-    read_frame, write_frame,
+    CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto, IpcFrameError,
+    PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto, read_frame, write_frame,
 };
 use nianlai_platform::{
     PlatformIpcListener, PlatformIpcStream, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnSnapshot,
-    UsnUnavailableReason, read_ntfs_usn_changes, snapshot_ntfs_volume,
+    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent,
+    UsnSnapshot, UsnUnavailableReason, read_ntfs_usn_changes,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -109,6 +108,8 @@ struct IndexdState {
     pending_rebuild: AtomicBool,
     stop_flag: AtomicBool,
     rebuild_gen: AtomicU64,
+    capture_cancel: Mutex<Arc<AtomicBool>>,
+    query_gen: AtomicU64,
     active_rebuilds: Arc<AtomicUsize>,
     rebuild_lock: Mutex<()>,
     lifecycle_lock: Mutex<()>,
@@ -120,7 +121,7 @@ struct IndexdState {
     #[cfg(test)]
     rebuild_count: AtomicUsize,
     #[cfg(test)]
-    disable_usn_for_test: AtomicBool,
+    rebuild_gate: Mutex<Option<RebuildGate>>,
     usn_workers: Mutex<HashMap<String, UsnWorker>>,
     volumes: RwLock<VolumeLayout>,
     fallback_engine: FallbackIndexEngine,
@@ -148,6 +149,8 @@ impl IndexdState {
             pending_rebuild: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             rebuild_gen: AtomicU64::new(0),
+            capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            query_gen: AtomicU64::new(0),
             active_rebuilds: Arc::new(AtomicUsize::new(0)),
             rebuild_lock: Mutex::new(()),
             lifecycle_lock: Mutex::new(()),
@@ -159,7 +162,7 @@ impl IndexdState {
             #[cfg(test)]
             rebuild_count: AtomicUsize::new(0),
             #[cfg(test)]
-            disable_usn_for_test: AtomicBool::new(false),
+            rebuild_gate: Mutex::new(None),
             usn_workers: Mutex::new(HashMap::new()),
             volumes: RwLock::new(VolumeLayout::default()),
             fallback_engine,
@@ -170,12 +173,47 @@ impl IndexdState {
     fn capture_ntfs_snapshot(
         &self,
         volume_root: &str,
+        generation: u64,
     ) -> std::result::Result<UsnSnapshot, UsnUnavailableReason> {
-        #[cfg(test)]
-        if self.disable_usn_for_test.load(Ordering::Acquire) {
-            return Err(UsnUnavailableReason::AccessDenied);
+        let cancelled = self.capture_cancel.lock().clone();
+        if !self.rebuild_is_current(generation) || cancelled.load(Ordering::Acquire) {
+            return Err(UsnUnavailableReason::Io("cancelled".into()));
         }
-        snapshot_ntfs_volume(volume_root, Some(&self.stop_flag))
+        // Unit tests must never enumerate the host MFT, even on elevated CI runners.
+        #[cfg(test)]
+        {
+            let _ = volume_root;
+            Err(UsnUnavailableReason::AccessDenied)
+        }
+        #[cfg(not(test))]
+        nianlai_platform::snapshot_ntfs_volume(volume_root, Some(&cancelled))
+    }
+
+    fn cancel_queries(&self) -> u64 {
+        self.query_gen.fetch_add(1, Ordering::AcqRel);
+        self.fallback_engine.next_query_gen()
+    }
+
+    fn rebuild_is_current(&self, generation: u64) -> bool {
+        !self.stop_flag.load(Ordering::Acquire)
+            && !self.paused.load(Ordering::Acquire)
+            && self.rebuild_gen.load(Ordering::Acquire) == generation
+    }
+
+    // Call under lifecycle_lock. A paused request invalidates the current build
+    // immediately and leaves exactly one rebuild pending for resume.
+    fn request_rebuild(self: &Arc<Self>) {
+        let generation = self.rebuild_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // Abort an obsolete ioctl enumeration at its next batch boundary.
+        let mut token = self.capture_cancel.lock();
+        token.store(true, Ordering::Release);
+        *token = Arc::new(AtomicBool::new(false));
+        drop(token);
+        let paused = self.paused.load(Ordering::Acquire);
+        self.pending_rebuild.store(paused, Ordering::Release);
+        if !paused && !self.stop_flag.load(Ordering::Acquire) && !self.roots.read().is_empty() {
+            self.spawn_full_rebuild_with_gen(generation);
+        }
     }
 
     fn store_usn_counts(&self, files: usize, dirs: usize) {
@@ -212,8 +250,7 @@ impl IndexdState {
                 let parsed = dedup_roots(validated);
                 let workers_to_join = {
                     let _life = self.lifecycle_lock.lock();
-                    let is_same = *self.roots.read() == parsed;
-                    if is_same
+                    if same_roots(&self.roots.read(), &parsed)
                         && (self.paused.load(Ordering::Acquire)
                             || !self.volumes.read().statuses.is_empty()
                             || self.active_rebuilds.load(Ordering::Acquire) > 0
@@ -222,27 +259,15 @@ impl IndexdState {
                         return IndexResponse::Ack;
                     }
                     *self.roots.write() = parsed;
-                    let next_gen = self.rebuild_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                    if self.paused.load(Ordering::Acquire) {
-                        self.pending_rebuild.store(true, Ordering::Release);
-                        let taken = self.take_and_signal_all_usn_workers();
-                        {
-                            let mut layout = self.volumes.write();
-                            layout.usn_volumes.clear();
-                            layout.fallback_roots.clear();
-                            layout.statuses.clear();
-                        }
-                        self.usn_store.write().clear();
-                        self.store_usn_counts(0, 0);
-                        self.clear_fallback_engine();
-                        taken
-                    } else {
-                        self.pending_rebuild.store(false, Ordering::Release);
-                        if !self.stop_flag.load(Ordering::Acquire) {
-                            self.spawn_full_rebuild_with_gen(next_gen);
-                        }
-                        Vec::new()
-                    }
+                    self.cancel_queries();
+                    let taken = self.take_and_signal_all_usn_workers();
+                    *self.volumes.write() = VolumeLayout::default();
+                    *self.usn_store.write() = IndexStore::new();
+                    self.store_usn_counts(0, 0);
+                    self.usn_last_updated_ts.store(0, Ordering::Release);
+                    self.clear_fallback_engine();
+                    self.request_rebuild();
+                    taken
                 };
                 for mut worker in workers_to_join {
                     worker.join();
@@ -265,19 +290,16 @@ impl IndexdState {
             IndexRequest::SetPaused { paused } => {
                 let _life = self.lifecycle_lock.lock();
                 let prev = self.paused.swap(paused, Ordering::AcqRel);
-                self.fallback_engine.set_paused(paused);
                 if paused {
-                    if prev != paused && self.active_rebuilds.load(Ordering::Acquire) > 0 {
-                        self.rebuild_gen.fetch_add(1, Ordering::AcqRel);
-                        self.pending_rebuild.store(true, Ordering::Release);
+                    self.fallback_engine.set_paused(true);
+                    if !prev && self.active_rebuilds.load(Ordering::Acquire) > 0 {
+                        self.request_rebuild();
                     }
                 } else if prev {
                     if self.pending_rebuild.swap(false, Ordering::AcqRel) {
-                        if !self.stop_flag.load(Ordering::Acquire) {
-                            let next_gen = self.rebuild_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                            self.spawn_full_rebuild_with_gen(next_gen);
-                        }
+                        self.request_rebuild();
                     } else {
+                        self.fallback_engine.set_paused(false);
                         self.wake_usn_workers();
                     }
                 }
@@ -285,15 +307,7 @@ impl IndexdState {
             }
             IndexRequest::TriggerRescan => {
                 let _life = self.lifecycle_lock.lock();
-                if self.paused.load(Ordering::Acquire) {
-                    self.pending_rebuild.store(true, Ordering::Release);
-                } else {
-                    self.pending_rebuild.store(false, Ordering::Release);
-                    if !self.stop_flag.load(Ordering::Acquire) {
-                        let next_gen = self.rebuild_gen.fetch_add(1, Ordering::AcqRel) + 1;
-                        self.spawn_full_rebuild_with_gen(next_gen);
-                    }
-                }
+                self.request_rebuild();
                 IndexResponse::Ack
             }
             IndexRequest::Query {
@@ -324,7 +338,9 @@ impl IndexdState {
             }
         };
 
-        let (diff, should_rescan_usn, affected_usn_vols) = {
+        let life = self.lifecycle_lock.lock();
+        let mut stopped = Vec::new();
+        let (diff, rebuild, affected) = {
             let mut excl_guard = self.exclusion.write();
             if excl_guard.0 == next {
                 return IndexResponse::ExclusionsApplied(RuleDiffDto {
@@ -335,12 +351,29 @@ impl IndexdState {
                     newly_excluded_count: 0,
                 });
             }
+            self.cancel_queries();
             let diff = excl_guard.0.diff(&next);
+            let backend_changed =
+                excl_guard.0.max_file_size_bytes.is_some() != next.max_file_size_bytes.is_some();
             excl_guard.0 = next.clone();
             excl_guard.1 = Arc::clone(&new_matcher);
 
             let mut total_pruned = 0usize;
-            if diff.has_additions {
+            // USN_RECORD_V2 omits file length. Never trust its placeholder zero
+            // when a size limit is enabled, including while indexing is paused.
+            if backend_changed && next.max_file_size_bytes.is_some() {
+                stopped = self.take_and_signal_all_usn_workers();
+                let mut layout = self.volumes.write();
+                layout.usn_volumes.clear();
+                layout
+                    .statuses
+                    .retain(|status| matches!(status, VolumeBackendStatusDto::DirFallback { .. }));
+                let mut store = self.usn_store.write();
+                total_pruned += store.len();
+                *store = IndexStore::new();
+                self.store_usn_counts(0, 0);
+                self.usn_last_updated_ts.store(0, Ordering::Release);
+            } else if diff.has_additions {
                 let (pruned, fc, dc) = {
                     let mut store = self.usn_store.write();
                     let pruned = store.prune(&new_matcher);
@@ -375,22 +408,24 @@ impl IndexdState {
             let mut diff = diff;
             diff.newly_excluded_count = total_pruned;
 
-            let should_rescan = !self.paused.load(Ordering::Acquire)
-                && (diff.needs_full_rescan || !diff.removed_dirs.is_empty());
-            let affected = if should_rescan {
+            let rebuild = backend_changed || self.active_rebuilds.load(Ordering::Acquire) > 0;
+            let affected = if !rebuild && (diff.needs_full_rescan || !diff.removed_dirs.is_empty())
+            {
                 self.affected_usn_volumes(&diff)
             } else {
                 Vec::new()
             };
-            (diff, should_rescan, affected)
+            (diff, rebuild, affected)
         };
 
-        if should_rescan_usn && !affected_usn_vols.is_empty() {
-            let _life = self.lifecycle_lock.lock();
-            if !self.stop_flag.load(Ordering::Acquire) && !self.paused.load(Ordering::Acquire) {
-                let expected_gen = self.rebuild_gen.load(Ordering::Acquire);
-                self.spawn_usn_volume_rebuild(affected_usn_vols, expected_gen);
-            }
+        if rebuild || (!affected.is_empty() && self.paused.load(Ordering::Acquire)) {
+            self.request_rebuild();
+        } else if !affected.is_empty() && !self.stop_flag.load(Ordering::Acquire) {
+            self.spawn_usn_volume_rebuild(affected, self.rebuild_gen.load(Ordering::Acquire));
+        }
+        drop(life);
+        for mut worker in stopped {
+            worker.join();
         }
 
         IndexResponse::ExclusionsApplied(rule_diff_to_dto(&diff))
@@ -435,14 +470,14 @@ impl IndexdState {
         let fb_stats = self.fallback_engine.stats();
         let file_count = usn_files + if has_fallback { fb_stats.file_count } else { 0 };
         let dir_count = usn_dirs + if has_fallback { fb_stats.dir_count } else { 0 };
-        let last_updated_ts = self
-            .usn_last_updated_ts
-            .load(Ordering::Acquire)
-            .max(if has_fallback {
-                fb_stats.last_updated_ts
-            } else {
-                0
-            });
+        let last_updated_ts =
+            self.usn_last_updated_ts
+                .load(Ordering::Acquire)
+                .max(if has_fallback {
+                    fb_stats.last_updated_ts
+                } else {
+                    0
+                });
         let is_scanning = self.active_rebuilds.load(Ordering::Acquire) > 0
             || (has_fallback && fb_stats.is_scanning);
         let mode = if is_paused {
@@ -473,9 +508,19 @@ impl IndexdState {
         let limit = limit.min(MAX_QUERY_LIMIT);
         mru_boost.truncate(MAX_MRU_BOOST);
 
-        let (has_usn, has_fb) = {
+        let (has_usn, has_fb, generation, fb_gen) = {
+            let _life = self.lifecycle_lock.lock();
+            if self.stop_flag.load(Ordering::Acquire) {
+                return (Vec::new(), CategoryCountsDto::default());
+            }
+            let fb_gen = self.cancel_queries();
             let layout = self.volumes.read();
-            (!layout.usn_volumes.is_empty(), !layout.fallback_roots.is_empty())
+            (
+                !layout.usn_volumes.is_empty(),
+                !layout.fallback_roots.is_empty(),
+                self.query_gen.load(Ordering::Acquire),
+                fb_gen,
+            )
         };
         if !has_usn && !has_fb {
             return (Vec::new(), CategoryCountsDto::default());
@@ -484,7 +529,6 @@ impl IndexdState {
         let mru_map: HashMap<String, i64> = mru_boost.into_iter().collect();
 
         if !has_usn {
-            let fb_gen = self.fallback_engine.next_query_gen();
             let (items, counts) = self
                 .fallback_engine
                 .search_with_scores(query, category, limit, &mru_map, fb_gen)
@@ -499,11 +543,18 @@ impl IndexdState {
             return (hits, category_counts_to_dto(counts));
         }
 
-        let dummy_gen = AtomicU64::new(1);
         let (usn_items, usn_counts) = {
             let store = self.usn_store.read();
             self.search_engine
-                .search_with_scores(&store, query, category, limit, &mru_map, &dummy_gen, 1)
+                .search_with_scores(
+                    &store,
+                    query,
+                    category,
+                    limit,
+                    &mru_map,
+                    &self.query_gen,
+                    generation,
+                )
                 .unwrap_or_default()
         };
 
@@ -518,12 +569,14 @@ impl IndexdState {
             return (hits, category_counts_to_dto(usn_counts));
         }
 
-        let fb_gen = self.fallback_engine.next_query_gen();
         let (fb_items, fb_counts) = self
             .fallback_engine
             .search_with_scores(query, category, limit, &mru_map, fb_gen)
             .unwrap_or_default();
 
+        if self.query_gen.load(Ordering::Acquire) != generation {
+            return (Vec::new(), CategoryCountsDto::default());
+        }
         let (hits, counts) = merge_scored_hits(usn_items, usn_counts, fb_items, fb_counts, limit);
         (hits, category_counts_to_dto(counts))
     }
@@ -559,36 +612,22 @@ impl IndexdState {
         #[cfg(test)]
         self.rebuild_count.fetch_add(1, Ordering::AcqRel);
 
-        let roots = self.roots.read().clone();
-        if roots.is_empty() {
-            let old_workers = {
-                let _life = self.lifecycle_lock.lock();
-                if self.stop_flag.load(Ordering::Acquire)
-                    || self.paused.load(Ordering::Acquire)
-                    || self.rebuild_gen.load(Ordering::Acquire) != my_gen
-                {
-                    return;
-                }
-                self.usn_store.write().clear();
-                self.store_usn_counts(0, 0);
-                {
-                    let mut layout = self.volumes.write();
-                    layout.usn_volumes.clear();
-                    layout.fallback_roots.clear();
-                    layout.statuses.clear();
-                }
-                let prev = self.take_and_signal_all_usn_workers();
-                self.clear_fallback_engine();
-                prev
-            };
-            for mut worker in old_workers {
-                worker.join();
-            }
-            return;
+        #[cfg(test)]
+        if let Some(gate) = self.rebuild_gate.lock().take() {
+            gate.block();
         }
-
+        let roots = self.roots.read().clone();
         let groups = split_roots_by_volume(&roots);
-        let mut usn_snapshots = Vec::new();
+        let (needs_size, matcher) = {
+            let config = self.exclusion.read();
+            (
+                config.0.max_file_size_bytes.is_some(),
+                Arc::clone(&config.1),
+            )
+        };
+        // Consume each raw MFT before enumerating the next volume.
+        let mut fresh_store = IndexStore::new();
+        let mut built_volumes = Vec::new();
         let mut fallback_roots = Vec::new();
         let mut statuses = Vec::new();
 
@@ -600,33 +639,48 @@ impl IndexdState {
                 return;
             }
             match vol_opt {
-                Some(volume_root) => {
-                    match self.capture_ntfs_snapshot(&volume_root) {
-                        Ok(snapshot) => {
-                            info!(
-                                volume = %volume_root,
-                                entries = snapshot.entries.len(),
-                                "captured NTFS USN/MFT volume snapshot"
-                            );
-                            statuses.push(VolumeBackendStatusDto::UsnMft {
-                                volume: volume_root.clone(),
-                            });
-                            usn_snapshots.push((volume_root, vol_roots, snapshot));
-                        }
-                        Err(reason) => {
-                            debug!(
-                                volume = %volume_root,
-                                reason = %reason,
-                                "NTFS USN unavailable; using directory fallback"
-                            );
-                            statuses.push(VolumeBackendStatusDto::DirFallback {
-                                volume: volume_root,
-                                reason: reason.to_string(),
-                            });
-                            fallback_roots.extend(vol_roots);
-                        }
-                    }
+                Some(volume_root) if needs_size => {
+                    statuses.push(VolumeBackendStatusDto::DirFallback {
+                        volume: volume_root,
+                        reason: "file size limit requires directory metadata".into(),
+                    });
+                    fallback_roots.extend(vol_roots);
                 }
+                Some(volume_root) => match self.capture_ntfs_snapshot(&volume_root, my_gen) {
+                    Ok(snapshot) => {
+                        info!(
+                            volume = %volume_root,
+                            entries = snapshot.entries.len(),
+                            "captured NTFS USN/MFT volume snapshot"
+                        );
+                        statuses.push(VolumeBackendStatusDto::UsnMft {
+                            volume: volume_root.clone(),
+                        });
+                        if !self.rebuild_is_current(my_gen) {
+                            return;
+                        }
+                        let cursor = snapshot.cursor.clone();
+                        let index = UsnVolumeIndex::from_snapshot(
+                            snapshot,
+                            &vol_roots,
+                            &matcher,
+                            &mut fresh_store,
+                        );
+                        built_volumes.push((volume_root, vol_roots, index, cursor));
+                    }
+                    Err(reason) => {
+                        debug!(
+                            volume = %volume_root,
+                            reason = %reason,
+                            "NTFS USN unavailable; using directory fallback"
+                        );
+                        statuses.push(VolumeBackendStatusDto::DirFallback {
+                            volume: volume_root,
+                            reason: reason.to_string(),
+                        });
+                        fallback_roots.extend(vol_roots);
+                    }
+                },
                 None => {
                     for root in &vol_roots {
                         statuses.push(VolumeBackendStatusDto::DirFallback {
@@ -641,38 +695,12 @@ impl IndexdState {
 
         statuses.sort_by(|a, b| status_sort_key(a).cmp(status_sort_key(b)));
 
-        // Build the replacement arena completely outside `usn_store.write()` and `lifecycle_lock`
-        // so `GetStatus` and `Query` remain responsive during large MFT snapshot builds.
-        let matcher_at_start = Arc::clone(&self.exclusion.read().1);
-        let mut fresh_store = IndexStore::new();
-        let mut built_volumes = Vec::with_capacity(usn_snapshots.len());
-        for (volume_root, vol_roots, snapshot) in usn_snapshots {
-            if self.stop_flag.load(Ordering::Acquire)
-                || self.paused.load(Ordering::Acquire)
-                || self.rebuild_gen.load(Ordering::Acquire) != my_gen
-            {
-                return;
-            }
-            let cursor = snapshot.cursor.clone();
-            let usn_index =
-                UsnVolumeIndex::from_snapshot(snapshot, &vol_roots, &matcher_at_start, &mut fresh_store);
-            built_volumes.push((volume_root, vol_roots, usn_index, cursor));
-        }
-
         let old_workers = {
             let _life = self.lifecycle_lock.lock();
-            if self.stop_flag.load(Ordering::Acquire)
-                || self.paused.load(Ordering::Acquire)
-                || self.rebuild_gen.load(Ordering::Acquire) != my_gen
-            {
+            if !self.rebuild_is_current(my_gen) {
                 return;
             }
-
-            let current_matcher = Arc::clone(&self.exclusion.read().1);
-            if !Arc::ptr_eq(&matcher_at_start, &current_matcher) {
-                fresh_store.prune(&current_matcher);
-            }
-
+            self.cancel_queries();
             let (fc, dc) = {
                 let mut store = self.usn_store.write();
                 *store = fresh_store;
@@ -684,21 +712,21 @@ impl IndexdState {
             let mut new_workers = HashMap::new();
             for (volume_root, vol_roots, usn_index, cursor) in built_volumes {
                 usn_volume_roots.insert(volume_root.clone(), vol_roots.clone());
-                if let Some(worker) = self.spawn_usn_worker(
-                    volume_root.clone(),
-                    vol_roots,
-                    usn_index,
-                    cursor,
-                    my_gen,
-                ) {
+                if let Some(worker) =
+                    self.spawn_usn_worker(volume_root.clone(), vol_roots, usn_index, cursor, my_gen)
+                {
                     new_workers.insert(volume_root, worker);
                 }
             }
 
-            if !usn_volume_roots.is_empty() {
-                self.usn_last_updated_ts
-                    .store(now_unix_ts(), Ordering::Release);
-            }
+            self.usn_last_updated_ts.store(
+                if usn_volume_roots.is_empty() {
+                    0
+                } else {
+                    now_unix_ts()
+                },
+                Ordering::Release,
+            );
 
             {
                 let mut layout = self.volumes.write();
@@ -715,7 +743,7 @@ impl IndexdState {
             if fallback_roots.is_empty() {
                 self.clear_fallback_engine();
             } else {
-                self.fallback_engine.set_paused(false);
+                self.fallback_engine.sync_paused_only(false);
                 self.fallback_engine.start_full_scan(fallback_roots);
             }
             prev.into_values().collect::<Vec<_>>()
@@ -726,7 +754,7 @@ impl IndexdState {
         }
     }
 
-    fn spawn_usn_volume_rebuild(self: &Arc<Self>, volumes: Vec<String>, expected_gen: u64) {
+    fn spawn_usn_volume_rebuild(self: &Arc<Self>, volumes: Vec<String>, expected_gen: u64) -> bool {
         self.active_rebuilds.fetch_add(1, Ordering::AcqRel);
         let state = Arc::clone(self);
         let spawn_res = std::thread::Builder::new()
@@ -738,10 +766,14 @@ impl IndexdState {
                 state.run_usn_volume_rebuild(volumes, expected_gen);
             });
         match spawn_res {
-            Ok(handle) => self.push_rebuild_handle(handle),
+            Ok(handle) => {
+                self.push_rebuild_handle(handle);
+                true
+            }
             Err(err) => {
                 self.active_rebuilds.fetch_sub(1, Ordering::AcqRel);
                 warn!("failed to spawn USN volume rescan thread: {err}");
+                false
             }
         }
     }
@@ -766,107 +798,75 @@ impl IndexdState {
             return;
         }
 
-        // Snapshot all affected volumes without holding lifecycle/store locks.
-        let mut rebuilt = Vec::new();
-        let mut failed = Vec::new();
         for (volume_root, vol_roots) in current_usn {
-            if self.stop_flag.load(Ordering::Acquire)
-                || self.paused.load(Ordering::Acquire)
-                || self.rebuild_gen.load(Ordering::Acquire) != expected_gen
-            {
+            if !self.rebuild_is_current(expected_gen) {
                 return;
             }
-            match self.capture_ntfs_snapshot(&volume_root) {
-                Ok(snapshot) => rebuilt.push((volume_root, vol_roots, snapshot)),
-                Err(reason) => failed.push((volume_root, vol_roots, reason)),
+            let snapshot = self.capture_ntfs_snapshot(&volume_root, expected_gen);
+            if !self.rebuild_is_current(expected_gen) {
+                return;
             }
-        }
-
-        if self.stop_flag.load(Ordering::Acquire)
-            || self.paused.load(Ordering::Acquire)
-            || self.rebuild_gen.load(Ordering::Acquire) != expected_gen
-        {
-            return;
-        }
-
-        // Stop and join affected workers outside `lifecycle_lock`.
-        let affected_names: Vec<String> = rebuilt
-            .iter()
-            .map(|(v, _, _)| v.clone())
-            .chain(failed.iter().map(|(v, _, _)| v.clone()))
-            .collect();
-        self.stop_specific_usn_workers(&affected_names);
-
-        let _life = self.lifecycle_lock.lock();
-        if self.stop_flag.load(Ordering::Acquire)
-            || self.paused.load(Ordering::Acquire)
-            || self.rebuild_gen.load(Ordering::Acquire) != expected_gen
-        {
-            return;
-        }
-
-        let matcher = Arc::clone(&self.exclusion.read().1);
-        let mut new_workers = Vec::new();
-        let (fc, dc) = {
+            // Worker joins must be outside lifecycle_lock. A superseding rebuild
+            // always replaces all workers, including the one stopped here.
+            self.stop_specific_usn_workers(std::slice::from_ref(&volume_root));
+            let _life = self.lifecycle_lock.lock();
+            if !self.rebuild_is_current(expected_gen) {
+                return;
+            }
+            self.cancel_queries();
+            let matcher = Arc::clone(&self.exclusion.read().1);
             let mut store = self.usn_store.write();
-            for (volume_root, vol_roots, snapshot) in rebuilt {
-                for root in &vol_roots {
-                    store.remove_path(root);
-                }
+            for root in &vol_roots {
+                store.remove_path(root);
+            }
+            let result = snapshot.map(|snapshot| {
                 let cursor = snapshot.cursor.clone();
-                let usn_index =
+                let index =
                     UsnVolumeIndex::from_snapshot(snapshot, &vol_roots, &matcher, &mut store);
-                if let Some(worker) = self.spawn_usn_worker(
-                    volume_root.clone(),
-                    vol_roots,
-                    usn_index,
-                    cursor,
-                    expected_gen,
-                ) {
-                    new_workers.push((volume_root, worker));
+                (index, cursor)
+            });
+            self.store_usn_counts(store.len(), store.dir_count());
+            drop(store);
+            self.usn_last_updated_ts
+                .store(now_unix_ts(), Ordering::Release);
+            match result {
+                Ok((index, cursor)) => {
+                    if let Some(worker) = self.spawn_usn_worker(
+                        volume_root.clone(),
+                        vol_roots,
+                        index,
+                        cursor,
+                        expected_gen,
+                    ) {
+                        self.usn_workers.lock().insert(volume_root, worker);
+                    }
+                }
+                Err(reason) => {
+                    self.move_to_fallback(&volume_root, &vol_roots, reason.to_string());
                 }
             }
-            for (_, vol_roots, _) in &failed {
-                for root in vol_roots {
-                    store.remove_path(root);
-                }
-            }
-            (store.len(), store.dir_count())
-        };
-        self.store_usn_counts(fc, dc);
-        self.usn_last_updated_ts
-            .store(now_unix_ts(), Ordering::Release);
+        }
+    }
 
+    /// Called under lifecycle_lock. A successful handoff retires this poller:
+    /// the replacement snapshot supplies both a complete subtree and a new cursor.
+    fn apply_usn_batch(
+        self: &Arc<Self>,
+        index: &mut UsnVolumeIndex,
+        events: &[UsnRecordEvent],
+        generation: u64,
+    ) -> bool {
+        let matcher = Arc::clone(&self.exclusion.read().1);
         {
-            let mut workers = self.usn_workers.lock();
-            for (vol, worker) in new_workers {
-                workers.insert(vol, worker);
+            let mut store = self.usn_store.write();
+            if index.apply_events(events, &matcher, &mut store) {
+                self.store_usn_counts(store.len(), store.dir_count());
+                self.usn_last_updated_ts
+                    .store(now_unix_ts(), Ordering::Release);
             }
         }
-
-        if !failed.is_empty() {
-            let updated_fallback_roots = {
-                let mut layout = self.volumes.write();
-                for (volume_root, vol_roots, reason) in failed {
-                    layout.usn_volumes.remove(&volume_root);
-                    set_volume_status_fallback(
-                        &mut layout.statuses,
-                        &volume_root,
-                        reason.to_string(),
-                    );
-                    layout.fallback_roots.extend(vol_roots);
-                }
-                layout
-                    .statuses
-                    .sort_by(|a, b| status_sort_key(a).cmp(status_sort_key(b)));
-                layout.fallback_roots = dedup_roots(std::mem::take(&mut layout.fallback_roots));
-                layout.fallback_roots.clone()
-            };
-            if !updated_fallback_roots.is_empty() {
-                self.fallback_engine.set_paused(false);
-                self.fallback_engine.start_full_scan(updated_fallback_roots);
-            }
-        }
+        index.needs_refresh()
+            && self.spawn_usn_volume_rebuild(vec![index.volume_root().to_owned()], generation)
     }
 
     fn spawn_usn_worker(
@@ -911,22 +911,17 @@ impl IndexdState {
 
                     match read_ntfs_usn_changes(&volume_root, &cursor, USN_REASON_MASK) {
                         Ok((next_cursor, events)) => {
-                            cursor = next_cursor;
-                            if !events.is_empty() {
-                                let matcher = Arc::clone(&state.exclusion.read().1);
-                                let (changed, fc, dc) = {
-                                    let mut store = state.usn_store.write();
-                                    let changed =
-                                        usn_index.apply_events(&events, &matcher, &mut store);
-                                    (changed, store.len(), store.dir_count())
-                                };
-                                if changed {
-                                    state.store_usn_counts(fc, dc);
-                                    state
-                                        .usn_last_updated_ts
-                                        .store(now_unix_ts(), Ordering::Release);
+                            if !events.is_empty() || usn_index.needs_refresh() {
+                                let _life = state.lifecycle_lock.lock();
+                                if worker_stop.load(Ordering::Acquire) || !state.rebuild_is_current(my_gen) {
+                                    // Do not advance the cursor while paused. Resume replays the batch.
+                                    continue;
+                                }
+                                if state.apply_usn_batch(&mut usn_index, &events, my_gen) {
+                                    break;
                                 }
                             }
+                            cursor = next_cursor;
                         }
                         Err(reason) => {
                             if matches!(reason, UsnUnavailableReason::JournalInactive) {
@@ -979,6 +974,11 @@ impl IndexdState {
             return;
         }
 
+        self.move_to_fallback(volume_root, vol_roots, reason);
+    }
+
+    fn move_to_fallback(&self, volume_root: &str, vol_roots: &[PathBuf], reason: String) {
+        self.cancel_queries();
         let updated_fallback_roots = {
             let mut layout = self.volumes.write();
             if layout.usn_volumes.remove(volume_root).is_none() {
@@ -1004,8 +1004,10 @@ impl IndexdState {
             layout.fallback_roots.clone()
         };
 
-        if !self.paused.load(Ordering::Acquire) && !updated_fallback_roots.is_empty() {
-            self.fallback_engine.set_paused(false);
+        if self.paused.load(Ordering::Acquire) {
+            self.pending_rebuild.store(true, Ordering::Release);
+        } else if !updated_fallback_roots.is_empty() {
+            self.fallback_engine.sync_paused_only(false);
             self.fallback_engine.start_full_scan(updated_fallback_roots);
         }
     }
@@ -1076,6 +1078,8 @@ impl IndexdState {
         let workers = {
             let _life = self.lifecycle_lock.lock();
             self.stop_flag.store(true, Ordering::Release);
+            self.capture_cancel.lock().store(true, Ordering::Release);
+            self.cancel_queries();
             self.rebuild_gen.fetch_add(1, Ordering::AcqRel);
             let taken = self.take_and_signal_all_usn_workers();
             self.fallback_engine.stop();
@@ -1106,17 +1110,6 @@ pub struct IndexdServer {
 }
 
 impl IndexdServer {
-    /// Forces the directory-fallback backend in unit tests so elevated runners
-    /// (e.g. GitHub Actions `windows-latest`) do not enumerate the entire `C:\`
-    /// `$MFT` when indexing a small `TempDir`.
-    #[cfg(test)]
-    pub(crate) fn without_usn(self) -> Self {
-        self.state
-            .disable_usn_for_test
-            .store(true, Ordering::Release);
-        self
-    }
-
     /// Binds a new IPC listener using `config`.
     pub fn bind(config: IndexdConfig) -> Result<Self> {
         let listener = PlatformIpcListener::bind(&config.pipe_name, config.allowed_sid.as_deref())
@@ -1354,10 +1347,7 @@ fn merge_scored_hits(
                     *existing_score = score;
                     *existing_item = item;
                 } else {
-                    decrement_category(
-                        &mut counts,
-                        item.file_entry.as_ref().map(|e| e.category),
-                    );
+                    decrement_category(&mut counts, item.file_entry.as_ref().map(|e| e.category));
                 }
             }
             None => {
@@ -1370,7 +1360,13 @@ fn merge_scored_hits(
     merged.sort_by(|(a_item, a_score), (b_item, b_score)| {
         b_score
             .cmp(a_score)
-            .then_with(|| a_item.title.chars().count().cmp(&b_item.title.chars().count()))
+            .then_with(|| {
+                a_item
+                    .title
+                    .chars()
+                    .count()
+                    .cmp(&b_item.title.chars().count())
+            })
             .then_with(|| a_item.title.cmp(&b_item.title))
     });
     merged.truncate(limit);
@@ -1539,9 +1535,8 @@ fn normalize_match_key(raw: &str) -> String {
         }
     }
     replaced = collapsed;
-    let is_drive_root = replaced.len() == 3
-        && replaced.as_bytes()[1] == b':'
-        && replaced.as_bytes()[2] == b'/';
+    let is_drive_root =
+        replaced.len() == 3 && replaced.as_bytes()[1] == b':' && replaced.as_bytes()[2] == b'/';
     if replaced.len() > 1 && !is_drive_root {
         while replaced.ends_with('/') {
             replaced.pop();
@@ -1566,20 +1561,36 @@ fn is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {
         .is_some_and(|rest| ancestor_norm.ends_with('/') || rest.starts_with('/'))
 }
 
+fn same_roots(current: &[PathBuf], next: &[PathBuf]) -> bool {
+    if current.len() != next.len() {
+        return false;
+    }
+    let current: HashSet<_> = current
+        .iter()
+        .map(|root| normalize_match_key(&root.to_string_lossy()))
+        .collect();
+    next.iter()
+        .all(|root| current.contains(&normalize_match_key(&root.to_string_lossy())))
+}
+
 fn dedup_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     if roots.len() <= 1 {
         return roots;
     }
-    let mut seen = HashSet::new();
-    let mut deduped = Vec::with_capacity(roots.len());
+    let mut kept: Vec<(String, PathBuf)> = Vec::with_capacity(roots.len());
     for root in roots {
         let key = normalize_match_key(&root.to_string_lossy());
-        if key.is_empty() || !seen.insert(key) {
+        if key.is_empty()
+            || kept
+                .iter()
+                .any(|(parent, _)| is_same_or_descendant(&key, parent))
+        {
             continue;
         }
-        deduped.push(root);
+        kept.retain(|(existing, _)| !is_same_or_descendant(existing, &key));
+        kept.push((key, root));
     }
-    deduped
+    kept.into_iter().map(|(_, root)| root).collect()
 }
 
 fn now_unix_ts() -> i64 {
@@ -1590,589 +1601,6 @@ fn now_unix_ts() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_windows_drive_root_parses_standard_and_extended_paths() {
-        assert_eq!(extract_windows_drive_root(r"d:\Docs"), Some("D:\\".into()));
-        assert_eq!(extract_windows_drive_root(r"c:/Work/a"), Some("C:\\".into()));
-        assert_eq!(extract_windows_drive_root(r"e:"), Some("E:\\".into()));
-        assert_eq!(
-            extract_windows_drive_root(r"\\?\F:\Projects"),
-            Some("F:\\".into())
-        );
-        assert_eq!(extract_windows_drive_root(r"\\server\share"), None);
-        assert_eq!(extract_windows_drive_root(r"\\?\UNC\server\share"), None);
-        assert_eq!(extract_windows_drive_root("/tmp/docs"), None);
-        assert_eq!(extract_windows_drive_root("relative"), None);
-    }
-
-    #[test]
-    fn split_roots_groups_case_insensitively_by_volume() {
-        let roots = vec![
-            PathBuf::from(r"d:\Docs"),
-            PathBuf::from(r"c:\Users"),
-            PathBuf::from(r"D:\Projects"),
-            PathBuf::from(r"\\server\share"),
-        ];
-        let groups = split_roots_by_volume(&roots);
-        if cfg!(windows) {
-            assert_eq!(groups.len(), 3);
-            assert_eq!(groups[0].0.as_deref(), Some("D:\\"));
-            assert_eq!(groups[0].1.len(), 2);
-            assert_eq!(groups[1].0.as_deref(), Some("C:\\"));
-            assert_eq!(groups[2].0, None);
-        } else {
-            assert_eq!(groups.len(), 1);
-            assert_eq!(groups[0].0, None);
-            assert_eq!(groups[0].1.len(), 4);
-        }
-    }
-
-    #[test]
-    fn merge_scored_hits_dedups_and_decrements_counts() {
-        let entry = nianlai_ext_sdk::FileEntry {
-            id: 1,
-            name: "report.docx".into(),
-            path: r"D:\Docs\report.docx".into(),
-            parent_dir: r"D:\Docs".into(),
-            extension: "docx".into(),
-            category: FileCategory::Document,
-            size_bytes: 100,
-            modified_ts: 1,
-            is_dir: false,
-            is_hidden: false,
-            is_system: false,
-        };
-        let item_a = SearchResultItem {
-            id: "file:1".into(),
-            title: "report.docx".into(),
-            subtitle: r"D:\Docs".into(),
-            kind_label: "文档".into(),
-            icon_key: None,
-            file_entry: Some(entry.clone()),
-            command_id: None,
-            payload: None,
-            score: 500,
-            is_top_row: false,
-            source_name: "index".into(),
-        };
-        let mut item_b = item_a.clone();
-        item_b.id = "file:2".into();
-        let mut c1 = CategoryCounts::default();
-        c1.inc(FileCategory::Document);
-        let mut c2 = CategoryCounts::default();
-        c2.inc(FileCategory::Document);
-
-        let (hits, merged_counts) =
-            merge_scored_hits(vec![(item_a, 500)], c1, vec![(item_b, 900)], c2, 10);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].score, 900);
-        assert_eq!(merged_counts.all, 1);
-        assert_eq!(merged_counts.document, 1);
-    }
-
-    #[test]
-    fn e2e_connect_scan_pinyin_query_exclusion_pause_malformed_and_fallback_reconnect() {
-        use std::io::Write;
-        use std::time::Instant;
-
-        use nianlai_ext_sdk::FileEntry;
-        use nianlai_index::{ExclusionRule, ExclusionRuleKind, HybridIndexEngine, IndexMode};
-        use tempfile::TempDir;
-
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let pipe_name = format!(
-            "nianlai.indexd.test.{}.{}",
-            std::process::id(),
-            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-
-        let tmp = TempDir::new().unwrap();
-        let temp_root = tmp.path().to_path_buf();
-        std::fs::write(temp_root.join("季度报告.docx"), b"report").unwrap();
-        std::fs::write(temp_root.join("notes.txt"), b"notes").unwrap();
-        std::fs::write(temp_root.join("temp.log"), b"log").unwrap();
-
-        let fake_app = FileEntry {
-            id: 0,
-            name: "DemoApp.exe".into(),
-            path: r"C:\Apps\DemoApp.exe".into(),
-            parent_dir: r"C:\Apps".into(),
-            extension: "exe".into(),
-            category: FileCategory::App,
-            size_bytes: 1024,
-            modified_ts: 1_766_000_000,
-            is_dir: false,
-            is_hidden: false,
-            is_system: false,
-        };
-
-        // 2. Start IndexdServer on background thread with unique pipe name.
-        let mut server = IndexdServer::bind(IndexdConfig {
-            pipe_name: pipe_name.clone(),
-            allowed_sid: None,
-        })
-        .unwrap()
-        .without_usn()
-        .start_background()
-        .unwrap();
-
-        // 2b. Verify a malformed frame closes only the bad client and leaves the server healthy
-        // (run before HybridIndexEngine holds the single instance in non-elevated recycle mode).
-        {
-            let mut bad_client = PlatformIpcStream::connect(&pipe_name, 1_000).unwrap();
-            bad_client.write_all(b"BAD!xxxxxx").unwrap();
-            bad_client.flush().unwrap();
-            let mut reply = [0u8; 16];
-            let read_res = std::io::Read::read(&mut bad_client, &mut reply);
-            assert!(matches!(read_res, Ok(0) | Err(_)));
-        }
-        std::thread::sleep(Duration::from_millis(30));
-
-        // 3. Create HybridIndexEngine with short intervals.
-        let cfg = ExclusionConfig {
-            rules: Vec::new(),
-            exclude_hidden: false,
-            exclude_system: true,
-            max_file_size_bytes: None,
-        };
-        let engine = HybridIndexEngine::with_intervals(
-            cfg.clone(),
-            Some(pipe_name.clone()),
-            Duration::from_millis(100),
-            Duration::from_millis(150),
-            Duration::from_millis(300),
-        )
-        .unwrap();
-
-        // 4. Register StatusCallback and start scan + set local apps.
-        let transitions = Arc::new(AtomicUsize::new(0));
-        let transitions_cb = Arc::clone(&transitions);
-        engine.set_status_callback(Arc::new(move || {
-            transitions_cb.fetch_add(1, Ordering::AcqRel);
-        }));
-        engine.start_full_scan(vec![temp_root]);
-        engine.set_apps(vec![fake_app]);
-
-        // 5. Wait until ServiceConnected and file_count >= 3, with non-empty volume_statuses.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let stats = engine.stats();
-            if stats.mode == IndexMode::ServiceConnected
-                && stats.file_count >= 3
-                && !engine.volume_statuses().is_empty()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let connected_stats = engine.stats();
-        assert_eq!(connected_stats.mode, IndexMode::ServiceConnected);
-        assert!(
-            connected_stats.file_count >= 3,
-            "expected >= 3 indexed files, got {}",
-            connected_stats.file_count
-        );
-        assert!(
-            !engine.volume_statuses().is_empty(),
-            "expected non-empty volume_statuses"
-        );
-        assert_eq!(engine.service_version().as_deref(), Some(SERVICE_VERSION));
-
-        // 6. Verify pinyin query finds 季度报告.docx and empty query includes fake_app.
-        let mru = HashMap::new();
-        let g1 = engine.next_query_gen();
-        let (py_hits, _) = engine
-            .search("jidubaogao", FileCategory::All, 20, &mru, g1)
-            .unwrap();
-        assert!(
-            py_hits.iter().any(|h| h.title == "季度报告.docx"),
-            "expected pinyin hit for 季度报告.docx, got {:?}",
-            py_hits.iter().map(|h| &h.title).collect::<Vec<_>>()
-        );
-
-        let g2 = engine.next_query_gen();
-        let (empty_hits, _) = engine
-            .search("", FileCategory::All, 20, &mru, g2)
-            .unwrap();
-        assert!(
-            empty_hits.iter().any(|h| h.title == "DemoApp.exe"),
-            "expected empty query to include local fake_app, got {:?}",
-            empty_hits.iter().map(|h| &h.title).collect::<Vec<_>>()
-        );
-
-        let g_log_before = engine.next_query_gen();
-        let (log_before, _) = engine
-            .search("temp.log", FileCategory::All, 20, &mru, g_log_before)
-            .unwrap();
-        assert!(
-            log_before.iter().any(|h| h.title == "temp.log"),
-            "expected temp.log before exclusion"
-        );
-
-        // 7. Apply exclusion rule removing .log files immediately.
-        let mut tighter = cfg;
-        tighter.rules.push(ExclusionRule {
-            id: "exclude-log".into(),
-            kind: ExclusionRuleKind::Extension,
-            pattern: "log".into(),
-            enabled: true,
-            source_pack: None,
-        });
-        let diff = engine.apply_exclusion_config(tighter).unwrap();
-        assert!(diff.has_additions);
-        assert_eq!(diff.newly_excluded_count, 1);
-
-        let g_log_after = engine.next_query_gen();
-        let (log_after, _) = engine
-            .search("temp.log", FileCategory::All, 20, &mru, g_log_after)
-            .unwrap();
-        assert!(
-            log_after.is_empty(),
-            "expected temp.log to be excluded immediately, got {:?}",
-            log_after.iter().map(|h| &h.title).collect::<Vec<_>>()
-        );
-
-        // 8. Pause and resume round-trip.
-        engine.set_paused(true);
-        assert_eq!(engine.stats().mode, IndexMode::Paused);
-        engine.set_paused(false);
-        assert_eq!(engine.stats().mode, IndexMode::ServiceConnected);
-
-        // 9. Confirm service still answers queries cleanly after the earlier malformed client.
-        let g_after_bad = engine.next_query_gen();
-        let (still_ok, _) = engine
-            .search("notes.txt", FileCategory::All, 20, &mru, g_after_bad)
-            .unwrap();
-        assert!(
-            still_ok.iter().any(|h| h.title == "notes.txt"),
-            "server must remain healthy after malformed client frame"
-        );
-
-        // 10. Stop and drop server (releasing the Named Pipe handle) -> wait for FallbackDirIndex
-        // and verify callback + fallback query.
-        let transitions_before_stop = transitions.load(Ordering::Acquire);
-        server.stop();
-        drop(server);
-        let fallback_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < fallback_deadline {
-            let stats = engine.stats();
-            if stats.mode == IndexMode::FallbackDirIndex
-                && !stats.is_scanning
-                && stats.file_count >= 2
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert_eq!(engine.stats().mode, IndexMode::FallbackDirIndex);
-        assert!(
-            transitions.load(Ordering::Acquire) > transitions_before_stop,
-            "expected StatusCallback to fire on disconnect/fallback"
-        );
-        let g_fb = engine.next_query_gen();
-        let (fb_hits, _) = engine
-            .search("jidubaogao", FileCategory::All, 20, &mru, g_fb)
-            .unwrap();
-        assert!(
-            fb_hits.iter().any(|h| h.title == "季度报告.docx"),
-            "expected fallback pinyin search to find 季度报告.docx"
-        );
-
-        // 11. Restart a new server on the same pipe name -> reconnects to ServiceConnected.
-        let mut restarted = IndexdServer::bind(IndexdConfig {
-            pipe_name,
-            allowed_sid: None,
-        })
-        .unwrap()
-        .without_usn()
-        .start_background()
-        .unwrap();
-        let reconnect_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < reconnect_deadline {
-            if engine.stats().mode == IndexMode::ServiceConnected {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert_eq!(engine.stats().mode, IndexMode::ServiceConnected);
-
-        // 12. Clean shutdown.
-        engine.stop();
-        restarted.stop();
-    }
-
-    #[test]
-    fn validate_index_root_rejects_unc_device_and_relative_paths() {
-        for bad in [
-            "",
-            "   ",
-            "relative\\dir",
-            r"\\server\share",
-            r"\\?\UNC\server\share",
-            r"\\.\COM1",
-            r"\\?\Volume{abc}\",
-            "D:",
-            "C:\0bad",
-        ] {
-            assert!(
-                validate_index_root(bad).is_err(),
-                "expected validate_index_root to reject {bad:?}"
-            );
-        }
-
-        if cfg!(windows) {
-            assert_eq!(validate_index_root(r"D:\").unwrap(), PathBuf::from(r"D:\"));
-            assert_eq!(
-                validate_index_root(r"D:\Work").unwrap(),
-                PathBuf::from(r"D:\Work")
-            );
-            assert_eq!(
-                validate_index_root(r"\\?\D:\Work").unwrap(),
-                PathBuf::from(r"\\?\D:\Work")
-            );
-        }
-    }
-
-    #[test]
-    fn query_with_usize_max_limit_is_clamped_safely() {
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(100);
-        let pipe_name = format!(
-            "nianlai.indexd.limit.{}.{}",
-            std::process::id(),
-            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut server = IndexdServer::bind(IndexdConfig {
-            pipe_name: pipe_name.clone(),
-            allowed_sid: None,
-        })
-        .unwrap()
-        .start_background()
-        .unwrap();
-
-        let mut client = PlatformIpcStream::connect(&pipe_name, 1_000).unwrap();
-        let req = IndexRequest::Query {
-            request_id: 7,
-            query: "notes".into(),
-            category: FileCategory::All,
-            limit: usize::MAX,
-            mru_boost: Vec::new(),
-        };
-        write_frame(&mut client, &req).unwrap();
-        let resp: IndexResponse = read_frame(&mut client).unwrap();
-        assert!(matches!(
-            resp,
-            IndexResponse::QueryResult { request_id: 7, .. }
-        ));
-
-        // Also confirm SetRoots validation rejects UNC paths and oversized lists over IPC.
-        write_frame(
-            &mut client,
-            &IndexRequest::SetRoots {
-                roots: vec![r"\\server\share".into()],
-            },
-        )
-        .unwrap();
-        let err_resp: IndexResponse = read_frame(&mut client).unwrap();
-        assert!(matches!(
-            err_resp,
-            IndexResponse::Error { ref code, .. } if code == "invalid_root"
-        ));
-
-        write_frame(
-            &mut client,
-            &IndexRequest::SetRoots {
-                roots: (0..=MAX_ROOTS).map(|i| format!(r"C:\r{i}")).collect(),
-            },
-        )
-        .unwrap();
-        let too_many_roots: IndexResponse = read_frame(&mut client).unwrap();
-        assert!(matches!(
-            too_many_roots,
-            IndexResponse::Error { ref code, .. } if code == "too_many_roots"
-        ));
-
-        drop(client);
-        server.stop();
-    }
-
-    #[test]
-    fn stop_during_active_rebuild_does_not_hang_or_restart_scan() {
-        use std::time::Instant;
-        use tempfile::TempDir;
-
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(200);
-        let pipe_name = format!(
-            "nianlai.indexd.stop.{}.{}",
-            std::process::id(),
-            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp = TempDir::new().unwrap();
-        for i in 0..50 {
-            std::fs::write(tmp.path().join(format!("file_{i}.txt")), b"x").unwrap();
-        }
-
-        let mut server = IndexdServer::bind(IndexdConfig {
-            pipe_name: pipe_name.clone(),
-            allowed_sid: None,
-        })
-        .unwrap()
-        .start_background()
-        .unwrap();
-
-        let mut client = PlatformIpcStream::connect(&pipe_name, 1_000).unwrap();
-        write_frame(
-            &mut client,
-            &IndexRequest::SetRoots {
-                roots: vec![tmp.path().to_string_lossy().into_owned()],
-            },
-        )
-        .unwrap();
-        let ack: IndexResponse = read_frame(&mut client).unwrap();
-        assert_eq!(ack, IndexResponse::Ack);
-        drop(client);
-
-        let started = Instant::now();
-        server.stop();
-        assert!(
-            started.elapsed() < Duration::from_secs(6),
-            "stop() took too long: {:?}",
-            started.elapsed()
-        );
-        assert!(server.server.state.stop_flag.load(Ordering::Acquire));
-        assert_eq!(
-            server.server.state.active_rebuilds.load(Ordering::Acquire),
-            0
-        );
-        assert!(!server.server.state.fallback_engine.stats().is_scanning);
-    }
-
-    #[test]
-    fn idempotent_set_roots_and_exclusions_do_not_rebuild_and_status_matches() {
-        use std::time::Instant;
-        use nianlai_index::exclusion_config_to_dto;
-        use tempfile::TempDir;
-
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(300);
-        let pipe_name = format!(
-            "nianlai.indexd.idem.{}.{}",
-            std::process::id(),
-            PIPE_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join("alpha.txt"), b"alpha").unwrap();
-        std::fs::write(tmp.path().join("beta.txt"), b"beta").unwrap();
-        let root = tmp.path().to_string_lossy().into_owned();
-
-        let mut server = IndexdServer::bind(IndexdConfig {
-            pipe_name: pipe_name.clone(),
-            allowed_sid: None,
-        })
-        .unwrap()
-        .without_usn()
-        .start_background()
-        .unwrap();
-
-        let mut client = PlatformIpcStream::connect(&pipe_name, 1_000).unwrap();
-        write_frame(
-            &mut client,
-            &IndexRequest::SetRoots {
-                roots: vec![root.clone()],
-            },
-        )
-        .unwrap();
-        assert_eq!(read_frame::<_, IndexResponse>(&mut client).unwrap(), IndexResponse::Ack);
-
-        let initial_status = {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                write_frame(&mut client, &IndexRequest::GetStatus).unwrap();
-                match read_frame::<_, IndexResponse>(&mut client).unwrap() {
-                    IndexResponse::Status(s) if !s.is_scanning && s.file_count >= 2 => break s,
-                    _ if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    other => panic!("timed out waiting for initial scan, last={other:?}"),
-                }
-            }
-        };
-        let initial_rebuilds = server.server.state.rebuild_count.load(Ordering::Acquire);
-        assert_eq!(initial_rebuilds, 1);
-
-        let same_excl = exclusion_config_to_dto(&ExclusionConfig {
-            rules: Vec::new(),
-            exclude_hidden: false,
-            exclude_system: true,
-            max_file_size_bytes: None,
-        });
-
-        // Re-sending identical SetRoots and SetExclusions twice must be complete no-ops.
-        for _ in 0..2 {
-            write_frame(
-                &mut client,
-                &IndexRequest::SetRoots {
-                    roots: vec![root.clone()],
-                },
-            )
-            .unwrap();
-            assert_eq!(read_frame::<_, IndexResponse>(&mut client).unwrap(), IndexResponse::Ack);
-
-            write_frame(
-                &mut client,
-                &IndexRequest::SetExclusions {
-                    config: same_excl.clone(),
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                read_frame::<_, IndexResponse>(&mut client).unwrap(),
-                IndexResponse::ExclusionsApplied(RuleDiffDto {
-                    has_additions: false,
-                    has_removals: false,
-                    needs_full_rescan: false,
-                    removed_dirs: Vec::new(),
-                    newly_excluded_count: 0,
-                })
-            );
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            server.server.state.rebuild_count.load(Ordering::Acquire),
-            initial_rebuilds,
-            "idempotent SetRoots/SetExclusions must not trigger rebuild"
-        );
-        write_frame(&mut client, &IndexRequest::GetStatus).unwrap();
-        let after_status = match read_frame::<_, IndexResponse>(&mut client).unwrap() {
-            IndexResponse::Status(s) => s,
-            other => panic!("expected Status, got {other:?}"),
-        };
-        assert_eq!(after_status.file_count, initial_status.file_count);
-        assert_eq!(after_status.dir_count, initial_status.dir_count);
-
-        // Explicit TriggerRescan must still increment rebuild_count.
-        write_frame(&mut client, &IndexRequest::TriggerRescan).unwrap();
-        assert_eq!(read_frame::<_, IndexResponse>(&mut client).unwrap(), IndexResponse::Ack);
-        let rescan_deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < rescan_deadline {
-            if server.server.state.rebuild_count.load(Ordering::Acquire) > initial_rebuilds {
-                write_frame(&mut client, &IndexRequest::GetStatus).unwrap();
-                if let IndexResponse::Status(s) = read_frame(&mut client).unwrap()
-                    && !s.is_scanning
-                {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            server.server.state.rebuild_count.load(Ordering::Acquire),
-            initial_rebuilds + 1
-        );
-
-        drop(client);
-        server.stop();
-    }
-}
+use tests::RebuildGate;
+#[cfg(test)]
+mod tests;

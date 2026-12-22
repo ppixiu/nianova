@@ -59,8 +59,7 @@ fn map_win32_error(err: u32, context: &str) -> UsnUnavailableReason {
 }
 
 fn ensure_ntfs_volume(root_path: &str) -> Result<(), UsnUnavailableReason> {
-    let root_wide =
-        to_wide_null(root_path).map_err(|e| UsnUnavailableReason::Io(e.to_string()))?;
+    let root_wide = to_wide_null(root_path).map_err(|e| UsnUnavailableReason::Io(e.to_string()))?;
     let mut fs_name_buf = [0u16; 32];
     // SAFETY: `root_wide` is NUL-terminated UTF-16 and `fs_name_buf` holds 32 UTF-16 code units.
     let ok = unsafe {
@@ -318,21 +317,26 @@ mod tests {
 
         for invalid in ["", "C", "C:\\Windows", "\\\\server\\share", "1:\\"] {
             assert!(
-                matches!(normalize_volume_root(invalid), Err(UsnUnavailableReason::Io(_))),
+                matches!(
+                    normalize_volume_root(invalid),
+                    Err(UsnUnavailableReason::Io(_))
+                ),
                 "expected Io error for {invalid:?}"
             );
         }
     }
 
     #[test]
-    fn missing_drive_returns_unavailable_error() {
-        let err = snapshot_ntfs_volume("Q:\\", None);
-        assert!(err.is_err());
+    fn invalid_volume_fails_before_accessing_a_device() {
+        assert!(matches!(snapshot_ntfs_volume("invalid", None),
+            Err(UsnUnavailableReason::Io(message)) if message.contains("invalid Windows volume root")));
+    }
 
+    #[test]
+    fn cancellation_precedes_volume_validation() {
         let cancelled = AtomicBool::new(true);
-        let cancel_err = snapshot_ntfs_volume("Q:\\", Some(&cancelled));
         assert_eq!(
-            cancel_err,
+            snapshot_ntfs_volume("invalid", Some(&cancelled)),
             Err(UsnUnavailableReason::Io("cancelled".into()))
         );
     }

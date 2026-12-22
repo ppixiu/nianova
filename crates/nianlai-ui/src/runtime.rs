@@ -14,14 +14,14 @@ use gpui_kit::{
     open_window, px, size,
 };
 use nianlai_core::{
-    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN,
-    CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus,
-    ExtensionManager, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT,
-    ThemeId,
+    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
+    CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus, ExtensionManager,
+    MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
 };
 use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, StorageBucket};
 use nianlai_index::{
-    ExclusionConfig, ExclusionRule, HybridIndexEngine, RuleDiff, preset_rule_packs,
+    ExclusionConfig, ExclusionMatcher, ExclusionRule, HybridIndexEngine, RuleDiff,
+    preset_rule_packs,
 };
 use nianlai_platform::{
     AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
@@ -156,6 +156,35 @@ pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool
     Ok(seeded)
 }
 
+/// Keep runtime writes out of the watcher without exposing internal paths as editable rules.
+pub fn effective_exclusions(
+    storage: &dyn AppStorage,
+    mut config: ExclusionConfig,
+) -> ExclusionConfig {
+    for (id, path) in [
+        (
+            "runtime.index-cache",
+            storage
+                .info()
+                .bucket_dir(StorageBucket::Cache)
+                .join("index"),
+        ),
+        (
+            "runtime.logs",
+            storage.info().bucket_dir(StorageBucket::Logs),
+        ),
+    ] {
+        config.rules.push(ExclusionRule {
+            id: id.to_owned(),
+            kind: nianlai_index::ExclusionRuleKind::Directory,
+            pattern: path.to_string_lossy().into_owned(),
+            enabled: true,
+            source_pack: None,
+        });
+    }
+    config
+}
+
 /// Loads the persisted [`ExclusionConfig`] from SQLite rows and [`AppSettings`].
 pub fn load_exclusion_config(storage: &dyn AppStorage, settings: &AppSettings) -> ExclusionConfig {
     let rows = storage.db().list_exclusion_rules().unwrap_or_else(|err| {
@@ -255,6 +284,9 @@ impl HostWindowActions for PlatformHostWindowActions {
 }
 
 struct UiControllerInner {
+    // Each task awaits its predecessor, preserving the order of user edits across windows.
+    index_update: Option<gpui_kit::Task<()>>,
+    file_action: Option<gpui_kit::Task<()>>,
     search_window: Option<(AnyWindowHandle, Entity<SearchView>)>,
     search_opening: bool,
     pending_force_mode: Option<SearchMode>,
@@ -282,6 +314,8 @@ impl UiController {
         Self {
             services,
             inner: Rc::new(RefCell::new(UiControllerInner {
+                index_update: None,
+                file_action: None,
                 search_window: None,
                 search_opening: false,
                 pending_force_mode: None,
@@ -442,7 +476,7 @@ impl UiController {
                 }
                 return;
             }
-            self.inner.borrow_mut().settings_window = None;
+            self.clear_settings_handle();
         }
 
         {
@@ -454,7 +488,8 @@ impl UiController {
         }
 
         let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
-        let w = ((SETTINGS_WIDTH_DP * dpi as f32 / 96.0).round() as i32).min((work.w - 48).max(320));
+        let w =
+            ((SETTINGS_WIDTH_DP * dpi as f32 / 96.0).round() as i32).min((work.w - 48).max(320));
         let h =
             ((SETTINGS_HEIGHT_DP * dpi as f32 / 96.0).round() as i32).min((work.h - 48).max(240));
         let target = PhysRect {
@@ -490,7 +525,24 @@ impl UiController {
             let task = cx.update(|cx| {
                 let ctrl_for_view = controller.clone();
                 open_window(options, cx, move |window, cx| {
-                    cx.new(|cx| SettingsView::new(ctrl_for_view, tab, window, cx))
+                    let close_controller = ctrl_for_view.clone();
+                    window.on_window_should_close(cx, move |_, _| {
+                        close_controller.clear_settings_handle();
+                        true
+                    });
+                    cx.new(|cx| {
+                        let view = SettingsView::new(ctrl_for_view, tab, window, cx);
+                        for source in view.plugin_icon_cache.values().flatten() {
+                            crate::assets::claim_image(source, cx);
+                        }
+                        cx.on_release(|view, cx| {
+                            for source in view.plugin_icon_cache.values().flatten() {
+                                crate::assets::release_image(source, cx);
+                            }
+                        })
+                        .detach();
+                        view
+                    })
                 })
             });
             let opened = task.await;
@@ -575,13 +627,8 @@ impl UiController {
             .official_tray_entries()
             .len();
         let popover_h = compute_tray_popover_height(official_count);
-        let target_phys = compute_tray_popover_rect(
-            icon_rect,
-            work,
-            dpi,
-            POPOVER_WIDTH_DP,
-            popover_h,
-        );
+        let target_phys =
+            compute_tray_popover_rect(icon_rect, work, dpi, POPOVER_WIDTH_DP, popover_h);
         let logical_bounds = physical_to_logical_bounds(target_phys, dpi);
 
         let options = WindowOptions {
@@ -640,6 +687,15 @@ impl UiController {
         inner.tray_popover = None;
     }
 
+    fn persist_settings(&self, edit: impl FnOnce(&mut AppSettings)) -> Result<()> {
+        let mut settings = self.services.settings.write();
+        let mut next = settings.clone();
+        edit(&mut next);
+        next.save(self.services.storage.as_ref())?;
+        *settings = next;
+        Ok(())
+    }
+
     /// Switches the active theme live while preserving user typography settings.
     pub fn set_theme(&self, theme_id: ThemeId, cx: &mut App) -> Result<()> {
         let (font_family, effective_px) = {
@@ -649,11 +705,11 @@ impl UiController {
                 settings.effective_font_size_px(),
             )
         };
+        let previous = self.services.settings.read().theme;
         apply_theme_with_typography(theme_id, font_family.as_deref(), effective_px, cx)?;
-        {
-            let mut settings = self.services.settings.write();
-            settings.theme = theme_id;
-            settings.save(self.services.storage.as_ref())?;
+        if let Err(err) = self.persist_settings(|s| s.theme = theme_id) {
+            apply_theme_with_typography(previous, font_family.as_deref(), effective_px, cx)?;
+            return Err(err);
         }
         self.services
             .events
@@ -691,16 +747,35 @@ impl UiController {
         Ok(())
     }
 
+    fn enqueue_index_update<T: Send + 'static>(
+        &self,
+        cx: &mut App,
+        action: impl FnOnce(&HybridIndexEngine) -> T + Send + 'static,
+    ) -> async_channel::Receiver<T> {
+        let previous = self.inner.borrow_mut().index_update.take();
+        let index = self.services.index_engine.clone();
+        let events = self.services.events.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move { action(&index) })
+                .await;
+            let _ = tx.try_send(result);
+            events.publish(&CoreEvent::IndexStatusChanged);
+            cx.update(|cx| cx.refresh_windows());
+        });
+        self.inner.borrow_mut().index_update = Some(task);
+        rx
+    }
+
     /// Updates index pause state and persists it to [`AppSettings`].
     pub fn set_index_paused(&self, paused: bool, cx: &mut App) -> Result<()> {
-        self.services.index_engine.set_paused(paused);
-        {
-            let mut settings = self.services.settings.write();
-            settings.index_paused = paused;
-            settings.save(self.services.storage.as_ref())?;
-        }
-        self.services.events.publish(&CoreEvent::IndexStatusChanged);
-        self.notify_index_status_changed(cx);
+        self.persist_settings(|s| s.index_paused = paused)?;
+        self.enqueue_index_update(cx, move |engine| engine.set_paused(paused));
         cx.refresh_windows();
         Ok(())
     }
@@ -710,11 +785,17 @@ impl UiController {
         let Some(autolaunch) = &self.services.autolaunch else {
             return Err(anyhow!("当前环境不支持开机自启配置"));
         };
-        autolaunch.set_enabled(enabled)?;
-        {
-            let mut settings = self.services.settings.write();
-            settings.auto_launch = enabled;
-            settings.save(self.services.storage.as_ref())?;
+        let previous = autolaunch.is_enabled()?;
+        if previous != enabled {
+            autolaunch.set_enabled(enabled)?;
+        }
+        if let Err(err) = self.persist_settings(|s| s.auto_launch = enabled) {
+            if previous != enabled
+                && let Err(rollback) = autolaunch.set_enabled(previous)
+            {
+                tracing::error!(%rollback, "failed to restore auto-launch registration");
+            }
+            return Err(err);
         }
         self.services.events.publish(&CoreEvent::SettingsChanged);
         cx.refresh_windows();
@@ -722,29 +803,27 @@ impl UiController {
     }
 
     /// Persists exclusion rules to SQLite and [`AppSettings`], then applies them incrementally.
-    pub fn save_exclusions(&self, config: ExclusionConfig, cx: &mut App) -> Result<RuleDiff> {
-        let diff = self
-            .services
-            .index_engine
-            .apply_exclusion_config(config.clone())?;
-
-        let records = exclusion_rules_to_records(&config.rules);
-        self.services
-            .storage
-            .db()
-            .replace_exclusion_rules(&records)?;
-
-        {
-            let mut settings = self.services.settings.write();
+    pub fn save_exclusions(
+        &self,
+        config: ExclusionConfig,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<nianlai_ext_sdk::Result<RuleDiff>>> {
+        ExclusionMatcher::compile(&config)?;
+        let db = self.services.storage.db();
+        let previous = db.list_exclusion_rules()?;
+        db.replace_exclusion_rules(&exclusion_rules_to_records(&config.rules))?;
+        if let Err(err) = self.persist_settings(|settings| {
             settings.exclude_hidden = config.exclude_hidden;
             settings.exclude_system = config.exclude_system;
             settings.max_file_size_bytes = config.max_file_size_bytes;
-            settings.save(self.services.storage.as_ref())?;
+        }) {
+            if let Err(rollback) = db.replace_exclusion_rules(&previous) {
+                tracing::error!(%rollback, "failed to restore exclusion rules");
+            }
+            return Err(err);
         }
-        self.services.events.publish(&CoreEvent::IndexStatusChanged);
-        self.notify_search_refresh(cx);
-        cx.refresh_windows();
-        Ok(diff)
+        let effective = effective_exclusions(self.services.storage.as_ref(), config);
+        Ok(self.enqueue_index_update(cx, move |engine| engine.apply_exclusion_config(effective)))
     }
 
     /// Persists index root directories and restarts background scanning.
@@ -754,25 +833,45 @@ impl UiController {
             .map(|r| r.trim().to_owned())
             .filter(|r| !r.is_empty())
             .collect();
-        {
-            let mut settings = self.services.settings.write();
-            settings.index_roots = cleaned.clone();
-            settings.save(self.services.storage.as_ref())?;
-        }
+        self.persist_settings(|s| s.index_roots = cleaned.clone())?;
         let path_roots: Vec<PathBuf> = cleaned.into_iter().map(PathBuf::from).collect();
-        self.services.index_engine.start_full_scan(path_roots);
-        self.services.events.publish(&CoreEvent::IndexStatusChanged);
-        self.notify_search_refresh(cx);
+        self.enqueue_index_update(cx, move |engine| engine.start_full_scan(path_roots));
         cx.refresh_windows();
         Ok(())
     }
 
     /// Enables or disables an extension, persists `disabled_extensions`, and syncs OS hotkeys.
     pub fn set_extension_enabled(&self, ext_id: &str, enabled: bool, cx: &mut App) -> Result<()> {
-        self.services
+        let previous = self.services.ext_manager.read().is_enabled(ext_id);
+        let toggle = self
+            .services
             .ext_manager
             .write()
-            .set_enabled(ext_id, enabled)?;
+            .set_enabled(ext_id, enabled);
+        let result = toggle.map_err(anyhow::Error::from).and_then(|()| {
+            self.persist_settings(|s| {
+                if enabled {
+                    s.disabled_extensions.remove(ext_id);
+                    s.enabled_extensions.insert(ext_id.to_owned());
+                } else {
+                    s.enabled_extensions.remove(ext_id);
+                    s.disabled_extensions.insert(ext_id.to_owned());
+                }
+            })
+        });
+        if let Err(err) = result {
+            if previous != self.services.ext_manager.read().is_enabled(ext_id)
+                && let Err(rollback) = self
+                    .services
+                    .ext_manager
+                    .write()
+                    .set_enabled(ext_id, previous)
+            {
+                tracing::error!(%rollback, "failed to restore extension state");
+            }
+            self.sync_os_hotkeys();
+            return Err(err);
+        }
         if !enabled {
             let factories = self
                 .services
@@ -782,15 +881,6 @@ impl UiController {
             for factory in factories {
                 factory.close_window(cx);
             }
-        }
-        {
-            let mut settings = self.services.settings.write();
-            if enabled {
-                settings.disabled_extensions.remove(ext_id);
-            } else {
-                settings.disabled_extensions.insert(ext_id.to_owned());
-            }
-            settings.save(self.services.storage.as_ref())?;
         }
         let failures = self.sync_os_hotkeys();
         if !failures.is_empty() {
@@ -802,13 +892,21 @@ impl UiController {
     }
 
     /// Rebinds a hotkey with conflict detection and OS registration rollback.
-    pub fn rebind_hotkey(&self, binding_id: &str, new_spec: HotkeySpec, cx: &mut App) -> Result<()> {
+    pub fn rebind_hotkey(
+        &self,
+        binding_id: &str,
+        new_spec: HotkeySpec,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.change_hotkey(binding_id, Some(new_spec), cx)
+    }
+
+    fn rebind_os(&self, binding_id: &str, new_spec: HotkeySpec, cx: &mut App) -> Result<()> {
         let backend = self
             .services
             .hotkeys
             .clone()
             .ok_or_else(|| anyhow!("全局快捷键服务未初始化"))?;
-
         let inner = self.inner.clone();
         let rebind_res = {
             let mut mgr = self.services.ext_manager.write();
@@ -850,20 +948,59 @@ impl UiController {
         }
         self.inner.borrow_mut().os_hotkey_errors.remove(binding_id);
 
-        self.services
-            .ext_manager
-            .write()
-            .set_hotkey_override(binding_id, new_spec.clone());
+        Ok(())
+    }
 
-        {
-            let mut settings = self.services.settings.write();
-            settings
-                .hotkey_overrides
-                .insert(binding_id.to_owned(), new_spec.clone());
-            if binding_id == CMD_SEARCH_TOGGLE {
-                settings.quick_search_hotkey = new_spec;
+    fn change_hotkey(
+        &self,
+        binding_id: &str,
+        spec: Option<HotkeySpec>,
+        cx: &mut App,
+    ) -> Result<()> {
+        let (slot, active) = {
+            let mgr = self.services.ext_manager.read();
+            let slot = mgr
+                .all_hotkey_slots()
+                .into_iter()
+                .find(|s| s.id == binding_id)
+                .ok_or_else(|| anyhow!("未找到快捷键槽位：{binding_id}"))?;
+            let active = mgr.hotkeys().list().iter().any(|b| b.id == binding_id);
+            if let Some(owner) = mgr
+                .hotkeys()
+                .check_conflict(binding_id, spec.as_ref().unwrap_or(&slot.default))
+            {
+                return Err(anyhow!("快捷键与「{owner}」冲突"));
             }
-            settings.save(self.services.storage.as_ref())?;
+            (slot, active)
+        };
+        let next = spec.unwrap_or_else(|| slot.default.clone());
+        if active {
+            self.rebind_os(binding_id, next.clone(), cx)?;
+        }
+        if let Err(err) = self.persist_settings(|settings| {
+            if next == slot.default {
+                settings.hotkey_overrides.remove(binding_id);
+            } else {
+                settings
+                    .hotkey_overrides
+                    .insert(binding_id.to_owned(), next.clone());
+            }
+            if binding_id == CMD_SEARCH_TOGGLE {
+                settings.quick_search_hotkey = next.clone();
+            }
+        }) {
+            if active && let Err(rollback) = self.rebind_os(binding_id, slot.current, cx) {
+                tracing::error!(%rollback, "failed to restore hotkey");
+            }
+            return Err(err);
+        }
+        {
+            let mut manager = self.services.ext_manager.write();
+            if next == slot.default {
+                manager.clear_hotkey_override(binding_id);
+            } else {
+                manager.set_hotkey_override(binding_id, next);
+            }
         }
         self.services.events.publish(&CoreEvent::HotkeysChanged);
         self.notify_hotkeys_changed(cx);
@@ -871,34 +1008,14 @@ impl UiController {
         Ok(())
     }
 
-    /// Resets an active hotkey binding to its declared default and clears its persisted override.
+    /// Restores a declared shortcut, including one belonging to an inactive plugin.
     pub fn reset_hotkey_to_default(&self, binding_id: &str, cx: &mut App) -> Result<()> {
-        let default_spec = self
-            .services
-            .ext_manager
-            .read()
-            .hotkeys()
-            .list()
-            .into_iter()
-            .find(|b| b.id == binding_id)
-            .map(|b| b.default)
-            .ok_or_else(|| anyhow!("未找到已启用的快捷键槽位：{binding_id}"))?;
-        self.rebind_hotkey(binding_id, default_spec, cx)?;
-        {
-            let mut settings = self.services.settings.write();
-            settings.hotkey_overrides.remove(binding_id);
-            settings.save(self.services.storage.as_ref())?;
-        }
-        Ok(())
+        self.change_hotkey(binding_id, None, cx)
     }
 
     /// Persists the host-owned context-menu presentation policy and refreshes open windows.
     pub fn save_context_menu_policy(&self, policy: ContextMenuPolicy, cx: &mut App) -> Result<()> {
-        {
-            let mut settings = self.services.settings.write();
-            settings.context_menu_policy = policy.clone();
-            settings.save(self.services.storage.as_ref())?;
-        }
+        self.persist_settings(|s| s.context_menu_policy = policy.clone())?;
         self.services
             .ext_manager
             .write()
@@ -923,18 +1040,14 @@ impl UiController {
         let cleaned_id = provider_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
-        {
-            let mut settings = self.services.settings.write();
-            match &cleaned_id {
-                Some(id) => {
-                    settings.preview_routes.insert(norm_ext.clone(), id.clone());
-                }
-                None => {
-                    settings.preview_routes.remove(&norm_ext);
-                }
+        self.persist_settings(|settings| match &cleaned_id {
+            Some(id) => {
+                settings.preview_routes.insert(norm_ext.clone(), id.clone());
             }
-            settings.save(self.services.storage.as_ref())?;
-        }
+            None => {
+                settings.preview_routes.remove(&norm_ext);
+            }
+        })?;
         self.services
             .ext_manager
             .write()
@@ -947,7 +1060,11 @@ impl UiController {
 
     /// Returns the last OS registration error for `binding_id`, if any.
     pub fn os_hotkey_error(&self, binding_id: &str) -> Option<String> {
-        self.inner.borrow().os_hotkey_errors.get(binding_id).cloned()
+        self.inner
+            .borrow()
+            .os_hotkey_errors
+            .get(binding_id)
+            .cloned()
     }
 
     /// Returns a snapshot of all bindings that failed OS hotkey registration.
@@ -1193,7 +1310,9 @@ impl UiController {
                     .spawn(move || match file_ops.open_path(&path) {
                         Ok(()) => {
                             if let Err(err) =
-                                storage.db().record_mru_open(&path_str, &name, category_label)
+                                storage
+                                    .db()
+                                    .record_mru_open(&path_str, &name, category_label)
                             {
                                 tracing::warn!(error = %err, "failed to record MRU open");
                             }
@@ -1203,7 +1322,9 @@ impl UiController {
                         }
                     })
                     .with_context(|| format!("无法启动打开线程：{}", entry.name))?;
-                self.hide_search("open_item", cx);
+                // SearchView may still be borrowed by its Enter or menu callback.
+                let controller = self.clone();
+                cx.defer(move |cx| controller.hide_search("open_item", cx));
                 Ok(())
             }
             CMD_FILE_REVEAL => {
@@ -1258,32 +1379,56 @@ impl UiController {
                 .detach();
                 Ok(())
             }
-            other => self
-                .services
-                .ext_manager
-                .read()
-                .execute_command(other, Some(&entry.path))
-                .map_err(|err| anyhow!("{err}")),
+            other => {
+                // A plugin can persist clipboard history here. Serialize the writes
+                // in click order without holding the manager lock across I/O.
+                let run = self.services.ext_manager.read().prepare_command(other)?;
+                let path = entry.path.clone();
+                let previous = self.inner.borrow_mut().file_action.take();
+                let controller = self.clone();
+                let task = cx.spawn(async move |cx| {
+                    if let Some(previous) = previous {
+                        previous.await;
+                    }
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { run(Some(&path)) })
+                        .await;
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "context menu command failed");
+                        cx.update(|cx| {
+                            controller.set_search_status(format!("操作失败：{err}"), cx)
+                        });
+                    }
+                });
+                self.inner.borrow_mut().file_action = Some(task);
+                Ok(())
+            }
         }
     }
 
-    /// Renames `entry` to `new_name` within its parent directory.
-    pub fn rename_file(&self, entry: &FileEntry, new_name: &str, cx: &mut App) -> Result<PathBuf> {
-        let new_path = self
-            .services
-            .file_ops
-            .rename_path(Path::new(&entry.path), new_name)
-            .with_context(|| format!("重命名失败：{} -> {new_name}", entry.name))?;
-        self.notify_search_refresh(cx);
-        Ok(new_path)
+    /// Run filesystem operations off the event loop, including shell-backed volumes.
+    pub fn rename_file(
+        &self,
+        entry: FileEntry,
+        new_name: String,
+        cx: &App,
+    ) -> gpui_kit::Task<Result<PathBuf>> {
+        let ops = self.services.file_ops.clone();
+        cx.background_executor().spawn(async move {
+            ops.rename_path(Path::new(&entry.path), &new_name)
+                .with_context(|| format!("重命名失败：{} -> {new_name}", entry.name))
+        })
     }
 
-    /// Clears rebuildable `Cache` and `Temp` storage buckets and returns reclaimed byte count.
-    pub fn clear_rebuildable_cache(&self, cx: &mut App) -> Result<u64> {
-        let cache = self.services.storage.clear_bucket(StorageBucket::Cache)?;
-        let temp = self.services.storage.clear_bucket(StorageBucket::Temp)?;
-        cx.refresh_windows();
-        Ok(cache + temp)
+    /// Clears rebuildable storage buckets without blocking the settings window.
+    pub fn clear_rebuildable_cache(&self, cx: &App) -> gpui_kit::Task<Result<u64>> {
+        let storage = self.services.storage.clone();
+        cx.background_executor().spawn(async move {
+            let cache = storage.clear_bucket(StorageBucket::Cache)?;
+            let temp = storage.clear_bucket(StorageBucket::Temp)?;
+            Ok(cache + temp)
+        })
     }
 
     /// Opens the resolved physical storage root directory in the OS file manager on a background thread.
@@ -1306,22 +1451,14 @@ impl UiController {
         Ok(())
     }
 
-    fn build_extension_ui_context(&self, ext_id: &str) -> Option<ExtensionUiContext> {
-        let storage = match self.services.storage.for_extension(ext_id) {
-            Ok(storage) => storage,
-            Err(err) => {
-                tracing::warn!(
-                    ext_id,
-                    error = %err,
-                    "failed to open scoped extension storage for UI context"
-                );
-                return None;
-            }
-        };
-        let ext_storage: Arc<dyn nianlai_ext_sdk::ExtensionStorage> = Arc::from(storage);
-        let (clipboard, notifier) = {
+    pub(crate) fn build_extension_ui_context(&self, ext_id: &str) -> Option<ExtensionUiContext> {
+        let (ext_storage, clipboard, notifier) = {
             let mgr = self.services.ext_manager.read();
-            (mgr.clipboard_for(ext_id), mgr.notifier_for(ext_id))
+            (
+                mgr.ui_storage_for(ext_id)?,
+                mgr.clipboard_for(ext_id),
+                mgr.notifier_for(ext_id),
+            )
         };
         let mgr_arc = Arc::clone(&self.services.ext_manager);
         let ext_id_cb = ext_id.to_owned();
@@ -1349,12 +1486,7 @@ impl UiController {
     }
 
     /// Dispatches a core command directly or delegates extension commands to [`ExtensionManager`].
-    pub fn execute_command(
-        &self,
-        cmd_id: &str,
-        payload: Option<&str>,
-        cx: &mut App,
-    ) -> Result<()> {
+    pub fn execute_command(&self, cmd_id: &str, payload: Option<&str>, cx: &mut App) -> Result<()> {
         match cmd_id {
             CMD_SEARCH_TOGGLE => {
                 self.open_or_toggle_search(true, None, cx);
@@ -1431,7 +1563,7 @@ impl UiController {
                 }
             }
         }
-        self.services.index_engine.stop();
+        // The application owns shutdown and joins the engine after the GPUI loop exits.
         cx.quit();
     }
 

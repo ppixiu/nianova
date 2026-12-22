@@ -19,9 +19,9 @@ use nianlai_design::{
 };
 
 use crate::payload::{
-    IndexdExtractMode, STAGED_INDEXD_FILENAME, UpgradeKind, classify_upgrade,
-    estimate_install_kib, extract_archive_with_options, extract_stub_to, read_and_verify_archive,
-    read_trailer, remove_managed_files, remove_managed_files_excluding,
+    IndexdExtractMode, STAGED_INDEXD_FILENAME, UpgradeKind, classify_upgrade, estimate_install_kib,
+    extract_archive_with_options, extract_stub_to, read_and_verify_archive, read_trailer,
+    remove_managed_files, remove_managed_files_excluding,
 };
 use crate::win::{
     APP_DISPLAY_NAME, APP_EXE_NAME, ExistingInstall, ExistingServiceInfo, INDEXD_EXE_NAME,
@@ -54,8 +54,12 @@ static ICON_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 static MASCOT_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
 fn icon_source() -> ImageSource {
-    let img = ICON_IMAGE
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, NIANLAI_ICON_PNG.to_vec())));
+    let img = ICON_IMAGE.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            NIANLAI_ICON_PNG.to_vec(),
+        ))
+    });
     ImageSource::Image(Arc::clone(img))
 }
 
@@ -258,7 +262,11 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             } else {
                 format!("已释放：{rel}")
             };
-            send_progress(pct, &format!("正在释放文件 ({idx}/{total})：{rel}"), Some(&log_msg));
+            send_progress(
+                pct,
+                &format!("正在释放文件 ({idx}/{total})：{rel}"),
+                Some(&log_msg),
+            );
         })?;
 
         send_progress(79.0, "正在生成卸载程序…", Some("正在写入 uninstall.exe"));
@@ -299,10 +307,7 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
                 "正在安装并启动 Windows 索引服务（请在 UAC 窗口确认）…"
             };
             send_progress(95.0, prompt_step, None);
-            let sid = opts
-                .allowed_sid
-                .clone()
-                .or_else(current_user_sid_string);
+            let sid = opts.allowed_sid.clone().or_else(current_user_sid_string);
             match install_or_replace_indexd_service(
                 &install_dir,
                 should_replace_service,
@@ -935,9 +940,8 @@ impl InstallWizardView {
                     .into_any_element(),
             ),
             UpgradeKind::IncompatibleMajorOrPolicy { from, to, reason } => {
-                let text = format!(
-                    "检测到不兼容旧版本 v{from}（{reason}），将先卸载旧版本再安装 v{to}"
-                );
+                let text =
+                    format!("检测到不兼容旧版本 v{from}（{reason}），将先卸载旧版本再安装 v{to}");
                 Some(self.render_incompatible_card(
                     "incompatible-upgrade-card",
                     "incompatible-upgrade-text",
@@ -946,9 +950,7 @@ impl InstallWizardView {
                 ))
             }
             UpgradeKind::Downgrade { from, to } => {
-                let text = format!(
-                    "检测到已安装更高版本 v{from}，将先卸载旧版本再降级安装 v{to}"
-                );
+                let text = format!("检测到已安装更高版本 v{from}，将先卸载旧版本再降级安装 v{to}");
                 Some(self.render_incompatible_card(
                     "downgrade-upgrade-card",
                     "downgrade-upgrade-text",
@@ -1383,10 +1385,7 @@ impl InstallWizardView {
             .and_then(|s| s.exe_path.as_ref())
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "未知路径".to_owned());
-        let is_running = self
-            .existing_service
-            .as_ref()
-            .is_some_and(|s| s.is_running);
+        let is_running = self.existing_service.as_ref().is_some_and(|s| s.is_running);
 
         div()
             .size_full()
@@ -1579,18 +1578,17 @@ impl InstallWizardView {
                                             .flex()
                                             .flex_col()
                                             .gap_1p5()
-                                            .child(progress_bar("install-progress", self.progress_pct))
+                                            .child(progress_bar(
+                                                "install-progress",
+                                                self.progress_pct,
+                                            ))
                                             .child(
-                                                div()
-                                                    .w_full()
-                                                    .flex()
-                                                    .justify_end()
-                                                    .child(
-                                                        Label::new(pct_text)
-                                                            .id("install-progress-pct")
-                                                            .text_sm()
-                                                            .text_color(theme.muted_foreground),
-                                                    ),
+                                                div().w_full().flex().justify_end().child(
+                                                    Label::new(pct_text)
+                                                        .id("install-progress-pct")
+                                                        .text_sm()
+                                                        .text_color(theme.muted_foreground),
+                                                ),
                                             ),
                                     )
                                     .child(
@@ -1852,8 +1850,7 @@ impl UninstallWizardView {
 
     fn needs_elevation(&self) -> bool {
         !self.elevated
-            && (self.scope == InstallScope::System
-                || requires_elevation_for_dir(&self.install_dir))
+            && (self.scope == InstallScope::System || requires_elevation_for_dir(&self.install_dir))
     }
 
     fn relaunch_elevated_uninstall(&mut self, cx: &mut Context<Self>) {
@@ -2227,11 +2224,10 @@ impl UninstallWizardView {
                                             .font_medium()
                                             .text_color(theme.foreground),
                                     )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .child(progress_bar("uninstall-progress", self.progress_pct)),
-                                    ),
+                                    .child(div().w_full().child(progress_bar(
+                                        "uninstall-progress",
+                                        self.progress_pct,
+                                    ))),
                             ),
                         ),
                 ),
@@ -2354,25 +2350,16 @@ impl UninstallWizardView {
                         .child(body),
                 ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(separator())
-                    .child(
-                        div().flex().justify_end().child(
-                            primary_button("uninstall-done-btn", "完成", cx).on_click(
-                                move |_, _, cx| {
-                                    if success && should_self_delete {
-                                        let _ = schedule_self_delete(&exe_path, &install_dir);
-                                    }
-                                    cx.quit();
-                                },
-                            ),
-                        ),
-                    ),
-            )
+            .child(div().flex().flex_col().gap_2().child(separator()).child(
+                div().flex().justify_end().child(
+                    primary_button("uninstall-done-btn", "完成", cx).on_click(move |_, _, cx| {
+                        if success && should_self_delete {
+                            let _ = schedule_self_delete(&exe_path, &install_dir);
+                        }
+                        cx.quit();
+                    }),
+                ),
+            ))
             .into_any_element()
     }
 }
@@ -2492,8 +2479,7 @@ pub fn run_install_gui(
                 };
 
                 if smoke_mode {
-                    let timer =
-                        |ms: u64| cx.background_executor().timer(Duration::from_millis(ms));
+                    let timer = |ms: u64| cx.background_executor().timer(Duration::from_millis(ms));
                     timer(300).await;
                     cx.update(|cx| {
                         let _ = win_handle.update(cx, |_, _, cx| {

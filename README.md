@@ -79,6 +79,13 @@ gh attestation verify nianlai-0.1.0-x64-setup.exe --repo ppixiu/nianlai
 
 > 如快捷键被系统或其他软件占用，主程序状态栏会给出提示，可在「设置 → 功能 → 快捷键」查看占用状态、更换组合键或点击「重新注册」。
 
+## 索引目录和排除规则
+
+- Windows 首次启动时会选取已存在的桌面、文档和下载目录。手动清空目录后，重启会保留空列表。请使用本地绝对路径，重复或嵌套的扫描范围会合并。
+- 新配置默认保留 `target`、`dist`、`build` 和 `*.cache`，已有配置沿用原来的开关。显式选择的根目录可以覆盖开发目录预设，仍受系统目录规则和自定义排除规则约束。
+- 新建的通配规则中，`*` 只匹配一层，`**` 可跨目录，末尾的 `/` 表示只匹配目录。例如 `work/*/out/` 会排除 `work/a/out/`，但保留 `work/a/b/out/`。旧版通配规则保留原来的匹配方式。
+- NTFS 日志记录不包含可靠的文件大小。启用大小上限后，索引服务会改用目录扫描读取元数据。应用自身的索引快照和日志目录始终排除，避免保存快照触发重复扫描。
+
 ## 数据存储位置
 
 | 模式                               | 默认路径                          |
@@ -124,11 +131,12 @@ nianlai/
 ### 常用命令
 
 ```powershell
-# 运行全工作区测试
-cargo test --workspace
+# 检查格式并运行全工作区测试
+cargo fmt --all -- --check
+cargo test --workspace --locked
 
 # 运行 Clippy 静态检查
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # 开发模式启动主程序
 cargo run -p nianlai-app
@@ -141,7 +149,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1
 
 - `-Target all|installed|portable`：指定构建目标（默认 `all`）
 - `-Offline`：向 Cargo 传递 `--offline`
-- `-SkipTests`：跳过 `cargo test --workspace`
+- `-SkipTests` 跳过脚本内的 `cargo test --workspace --locked`
 - `-OutDir <path>`：自定义输出目录（默认 `dist`）
 - `-MinCompatibleVersion <semver>`：写入安装包的最小兼容版本，用于跨大版本/不兼容升级提示
 

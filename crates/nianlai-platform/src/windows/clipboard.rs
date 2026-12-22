@@ -14,9 +14,8 @@ use std::time::Duration;
 
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
 use nianlai_ext_sdk::{NianlaiError, Result};
-use windows_sys::Win32::Foundation::{
-    GetLastError, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM,
-};
+use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::Foundation::{GetLastError, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
@@ -26,21 +25,22 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VK_CONTROL, VK_LMENU, VK_MENU, VK_RMENU, VK_V,
 };
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, TranslateMessage, WM_CLIPBOARDUPDATE,
-    WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW, TranslateMessage,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WNDCLASSEXW,
 };
 
 use crate::thumbnail::encode_rgba_png;
-use crate::traits::{ClipboardBackend, ClipboardListenerGuard, ClipboardPayload, ClipboardReadOutcome};
+use crate::traits::{
+    ClipboardBackend, ClipboardListenerGuard, ClipboardPayload, ClipboardReadOutcome,
+};
 use crate::windows::to_wide_null;
 
 const CF_DIB: u32 = 8;
@@ -787,7 +787,8 @@ unsafe extern "system" fn listener_wnd_proc(
     match msg {
         WM_CLIPBOARDUPDATE => {
             // SAFETY: `GWLP_USERDATA` points to a live `ListenerState` until after the message loop exits.
-            let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ListenerState;
+            let state_ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ListenerState;
             if !state_ptr.is_null() {
                 let seq = unsafe { GetClipboardSequenceNumber() };
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -876,9 +877,7 @@ impl ClipboardBackend for WindowsClipboard {
         }
 
         // 1. CF_HDROP (skip empty lists)
-        if has_hdrop
-            && let Some(paths) = read_hdrop_paths()
-        {
+        if has_hdrop && let Some(paths) = read_hdrop_paths() {
             return Ok(ClipboardReadOutcome::Content {
                 payload: ClipboardPayload::Files(paths),
                 sequence,
@@ -1060,7 +1059,13 @@ impl ClipboardBackend for WindowsClipboard {
         inputs.push(key_input(VK_CONTROL, KEYEVENTF_KEYUP));
 
         // SAFETY: `inputs` is a contiguous slice of valid `INPUT` structs.
-        let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
         Ok(sent as usize == inputs.len())
     }
 
@@ -1219,19 +1224,40 @@ mod tests {
     #[test]
     fn sensitive_format_matrix() {
         assert!(!is_sensitive_format_set(&[]));
-        assert!(!is_sensitive_format_set(&[("PNG", None), ("HTML Format", None)]));
+        assert!(!is_sensitive_format_set(&[
+            ("PNG", None),
+            ("HTML Format", None)
+        ]));
         assert!(is_sensitive_format_set(&[(
             "ExcludeClipboardContentFromMonitorProcessing",
             None
         )]));
-        assert!(is_sensitive_format_set(&[("Clipboard Viewer Ignore", None)]));
+        assert!(is_sensitive_format_set(&[(
+            "Clipboard Viewer Ignore",
+            None
+        )]));
         // Case-sensitive matching per Microsoft spec.
-        assert!(!is_sensitive_format_set(&[("clipboard viewer ignore", None)]));
-        assert!(is_sensitive_format_set(&[("CanIncludeInClipboardHistory", Some(0))]));
-        assert!(!is_sensitive_format_set(&[("CanIncludeInClipboardHistory", Some(1))]));
-        assert!(!is_sensitive_format_set(&[("CanIncludeInClipboardHistory", None)]));
+        assert!(!is_sensitive_format_set(&[(
+            "clipboard viewer ignore",
+            None
+        )]));
+        assert!(is_sensitive_format_set(&[(
+            "CanIncludeInClipboardHistory",
+            Some(0)
+        )]));
+        assert!(!is_sensitive_format_set(&[(
+            "CanIncludeInClipboardHistory",
+            Some(1)
+        )]));
+        assert!(!is_sensitive_format_set(&[(
+            "CanIncludeInClipboardHistory",
+            None
+        )]));
         // Cloud upload disabled MUST NOT skip local clipboard history.
-        assert!(!is_sensitive_format_set(&[("CanUploadToCloudClipboard", Some(0))]));
+        assert!(!is_sensitive_format_set(&[(
+            "CanUploadToCloudClipboard",
+            Some(0)
+        )]));
     }
 
     #[test]
@@ -1320,7 +1346,10 @@ mod tests {
         assert_eq!(FORMAT_PREFERRED_DROP_EFFECT, "Preferred DropEffect");
         assert_eq!(DROPEFFECT_COPY, 1u32);
         assert_eq!(encode_drop_effect_copy(), 1u32.to_le_bytes());
-        assert_eq!(u32::from_le_bytes(encode_drop_effect_copy()), DROPEFFECT_COPY);
+        assert_eq!(
+            u32::from_le_bytes(encode_drop_effect_copy()),
+            DROPEFFECT_COPY
+        );
     }
 
     #[test]

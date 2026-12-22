@@ -122,7 +122,11 @@ impl NianlaiExtension for CoreExtension {
             (CMD_SETTINGS_OPEN, "打开设置", "打开应用设置窗口"),
             (CMD_APP_QUIT, "退出拈来", "退出应用程序"),
             (CMD_FILE_OPEN, "打开", "使用默认程序打开所选项目"),
-            (CMD_FILE_REVEAL, "打开所在位置", "在文件管理器中定位所选项目"),
+            (
+                CMD_FILE_REVEAL,
+                "打开所在位置",
+                "在文件管理器中定位所选项目",
+            ),
             (CMD_FILE_COPY_PATH, "复制路径", "复制所选项目的完整路径"),
             (CMD_FILE_RENAME, "重命名", "重命名所选项目"),
             (CMD_FILE_DELETE, "删除", "删除所选项目或移至回收站"),

@@ -59,8 +59,9 @@ impl FileCategory {
         }
         let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         match normalized.as_str() {
-            "exe" | "lnk" | "msi" | "appx" | "msix" | "bat" | "cmd" | "url" | "app"
-            | "desktop" => Self::App,
+            "exe" | "lnk" | "msi" | "appx" | "msix" | "bat" | "cmd" | "url" | "app" | "desktop" => {
+                Self::App
+            }
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md"
             | "markdown" | "rtf" | "csv" | "odt" | "ods" | "odp" | "epub" | "wps" | "et"
             | "dps" => Self::Document,

@@ -182,7 +182,11 @@ mod tests {
         assert_eq!(decoded.height(), 32);
 
         // Missing path and directory return Ok(None).
-        assert!(fallback_thumbnail_png(&dir.path().join("missing.png"), 64).unwrap().is_none());
+        assert!(
+            fallback_thumbnail_png(&dir.path().join("missing.png"), 64)
+                .unwrap()
+                .is_none()
+        );
         assert!(fallback_thumbnail_png(dir.path(), 64).unwrap().is_none());
 
         // Corrupt bytes return Ok(None).

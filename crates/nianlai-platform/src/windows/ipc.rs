@@ -131,7 +131,8 @@ fn connect_named_pipe_overlapped(handle: &OwnedHandle) -> Result<()> {
     };
     // SAFETY: `handle` is an exclusively owned overlapped pipe instance; `overlapped` and `event`
     // stay alive until completion or synchronous cancellation via `GetOverlappedResult(..., 1)`.
-    let ok = unsafe { ConnectNamedPipe(handle.raw(), (&overlapped as *const OVERLAPPED).cast_mut()) };
+    let ok =
+        unsafe { ConnectNamedPipe(handle.raw(), (&overlapped as *const OVERLAPPED).cast_mut()) };
     if ok != 0 {
         return Ok(());
     }
@@ -341,14 +342,18 @@ impl WindowsIpcStream {
                     let Some(rem) = dl.checked_duration_since(Instant::now()) else {
                         return Err(NianlaiError::Io(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            format!("timed out waiting for busy pipe {path} (win32 error {ERROR_PIPE_BUSY})"),
+                            format!(
+                                "timed out waiting for busy pipe {path} (win32 error {ERROR_PIPE_BUSY})"
+                            ),
                         )));
                     };
                     let ms = rem.as_millis().min(u128::from(INFINITE - 1)) as u32;
                     if ms == 0 {
                         return Err(NianlaiError::Io(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            format!("timed out waiting for busy pipe {path} (win32 error {ERROR_PIPE_BUSY})"),
+                            format!(
+                                "timed out waiting for busy pipe {path} (win32 error {ERROR_PIPE_BUSY})"
+                            ),
                         )));
                     }
                     ms
@@ -682,7 +687,8 @@ impl WindowsIpcListener {
         } else {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
         };
-        let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
         // SAFETY: `self.pipe_path_wide` is NUL-terminated UTF-16 and `sa` points to a valid security descriptor
         // that stays alive for the duration of `CreateNamedPipeW`.
@@ -768,10 +774,14 @@ mod tests {
 
             // Second connection succeeds back-to-back without dropping the pipe to zero instances.
             let mut stream2 = server_listener.accept().unwrap();
-            stream2.set_io_timeout(Some(Duration::from_millis(80))).unwrap();
+            stream2
+                .set_io_timeout(Some(Duration::from_millis(80)))
+                .unwrap();
             let timeout_err = stream2.read(&mut buf).unwrap_err();
             assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
-            stream2.set_io_timeout(Some(Duration::from_secs(2))).unwrap();
+            stream2
+                .set_io_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             stream2.write_all(b"after-timeout").unwrap();
             // Wait for client EOF before dropping so recycled single-instance mode never discards
             // buffered outbound bytes via DisconnectNamedPipe before the client reads them.

@@ -70,7 +70,8 @@ pub(crate) fn move_pinned_action(
     let Some(pos) = next.pinned_action_ids.iter().position(|id| id == action_id) else {
         return next;
     };
-    let target = (pos as isize + delta).clamp(0, next.pinned_action_ids.len() as isize - 1) as usize;
+    let target =
+        (pos as isize + delta).clamp(0, next.pinned_action_ids.len() as isize - 1) as usize;
     if target != pos {
         next.pinned_action_ids.swap(pos, target);
     }
@@ -89,7 +90,11 @@ pub(crate) fn group_resolved_actions_by_extension(
         {
             list.push(item);
         } else {
-            groups.push((item.extension_id.clone(), item.extension_name.clone(), vec![item]));
+            groups.push((
+                item.extension_id.clone(),
+                item.extension_name.clone(),
+                vec![item],
+            ));
         }
     }
     groups
@@ -135,7 +140,11 @@ pub(crate) fn build_preview_extension_groups(
         })
         .collect();
 
-    groups.sort_by(|a, b| b.is_contested.cmp(&a.is_contested).then_with(|| a.ext.cmp(&b.ext)));
+    groups.sort_by(|a, b| {
+        b.is_contested
+            .cmp(&a.is_contested)
+            .then_with(|| a.ext.cmp(&b.ext))
+    });
     groups
 }
 
@@ -151,7 +160,11 @@ pub(crate) fn group_preview_handlers_by_extension(
         {
             list.push(item);
         } else {
-            groups.push((item.extension_id.clone(), item.extension_name.clone(), vec![item]));
+            groups.push((
+                item.extension_id.clone(),
+                item.extension_name.clone(),
+                vec![item],
+            ));
         }
     }
     groups
@@ -860,10 +873,8 @@ impl SettingsView {
         };
 
         let ext_groups = build_preview_extension_groups(&candidates, &routes);
-        let contested_groups: Vec<ExtensionCandidateGroup> = ext_groups
-            .into_iter()
-            .filter(|g| g.is_contested)
-            .collect();
+        let contested_groups: Vec<ExtensionCandidateGroup> =
+            ext_groups.into_iter().filter(|g| g.is_contested).collect();
         let handler_groups = group_preview_handlers_by_extension(candidates);
 
         div()
@@ -880,29 +891,31 @@ impl SettingsView {
                 ),
             )
             .child(
-                surface_card(cx).id("feat-preview-gate-card").child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(section_header("预览面板状态", cx))
-                        .child(status_badge(
-                            if gate_active {
-                                "能力闸门已开启"
-                            } else {
-                                "能力闸门未开启"
-                            },
-                            cx,
-                        )),
-                )
-                .child(
-                    Label::new("默认策略：用户指定后缀 > 匹配特异性 > 优先级 > ID")
-                        .id("feat-preview-rule-hint")
-                        .text_xs()
-                        .text_color(muted)
-                        .whitespace_normal(),
-                ),
+                surface_card(cx)
+                    .id("feat-preview-gate-card")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(section_header("预览面板状态", cx))
+                            .child(status_badge(
+                                if gate_active {
+                                    "能力闸门已开启"
+                                } else {
+                                    "能力闸门未开启"
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        Label::new("默认策略：用户指定后缀 > 匹配特异性 > 优先级 > ID")
+                            .id("feat-preview-rule-hint")
+                            .text_xs()
+                            .text_color(muted)
+                            .whitespace_normal(),
+                    ),
             )
             .child(
                 surface_card(cx)
@@ -916,77 +929,97 @@ impl SettingsView {
                                 .text_color(muted),
                         )
                     })
-                    .children(contested_groups.into_iter().enumerate().map(|(g_idx, group)| {
-                        let ext_auto = group.ext.clone();
-                        let auto_selected = group.selected_route.is_none();
-                        div()
-                            .id(("preview-contested-row", g_idx))
-                            .p_3()
-                            .rounded(px(12.0))
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
+                    .children(
+                        contested_groups
+                            .into_iter()
+                            .enumerate()
+                            .map(|(g_idx, group)| {
+                                let ext_auto = group.ext.clone();
+                                let auto_selected = group.selected_route.is_none();
                                 div()
+                                    .id(("preview-contested-row", g_idx))
+                                    .p_3()
+                                    .rounded(px(12.0))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
                                     .flex()
-                                    .items_center()
+                                    .flex_col()
                                     .gap_2()
                                     .child(
-                                        Label::new(format!(".{}", group.ext))
-                                            .id(("preview-contested-ext", g_idx))
-                                            .text_sm()
-                                            .text_color(fg),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Label::new(format!(".{}", group.ext))
+                                                    .id(("preview-contested-ext", g_idx))
+                                                    .text_sm()
+                                                    .text_color(fg),
+                                            )
+                                            .child(status_badge(
+                                                format!("{} 个候选", group.candidates.len()),
+                                                cx,
+                                            )),
                                     )
-                                    .child(status_badge(
-                                        format!("{} 个候选", group.candidates.len()),
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .id(("preview-route-auto", g_idx))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.save_preview_route(&ext_auto, None, cx);
-                                            }))
-                                            .child(chip("自动策略", auto_selected, cx)),
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .id(("preview-route-auto", g_idx))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.save_preview_route(
+                                                            &ext_auto, None, cx,
+                                                        );
+                                                    }))
+                                                    .child(chip("自动策略", auto_selected, cx)),
+                                            )
+                                            .children(
+                                                group.candidates.into_iter().enumerate().map(
+                                                    |(c_idx, cand)| {
+                                                        let selected =
+                                                            group.selected_route.as_deref()
+                                                                == Some(cand.id.as_str());
+                                                        let ext_for_click = group.ext.clone();
+                                                        let id_for_click = cand.id.clone();
+                                                        let kind_label = if cand.is_custom_view {
+                                                            "界面"
+                                                        } else {
+                                                            "数据"
+                                                        };
+                                                        let chip_label = format!(
+                                                            "{} · {} (P{})",
+                                                            cand.extension_name,
+                                                            kind_label,
+                                                            cand.priority
+                                                        );
+                                                        div()
+                                                            .id((
+                                                                "preview-route-cand",
+                                                                g_idx * 100 + c_idx,
+                                                            ))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.save_preview_route(
+                                                                        &ext_for_click,
+                                                                        Some(id_for_click.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(chip(chip_label, selected, cx))
+                                                    },
+                                                ),
+                                            ),
                                     )
-                                    .children(group.candidates.into_iter().enumerate().map(
-                                        |(c_idx, cand)| {
-                                            let selected = group.selected_route.as_deref()
-                                                == Some(cand.id.as_str());
-                                            let ext_for_click = group.ext.clone();
-                                            let id_for_click = cand.id.clone();
-                                            let kind_label =
-                                                if cand.is_custom_view { "界面" } else { "数据" };
-                                            let chip_label = format!(
-                                                "{} · {} (P{})",
-                                                cand.extension_name, kind_label, cand.priority
-                                            );
-                                            div()
-                                                .id(("preview-route-cand", g_idx * 100 + c_idx))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.save_preview_route(
-                                                        &ext_for_click,
-                                                        Some(id_for_click.clone()),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(chip(chip_label, selected, cx))
-                                        },
-                                    )),
-                            )
-                    })),
+                            }),
+                    ),
             )
             .child(
                 surface_card(cx)
@@ -998,103 +1031,83 @@ impl SettingsView {
                             "启用提供文件预览能力的插件后将在此显示",
                         ))
                     })
-                    .children(
-                        handler_groups
-                            .into_iter()
-                            .enumerate()
-                            .map(|(g_idx, (ext_name, handlers))| {
-                                div()
-                                    .id(("preview-handler-group", g_idx))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .when(g_idx > 0, |el| el.child(separator()))
-                                    .child(
-                                        Label::new(ext_name)
-                                            .id(("preview-handler-group-name", g_idx))
-                                            .text_xs()
-                                            .text_color(muted),
-                                    )
-                                    .children(handlers.into_iter().enumerate().map(
-                                        |(h_idx, handler)| {
-                                            let row_idx = g_idx * 1000 + h_idx;
-                                            let kind_label = if handler.is_custom_view {
-                                                "界面"
-                                            } else {
-                                                "数据"
-                                            };
-                                            div()
-                                                .id(("preview-handler-row", row_idx))
-                                                .px_3()
-                                                .py_2()
-                                                .rounded(px(12.0))
-                                                .bg(bg)
-                                                .border_1()
-                                                .border_color(border)
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1p5()
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_wrap()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            Label::new(handler.id)
-                                                                .id(("preview-handler-id", row_idx))
-                                                                .text_xs()
-                                                                .text_color(fg),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .child(status_badge(
-                                                                    kind_label, cx,
-                                                                ))
-                                                                .child(chip(
-                                                                    format!(
-                                                                        "优先级 {}",
-                                                                        handler.priority
-                                                                    ),
-                                                                    false,
-                                                                    cx,
-                                                                )),
-                                                        ),
-                                                )
-                                                .when(
-                                                    !handler.supported_extensions.is_empty(),
-                                                    |el| {
-                                                        el.child(
-                                                            div()
-                                                                .flex()
-                                                                .flex_wrap()
-                                                                .gap_1()
-                                                                .children(
-                                                                    handler
-                                                                        .supported_extensions
-                                                                        .into_iter()
-                                                                        .map(|ext| {
-                                                                            let clean = ext
-                                                                                .trim()
-                                                                                .trim_start_matches('.');
-                                                                            chip(
-                                                                                format!(".{clean}"),
-                                                                                false,
-                                                                                cx,
-                                                                            )
-                                                                        }),
+                    .children(handler_groups.into_iter().enumerate().map(
+                        |(g_idx, (ext_name, handlers))| {
+                            div()
+                                .id(("preview-handler-group", g_idx))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when(g_idx > 0, |el| el.child(separator()))
+                                .child(
+                                    Label::new(ext_name)
+                                        .id(("preview-handler-group-name", g_idx))
+                                        .text_xs()
+                                        .text_color(muted),
+                                )
+                                .children(handlers.into_iter().enumerate().map(
+                                    |(h_idx, handler)| {
+                                        let row_idx = g_idx * 1000 + h_idx;
+                                        let kind_label = if handler.is_custom_view {
+                                            "界面"
+                                        } else {
+                                            "数据"
+                                        };
+                                        div()
+                                            .id(("preview-handler-row", row_idx))
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(12.0))
+                                            .bg(bg)
+                                            .border_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        Label::new(handler.id)
+                                                            .id(("preview-handler-id", row_idx))
+                                                            .text_xs()
+                                                            .text_color(fg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(status_badge(kind_label, cx))
+                                                            .child(chip(
+                                                                format!(
+                                                                    "优先级 {}",
+                                                                    handler.priority
                                                                 ),
-                                                        )
-                                                    },
-                                                )
-                                        },
-                                    ))
-                            }),
-                    ),
+                                                                false,
+                                                                cx,
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(!handler.supported_extensions.is_empty(), |el| {
+                                                el.child(div().flex().flex_wrap().gap_1().children(
+                                                    handler.supported_extensions.into_iter().map(
+                                                        |ext| {
+                                                            let clean =
+                                                                ext.trim().trim_start_matches('.');
+                                                            chip(format!(".{clean}"), false, cx)
+                                                        },
+                                                    ),
+                                                ))
+                                            })
+                                    },
+                                ))
+                        },
+                    )),
             )
     }
 }

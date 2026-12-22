@@ -112,7 +112,10 @@ mod tests {
             "LPT³",
         ] {
             assert!(
-                matches!(validate_safe_segment(invalid), Err(NianlaiError::InvalidKey(_))),
+                matches!(
+                    validate_safe_segment(invalid),
+                    Err(NianlaiError::InvalidKey(_))
+                ),
                 "expected InvalidKey for {invalid:?}"
             );
         }
@@ -155,8 +158,9 @@ mod tests {
                 "expected reserved name: {reserved:?}"
             );
         }
-        for allowed in ["", "   ", ".txt", "COM0", "COM10", "LPT0", "COM¹²", "console", "foo.con"]
-        {
+        for allowed in [
+            "", "   ", ".txt", "COM0", "COM10", "LPT0", "COM¹²", "console", "foo.con",
+        ] {
             assert!(
                 !is_windows_reserved_name(allowed),
                 "expected non-reserved name: {allowed:?}"
@@ -224,7 +228,11 @@ mod tests {
 
     #[test]
     fn manifest_validate_invariants() {
-        assert!(sample_manifest(ExtensionKind::OfficialExtension).validate().is_ok());
+        assert!(
+            sample_manifest(ExtensionKind::OfficialExtension)
+                .validate()
+                .is_ok()
+        );
         assert!(sample_manifest(ExtensionKind::Core).validate().is_ok());
 
         let mut bad_api = sample_manifest(ExtensionKind::OfficialFeature);
@@ -275,16 +283,46 @@ mod tests {
 
     #[test]
     fn file_category_classification_and_filters() {
-        assert_eq!(FileCategory::from_extension("png", true), FileCategory::Folder);
-        assert_eq!(FileCategory::from_extension(".EXE", false), FileCategory::App);
-        assert_eq!(FileCategory::from_extension("pdf", false), FileCategory::Document);
-        assert_eq!(FileCategory::from_extension(".JPG", false), FileCategory::Image);
-        assert_eq!(FileCategory::from_extension("mp4", false), FileCategory::Video);
-        assert_eq!(FileCategory::from_extension("flac", false), FileCategory::Audio);
-        assert_eq!(FileCategory::from_extension("rs", false), FileCategory::Code);
-        assert_eq!(FileCategory::from_extension("ts", false), FileCategory::Code);
-        assert_eq!(FileCategory::from_extension("zip", false), FileCategory::Archive);
-        assert_eq!(FileCategory::from_extension("unknownxyz", false), FileCategory::Other);
+        assert_eq!(
+            FileCategory::from_extension("png", true),
+            FileCategory::Folder
+        );
+        assert_eq!(
+            FileCategory::from_extension(".EXE", false),
+            FileCategory::App
+        );
+        assert_eq!(
+            FileCategory::from_extension("pdf", false),
+            FileCategory::Document
+        );
+        assert_eq!(
+            FileCategory::from_extension(".JPG", false),
+            FileCategory::Image
+        );
+        assert_eq!(
+            FileCategory::from_extension("mp4", false),
+            FileCategory::Video
+        );
+        assert_eq!(
+            FileCategory::from_extension("flac", false),
+            FileCategory::Audio
+        );
+        assert_eq!(
+            FileCategory::from_extension("rs", false),
+            FileCategory::Code
+        );
+        assert_eq!(
+            FileCategory::from_extension("ts", false),
+            FileCategory::Code
+        );
+        assert_eq!(
+            FileCategory::from_extension("zip", false),
+            FileCategory::Archive
+        );
+        assert_eq!(
+            FileCategory::from_extension("unknownxyz", false),
+            FileCategory::Other
+        );
         assert_eq!(FileCategory::all_filters().len(), 10);
         assert_eq!(FileCategory::all_filters()[0], FileCategory::All);
     }
@@ -334,7 +372,15 @@ mod tests {
         assert_eq!(d.display(), "Meta+Escape");
         assert_eq!(d.canonical_key(), "meta+escape");
 
-        for invalid in ["", "   ", "Alt+", "+Space", "Ctrl+Alt", "Ctrl+A+B", "Alt+Alt+A"] {
+        for invalid in [
+            "",
+            "   ",
+            "Alt+",
+            "+Space",
+            "Ctrl+Alt",
+            "Ctrl+A+B",
+            "Alt+Alt+A",
+        ] {
             assert!(
                 HotkeySpec::parse(invalid).is_err(),
                 "expected parse error for {invalid:?}"
@@ -497,7 +543,8 @@ mod tests {
         let writes = Arc::new(AtomicUsize::new(0));
         let clip = MinimalClipboard(Arc::clone(&writes));
         assert_eq!(
-            clip.write_payload(&ClipboardPayload::Text("ok".into())).unwrap(),
+            clip.write_payload(&ClipboardPayload::Text("ok".into()))
+                .unwrap(),
             0
         );
         assert_eq!(writes.load(Ordering::SeqCst), 1);
@@ -513,7 +560,10 @@ mod tests {
             clip.write_payload(&ClipboardPayload::Files(vec![])),
             Err(NianlaiError::Platform(_))
         ));
-        assert_eq!(clip.read_current().unwrap(), ClipboardReadResult::Unsupported);
+        assert_eq!(
+            clip.read_current().unwrap(),
+            ClipboardReadResult::Unsupported
+        );
         assert_eq!(clip.sequence_number(), 0);
         assert_eq!(clip.capture_foreground_window(), None);
         assert!(!clip.paste_to_target(Some(1)).unwrap());

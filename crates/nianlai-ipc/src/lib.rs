@@ -123,8 +123,7 @@ mod tests {
             assert_eq!(payload_len, buf.len() - FRAME_HEADER_BYTES);
 
             let mut cursor = Cursor::new(buf);
-            let decoded: IndexRequest =
-                read_frame(&mut cursor).expect("read_frame should succeed");
+            let decoded: IndexRequest = read_frame(&mut cursor).expect("read_frame should succeed");
             assert_eq!(decoded, request);
         }
     }
@@ -272,8 +271,8 @@ mod tests {
         let mut truncated = encode_header(PROTOCOL_MAGIC, PROTOCOL_VERSION, 4).to_vec();
         truncated.extend_from_slice(&[1, 2]);
         let mut cursor = Cursor::new(truncated);
-        let err = read_frame::<_, IndexRequest>(&mut cursor)
-            .expect_err("must reject truncated payload");
+        let err =
+            read_frame::<_, IndexRequest>(&mut cursor).expect_err("must reject truncated payload");
         assert!(matches!(err, IpcFrameError::Io(io) if io.kind() == ErrorKind::UnexpectedEof));
     }
 

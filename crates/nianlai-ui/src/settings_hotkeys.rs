@@ -1,6 +1,6 @@
 //! Shared inline hotkey recorder card reused by both Features -> Hotkeys and Plugin Detail.
 
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, label::Label};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, label::Label};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_ext_sdk::HotkeySlotInfo;
@@ -23,7 +23,11 @@ pub(crate) fn group_hotkey_slots_by_extension(
         {
             list.push(slot);
         } else {
-            groups.push((slot.extension_id.clone(), slot.extension_name.clone(), vec![slot]));
+            groups.push((
+                slot.extension_id.clone(),
+                slot.extension_name.clone(),
+                vec![slot],
+            ));
         }
     }
     groups
@@ -105,7 +109,6 @@ pub(crate) fn render_hotkey_slot_card(
     } else {
         tonal_button(edit_id, "修改", cx)
             .small()
-            .disabled(!enabled)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.begin_hotkey_capture(id_for_capture.clone(), window, cx);
             }))
@@ -203,22 +206,18 @@ pub(crate) fn render_hotkey_slot_card(
                     .gap_2()
                     .child(key_badge)
                     .when(active_os_error.is_some(), |el| {
-                        el.child(
-                            tonal_button(retry_id, "重新注册", cx)
-                                .small()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.retry_hotkey(&id_for_retry, cx);
-                                })),
-                        )
+                        el.child(tonal_button(retry_id, "重新注册", cx).small().on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.retry_hotkey(&id_for_retry, cx);
+                            }),
+                        ))
                     })
-                    .when(!is_capturing && enabled && is_modified, |el| {
-                        el.child(
-                            ghost_button(reset_id, "恢复默认", cx)
-                                .small()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reset_hotkey(&id_for_reset, cx);
-                                })),
-                        )
+                    .when(!is_capturing && is_modified, |el| {
+                        el.child(ghost_button(reset_id, "恢复默认", cx).small().on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.reset_hotkey(&id_for_reset, cx);
+                            }),
+                        ))
                     })
                     .child(action_btn),
             ),

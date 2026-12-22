@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::{Theme, ThemeConfig};
+use gpui_kit::component::{Theme, ThemeConfig, highlighter::HighlightTheme};
 use gpui_kit::{App, Hsla, Image, ImageFormat, ImageSource, SharedString, px, rgb};
 use nianlai_core::ThemeId;
 
@@ -47,10 +47,28 @@ pub fn image_source_from_png_bytes(bytes: &[u8]) -> ImageSource {
     )))
 }
 
+/// Byte-backed images are keyed by content across windows, even for distinct Arcs.
+pub(crate) fn claim_image(source: &ImageSource, cx: &mut App) {
+    if let ImageSource::Image(image) = source {
+        image.claim_asset(cx);
+    }
+}
+
+pub(crate) fn release_image(source: &ImageSource, cx: &mut App) {
+    match source {
+        ImageSource::Image(image) => Arc::clone(image).release_asset(cx),
+        _ => source.remove_asset(cx),
+    }
+}
+
 /// Returns a cached GPUI [`ImageSource`] for the static brand icon.
 pub fn nianlai_icon_source() -> ImageSource {
-    let img = ICON_IMAGE
-        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, NIANLAI_ICON_PNG.to_vec())));
+    let img = ICON_IMAGE.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            NIANLAI_ICON_PNG.to_vec(),
+        ))
+    });
     ImageSource::Image(Arc::clone(img))
 }
 
@@ -104,6 +122,14 @@ pub fn apply_theme_with_typography(
     let clamped_px = font_size_px.clamp(10.0, 32.0);
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
+        // apply_config retains the previous code palette when highlight is omitted.
+        if config.highlight.is_none() {
+            theme.highlight_theme = if config.mode.is_dark() {
+                HighlightTheme::default_dark()
+            } else {
+                HighlightTheme::default_light()
+            };
+        }
         theme.font_size = px(clamped_px);
         theme.font_family = requested_family;
     });
@@ -129,7 +155,11 @@ pub fn theme_preview_colors(theme_id: ThemeId) -> (Hsla, Hsla, Hsla) {
     };
     *THEME_PREVIEW_COLORS[slot].get_or_init(|| {
         let Ok(cfg) = load_theme_config(theme_id) else {
-            return (rgb(0xF5F5F5).into(), rgb(0x175E60).into(), rgb(0xE8ECEC).into());
+            return (
+                rgb(0xF5F5F5).into(),
+                rgb(0x175E60).into(),
+                rgb(0xE8ECEC).into(),
+            );
         };
         let bg = cfg
             .colors

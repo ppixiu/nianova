@@ -129,7 +129,8 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> (Option<i64>, Vec<(u32, UsnVolu
             let parent_frn = u64::from_le_bytes(rec[16..24].try_into().expect("8-byte slice"));
             let reason = u32::from_le_bytes(rec[40..44].try_into().expect("4-byte slice"));
             let attrs = u32::from_le_bytes(rec[52..56].try_into().expect("4-byte slice"));
-            let name_len = u16::from_le_bytes(rec[56..58].try_into().expect("2-byte slice")) as usize;
+            let name_len =
+                u16::from_le_bytes(rec[56..58].try_into().expect("2-byte slice")) as usize;
             let name_offset =
                 u16::from_le_bytes(rec[58..60].try_into().expect("2-byte slice")) as usize;
 
@@ -412,7 +413,10 @@ mod tests {
             is_system: false,
         };
         assert_eq!(
-            usn_record_to_event(USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE, entry.clone()),
+            usn_record_to_event(
+                USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE,
+                entry.clone()
+            ),
             Some(UsnRecordEvent::Delete { frn: 55 })
         );
         assert_eq!(

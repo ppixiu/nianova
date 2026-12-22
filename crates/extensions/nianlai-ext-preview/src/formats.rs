@@ -232,11 +232,9 @@ pub fn classify_with_specificity(entry: &FileEntry) -> Option<(SimpleFormatKind,
         "readme" | "license" | "changelog" | "notice" => SimpleFormatKind::Text {
             language: Some("Text"),
         },
-        ".gitignore" | ".gitattributes" | ".env" | ".editorconfig" => {
-            SimpleFormatKind::Text {
-                language: Some("Config"),
-            }
-        }
+        ".gitignore" | ".gitattributes" | ".env" | ".editorconfig" => SimpleFormatKind::Text {
+            language: Some("Config"),
+        },
         _ => return None,
     };
     Some((kind, SPECIFICITY_KNOWN_FILENAME))

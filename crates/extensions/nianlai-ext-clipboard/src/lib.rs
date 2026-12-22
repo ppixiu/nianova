@@ -94,7 +94,8 @@ pub struct ClipboardService {
     subscription: Mutex<Option<ClipboardSubscription>>,
     id_seq: AtomicU64,
     ui_close_gen: AtomicU64,
-    worker: Arc<ReadWorkerState>,
+    #[cfg(feature = "ui-gpui")]
+    settings_applied: AtomicBool,
 }
 
 impl Default for ClipboardService {
@@ -111,7 +112,8 @@ impl ClipboardService {
             subscription: Mutex::new(None),
             id_seq: AtomicU64::new(1),
             ui_close_gen: AtomicU64::new(0),
-            worker: Arc::new(ReadWorkerState::default()),
+            #[cfg(feature = "ui-gpui")]
+            settings_applied: AtomicBool::new(false),
         }
     }
 
@@ -212,10 +214,16 @@ impl ClipboardService {
     }
 
     /// Schedules a coalesced off-callback clipboard read so Win32 listeners never block.
-    fn schedule_background_read(self: &Arc<Self>, active_flag: Arc<AtomicBool>) {
-        self.worker.pending.store(true, Ordering::Release);
-        if self
-            .worker
+    fn schedule_background_read(
+        self: &Arc<Self>,
+        active_flag: Arc<AtomicBool>,
+        worker: &Arc<ReadWorkerState>,
+    ) {
+        if !active_flag.load(Ordering::Acquire) {
+            return;
+        }
+        worker.pending.store(true, Ordering::Release);
+        if worker
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -223,10 +231,11 @@ impl ClipboardService {
             return;
         }
         let svc = Arc::clone(self);
-        let worker = Arc::clone(&self.worker);
+        let worker_thread = Arc::clone(worker);
         let spawned = std::thread::Builder::new()
             .name("nianlai-clipboard-read".into())
             .spawn(move || {
+                let worker = worker_thread;
                 loop {
                     worker.pending.store(false, Ordering::Release);
                     if active_flag.load(Ordering::Acquire) {
@@ -235,7 +244,9 @@ impl ClipboardService {
                             match reader.read_current() {
                                 Ok(outcome) => {
                                     let now_ms = Utc::now().timestamp_millis();
-                                    if let Err(err) = svc.ingest_outcome(outcome, now_ms) {
+                                    if let Err(err) =
+                                        svc.ingest_for_generation(outcome, now_ms, &active_flag)
+                                    {
                                         tracing::warn!(
                                             error = %err,
                                             "failed to ingest clipboard update"
@@ -266,33 +277,36 @@ impl ClipboardService {
                 }
             });
         if let Err(err) = spawned {
-            self.worker.running.store(false, Ordering::Release);
+            worker.running.store(false, Ordering::Release);
             tracing::warn!(error = %err, "failed to spawn clipboard reader thread");
         }
     }
 
-    fn apply_pruning(
-        storage: &dyn ExtensionStorage,
+    fn prune_records(
         records: &mut Vec<ClipboardRecord>,
         settings: &ClipboardSettings,
-    ) -> usize {
+    ) -> Vec<ClipboardRecord> {
         let evict_ids = select_eviction_ids(records, settings);
         if evict_ids.is_empty() {
-            return 0;
+            return Vec::new();
         }
-        let mut evicted = Vec::with_capacity(evict_ids.len());
-        records.retain(|rec| {
-            if evict_ids.iter().any(|id| id == &rec.id) {
-                evicted.push(rec.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for rec in &evicted {
+        let ids: std::collections::HashSet<_> = evict_ids.into_iter().collect();
+        records
+            .extract_if(.., |rec| ids.contains(&rec.id))
+            .collect()
+    }
+
+    /// Commit the replacement index before unlinking any image it used to reference.
+    fn persist_records(
+        storage: &dyn ExtensionStorage,
+        records: &[ClipboardRecord],
+        evicted: &[ClipboardRecord],
+    ) -> Result<()> {
+        store::save_index(storage, records)?;
+        for rec in evicted {
             store::delete_record_blobs(storage, rec, records);
         }
-        evicted.len()
+        Ok(())
     }
 
     fn normalize_payload(
@@ -418,8 +432,8 @@ impl ClipboardService {
             approx_bytes,
         };
         records.push(record);
-        Self::apply_pruning(storage, &mut records, settings);
-        store::save_index(storage, &records)?;
+        let evicted = Self::prune_records(&mut records, settings);
+        Self::persist_records(storage, &records, &evicted)?;
 
         let mut st = self.state.write();
         if !st.active_flag.load(Ordering::Acquire) {
@@ -457,7 +471,20 @@ impl ClipboardService {
     ///
     /// Returns `Ok(true)` if the history index was modified.
     pub fn ingest_outcome(&self, outcome: ClipboardReadResult, now_ms: i64) -> Result<bool> {
+        let generation = Arc::clone(&self.state.read().active_flag);
+        self.ingest_for_generation(outcome, now_ms, &generation)
+    }
+
+    fn ingest_for_generation(
+        &self,
+        outcome: ClipboardReadResult,
+        now_ms: i64,
+        generation: &Arc<AtomicBool>,
+    ) -> Result<bool> {
         let _guard = self.mutation_lock.lock();
+        if !generation.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let (storage, settings, last_self_write, active) = {
             let st = self.state.read();
             (
@@ -477,9 +504,7 @@ impl ClipboardService {
         let (payload, sequence) = match outcome {
             ClipboardReadResult::Empty | ClipboardReadResult::Unsupported => return Ok(false),
             ClipboardReadResult::SensitiveSkipped => {
-                if settings.skip_sensitive {
-                    tracing::debug!("skipped sensitive clipboard entry");
-                }
+                tracing::debug!("skipped sensitive clipboard entry");
                 return Ok(false);
             }
             ClipboardReadResult::Content { payload, sequence } => (payload, sequence),
@@ -590,10 +615,17 @@ impl ClipboardService {
                 .find(|r| r.id == record_id)
                 .cloned()
                 .ok_or_else(|| NianlaiError::NotFound(format!("clipboard item {record_id}")))?;
-            (rec, st.writer.clone(), st.storage.clone(), st.notifier.clone())
+            (
+                rec,
+                st.writer.clone(),
+                st.storage.clone(),
+                st.notifier.clone(),
+            )
         };
         let Some(writer) = writer else {
-            return Err(NianlaiError::Platform("clipboard writer unavailable".into()));
+            return Err(NianlaiError::Platform(
+                "clipboard writer unavailable".into(),
+            ));
         };
         let payload = match record.kind {
             ClipboardRecordKind::Text { text, .. } => ClipboardPayload::Text(text),
@@ -605,7 +637,9 @@ impl ClipboardService {
                 ..
             } => {
                 let Some(storage) = storage else {
-                    return Err(NianlaiError::Platform("clipboard storage unavailable".into()));
+                    return Err(NianlaiError::Platform(
+                        "clipboard storage unavailable".into(),
+                    ));
                 };
                 let png_bytes = storage
                     .get_blob(&image_blob)?
@@ -657,12 +691,16 @@ impl ClipboardService {
             st.storage.clone()
         };
         let Some(storage) = storage else {
-            return Err(NianlaiError::Platform("clipboard storage unavailable".into()));
+            return Err(NianlaiError::Platform(
+                "clipboard storage unavailable".into(),
+            ));
         };
 
         let mut records = self.state.read().records.clone();
         let Some(rec) = records.iter_mut().find(|r| r.id == record_id) else {
-            return Err(NianlaiError::NotFound(format!("clipboard item {record_id}")));
+            return Err(NianlaiError::NotFound(format!(
+                "clipboard item {record_id}"
+            )));
         };
         rec.pinned = !rec.pinned;
         let next_pinned = rec.pinned;
@@ -687,7 +725,9 @@ impl ClipboardService {
             st.storage.clone()
         };
         let Some(storage) = storage else {
-            return Err(NianlaiError::Platform("clipboard storage unavailable".into()));
+            return Err(NianlaiError::Platform(
+                "clipboard storage unavailable".into(),
+            ));
         };
 
         let mut records = self.state.read().records.clone();
@@ -695,8 +735,7 @@ impl ClipboardService {
             return Ok(false);
         };
         let removed = records.remove(pos);
-        store::save_index(storage.as_ref(), &records)?;
-        store::delete_record_blobs(storage.as_ref(), &removed, &records);
+        Self::persist_records(storage.as_ref(), &records, &[removed])?;
 
         let mut st = self.state.write();
         st.records = records;
@@ -717,26 +756,17 @@ impl ClipboardService {
             st.storage.clone()
         };
         let Some(storage) = storage else {
-            return Err(NianlaiError::Platform("clipboard storage unavailable".into()));
+            return Err(NianlaiError::Platform(
+                "clipboard storage unavailable".into(),
+            ));
         };
 
         let mut records = self.state.read().records.clone();
-        let mut removed = Vec::new();
-        records.retain(|r| {
-            if r.pinned {
-                true
-            } else {
-                removed.push(r.clone());
-                false
-            }
-        });
+        let removed: Vec<_> = records.extract_if(.., |rec| !rec.pinned).collect();
         if removed.is_empty() {
             return Ok(0);
         }
-        store::save_index(storage.as_ref(), &records)?;
-        for rec in &removed {
-            store::delete_record_blobs(storage.as_ref(), rec, &records);
-        }
+        Self::persist_records(storage.as_ref(), &records, &removed)?;
 
         let count = removed.len();
         let mut st = self.state.write();
@@ -748,11 +778,41 @@ impl ClipboardService {
     /// Reloads settings from `storage` and prunes unpinned records if limits were tightened.
     pub fn reload_settings(&self, storage: &dyn ExtensionStorage) -> Result<usize> {
         let _guard = self.mutation_lock.lock();
-        let next_settings = store::load_settings(storage);
+        self.apply_settings(storage, store::load_settings(storage)?)
+    }
+
+    #[cfg(feature = "ui-gpui")]
+    fn update_settings(
+        &self,
+        storage: &dyn ExtensionStorage,
+        edit: impl FnOnce(&mut ClipboardSettings),
+    ) -> Result<usize> {
+        let _guard = self.mutation_lock.lock();
+        let previous = self.settings();
+        let mut next = previous.clone();
+        edit(&mut next);
+        let next = next.sanitized();
+        store::save_settings(storage, &next)?;
+        let result = self.apply_settings(storage, next);
+        if result.is_err()
+            && let Err(err) = store::save_settings(storage, &previous)
+        {
+            tracing::error!(%err, "failed to restore clipboard settings after index write failure");
+        }
+        result
+    }
+
+    // Caller holds mutation_lock for the full persistence transaction.
+    fn apply_settings(
+        &self,
+        storage: &dyn ExtensionStorage,
+        next_settings: ClipboardSettings,
+    ) -> Result<usize> {
         let mut records = self.state.read().records.clone();
-        let pruned = Self::apply_pruning(storage, &mut records, &next_settings);
+        let evicted = Self::prune_records(&mut records, &next_settings);
+        let pruned = evicted.len();
         if pruned > 0 {
-            store::save_index(storage, &records)?;
+            Self::persist_records(storage, &records, &evicted)?;
         }
 
         let mut st = self.state.write();
@@ -861,20 +921,6 @@ impl NianlaiExtension for ClipboardExtension {
         let storage = host.storage_handle()?;
         let notifier = host.notifier();
 
-        let settings = store::load_settings(storage.as_ref());
-        let records = store::load_index(storage.as_ref());
-        let active_flag = Arc::new(AtomicBool::new(true));
-
-        self.service.attach_runtime(RuntimeHandles {
-            settings,
-            records,
-            reader,
-            writer,
-            storage,
-            notifier,
-            active_flag: Arc::clone(&active_flag),
-        });
-
         host.register_command(CommandContribution {
             id: CMD_CLIPBOARD_TOGGLE.into(),
             title: "打开剪切板面板".into(),
@@ -905,10 +951,29 @@ impl NianlaiExtension for ClipboardExtension {
             order: 30,
         })?;
 
+        // Registration or loading may fail. Publish the runtime only once both succeed.
+        let _guard = self.service.mutation_lock.lock();
+        let settings = store::load_settings(storage.as_ref())?;
+        let records = store::load_index(storage.as_ref())?;
+        let active_flag = Arc::new(AtomicBool::new(true));
+
+        self.service.attach_runtime(RuntimeHandles {
+            settings,
+            records,
+            reader,
+            writer,
+            storage,
+            notifier,
+            active_flag: Arc::clone(&active_flag),
+        });
+
+        drop(_guard);
         let svc = Arc::clone(&self.service);
         let flag = Arc::clone(&active_flag);
+        // A pending read from a retired generation must not consume events from a new one.
+        let worker = Arc::new(ReadWorkerState::default());
         match host.subscribe_clipboard(Arc::new(move |_seq| {
-            svc.schedule_background_read(Arc::clone(&flag));
+            svc.schedule_background_read(Arc::clone(&flag), &worker);
         })) {
             Ok(sub) => {
                 self.service.set_subscription(sub);
@@ -925,6 +990,11 @@ impl NianlaiExtension for ClipboardExtension {
     }
 
     fn on_settings_changed(&self, host: &dyn ExtensionHost) {
+        #[cfg(feature = "ui-gpui")]
+        if self.service.settings_applied.swap(false, Ordering::AcqRel) {
+            // The UI persisted and applied this change on its serial worker.
+            return;
+        }
         if let Err(err) = self.service.reload_settings(host.storage()) {
             tracing::warn!(error = %err, "failed to reload clipboard settings");
         }
@@ -1059,11 +1129,7 @@ mod tests {
         clip: Arc<MockClipboard>,
         monitor: Option<Arc<MockMonitor>>,
     ) -> (ExtensionManager, Arc<ClipboardService>) {
-        let mut mgr = ExtensionManager::with_clipboard(
-            storage,
-            EventBus::new(),
-            clip,
-        );
+        let mut mgr = ExtensionManager::with_clipboard(storage, EventBus::new(), clip);
         if let Some(mon) = monitor {
             mgr.set_clipboard_monitor(mon);
         }
@@ -1143,10 +1209,7 @@ mod tests {
         assert!(
             svc.ingest_outcome(
                 ClipboardReadResult::Content {
-                    payload: ClipboardPayload::Files(vec![
-                        r"C:\b.txt".into(),
-                        r"C:\a.txt".into(),
-                    ]),
+                    payload: ClipboardPayload::Files(vec![r"C:\b.txt".into(), r"C:\a.txt".into(),]),
                     sequence: 3,
                 },
                 3000,
@@ -1169,10 +1232,7 @@ mod tests {
         assert!(
             svc.ingest_outcome(
                 ClipboardReadResult::Content {
-                    payload: ClipboardPayload::Files(vec![
-                        r"C:\a.txt".into(),
-                        r"C:\b.txt".into(),
-                    ]),
+                    payload: ClipboardPayload::Files(vec![r"C:\a.txt".into(), r"C:\b.txt".into(),]),
                     sequence: 5,
                 },
                 5000,
@@ -1278,11 +1338,18 @@ mod tests {
         let settings = ClipboardSettings {
             max_text_kb: 32,
             max_image_mb: 1,
-            skip_sensitive: true,
+            skip_sensitive: false,
             ..ClipboardSettings::default()
         };
-        store::save_settings(ext_store.as_ref(), &settings).unwrap();
+        // The old toggle never overrode the OS privacy marker.
+        ext_store
+            .set_setting_json(
+                model::SETTING_CONFIG_KEY,
+                serde_json::to_value(settings).unwrap(),
+            )
+            .unwrap();
         svc.reload_settings(ext_store.as_ref()).unwrap();
+        assert!(svc.settings().skip_sensitive);
 
         assert!(
             !svc.ingest_outcome(ClipboardReadResult::SensitiveSkipped, 1000)
@@ -1413,7 +1480,12 @@ mod tests {
         assert_eq!(total, 50);
         assert_eq!(pinned, 1);
         assert!(
-            storage.for_extension(EXT_CLIPBOARD_ID).unwrap().get_blob(&evicted_img_blob).unwrap().is_none(),
+            storage
+                .for_extension(EXT_CLIPBOARD_ID)
+                .unwrap()
+                .get_blob(&evicted_img_blob)
+                .unwrap()
+                .is_none(),
             "evicted image blob should be deleted"
         );
 
@@ -1446,7 +1518,12 @@ mod tests {
         assert_eq!(svc.stats().0, 1);
         assert_eq!(svc.stats().1, 1);
         assert!(
-            storage.for_extension(EXT_CLIPBOARD_ID).unwrap().get_blob(&unpinned_blob).unwrap().is_none(),
+            storage
+                .for_extension(EXT_CLIPBOARD_ID)
+                .unwrap()
+                .get_blob(&unpinned_blob)
+                .unwrap()
+                .is_none(),
             "cleared unpinned image blob should be deleted"
         );
         match &pinned_rec.kind {
@@ -1504,7 +1581,9 @@ mod tests {
         // Clear cache bucket to simulate cache eviction; preview falls back to original image and rebuilds.
         storage.clear_bucket(StorageBucket::Cache).unwrap();
         let rec = svc.snapshot_records(ClipboardFilter::Image, "")[0].clone();
-        let preview = svc.read_preview_image(&rec).expect("must fall back to original image");
+        let preview = svc
+            .read_preview_image(&rec)
+            .expect("must fall back to original image");
         let decoded = image::load_from_memory(&preview).unwrap();
         assert!(decoded.width() <= model::THUMBNAIL_MAX_PX);
 
@@ -1513,6 +1592,200 @@ mod tests {
         let reloaded = svc2.snapshot_records(ClipboardFilter::Image, "");
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].hash, rec.hash);
+    }
+
+    #[test]
+    fn corrupt_index_stops_activation_and_preserves_history_until_repaired() {
+        let dir = TempDir::new().unwrap();
+        let storage = open_storage(&dir);
+        let ext = storage.for_extension(EXT_CLIPBOARD_ID).unwrap();
+        let original = b"[{";
+        let key = ext
+            .put_blob(
+                nianlai_ext_sdk::ExtBlobBucket::Data,
+                model::HISTORY_INDEX_KEY,
+                original,
+            )
+            .unwrap();
+        let monitor = Arc::new(MockMonitor::new());
+        let (mut manager, service) = setup_manager(
+            storage,
+            Arc::new(MockClipboard::new()),
+            Some(monitor.clone()),
+        );
+        assert!(!manager.is_active(EXT_CLIPBOARD_ID));
+        assert!(!service.is_active());
+        assert!(monitor.callback.lock().is_none());
+        assert!(
+            !service
+                .ingest_outcome(
+                    ClipboardReadResult::Content {
+                        sequence: 1,
+                        payload: ClipboardPayload::Text("new".into())
+                    },
+                    42
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            ext.get_blob(&key).unwrap().as_deref(),
+            Some(original.as_slice())
+        );
+        ext.delete_blob(&key).unwrap();
+        manager.set_enabled(EXT_CLIPBOARD_ID, true).unwrap();
+        assert!(service.is_active());
+        assert!(monitor.callback.lock().is_some());
+    }
+
+    #[test]
+    fn invalid_settings_retain_live_preferences_and_block_reactivation() {
+        let dir = TempDir::new().unwrap();
+        let storage = open_storage(&dir);
+        let ext = storage.for_extension(EXT_CLIPBOARD_ID).unwrap();
+        let saved = ClipboardSettings {
+            paste_after_select: false,
+            ..Default::default()
+        };
+        store::save_settings(ext.as_ref(), &saved).unwrap();
+        let (mut manager, service) = setup_manager(storage, Arc::new(MockClipboard::new()), None);
+        ext.set_setting_json(
+            model::SETTING_CONFIG_KEY,
+            serde_json::json!({"max_items":"bad"}),
+        )
+        .unwrap();
+        assert!(service.reload_settings(ext.as_ref()).is_err());
+        assert_eq!(service.settings(), saved);
+        manager.set_enabled(EXT_CLIPBOARD_ID, false).unwrap();
+        assert!(matches!(
+            manager.set_enabled(EXT_CLIPBOARD_ID, true),
+            Err(NianlaiError::Storage(_))
+        ));
+        assert!(!service.is_active());
+    }
+
+    #[test]
+    fn hotkey_conflict_does_not_publish_a_clipboard_runtime() {
+        let dir = TempDir::new().unwrap();
+        let mut manager = ExtensionManager::with_clipboard(
+            open_storage(&dir),
+            EventBus::new(),
+            Arc::new(MockClipboard::new()),
+        );
+        let ext = ClipboardExtension::new();
+        let service = ext.service();
+        manager.register(Box::new(CoreExtension::new())).unwrap();
+        manager.register(Box::new(ext)).unwrap();
+        let core_override = BTreeMap::from([(
+            nianlai_core::CMD_SEARCH_TOGGLE.into(),
+            HotkeySpec::parse(DEFAULT_TOGGLE_HOTKEY).unwrap(),
+        )]);
+        manager.activate_all(&BTreeSet::new(), &core_override);
+        assert!(!manager.is_active(EXT_CLIPBOARD_ID));
+        assert!(matches!(
+            manager.set_enabled(EXT_CLIPBOARD_ID, true),
+            Err(NianlaiError::Conflict(_))
+        ));
+        assert!(!service.is_active());
+        assert!(service.state.read().storage.is_none());
+    }
+
+    #[test]
+    fn rejected_index_replacement_keeps_old_image_and_thumbnail() {
+        use nianlai_ext_sdk::ExtBlobBucket;
+
+        struct FailingIndex;
+        impl ExtensionStorage for FailingIndex {
+            fn get_setting_json(&self, _: &str) -> Result<Option<serde_json::Value>> {
+                unreachable!()
+            }
+            fn set_setting_json(&self, _: &str, _: serde_json::Value) -> Result<()> {
+                unreachable!()
+            }
+            fn remove_setting(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn put_blob(&self, _: ExtBlobBucket, key: &str, _: &[u8]) -> Result<BlobRef> {
+                assert_eq!(key, model::HISTORY_INDEX_KEY);
+                Err(NianlaiError::Platform("disk full".into()))
+            }
+            fn get_blob(&self, _: &BlobRef) -> Result<Option<Vec<u8>>> {
+                unreachable!()
+            }
+            fn delete_blob(&self, _: &BlobRef) -> Result<()> {
+                panic!("deleted image before index commit")
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let (_manager, service) =
+            setup_manager(open_storage(&dir), Arc::new(MockClipboard::new()), None);
+        service
+            .ingest_outcome(
+                ClipboardReadResult::Content {
+                    sequence: 1,
+                    payload: ClipboardPayload::ImagePng {
+                        png_bytes: tiny_png(2, 2, [80, 90, 220, 255]),
+                        width: 2,
+                        height: 2,
+                    },
+                },
+                42,
+            )
+            .unwrap();
+        let original = service.snapshot_records(ClipboardFilter::Image, "");
+        assert_eq!(original.len(), 1);
+        service.state.write().records[0].approx_bytes = u64::MAX;
+        let version = service.version();
+        assert!(
+            service
+                .apply_settings(&FailingIndex, ClipboardSettings::default())
+                .is_err()
+        );
+        assert_eq!(service.version(), version);
+        assert_eq!(service.stats().0, 1);
+        assert!(service.read_preview_image(&original[0]).is_some());
+    }
+
+    #[cfg(feature = "ui-gpui")]
+    #[test]
+    fn successive_setting_edits_merge_and_persist() {
+        let dir = TempDir::new().unwrap();
+        let (_manager, service) =
+            setup_manager(open_storage(&dir), Arc::new(MockClipboard::new()), None);
+        let storage = dir_storage_handle(&dir, &service);
+        service
+            .update_settings(storage.as_ref(), |settings| {
+                settings.paste_after_select = false
+            })
+            .unwrap();
+        service
+            .update_settings(storage.as_ref(), |settings| settings.max_items = 500)
+            .unwrap();
+        let saved = store::load_settings(storage.as_ref()).unwrap();
+        assert_eq!(service.settings(), saved);
+        assert!(!saved.paste_after_select);
+        assert_eq!(saved.max_items, 500);
+    }
+
+    #[test]
+    fn delayed_read_from_old_activation_does_not_enter_new_history() {
+        let dir = TempDir::new().unwrap();
+        let (mut manager, service) =
+            setup_manager(open_storage(&dir), Arc::new(MockClipboard::new()), None);
+        let generation = Arc::clone(&service.state.read().active_flag);
+        manager.set_enabled(EXT_CLIPBOARD_ID, false).unwrap();
+        manager.set_enabled(EXT_CLIPBOARD_ID, true).unwrap();
+        let outcome = ClipboardReadResult::Content {
+            sequence: 1,
+            payload: ClipboardPayload::Text("late".into()),
+        };
+        assert!(
+            !service
+                .ingest_for_generation(outcome.clone(), 42, &generation)
+                .unwrap()
+        );
+        assert_eq!(service.stats().0, 0);
+        assert!(service.ingest_outcome(outcome, 43).unwrap());
     }
 
     #[test]
@@ -1539,14 +1812,21 @@ mod tests {
             .expect("clipboard tray entry must be registered when enabled");
         assert_eq!(tray_entry.command_id, CMD_CLIPBOARD_TOGGLE);
         assert_eq!(tray_entry.label, "剪切板");
-        assert_eq!(tray_entry.hotkey_hint.as_deref(), Some(DEFAULT_TOGGLE_HOTKEY));
+        assert_eq!(
+            tray_entry.hotkey_hint.as_deref(),
+            Some(DEFAULT_TOGGLE_HOTKEY)
+        );
         assert_eq!(tray_entry.order, 30);
 
         let file = sample_file(r"C:\docs\demo.txt", false);
         let folder = sample_file(r"C:\docs", true);
         mgr.set_context_menu_policy(ContextMenuPolicy::default());
         let (_, _, grouped) = mgr.resolved_context_actions_for(&file);
-        assert!(grouped.iter().any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE));
+        assert!(
+            grouped
+                .iter()
+                .any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE)
+        );
         let (_, _, folder_grouped) = mgr.resolved_context_actions_for(&folder);
         assert!(
             !folder_grouped

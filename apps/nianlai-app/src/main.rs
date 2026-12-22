@@ -17,9 +17,9 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::QuitMode;
 use nianlai_core::{
-    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN,
-    CMD_FILE_RENAME, CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN,
-    CoreCommandCallback, CoreEvent, EventBus, ExtensionManager,
+    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_RENAME,
+    CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreCommandCallback,
+    CoreEvent, EventBus, ExtensionManager,
 };
 use nianlai_ext_sdk::{
     BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
@@ -34,11 +34,12 @@ use nianlai_platform::{
     PlatformThumbnails, ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton,
     try_acquire_single_instance,
 };
-use nianlai_store::{AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths};
+use nianlai_store::{
+    AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths,
+};
 use nianlai_ui::{
     AppServices, HOTKEY_OCCUPIED_STATUS_MSG, UiController, apply_theme_with_typography,
-    load_exclusion_config, nianlai_icon_png, run_smoke_sequence,
-    seed_preset_exclusions_if_needed,
+    load_exclusion_config, nianlai_icon_png, run_smoke_sequence, seed_preset_exclusions_if_needed,
 };
 use nianlai_ui_sdk::UiContributionRegistry;
 use parking_lot::{Mutex, RwLock};
@@ -153,9 +154,8 @@ impl HostClipboardMonitor for NativeHostClipboardMonitor {
         &self,
         on_change: Arc<dyn Fn(u32) + Send + Sync>,
     ) -> nianlai_ext_sdk::Result<ClipboardSubscription> {
-        let guard: ClipboardListenerGuard = self
-            .0
-            .start_listener(Box::new(move |seq| on_change(seq)))?;
+        let guard: ClipboardListenerGuard =
+            self.0.start_listener(Box::new(move |seq| on_change(seq)))?;
         let slot = Arc::new(Mutex::new(Some(guard)));
         Ok(ClipboardSubscription::new(move || {
             let _ = slot.lock().take();
@@ -178,21 +178,62 @@ const APP_ICON_CACHE_NAMESPACE: &str = "app-icons";
 const INDEX_CACHE_NAMESPACE: &str = "index";
 const INDEX_SNAPSHOT_KEY: &str = "fallback-snapshot.bin";
 
+fn snapshot_ref() -> BlobRef {
+    BlobRef {
+        bucket: StorageBucket::Cache,
+        namespace: INDEX_CACHE_NAMESPACE.to_owned(),
+        key: INDEX_SNAPSHOT_KEY.to_owned(),
+    }
+}
+
 fn save_index_snapshot_once(engine: &HybridIndexEngine, store: &dyn BlobStore) {
-    match engine.export_snapshot_bytes() {
-        Ok(Some(bytes)) => match store.put(INDEX_SNAPSHOT_KEY, &bytes) {
-            Ok(_) => {
+    if let Err(err) = engine.persist_snapshot(|snapshot| {
+        match snapshot {
+            Some(bytes) => {
+                store.put(INDEX_SNAPSHOT_KEY, bytes)?;
                 tracing::info!(bytes = bytes.len(), "saved fallback index snapshot");
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to write fallback index snapshot");
-            }
-        },
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to export fallback index snapshot");
+            None => store.delete(&snapshot_ref())?,
         }
+        Ok(())
+    }) {
+        // A failed write remains dirty. Retry only on another change or clean exit.
+        tracing::warn!(error = %err, "failed to persist fallback index snapshot");
     }
+}
+
+/// One bounded notification channel per application. The callback owns only
+/// the sender. Stopping the engine closes the channel and wakes the writer.
+fn spawn_snapshot_writer(
+    engine: &Arc<HybridIndexEngine>,
+    store: Arc<dyn BlobStore>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (wake, updates) = sync_channel(1);
+    let weak = Arc::downgrade(engine);
+    let worker = std::thread::Builder::new()
+        .name("nianlai-index-snap".into())
+        .spawn(move || {
+            while updates.recv().is_ok() {
+                // Coalesce bursts of filesystem notifications, including updates
+                // arriving during the preceding write. Shutdown skips the delay.
+                loop {
+                    match updates.recv_timeout(std::time::Duration::from_millis(750)) {
+                        Ok(()) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                save_index_snapshot_once(&engine, store.as_ref());
+            }
+        })?;
+    engine.set_snapshot_callback(Arc::new(move || {
+        let _ = wake.try_send(());
+    }));
+    Ok(worker)
 }
 
 fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -261,7 +302,11 @@ impl CachingHostThumbnailProvider {
         }
     }
 
-    fn store_cached_png(cache: Option<&Arc<dyn BlobStore>>, key: Option<&str>, bytes: Option<&[u8]>) {
+    fn store_cached_png(
+        cache: Option<&Arc<dyn BlobStore>>,
+        key: Option<&str>,
+        bytes: Option<&[u8]>,
+    ) {
         if let (Some(cache), Some(key), Some(bytes)) = (cache, key, bytes)
             && !bytes.is_empty()
             && let Err(err) = cache.put(key, bytes)
@@ -274,14 +319,20 @@ impl CachingHostThumbnailProvider {
 impl HostThumbnailProvider for CachingHostThumbnailProvider {
     fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianlai_ext_sdk::Result<Option<Vec<u8>>> {
         let cache_key = Self::metadata_cache_key(path, size_px);
-        if let Some(cached) =
-            Self::cached_png(self.cache.as_ref(), THUMBNAIL_CACHE_NAMESPACE, cache_key.as_deref())
-        {
+        if let Some(cached) = Self::cached_png(
+            self.cache.as_ref(),
+            THUMBNAIL_CACHE_NAMESPACE,
+            cache_key.as_deref(),
+        ) {
             return Ok(Some(cached));
         }
 
         let generated = self.inner.thumbnail_png(path, size_px)?;
-        Self::store_cached_png(self.cache.as_ref(), cache_key.as_deref(), generated.as_deref());
+        Self::store_cached_png(
+            self.cache.as_ref(),
+            cache_key.as_deref(),
+            generated.as_deref(),
+        );
         Ok(generated)
     }
 }
@@ -470,6 +521,27 @@ fn dispatch_core_command(
     }
 }
 
+fn load_initial_settings(
+    storage: &dyn AppStorage,
+    persist: bool,
+    default_roots: impl FnOnce() -> Vec<PathBuf>,
+) -> Result<AppSettings> {
+    if let Some(settings) = AppSettings::load_optional(storage).map_err(|err| anyhow!("{err}"))? {
+        return Ok(settings);
+    }
+    let settings = AppSettings {
+        index_roots: default_roots()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+        ..AppSettings::default()
+    };
+    if persist && let Err(err) = settings.save(storage) {
+        tracing::warn!(error = %err, "failed to save seeded default index roots");
+    }
+    Ok(settings)
+}
+
 fn run(cli: CliArgs) -> Result<()> {
     let exe_path = std::env::current_exe().context("failed to determine executable path")?;
     let exe_dir = exe_path
@@ -508,31 +580,25 @@ fn run(cli: CliArgs) -> Result<()> {
         tracing::warn!(error = %err, "failed to clear stale temp bucket on startup");
     }
 
-    let mut settings = AppSettings::load(storage.as_ref()).map_err(|err| anyhow!("{err}"))?;
-    if settings.index_roots.is_empty() {
-        let defaults = app_dirs.default_index_roots();
-        if !defaults.is_empty() {
-            settings.index_roots = defaults
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            if !cli.smoke_test
-                && let Err(err) = settings.save(storage.as_ref())
-            {
-                tracing::warn!(error = %err, "failed to save seeded default index roots");
-            }
-        }
-    }
+    let mut settings = load_initial_settings(storage.as_ref(), !cli.smoke_test, || {
+        app_dirs.default_index_roots()
+    })?;
 
     if let Err(err) = seed_preset_exclusions_if_needed(storage.as_ref()) {
         tracing::warn!(error = %err, "failed to seed preset exclusion rules");
     }
-    let exclusion_config = load_exclusion_config(storage.as_ref(), &settings);
+    let exclusion_config = nianlai_ui::runtime::effective_exclusions(
+        storage.as_ref(),
+        load_exclusion_config(storage.as_ref(), &settings),
+    );
     // Portable mode does not auto-install/register `nianlai-indexd`, yet still attempts
     // to connect and falls back automatically per `docs/architecture.md` §5.9.1.
     let index_engine = Arc::new(
-        HybridIndexEngine::new(exclusion_config, Some(DEFAULT_PIPE_NAME.to_owned()))
-            .map_err(|err| anyhow!("{err}"))?,
+        HybridIndexEngine::new(
+            exclusion_config,
+            (!cli.smoke_test).then(|| DEFAULT_PIPE_NAME.to_owned()),
+        )
+        .map_err(|err| anyhow!("{err}"))?,
     );
     index_engine.set_paused(settings.index_paused);
 
@@ -547,47 +613,24 @@ fn run(cli: CliArgs) -> Result<()> {
         let _ = tx_idx.try_send(AppSignal::IndexStatusChanged);
     }));
 
-    let index_cache_store: Option<Arc<dyn BlobStore>> = match storage
-        .blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE)
-    {
-        Ok(store) => Some(Arc::from(store)),
-        Err(err) => {
-            tracing::warn!(error = %err, "index cache bucket unavailable; snapshot disabled");
-            None
-        }
-    };
-    if !cli.smoke_test
-        && let Some(cache_store) = index_cache_store.clone()
-    {
-        let engine_for_snap = Arc::clone(&index_engine);
-        let save_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        index_engine.set_snapshot_callback(Arc::new(move || {
-            if save_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                return;
+    let index_cache_store: Option<Arc<dyn BlobStore>> =
+        match storage.blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE) {
+            Ok(store) => Some(Arc::from(store)),
+            Err(err) => {
+                tracing::warn!(error = %err, "index cache bucket unavailable; snapshot disabled");
+                None
             }
-            let engine_bg = Arc::clone(&engine_for_snap);
-            let store_bg = Arc::clone(&cache_store);
-            let flag_bg = Arc::clone(&save_in_flight);
-            if let Err(err) = std::thread::Builder::new()
-                .name("nianlai-index-snap".into())
-                .spawn(move || {
-                    loop {
-                        save_index_snapshot_once(&engine_bg, store_bg.as_ref());
-                        flag_bg.store(false, std::sync::atomic::Ordering::Release);
-                        if !engine_bg.is_snapshot_dirty() {
-                            break;
-                        }
-                        if flag_bg.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            break;
-                        }
-                    }
+        };
+    let snapshot_writer = index_cache_store
+        .as_ref()
+        .filter(|_| !cli.smoke_test)
+        .and_then(|store| {
+            spawn_snapshot_writer(&index_engine, store.clone())
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "failed to spawn index snapshot thread");
                 })
-            {
-                save_in_flight.store(false, std::sync::atomic::Ordering::Release);
-                tracing::warn!(error = %err, "failed to spawn index snapshot thread");
-            }
-        }));
-    }
+                .ok()
+        });
 
     let cmd_tx_cb = cmd_tx.clone();
     let core_callback: CoreCommandCallback = Arc::new(move |cmd_id, payload| {
@@ -647,7 +690,11 @@ fn run(cli: CliArgs) -> Result<()> {
     let mut ui_contributions = UiContributionRegistry::new();
     registry::register_builtin_extensions(&mut manager, &mut ui_contributions, core_callback)
         .map_err(|err| anyhow!("{err}"))?;
-    manager.activate_all(&settings.disabled_extensions, &settings.hotkey_overrides);
+    manager.activate_with_preferences(
+        &settings.enabled_extensions,
+        &settings.disabled_extensions,
+        &settings.hotkey_overrides,
+    );
     let ext_manager = Arc::new(RwLock::new(manager));
     let ui_contributions = Arc::new(RwLock::new(ui_contributions));
 
@@ -667,47 +714,44 @@ fn run(cli: CliArgs) -> Result<()> {
 
     if !cli.smoke_test {
         let roots: Vec<PathBuf> = settings.index_roots.iter().map(PathBuf::from).collect();
-        if !roots.is_empty() {
-            if let Some(ref cache_store) = index_cache_store {
-                let snap_ref = BlobRef {
-                    bucket: StorageBucket::Cache,
-                    namespace: INDEX_CACHE_NAMESPACE.to_owned(),
-                    key: INDEX_SNAPSHOT_KEY.to_owned(),
-                };
-                match cache_store.get(&snap_ref) {
-                    Ok(Some(bytes)) => match index_engine.load_snapshot_bytes(&bytes, &roots) {
-                        Ok(SnapshotLoadStatus::Loaded {
+        if !roots.is_empty()
+            && let Some(ref cache_store) = index_cache_store
+        {
+            match cache_store.get(&snapshot_ref()) {
+                Ok(Some(bytes)) => match index_engine.load_snapshot_bytes(&bytes, &roots) {
+                    Ok(SnapshotLoadStatus::Loaded {
+                        file_count,
+                        dir_count,
+                        saved_at_ts,
+                    }) => {
+                        tracing::info!(
                             file_count,
                             dir_count,
                             saved_at_ts,
-                        }) => {
-                            tracing::info!(
-                                file_count,
-                                dir_count,
-                                saved_at_ts,
-                                bytes = bytes.len(),
-                                "hydrated fallback index snapshot"
-                            );
-                        }
-                        Ok(SnapshotLoadStatus::MismatchedConfig) => {
-                            tracing::info!("fallback index snapshot skipped: roots or exclusions changed");
-                        }
-                        Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
-                            tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "failed to load fallback index snapshot");
-                        }
-                    },
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to read fallback index snapshot");
+                            bytes = bytes.len(),
+                            "hydrated fallback index snapshot"
+                        );
                     }
+                    Ok(SnapshotLoadStatus::MismatchedConfig) => {
+                        tracing::info!(
+                            "fallback index snapshot skipped: roots or exclusions changed"
+                        );
+                    }
+                    Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
+                        tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to load fallback index snapshot");
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to read fallback index snapshot");
                 }
             }
-            tracing::info!(roots = ?roots, "starting initial directory scan");
-            index_engine.start_full_scan(roots);
         }
+        tracing::info!(roots = ?roots, "configuring initial directory scan");
+        index_engine.start_full_scan(roots);
     } else {
         tracing::info!("smoke-test mode: skipping full directory scan");
     }
@@ -774,6 +818,12 @@ fn run(cli: CliArgs) -> Result<()> {
                 }
             };
 
+            if let Some(backend) = &autolaunch {
+                match backend.is_enabled() {
+                    Ok(enabled) => settings.auto_launch = enabled,
+                    Err(err) => tracing::warn!(%err, "failed to read auto-launch state"),
+                }
+            }
             let services = Rc::new(AppServices {
                 storage: storage_ui,
                 ext_manager: ext_ui,
@@ -858,6 +908,12 @@ fn run(cli: CliArgs) -> Result<()> {
             }
         });
 
+    index_for_exit.stop();
+    if let Some(writer) = snapshot_writer
+        && writer.join().is_err()
+    {
+        tracing::warn!("index snapshot worker panicked");
+    }
     if !smoke_mode
         && index_for_exit.is_snapshot_dirty()
         && let Some(ref cache_store) = index_cache_store
@@ -907,7 +963,10 @@ mod tests {
 
     #[test]
     fn parse_cli_args_handles_valid_flags_and_errors() {
-        assert_eq!(parse_cli_args(Vec::<&str>::new()).unwrap(), CliArgs::default());
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()).unwrap(),
+            CliArgs::default()
+        );
         assert_eq!(
             parse_cli_args(["--smoke-test", "--data-dir", r"D:\tmp\nl"]).unwrap(),
             CliArgs {
@@ -1012,8 +1071,16 @@ mod tests {
 
         // Plugin-owned settings panels registered only for extensions with private settings.
         assert!(ui_contributions.settings_panel_for(EXT_CALC_ID).is_some());
-        assert!(ui_contributions.settings_panel_for(EXT_PREVIEW_ID).is_some());
-        assert!(ui_contributions.settings_panel_for(EXT_CLIPBOARD_ID).is_some());
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_PREVIEW_ID)
+                .is_some()
+        );
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_CLIPBOARD_ID)
+                .is_some()
+        );
         assert_eq!(
             ui_contributions.window_commands_for(EXT_CLIPBOARD_ID),
             vec![CMD_CLIPBOARD_TOGGLE.to_owned()]
@@ -1095,7 +1162,11 @@ mod tests {
         assert_eq!(core.len(), 5);
         assert!(pinned.is_empty());
         assert_eq!(grouped.len(), 4);
-        assert!(grouped.iter().any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE));
+        assert!(
+            grouped
+                .iter()
+                .any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE)
+        );
         manager.set_context_menu_policy(ContextMenuPolicy {
             pinned_action_ids: vec![CMD_COPY_NAME.into()],
             sort_mode: ContextActionSort::Order,
@@ -1143,6 +1214,49 @@ mod tests {
     }
 
     #[test]
+    fn empty_roots_are_only_seeded_when_settings_are_absent() {
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_owned(),
+        })
+        .unwrap();
+        let mut settings =
+            load_initial_settings(&storage, true, || vec![dir.path().to_owned()]).unwrap();
+        assert_eq!(settings.index_roots.len(), 1);
+        settings.index_roots.clear();
+        settings.save(&storage).unwrap();
+        let next = load_initial_settings(&storage, true, || panic!("unexpected re-seed")).unwrap();
+        assert!(next.index_roots.is_empty());
+    }
+
+    #[test]
+    fn shutdown_joins_writer_before_flushing_pending_cache_deletion() {
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_owned(),
+        })
+        .unwrap();
+        let store: Arc<dyn BlobStore> = Arc::from(
+            storage
+                .blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE)
+                .unwrap(),
+        );
+        store.put(INDEX_SNAPSHOT_KEY, b"obsolete").unwrap();
+        let engine = Arc::new(HybridIndexEngine::new(Default::default(), None).unwrap());
+        let writer = spawn_snapshot_writer(&engine, store.clone()).unwrap();
+        engine.start_full_scan(vec![]);
+        engine.stop();
+        writer.join().unwrap();
+        save_index_snapshot_once(&engine, store.as_ref());
+        assert!(!engine.is_snapshot_dirty());
+        assert!(store.get(&snapshot_ref()).unwrap().is_none());
+    }
+
+    #[test]
     fn preset_exclusions_seed_once_and_respect_cleared_state() {
         use nianlai_index::preset_rule_packs;
 
@@ -1173,6 +1287,31 @@ mod tests {
         storage.db().replace_exclusion_rules(&[]).unwrap();
         assert!(!seed_preset_exclusions_if_needed(&storage).unwrap());
         assert!(load_exclusion_config(&storage, &settings).rules.is_empty());
+
+        let runtime = nianlai_ui::runtime::effective_exclusions(
+            &storage,
+            load_exclusion_config(&storage, &settings),
+        );
+        let matcher = nianlai_index::ExclusionMatcher::compile(&runtime).unwrap();
+        for path in ["cache/index/fallback-snapshot.bin", "logs/nianlai.log"] {
+            assert!(matcher.should_exclude_file(
+                &dir.path().join(path),
+                "test",
+                "",
+                1,
+                false,
+                false
+            ));
+        }
+        assert!(!matcher.should_exclude_file(
+            &dir.path().join("cache/user.txt"),
+            "user.txt",
+            "txt",
+            1,
+            false,
+            false
+        ));
+        assert!(storage.db().list_exclusion_rules().unwrap().is_empty());
 
         // Legacy unseeded DB with custom rules preserves them and marks seeded.
         let legacy_dir = TempDir::new().unwrap();

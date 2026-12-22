@@ -290,12 +290,16 @@ impl StreamedTextSource {
             if probe_len > 4 {
                 probe_len = 4;
             }
-            let probe = self.reader.read_chunk(&self.path, actual_start, probe_len)?;
+            let probe = self
+                .reader
+                .read_chunk(&self.path, actual_start, probe_len)?;
             if !probe.bytes.is_empty() {
                 let (char_text, char_len) = decode_first_utf8_unit(&probe.bytes);
                 text = char_text;
                 consumed = char_len;
-                let next_offset = actual_start.saturating_add(consumed as u64).min(self.total_size);
+                let next_offset = actual_start
+                    .saturating_add(consumed as u64)
+                    .min(self.total_size);
                 return Ok(TextChunk {
                     text,
                     start_offset: actual_start,
@@ -320,7 +324,9 @@ impl StreamedTextSource {
         let next_offset = if raw.eof && skip + consumed == raw.bytes.len() {
             self.total_size
         } else {
-            actual_start.saturating_add(consumed as u64).min(self.total_size)
+            actual_start
+                .saturating_add(consumed as u64)
+                .min(self.total_size)
         };
         Ok(TextChunk {
             text,
@@ -370,7 +376,11 @@ impl StreamedTextSource {
 
         // When starting mid-file, skip a leading low surrogate so we align to a scalar boundary.
         let mut unit_start = 0usize;
-        if start > bom_len && units.first().is_some_and(|&u| (0xDC00..=0xDFFF).contains(&u)) {
+        if start > bom_len
+            && units
+                .first()
+                .is_some_and(|&u| (0xDC00..=0xDFFF).contains(&u))
+        {
             unit_start = 1;
             start = start.saturating_add(2);
         }
@@ -385,8 +395,8 @@ impl StreamedTextSource {
                 if idx + 1 < units.len() {
                     let lo = units[idx + 1];
                     if (0xDC00..=0xDFFF).contains(&lo) {
-                        let combined = 0x1_0000
-                            + (((u32::from(u) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
+                        let combined =
+                            0x1_0000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
                         if let Some(ch) = char::from_u32(combined) {
                             text.push(ch);
                         }

@@ -172,7 +172,10 @@ where
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("missing value for --scope\n{USAGE}"))?;
                 let scope = InstallScope::parse(v.as_ref()).ok_or_else(|| {
-                    anyhow::anyhow!("invalid --scope {:?}: expected user or system\n{USAGE}", v.as_ref())
+                    anyhow::anyhow!(
+                        "invalid --scope {:?}: expected user or system\n{USAGE}",
+                        v.as_ref()
+                    )
                 })?;
                 parsed.scope = Some(scope);
             }
@@ -263,9 +266,9 @@ fn run() -> Result<()> {
     let exe_path = std::env::current_exe()?;
 
     if cli.replace_service {
-        let install_dir = cli
-            .install_dir
-            .ok_or_else(|| anyhow::anyhow!("--replace-service requires --install-dir <path>\n{USAGE}"))?;
+        let install_dir = cli.install_dir.ok_or_else(|| {
+            anyhow::anyhow!("--replace-service requires --install-dir <path>\n{USAGE}")
+        })?;
         let valid_dir = validate_install_dir(&install_dir)?;
         match replace_staged_indexd_and_reinstall(&valid_dir, cli.allowed_sid.as_deref())? {
             ServiceOpOutcome::Installed => {
@@ -534,10 +537,7 @@ mod tests {
         assert!(silent.silent && silent.no_shortcuts && silent.no_registry && silent.no_service);
         assert!(silent.autolaunch);
         assert_eq!(silent.scope, Some(InstallScope::System));
-        assert_eq!(
-            silent.allowed_sid.as_deref(),
-            Some("S-1-5-21-1-2-3-1001")
-        );
+        assert_eq!(silent.allowed_sid.as_deref(), Some("S-1-5-21-1-2-3-1001"));
         assert!(silent.replace_existing_service);
 
         let replace = parse_args([
@@ -549,9 +549,7 @@ mod tests {
         assert!(replace.replace_service);
         assert!(replace.has_explicit_mode());
 
-        assert!(
-            parse_args(["--replace-existing-service", "--skip-service-overwrite"]).is_err()
-        );
+        assert!(parse_args(["--replace-existing-service", "--skip-service-overwrite"]).is_err());
         assert!(parse_args(["--scope", "global"]).is_err());
     }
 
@@ -587,7 +585,16 @@ mod tests {
             true,
             false
         ));
-        for flag in ["--pack", "--verify", "--smoke-test", "--silent", "--uninstall", "--replace-service", "--help", "--version"] {
+        for flag in [
+            "--pack",
+            "--verify",
+            "--smoke-test",
+            "--silent",
+            "--uninstall",
+            "--replace-service",
+            "--help",
+            "--version",
+        ] {
             let cli = parse_args([flag]).unwrap();
             assert!(cli.has_explicit_mode(), "expected explicit mode for {flag}");
             assert!(!should_auto_uninstall(

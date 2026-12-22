@@ -183,6 +183,7 @@ pub struct ClipboardSettings {
     pub max_image_mb: u32,
     pub max_text_kb: usize,
     pub paste_after_select: bool,
+    /// Legacy setting. System privacy markers are always honored.
     pub skip_sensitive: bool,
     pub dedup_update_time: bool,
 }
@@ -202,8 +203,9 @@ impl Default for ClipboardSettings {
 }
 
 impl ClipboardSettings {
-    /// Clamps numeric fields to supported safe ranges.
+    /// Enforces system privacy protections and clamps retention limits.
     pub fn sanitized(mut self) -> Self {
+        self.skip_sensitive = true;
         self.max_items = self.max_items.clamp(MIN_MAX_ITEMS, MAX_MAX_ITEMS);
         self.max_storage_mb = self
             .max_storage_mb
@@ -350,7 +352,10 @@ pub fn filter_records(
 /// Computes indices of unpinned records to evict so count and byte limits hold.
 ///
 /// Pinned records are never selected for eviction.
-pub fn select_eviction_ids(records: &[ClipboardRecord], settings: &ClipboardSettings) -> Vec<String> {
+pub fn select_eviction_ids(
+    records: &[ClipboardRecord],
+    settings: &ClipboardSettings,
+) -> Vec<String> {
     let max_items = settings.max_items;
     let max_bytes = settings.max_storage_bytes();
     let mut total_count = records.len();
@@ -365,7 +370,11 @@ pub fn select_eviction_ids(records: &[ClipboardRecord], settings: &ClipboardSett
         .filter(|r| !r.pinned)
         .map(|r| (r.updated_at, r.created_at, r.id.as_str(), r.approx_bytes))
         .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
 
     let mut evicted = Vec::new();
     for (_, _, id, bytes) in candidates {

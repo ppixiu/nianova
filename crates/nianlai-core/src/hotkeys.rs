@@ -136,7 +136,10 @@ impl HotkeyManager {
 
         if let Some(os_id) = old_os_id {
             self.os_index.remove(&os_id);
-            self.bindings.get_mut(binding_id).expect("checked above").os_id = None;
+            self.bindings
+                .get_mut(binding_id)
+                .expect("checked above")
+                .os_id = None;
             unregister_os(os_id);
         }
 
@@ -152,11 +155,9 @@ impl HotkeyManager {
                 if old_os_id.is_some() {
                     match register_os(&old_spec) {
                         Ok(restored_os_id) => {
-                            let binding =
-                                self.bindings.get_mut(binding_id).expect("checked above");
+                            let binding = self.bindings.get_mut(binding_id).expect("checked above");
                             binding.os_id = Some(restored_os_id);
-                            self.os_index
-                                .insert(restored_os_id, binding_id.to_string());
+                            self.os_index.insert(restored_os_id, binding_id.to_string());
                         }
                         Err(rollback_err) => {
                             tracing::warn!(

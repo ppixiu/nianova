@@ -13,7 +13,9 @@ use crate::types::HotkeyEvent;
 pub fn hotkey_spec_to_native(spec: &HotkeySpec) -> Result<HotKey> {
     let raw_key = spec.key.trim();
     if raw_key.is_empty() {
-        return Err(NianlaiError::InvalidInput("hotkey key cannot be empty".into()));
+        return Err(NianlaiError::InvalidInput(
+            "hotkey key cannot be empty".into(),
+        ));
     }
     if raw_key.contains('+') {
         return Err(NianlaiError::InvalidInput(format!(
@@ -68,8 +70,9 @@ pub struct GlobalHotkeyBackend {
 impl GlobalHotkeyBackend {
     /// Creates a new global hotkey manager bound to the current thread's event loop.
     pub fn new() -> Result<Self> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|err| NianlaiError::Platform(format!("failed to create hotkey manager: {err}")))?;
+        let manager = GlobalHotKeyManager::new().map_err(|err| {
+            NianlaiError::Platform(format!("failed to create hotkey manager: {err}"))
+        })?;
         Ok(Self { manager })
     }
 

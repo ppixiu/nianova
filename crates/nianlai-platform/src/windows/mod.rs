@@ -21,7 +21,7 @@ use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, POINT, RPC_E_CHANGED_MODE, RECT, S_FALSE, S_OK, SIZE,
+    INVALID_HANDLE_VALUE, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -45,20 +45,21 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW,
-    ILFree, SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW,
-    SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems,
-    SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW, ILFree,
+    SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SIIGBF,
+    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
-use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
     ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
     SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETICON,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
+use windows_sys::core::{GUID, HRESULT};
 
 use crate::traits::{
     AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
@@ -129,9 +130,8 @@ fn path_to_wide_null(path: &Path) -> Result<Vec<u16>> {
 
 fn known_folder_program_data() -> Option<PathBuf> {
     let mut path_ptr: windows_sys::core::PWSTR = ptr::null_mut();
-    let hr = unsafe {
-        SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path_ptr)
-    };
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path_ptr) };
     if path_ptr.is_null() {
         return None;
     }
@@ -172,7 +172,11 @@ impl AppDirsBackend for WindowsAppDirs {
     }
 
     fn default_index_roots(&self) -> Vec<PathBuf> {
-        dedup_existing_dirs([dirs::desktop_dir(), dirs::document_dir(), dirs::download_dir()])
+        dedup_existing_dirs([
+            dirs::desktop_dir(),
+            dirs::document_dir(),
+            dirs::download_dir(),
+        ])
     }
 }
 
@@ -234,14 +238,14 @@ fn monitor_work_and_dpi(monitor: *mut c_void) -> (PhysRect, u32) {
     };
     let mut dpi_x: u32 = 96;
     let mut dpi_y: u32 = 96;
-    let dpi =
-        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == 0
-            && dpi_x > 0
-        {
-            dpi_x
-        } else {
-            96
-        };
+    let dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        == 0
+        && dpi_x > 0
+    {
+        dpi_x
+    } else {
+        96
+    };
     (work, dpi)
 }
 
@@ -271,7 +275,8 @@ impl PlatformWindowShim for WindowsWindowShim {
         } else {
             ptr::null_mut()
         };
-        let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        let flags =
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | if ensure_topmost { 0 } else { SWP_NOZORDER };
         let ok = unsafe {
             SetWindowPos(
                 as_hwnd(hwnd),
@@ -637,20 +642,21 @@ fn scan_start_menu_dir(
         }
 
         let meta = item.metadata().ok();
-        let (size_bytes, modified_ts, is_hidden, is_system) = meta.map_or((0, 0, false, false), |m| {
-            let attrs = m.file_attributes();
-            let modified_ts = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64);
-            (
-                m.len(),
-                modified_ts,
-                (attrs & FILE_ATTRIBUTE_HIDDEN) != 0,
-                (attrs & FILE_ATTRIBUTE_SYSTEM) != 0,
-            )
-        });
+        let (size_bytes, modified_ts, is_hidden, is_system) =
+            meta.map_or((0, 0, false, false), |m| {
+                let attrs = m.file_attributes();
+                let modified_ts = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64);
+                (
+                    m.len(),
+                    modified_ts,
+                    (attrs & FILE_ATTRIBUTE_HIDDEN) != 0,
+                    (attrs & FILE_ATTRIBUTE_SYSTEM) != 0,
+                )
+            });
 
         let parent_dir = path
             .parent()
@@ -846,7 +852,7 @@ fn read_bgra_dib(dc: HDC, hbmp: HBITMAP, width: u32, height: u32) -> Option<Vec<
             DIB_RGB_COLORS,
         )
     };
-    if lines == 0 {
+    if lines != height as i32 {
         return None;
     }
     Some(pixels)
@@ -911,10 +917,21 @@ fn apply_icon_mask_alpha(
             DIB_RGB_COLORS,
         )
     };
-    if lines == 0 {
+    if lines != mask_h as i32 {
         return false;
     }
 
+    apply_mask_bits(width, height, pixels, &mask_bits, row_stride);
+    true
+}
+
+fn apply_mask_bits(
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+    mask_bits: &[u8],
+    row_stride: usize,
+) {
     for y in 0..height as usize {
         let mask_row = &mask_bits[y * row_stride..(y + 1) * row_stride];
         let pixel_row_offset = y * width as usize * 4;
@@ -923,7 +940,6 @@ fn apply_icon_mask_alpha(
             pixels[pixel_row_offset + x * 4 + 3] = if transparent { 0 } else { 255 };
         }
     }
-    true
 }
 
 fn encode_bgra_png(
@@ -933,6 +949,9 @@ fn encode_bgra_png(
     target_px: u32,
     preserve_all_zero_alpha: bool,
 ) -> Result<Option<Vec<u8>>> {
+    if width == 0 || height == 0 || target_px == 0 {
+        return Ok(None);
+    }
     if preserve_all_zero_alpha && pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
         for px in pixels.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -974,11 +993,7 @@ fn hbitmap_to_png(hbmp: HBITMAP, target_px: u32) -> Result<Option<Vec<u8>>> {
     encode_bgra_png(width, height, pixels, target_px, false)
 }
 
-fn shell_item_image_png(
-    wide: &[u16],
-    target_px: u32,
-    flags: SIIGBF,
-) -> Result<Option<Vec<u8>>> {
+fn shell_item_image_png(wide: &[u16], target_px: u32, flags: SIIGBF) -> Result<Option<Vec<u8>>> {
     let mut factory_ptr: *mut c_void = ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated UTF-16 and `IID_ISHELL_ITEM_IMAGE_FACTORY` matches
     // `IShellItemImageFactoryRaw`.
@@ -1019,6 +1034,13 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
 }
 
 fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>>> {
+    // Keep missing Shell resources optional. The desktop integration test reports
+    // the failed stage without changing the application's fallback contract.
+    let unavailable = |_stage: &str| {
+        #[cfg(test)]
+        eprintln!("Shell icon unavailable at {_stage}");
+        Ok(None)
+    };
     let mut shfi = SHFILEINFOW {
         hIcon: ptr::null_mut(),
         iIcon: 0,
@@ -1037,7 +1059,7 @@ fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>
         )
     };
     if ret == 0 || shfi.hIcon.is_null() {
-        return Ok(None);
+        return unavailable("SHGetFileInfoW");
     }
     let icon = HIconGuard(shfi.hIcon);
 
@@ -1050,27 +1072,27 @@ fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>
     };
     // SAFETY: `icon.0` is a valid `HICON` owned by `icon`.
     if unsafe { GetIconInfo(icon.0, &mut info) } == 0 {
-        return Ok(None);
+        return unavailable("GetIconInfo");
     }
     let hbm_color = HBitmapGuard(info.hbmColor);
     let hbm_mask = HBitmapGuard(info.hbmMask);
     if hbm_color.0.is_null() {
-        return Ok(None);
+        return unavailable("missing color bitmap");
     }
 
     let Some((width, height)) = read_bitmap_dimensions(hbm_color.0) else {
-        return Ok(None);
+        return unavailable("GetObjectW");
     };
     if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
-        return Ok(None);
+        return unavailable("oversized bitmap");
     }
 
     let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
     if dc.0.is_null() {
-        return Ok(None);
+        return unavailable("CreateCompatibleDC");
     }
     let Some(mut pixels) = read_bgra_dib(dc.0, hbm_color.0, width, height) else {
-        return Ok(None);
+        return unavailable("GetDIBits");
     };
 
     let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
@@ -1351,18 +1373,68 @@ mod tests {
         fs::create_dir_all(&b).unwrap();
         fs::write(&file, b"x").unwrap();
 
-        let result = dedup_existing_dirs([Some(a.clone()), Some(a_upper), Some(missing), Some(file), Some(b.clone()), None]);
+        let result = dedup_existing_dirs([
+            Some(a.clone()),
+            Some(a_upper),
+            Some(missing),
+            Some(file),
+            Some(b.clone()),
+            None,
+        ]);
         assert_eq!(result, vec![a, b]);
     }
 
     #[test]
+    fn icon_png_honors_mask_padding_color_and_alpha() {
+        let mut pixels = [10, 20, 30, 0].repeat(4);
+        apply_mask_bits(2, 2, &mut pixels, &[0x80, 0, 0, 0, 0x40, 0, 0, 0], 4);
+        let bytes = encode_bgra_png(2, 2, pixels, 32, true).unwrap().unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.get_pixel(1, 0).0, [30, 20, 10, 255]);
+        assert_eq!(
+            image.pixels().map(|px| px[3]).collect::<Vec<_>>(),
+            [0, 255, 255, 0]
+        );
+        let bytes = encode_bgra_png(1, 1, vec![10, 20, 30, 0], 32, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .unwrap()
+                .into_rgba8()
+                .as_raw(),
+            &[30, 20, 10, 0]
+        );
+    }
+
+    #[test]
+    fn icon_png_bounds_dimensions_and_rejects_missing_pixels() {
+        let bytes = encode_bgra_png(64, 32, [1, 2, 3, 255].repeat(64 * 32), 32, false)
+            .unwrap()
+            .unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (32, 16));
+        assert!(
+            encode_bgra_png(2, 2, vec![0; 4], 32, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            encode_bgra_png(1, 1, vec![0; 4], 0, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop with Notepad and Shell icon extraction"]
     fn shgetfileinfo_fallback_extracts_valid_png_for_notepad() {
-        let notepad = Path::new(r"C:\Windows\System32\notepad.exe");
-        if !notepad.exists() {
-            return;
-        }
+        let notepad = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
+            .join("System32/notepad.exe");
+        assert!(notepad.is_file(), "missing {}", notepad.display());
         let _com = ComInitGuard::init_sta().unwrap();
-        let wide = path_to_wide_null(&shell_parsing_path(notepad)).unwrap();
+        let wide = path_to_wide_null(&shell_parsing_path(&notepad)).unwrap();
         let png_bytes = shgetfileinfo_icon_png(&wide, 32)
             .unwrap()
             .expect("expected SHGetFileInfoW icon PNG for notepad.exe");

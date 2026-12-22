@@ -108,7 +108,7 @@ pub fn preset_rule_packs() -> Vec<ExclusionRule> {
                 id: format!("preset.{slug}.{id_key}"),
                 kind: ExclusionRuleKind::GlobPattern,
                 pattern: (*pattern).to_owned(),
-                enabled: true,
+                enabled: !matches!(*pattern, "target" | "build" | "dist" | "*.cache"),
                 source_pack: Some((*pack_name).to_owned()),
             });
         }
@@ -117,6 +117,23 @@ pub fn preset_rule_packs() -> Vec<ExclusionRule> {
 }
 
 impl ExclusionConfig {
+    /// Explain a blocked root on a settings change, never on the scan hot path.
+    pub fn blocking_root_rule(&self, root: &Path) -> Result<Option<&ExclusionRule>> {
+        let name = root.file_name().unwrap_or_default().to_string_lossy();
+        for rule in self.rules.iter().filter(|r| r.enabled) {
+            let config = Self {
+                rules: vec![rule.clone()],
+                exclude_hidden: false,
+                exclude_system: false,
+                max_file_size_bytes: None,
+            };
+            if ExclusionMatcher::compile(&config)?.should_exclude_root_dir(root, &name) {
+                return Ok(Some(rule));
+            }
+        }
+        Ok(None)
+    }
+
     /// Computes the incremental difference needed to transition from `self` to `next`.
     pub fn diff(&self, next: &ExclusionConfig) -> RuleDiff {
         let mut diff = RuleDiff::default();
@@ -197,7 +214,7 @@ fn active_rule_sets(
                 dirs.entry(norm).or_insert_with(|| trimmed.to_owned());
             }
             ExclusionRuleKind::GlobPattern => {
-                globs.insert(normalize_glob_pattern(trimmed));
+                globs.insert(glob_rule_key(rule));
             }
             ExclusionRuleKind::Extension => {
                 let ext = normalize_extension(trimmed);
@@ -211,9 +228,68 @@ fn active_rule_sets(
     (dirs, globs, exts)
 }
 
+// Keep the wire format stable. Preset IDs survive persistence and IPC, whereas
+// the localized pack label is display-only. User globs retain their own scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlobScope {
+    DeveloperDirectory,
+    ProtectedDirectory,
+    File,
+    Directory,
+    Any,
+}
+
+impl ExclusionRule {
+    fn glob_scope(&self) -> GlobScope {
+        if self.source_pack.is_some() {
+            if self.id.starts_with("preset.dev.") {
+                return GlobScope::DeveloperDirectory;
+            }
+            if self.id.starts_with("preset.sys.")
+                && matches!(
+                    self.pattern.as_str(),
+                    "$RECYCLE.BIN" | "System Volume Information"
+                )
+            {
+                return GlobScope::ProtectedDirectory;
+            }
+            if self.id.starts_with("preset.temp.") || self.id.starts_with("preset.sys.") {
+                return GlobScope::File;
+            }
+        }
+        if self.pattern.trim().ends_with(['/', '\\']) {
+            GlobScope::Directory
+        } else {
+            GlobScope::Any
+        }
+    }
+
+    // Older UI versions wrote custom.<timestamp>.<sequence>. Preserve their
+    // cross-directory wildcards when reading an existing settings database.
+    fn legacy_separators(&self) -> bool {
+        self.id
+            .strip_prefix("custom.")
+            .and_then(|id| id.split_once('.'))
+            .is_some_and(|(timestamp, _)| timestamp.parse::<u64>().is_ok())
+    }
+}
+
+pub(crate) fn glob_rule_key(rule: &ExclusionRule) -> String {
+    format!(
+        "{:?}:{}:{}",
+        rule.glob_scope(),
+        rule.legacy_separators(),
+        normalize_glob_pattern(&rule.pattern)
+    )
+}
+
 /// Immutable compiled rule matcher safe to share across scanning, watching, and pruning threads.
 pub struct ExclusionMatcher {
     dir_prefixes: Vec<String>,
+    developer_dirs: GlobSet,
+    protected_dirs: GlobSet,
+    files_only: GlobSet,
+    directories_only: GlobSet,
     component_globs: GlobSet,
     path_globs: GlobSet,
     has_component_globs: bool,
@@ -244,6 +320,10 @@ impl ExclusionMatcher {
     /// Returns [`NianlaiError::InvalidInput`] if any enabled glob pattern fails to compile.
     pub fn compile(config: &ExclusionConfig) -> Result<Self> {
         let mut dir_prefixes = Vec::new();
+        let mut developer_dirs = GlobSetBuilder::new();
+        let mut protected_dirs = GlobSetBuilder::new();
+        let mut files_only = GlobSetBuilder::new();
+        let mut directories_only = GlobSetBuilder::new();
         let mut component_builder = GlobSetBuilder::new();
         let mut path_builder = GlobSetBuilder::new();
         let mut has_component_globs = false;
@@ -267,55 +347,49 @@ impl ExclusionMatcher {
                 }
                 ExclusionRuleKind::GlobPattern => {
                     let norm = normalize_glob_pattern(trimmed);
-                    if norm.contains('/') {
-                        let norm_trimmed = norm.trim_end_matches('/');
-                        if norm_trimmed.is_empty() {
-                            continue;
-                        }
-                        let pat = if norm_trimmed.starts_with("**/") {
-                            norm_trimmed.to_owned()
-                        } else {
-                            format!("**/{}", norm_trimmed.trim_start_matches('/'))
-                        };
-                        let glob = GlobBuilder::new(&pat)
+                    let scope = rule.glob_scope();
+                    let compile = |pattern: &str| {
+                        GlobBuilder::new(pattern)
                             .case_insensitive(true)
-                            .literal_separator(false)
+                            .literal_separator(!rule.legacy_separators())
                             .build()
                             .map_err(|e| {
                                 NianlaiError::InvalidInput(format!(
                                     "invalid glob pattern {:?}: {e}",
                                     rule.pattern
                                 ))
-                            })?;
-                        path_builder.add(glob);
+                            })
+                    };
+                    let path_pattern = norm.trim_end_matches('/');
+                    if path_pattern.is_empty() {
+                        continue;
+                    }
+                    if norm.contains('/') {
+                        let pat = if path_pattern.starts_with("**/") {
+                            path_pattern.to_owned()
+                        } else {
+                            format!("**/{}", path_pattern.trim_start_matches('/'))
+                        };
+                        if scope == GlobScope::Directory {
+                            directories_only.add(compile(&pat)?);
+                        } else {
+                            path_builder.add(compile(&pat)?);
+                        }
                         if !pat.ends_with("/**") {
-                            let desc_pat = format!("{pat}/**");
-                            let desc_glob = GlobBuilder::new(&desc_pat)
-                                .case_insensitive(true)
-                                .literal_separator(false)
-                                .build()
-                                .map_err(|e| {
-                                    NianlaiError::InvalidInput(format!(
-                                        "invalid glob pattern {:?}: {e}",
-                                        rule.pattern
-                                    ))
-                                })?;
-                            path_builder.add(desc_glob);
+                            path_builder.add(compile(&format!("{pat}/**"))?);
                         }
                         has_path_globs = true;
                     } else {
-                        let glob = GlobBuilder::new(&norm)
-                            .case_insensitive(true)
-                            .literal_separator(false)
-                            .build()
-                            .map_err(|e| {
-                                NianlaiError::InvalidInput(format!(
-                                    "invalid glob pattern {:?}: {e}",
-                                    rule.pattern
-                                ))
-                            })?;
-                        component_builder.add(glob);
-                        has_component_globs = true;
+                        let builder = match scope {
+                            GlobScope::DeveloperDirectory => &mut developer_dirs,
+                            GlobScope::ProtectedDirectory => &mut protected_dirs,
+                            GlobScope::File => &mut files_only,
+                            GlobScope::Any | GlobScope::Directory => {
+                                has_component_globs = true;
+                                &mut component_builder
+                            }
+                        };
+                        builder.add(compile(&norm)?);
                     }
                 }
                 ExclusionRuleKind::Extension => {
@@ -327,17 +401,19 @@ impl ExclusionMatcher {
             }
         }
 
-        let component_globs = component_builder
-            .build()
-            .map_err(|e| NianlaiError::InvalidInput(format!("failed to build glob set: {e}")))?;
-        let path_globs = path_builder
-            .build()
-            .map_err(|e| NianlaiError::InvalidInput(format!("failed to build path glob set: {e}")))?;
-
+        let build = |builder: GlobSetBuilder| {
+            builder
+                .build()
+                .map_err(|e| NianlaiError::InvalidInput(format!("failed to build glob set: {e}")))
+        };
         Ok(Self {
             dir_prefixes,
-            component_globs,
-            path_globs,
+            developer_dirs: build(developer_dirs)?,
+            protected_dirs: build(protected_dirs)?,
+            files_only: build(files_only)?,
+            directories_only: build(directories_only)?,
+            component_globs: build(component_builder)?,
+            path_globs: build(path_builder)?,
             has_component_globs,
             has_path_globs,
             extensions,
@@ -355,33 +431,47 @@ impl ExclusionMatcher {
         is_hidden: bool,
         is_system: bool,
     ) -> bool {
-        if (self.exclude_hidden && is_hidden) || (self.exclude_system && is_system) {
-            return true;
-        }
-        if self.has_component_globs && self.component_globs.is_match(name) {
-            return true;
-        }
-        if !self.dir_prefixes.is_empty() || self.has_path_globs {
-            let norm = normalize_path_for_match(path);
-            if self.matches_dir_prefix(&norm) {
-                return true;
-            }
-            if self.has_path_globs && self.path_globs.is_match(&norm) {
-                return true;
-            }
-        }
-        self.has_component_globs && self.any_ancestor_matches_glob(path)
+        self.should_exclude_child_dir(path, name, is_hidden, is_system)
+            || self.ancestor_excluded(path, true)
     }
 
-    /// Returns `true` if an explicitly configured root directory should be skipped.
-    ///
-    /// Ignores `exclude_hidden` and `exclude_system` because NTFS volume roots (e.g. `D:\`)
-    /// commonly carry `HIDDEN | SYSTEM`, while still honoring explicit directory/glob rules.
+    /// Fast check for a child whose parent was accepted during traversal.
+    pub(crate) fn should_exclude_child_dir(
+        &self,
+        path: &Path,
+        name: &str,
+        is_hidden: bool,
+        is_system: bool,
+    ) -> bool {
+        (self.exclude_hidden && is_hidden)
+            || (self.exclude_system && is_system)
+            || self.developer_dirs.is_match(name)
+            || self.directory_rule_matches(path, name)
+    }
+
+    fn directory_rule_matches(&self, path: &Path, name: &str) -> bool {
+        self.protected_dirs.is_match(name)
+            || self.component_globs.is_match(name)
+            || self.path_rule_matches(path, true)
+    }
+
+    fn path_rule_matches(&self, path: &Path, directory: bool) -> bool {
+        if self.dir_prefixes.is_empty() && !self.has_path_globs {
+            return false;
+        }
+        let normalized = normalize_path_for_match(path);
+        self.matches_dir_prefix(&normalized)
+            || self.path_globs.is_match(&normalized)
+            || (directory && self.directories_only.is_match(&normalized))
+    }
+
+    /// Explicit roots take precedence over developer presets. System protection
+    /// and user exclusions always apply, even above the configured root.
     pub fn should_exclude_root_dir(&self, path: &Path, name: &str) -> bool {
-        self.should_exclude_dir(path, name, false, false)
+        self.directory_rule_matches(path, name) || self.ancestor_excluded(path, false)
     }
 
-    /// Returns `true` if a file entry should be excluded.
+    /// Returns true if a file or an ancestor matches an exclusion.
     pub fn should_exclude_file(
         &self,
         path: &Path,
@@ -391,33 +481,8 @@ impl ExclusionMatcher {
         is_hidden: bool,
         is_system: bool,
     ) -> bool {
-        if (self.exclude_hidden && is_hidden) || (self.exclude_system && is_system) {
-            return true;
-        }
-        if let Some(limit) = self.max_file_size_bytes
-            && size_bytes > limit
-        {
-            return true;
-        }
-        if !self.extensions.is_empty() {
-            let norm_ext = normalize_extension(ext);
-            if !norm_ext.is_empty() && self.extensions.contains(&norm_ext) {
-                return true;
-            }
-        }
-        if self.has_component_globs && self.component_globs.is_match(name) {
-            return true;
-        }
-        if !self.dir_prefixes.is_empty() || self.has_path_globs {
-            let norm = normalize_path_for_match(path);
-            if self.matches_dir_prefix(&norm) {
-                return true;
-            }
-            if self.has_path_globs && self.path_globs.is_match(&norm) {
-                return true;
-            }
-        }
-        self.has_component_globs && self.any_ancestor_matches_glob(path)
+        self.should_exclude_leaf_file(path, name, ext, size_bytes, is_hidden, is_system)
+            || self.ancestor_excluded(path, true)
     }
 
     /// Returns `true` if `entry` should be excluded.
@@ -461,19 +526,9 @@ impl ExclusionMatcher {
                 return true;
             }
         }
-        if self.has_component_globs && self.component_globs.is_match(name) {
-            return true;
-        }
-        if !self.dir_prefixes.is_empty() || self.has_path_globs {
-            let norm = normalize_path_for_match(full_path);
-            if self.matches_dir_prefix(&norm) {
-                return true;
-            }
-            if self.has_path_globs && self.path_globs.is_match(&norm) {
-                return true;
-            }
-        }
-        false
+        self.files_only.is_match(name)
+            || self.component_globs.is_match(name)
+            || self.path_rule_matches(full_path, false)
     }
 
     fn matches_dir_prefix(&self, normalized_path: &str) -> bool {
@@ -488,16 +543,24 @@ impl ExclusionMatcher {
         })
     }
 
-    fn any_ancestor_matches_glob(&self, path: &Path) -> bool {
-        for component in path.components() {
-            if let Component::Normal(seg) = component {
-                let s = seg.to_string_lossy();
-                if self.component_globs.is_match(s.as_ref()) {
-                    return true;
-                }
-            }
+    fn ancestor_excluded(&self, path: &Path, include_developer: bool) -> bool {
+        if !self.has_component_globs
+            && self.protected_dirs.is_empty()
+            && (!include_developer || self.developer_dirs.is_empty())
+        {
+            return false;
         }
-        false
+        path.parent().is_some_and(|parent| {
+            parent.components().any(|component| {
+                let Component::Normal(seg) = component else {
+                    return false;
+                };
+                let name = seg.to_string_lossy();
+                self.component_globs.is_match(name.as_ref())
+                    || self.protected_dirs.is_match(name.as_ref())
+                    || (include_developer && self.developer_dirs.is_match(name.as_ref()))
+            })
+        })
     }
 }
 
@@ -511,6 +574,11 @@ pub(crate) fn normalize_dir_key(raw: &str) -> String {
         return String::new();
     }
 
+    #[cfg(windows)]
+    let trimmed = trimmed
+        .strip_prefix(r"\\?\")
+        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(trimmed);
     let replaced = trimmed.replace('\\', "/");
     let has_unc_prefix = replaced.starts_with("//");
 
@@ -529,9 +597,8 @@ pub(crate) fn normalize_dir_key(raw: &str) -> String {
     }
 
     // Preserve root slashes like "/" or "C:/".
-    let is_drive_root = collapsed.len() == 3
-        && collapsed.as_bytes()[1] == b':'
-        && collapsed.as_bytes()[2] == b'/';
+    let is_drive_root =
+        collapsed.len() == 3 && collapsed.as_bytes()[1] == b':' && collapsed.as_bytes()[2] == b'/';
     if collapsed.len() > 1 && !is_drive_root {
         while collapsed.ends_with('/') {
             collapsed.pop();
@@ -552,6 +619,10 @@ fn normalize_glob_pattern(raw: &str) -> String {
     raw.trim().replace('\\', "/").to_lowercase()
 }
 
-fn normalize_extension(raw: &str) -> String {
-    raw.trim().trim_start_matches('.').to_ascii_lowercase()
+pub(crate) fn normalize_extension(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix("*.")
+        .unwrap_or(raw.trim())
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
 }

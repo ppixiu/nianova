@@ -118,7 +118,9 @@ impl Decimal {
 
         while rem != 0 && scale < DIV_SCALE {
             let (digit, next_rem) = mul10_divmod(rem, den);
-            let Some(next_acc) = acc.checked_mul(10).and_then(|v| v.checked_add(digit as i128))
+            let Some(next_acc) = acc
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(digit as i128))
             else {
                 break;
             };

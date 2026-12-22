@@ -8,7 +8,10 @@ const MAX_HEADER_SCAN_BYTES: usize = 256 * 1024;
 const MAX_SANITY_DIMENSION: u32 = 32_768;
 
 /// Reads `(width, height)` from a simple raster image header via `reader` without decoding pixels.
-pub fn read_image_dimensions(reader: &dyn HostFileReader, path: &Path) -> Result<Option<(u32, u32)>> {
+pub fn read_image_dimensions(
+    reader: &dyn HostFileReader,
+    path: &Path,
+) -> Result<Option<(u32, u32)>> {
     let prefix = reader.read_prefix(path, MAX_HEADER_SCAN_BYTES)?;
     Ok(parse_dimensions_from_bytes(&prefix.bytes))
 }
@@ -157,7 +160,11 @@ fn parse_ico(b: &[u8]) -> Option<(u32, u32)> {
         if offset + 2 > b.len() {
             break;
         }
-        let w = if b[offset] == 0 { 256 } else { b[offset] as u32 };
+        let w = if b[offset] == 0 {
+            256
+        } else {
+            b[offset] as u32
+        };
         let h = if b[offset + 1] == 0 {
             256
         } else {

@@ -34,7 +34,8 @@ pub fn register_builtin_extensions(
     let clipboard_svc = clipboard_ext.service();
     manager.register(Box::new(clipboard_ext))?;
 
-    ui_registry.register_settings_panel(Arc::new(nianlai_ext_calc::ui::CalcSettingsPanel::new()))?;
+    ui_registry
+        .register_settings_panel(Arc::new(nianlai_ext_calc::ui::CalcSettingsPanel::new()))?;
     ui_registry.register_settings_panel(Arc::new(
         nianlai_ext_preview::ui::PreviewSettingsPanel::new(),
     ))?;

@@ -216,8 +216,7 @@ mod tests {
         assert_eq!(alt_v.mods, Modifiers::ALT);
         assert_eq!(alt_v.key, Code::KeyV);
 
-        let return_key =
-            hotkey_spec_to_native(&HotkeySpec::parse("Meta+Return").unwrap()).unwrap();
+        let return_key = hotkey_spec_to_native(&HotkeySpec::parse("Meta+Return").unwrap()).unwrap();
         assert_eq!(return_key.mods, Modifiers::META);
         assert_eq!(return_key.key, Code::Enter);
 
@@ -236,8 +235,7 @@ mod tests {
         assert_eq!(digit9.mods, Modifiers::CONTROL);
         assert_eq!(digit9.key, Code::Digit9);
 
-        let arrow_up =
-            hotkey_spec_to_native(&HotkeySpec::parse("Shift+ArrowUp").unwrap()).unwrap();
+        let arrow_up = hotkey_spec_to_native(&HotkeySpec::parse("Shift+ArrowUp").unwrap()).unwrap();
         assert_eq!(arrow_up.mods, Modifiers::SHIFT);
         assert_eq!(arrow_up.key, Code::ArrowUp);
 
@@ -433,14 +431,15 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[ignore = "requires a Windows desktop with Notepad and Shell icon extraction"]
     fn windows_file_icon_png_extracts_notepad_icon() {
-        let notepad = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
-        if !notepad.exists() {
-            return;
-        }
+        let notepad =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
+                .join("System32/notepad.exe");
+        assert!(notepad.is_file(), "missing {}", notepad.display());
         let thumbs = PlatformThumbnails;
         let png_bytes = thumbs
-            .file_icon_png(notepad, 32)
+            .file_icon_png(&notepad, 32)
             .unwrap()
             .expect("expected PNG icon bytes for notepad.exe");
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));

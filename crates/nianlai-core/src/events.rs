@@ -58,7 +58,9 @@ impl EventBus {
     pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
         let mut inner = self.inner.lock();
         let before = inner.listeners.len();
-        inner.listeners.retain(|(existing_id, _)| *existing_id != id);
+        inner
+            .listeners
+            .retain(|(existing_id, _)| *existing_id != id);
         inner.listeners.len() != before
     }
 

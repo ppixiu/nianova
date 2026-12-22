@@ -112,8 +112,5 @@ fn load_entries(path: &Path) -> Result<BTreeMap<String, Value>> {
     let object = parsed.as_object().ok_or_else(|| {
         NianlaiError::Storage(format!("kv store {path:?} must contain a JSON object"))
     })?;
-    Ok(object
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect())
+    Ok(object.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }

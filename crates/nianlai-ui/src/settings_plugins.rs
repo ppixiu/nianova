@@ -1,14 +1,11 @@
 //! Two-level Plugins tab: compact metadata cards and rich per-plugin detail page.
 
-use std::sync::Arc;
-
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, label::Label, switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianlai_ext_sdk::{ActionGroup, HostCapability};
-use nianlai_ui_sdk::ExtensionUiContext;
 
 use crate::design::{
     breadcrumb_back, chip, empty_state, plugin_icon_tile, section_header, separator, setting_row,
@@ -44,7 +41,12 @@ impl SettingsView {
         let muted = theme.muted_foreground;
         let danger = theme.danger;
 
-        let statuses = self.controller.services().ext_manager.read().list_statuses();
+        let statuses = self
+            .controller
+            .services()
+            .ext_manager
+            .read()
+            .list_statuses();
 
         div()
             .flex()
@@ -143,14 +145,16 @@ impl SettingsView {
                                     Switch::new(("plugin-toggle", idx))
                                         .checked(enabled)
                                         .disabled(!can_disable)
-                                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                                            this.toggle_plugin(
-                                                &toggle_id,
-                                                &display_name_for_msg,
-                                                *checked,
-                                                cx,
-                                            );
-                                        })),
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.toggle_plugin(
+                                                    &toggle_id,
+                                                    &display_name_for_msg,
+                                                    *checked,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
                                 )
                                 .child(
                                     tonal_button(("plugin-detail-btn", idx), "详情 →", cx)
@@ -183,7 +187,10 @@ impl SettingsView {
                 .into_iter()
                 .find(|s| s.manifest.id == plugin_id);
             let contrib = mgr.describe_contributions(plugin_id);
-            let win_cmds = services.ui_contributions.read().window_commands_for(plugin_id);
+            let win_cmds = services
+                .ui_contributions
+                .read()
+                .window_commands_for(plugin_id);
             let hk_slots: Vec<_> = mgr
                 .all_hotkey_slots()
                 .into_iter()
@@ -214,10 +221,7 @@ impl SettingsView {
         let ext_id = manifest.id.clone();
         let toggle_id = manifest.id.clone();
         let display_name_for_msg = manifest.display_name.clone();
-        let custom_icon = self
-            .plugin_icon_cache
-            .get(&ext_id)
-            .and_then(Clone::clone);
+        let custom_icon = self.plugin_icon_cache.get(&ext_id).and_then(Clone::clone);
         let can_disable = manifest.can_disable;
         let enabled = status.enabled;
         let active = status.active;
@@ -231,37 +235,12 @@ impl SettingsView {
             "已停用"
         };
 
-        let custom_panel_el = if enabled {
-            let factory = services
-                .ui_contributions
-                .read()
-                .settings_panel_for(&ext_id);
-            if let Some(factory) = factory {
-                if let Ok(storage) = services.storage.for_extension(&ext_id) {
-                    let ext_storage: Arc<dyn nianlai_ext_sdk::ExtensionStorage> = Arc::from(storage);
-                    let (clipboard, notifier) = {
-                        let mgr = services.ext_manager.read();
-                        (mgr.clipboard_for(&ext_id), mgr.notifier_for(&ext_id))
-                    };
-                    let mgr_arc = Arc::clone(&services.ext_manager);
-                    let ext_id_cb = ext_id.clone();
-                    let ui_ctx = ExtensionUiContext::new(
-                        ext_id.clone(),
-                        ext_storage,
-                        clipboard,
-                        notifier,
-                        Arc::new(move |app| {
-                            mgr_arc.write().notify_settings_changed(&ext_id_cb);
-                            app.refresh_windows();
-                        }),
-                    );
-                    Some(factory.render_panel(&ui_ctx, window, cx))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let custom_panel_el = if active {
+            let factory = services.ui_contributions.read().settings_panel_for(&ext_id);
+            factory.and_then(|factory| {
+                let ctx = self.controller.build_extension_ui_context(&ext_id)?;
+                Some(factory.render_panel(&ctx, window, cx))
+            })
         } else {
             None
         };
@@ -387,14 +366,16 @@ impl SettingsView {
                                     Switch::new("plugin-detail-toggle")
                                         .checked(enabled)
                                         .disabled(!can_disable)
-                                        .on_change(cx.listener(move |this, checked: &bool, _, cx| {
-                                            this.toggle_plugin(
-                                                &toggle_id,
-                                                &display_name_for_msg,
-                                                *checked,
-                                                cx,
-                                            );
-                                        })),
+                                        .on_change(cx.listener(
+                                            move |this, checked: &bool, _, cx| {
+                                                this.toggle_plugin(
+                                                    &toggle_id,
+                                                    &display_name_for_msg,
+                                                    *checked,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
                                 )
                                 .when(!can_disable, |el| el.child(chip("核心必选", false, cx))),
                         ),
@@ -532,8 +513,7 @@ impl SettingsView {
                     .child(setting_row(
                         "plugin-contrib-windows",
                         "独立窗口",
-                        (!window_cmds.is_empty())
-                            .then(|| window_cmds.join("、").into()),
+                        (!window_cmds.is_empty()).then(|| window_cmds.join("、").into()),
                         status_badge(window_summary, cx),
                         cx,
                     )),

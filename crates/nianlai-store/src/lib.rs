@@ -59,8 +59,7 @@ mod tests {
         );
 
         // Missing installed base dir errors cleanly
-        let missing_base =
-            resolve_app_data_paths(exe_tmp.path(), None, None, StorageScope::User);
+        let missing_base = resolve_app_data_paths(exe_tmp.path(), None, None, StorageScope::User);
         assert!(matches!(missing_base, Err(NianlaiError::Storage(_))));
 
         // Marker file enables Portable mode in User scope
@@ -264,7 +263,10 @@ mod tests {
         let store_b = FsBlobStore::new(&data_dir, StorageBucket::Data, "official.b").unwrap();
 
         let blob = store_a.put("thumb-1.png", b"png-bytes").unwrap();
-        assert_eq!(store_a.get(&blob).unwrap().as_deref(), Some(&b"png-bytes"[..]));
+        assert_eq!(
+            store_a.get(&blob).unwrap().as_deref(),
+            Some(&b"png-bytes"[..])
+        );
 
         // Cross-namespace access must be rejected
         assert!(matches!(
@@ -314,7 +316,10 @@ mod tests {
         let ext_b = storage.for_extension("official.beta").unwrap();
 
         ext_a.set_setting_json("enabled", json!(true)).unwrap();
-        assert_eq!(ext_a.get_setting_json("enabled").unwrap(), Some(json!(true)));
+        assert_eq!(
+            ext_a.get_setting_json("enabled").unwrap(),
+            Some(json!(true))
+        );
         assert_eq!(ext_b.get_setting_json("enabled").unwrap(), None);
 
         let blob_a = ext_a

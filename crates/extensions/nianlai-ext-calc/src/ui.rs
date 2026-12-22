@@ -74,7 +74,9 @@ impl SettingsPanelFactory for CalcSettingsPanel {
             let ctx_c = ctx.clone();
             presets = presets.child(
                 div()
-                    .id(SharedString::from(format!("calc-precision-preset-{preset}")))
+                    .id(SharedString::from(format!(
+                        "calc-precision-preset-{preset}"
+                    )))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         save_setting(&ctx_c, SETTING_PRECISION_KEY, serde_json::json!(preset), cx);
@@ -85,52 +87,47 @@ impl SettingsPanelFactory for CalcSettingsPanel {
 
         let ctx_dec = ctx.clone();
         let ctx_inc = ctx.clone();
-        let precision_control = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(presets)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        secondary_button("calc-precision-dec", "−", cx)
-                            .disabled(precision <= min_p)
-                            .on_click(move |_, _, cx| {
-                                let next = precision.saturating_sub(1).max(min_p);
-                                save_setting(
-                                    &ctx_dec,
-                                    SETTING_PRECISION_KEY,
-                                    serde_json::json!(next),
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Label::new(format!("{precision} 位"))
-                            .id("calc-precision-value")
-                            .min_w(px(48.0))
-                            .text_sm()
-                            .font_medium()
-                            .text_center()
-                            .text_color(fg),
-                    )
-                    .child(
-                        tonal_button("calc-precision-inc", "+", cx)
-                            .disabled(precision >= max_p)
-                            .on_click(move |_, _, cx| {
-                                let next = precision.saturating_add(1).min(max_p);
-                                save_setting(
-                                    &ctx_inc,
-                                    SETTING_PRECISION_KEY,
-                                    serde_json::json!(next),
-                                    cx,
-                                );
-                            }),
-                    ),
-            );
+        let precision_control = div().flex().items_center().gap_3().child(presets).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    secondary_button("calc-precision-dec", "−", cx)
+                        .disabled(precision <= min_p)
+                        .on_click(move |_, _, cx| {
+                            let next = precision.saturating_sub(1).max(min_p);
+                            save_setting(
+                                &ctx_dec,
+                                SETTING_PRECISION_KEY,
+                                serde_json::json!(next),
+                                cx,
+                            );
+                        }),
+                )
+                .child(
+                    Label::new(format!("{precision} 位"))
+                        .id("calc-precision-value")
+                        .min_w(px(48.0))
+                        .text_sm()
+                        .font_medium()
+                        .text_center()
+                        .text_color(fg),
+                )
+                .child(
+                    tonal_button("calc-precision-inc", "+", cx)
+                        .disabled(precision >= max_p)
+                        .on_click(move |_, _, cx| {
+                            let next = precision.saturating_add(1).min(max_p);
+                            save_setting(
+                                &ctx_inc,
+                                SETTING_PRECISION_KEY,
+                                serde_json::json!(next),
+                                cx,
+                            );
+                        }),
+                ),
+        );
 
         let ctx_sep = ctx.clone();
         let sep_control = Switch::new("calc-thousands-sep-switch")
