@@ -656,6 +656,15 @@ impl FallbackIndexEngine {
             .search(&store, query, category, limit, mru_boost, cancel, my_gen)
     }
 
+    /// Holds a stable read view for ranked and paginated requests.
+    pub fn with_store<T>(&self, f: impl FnOnce(&IndexStore) -> T) -> T {
+        f(&self.store.read())
+    }
+
+    pub fn data_revision(&self) -> u64 {
+        self.data_gen.load(Ordering::Acquire)
+    }
+
     /// Runs a cancellable search returning `(item, score)` pairs alongside category counts.
     pub fn search_with_scores(
         &self,

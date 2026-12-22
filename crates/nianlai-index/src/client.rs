@@ -1,6 +1,6 @@
 //! Hybrid IPC client state machine connecting to `nianlai-indexd` with automatic local fallback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,6 +26,21 @@ use crate::ipc_conv::{
 };
 use crate::snapshot::SnapshotLoadStatus;
 use crate::{BoundRoot, VolumeRegistry};
+
+use crate::browse::{
+    self, BrowseCursor, BrowseError, BrowsePage, BrowseRequest, RecommendationGroup, SearchRevision,
+};
+use crate::ipc_conv::{
+    browse_cursor_from_dto, browse_cursor_to_dto, ranking_context_to_dto, search_revision_from_dto,
+};
+use crate::ranking::RankingContext;
+
+pub struct RankedQuery {
+    pub query: String,
+    pub category: FileCategory,
+    pub limit: usize,
+    pub context: Arc<RankingContext>,
+}
 
 const DEFAULT_CONNECT_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -56,6 +71,7 @@ struct ClientShared {
     remote_status: RwLock<Option<IndexStatusDto>>,
     service_version: RwLock<Option<String>>,
     apps_store: Arc<RwLock<IndexStore>>,
+    apps_revision: AtomicU64,
     local_fallback: Arc<FallbackIndexEngine>,
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
     snapshot_callback: Mutex<Option<SnapshotCallback>>,
@@ -134,6 +150,7 @@ impl HybridIndexEngine {
             remote_status: RwLock::new(None),
             service_version: RwLock::new(None),
             apps_store: Arc::new(RwLock::new(IndexStore::new())),
+            apps_revision: AtomicU64::new(0),
             local_fallback,
             status_callback: Arc::new(Mutex::new(None)),
             snapshot_callback: Mutex::new(None),
@@ -481,6 +498,7 @@ impl HybridIndexEngine {
     /// Updates per-user Start Menu launcher apps retained independently of service connection state.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
         self.shared.apps_store.write().replace_apps(apps.clone());
+        self.shared.apps_revision.fetch_add(1, Ordering::AcqRel);
         self.shared.local_fallback.set_apps(apps);
         if self.shared.connected.load(Ordering::Acquire) {
             notify_status(&self.shared.status_callback);
@@ -534,6 +552,298 @@ impl HybridIndexEngine {
     /// Increments and returns the next query generation token.
     pub fn next_query_gen(&self) -> u64 {
         self.shared.query_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn catalog_paths(&self) -> Vec<String> {
+        self.shared
+            .apps_store
+            .read()
+            .apps_slice()
+            .iter()
+            .map(|app| normalize_dir_key(&app.path))
+            .collect()
+    }
+
+    fn current_query(&self, generation: u64) -> bool {
+        !self.shared.stop_flag.load(Ordering::Acquire)
+            && self.shared.query_gen.load(Ordering::Acquire) == generation
+    }
+
+    pub fn search_revision(&self) -> SearchRevision {
+        let shared = &self.shared;
+        let connection = shared.connection_epoch.load(Ordering::Acquire);
+        let remote = shared.connected.load(Ordering::Acquire);
+        SearchRevision {
+            session: connection.wrapping_mul(2).wrapping_add(u64::from(remote)),
+            files: shared.local_fallback.data_revision(),
+            apps: shared.apps_revision.load(Ordering::Acquire),
+            config: shared.state_version.load(Ordering::Acquire),
+            volumes: shared
+                .bound_roots
+                .lock()
+                .as_ref()
+                .map_or(0, VolumeRegistry::epoch),
+        }
+    }
+
+    fn request_search(
+        &self,
+        request: IndexRequest,
+        generation: u64,
+    ) -> std::result::Result<IndexResponse, BrowseError> {
+        if !self.current_query(generation) {
+            return Err(BrowseError::Cancelled);
+        }
+        let epoch = self.shared.connection_epoch.load(Ordering::Acquire);
+        let result = send_on_remote(&self.shared.remote, &request);
+        if !self.current_query(generation) {
+            return Err(BrowseError::Cancelled);
+        }
+        match result {
+            Ok(IndexResponse::Error { code, .. }) if code == "cursor_invalid" => {
+                Err(BrowseError::CursorInvalid)
+            }
+            Ok(IndexResponse::Error { code, .. }) if code == "cancelled" => {
+                Err(BrowseError::Cancelled)
+            }
+            Ok(response) => Ok(response),
+            Err(err) => {
+                handle_disconnect(&self.shared, epoch);
+                Err(BrowseError::Unavailable(err))
+            }
+        }
+    }
+
+    pub fn search_ranked(
+        &self,
+        request: &RankedQuery,
+        generation: u64,
+    ) -> Option<(Vec<SearchResultItem>, CategoryCounts)> {
+        let rev = self.search_revision();
+        if !self.current_query(generation) {
+            return None;
+        }
+        let ranked = |store: &IndexStore| {
+            self.shared
+                .local_fallback
+                .search_engine()
+                .search_ranked_with_scores(
+                    store,
+                    &request.query,
+                    request.category,
+                    request.limit,
+                    &request.context,
+                    &HashSet::new(),
+                    &self.shared.query_gen,
+                    generation,
+                )
+        };
+        if !self.shared.connected.load(Ordering::Acquire) {
+            return self
+                .shared
+                .local_fallback
+                .with_store(ranked)
+                .map(|(rows, counts)| (rows.into_iter().map(|(item, _)| item).collect(), counts));
+        }
+        let apps = self.catalog_paths();
+        if apps.len() > 50_000 {
+            handle_disconnect(
+                &self.shared,
+                self.shared.connection_epoch.load(Ordering::Acquire),
+            );
+            return None;
+        }
+        let (app_rows, app_counts) = ranked(&self.shared.apps_store.read())?;
+        match self.request_search(
+            IndexRequest::RankedQuery {
+                request_id: generation,
+                query: request.query.clone(),
+                category: request.category,
+                limit: request.limit,
+                context: ranking_context_to_dto(&request.context, apps),
+            },
+            generation,
+        ) {
+            Ok(IndexResponse::QueryResult {
+                request_id,
+                hits,
+                counts,
+            }) if request_id == generation && rev == self.search_revision() => {
+                let mut counts = category_counts_from_dto(counts);
+                counts.merge(app_counts);
+                let mut rows: Vec<_> = hits
+                    .into_iter()
+                    .map(|hit| hit.item)
+                    .chain(app_rows.into_iter().map(|(item, _)| item))
+                    .collect();
+                rows.sort_by_cached_key(|item| (std::cmp::Reverse(item.score), dedup_key(item)));
+                rows.truncate(request.limit);
+                Some((rows, counts))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn quick_recommendations(
+        &self,
+        category: FileCategory,
+        context: &RankingContext,
+        generation: u64,
+    ) -> Option<Vec<SearchResultItem>> {
+        let stop = || !self.current_query(generation);
+        if !self.shared.connected.load(Ordering::Acquire) {
+            return self
+                .shared
+                .local_fallback
+                .with_store(|store| {
+                    browse::recommendation_candidates(
+                        &[store],
+                        category,
+                        context,
+                        &HashSet::new(),
+                        &stop,
+                    )
+                })
+                .map(browse::select_recommendations);
+        }
+        let rev = self.search_revision();
+        let paths = self.catalog_paths();
+        if paths.len() > 50_000 {
+            handle_disconnect(
+                &self.shared,
+                self.shared.connection_epoch.load(Ordering::Acquire),
+            );
+            return None;
+        }
+        let mut rows = browse::recommendation_candidates(
+            &[&self.shared.apps_store.read()],
+            category,
+            context,
+            &HashSet::new(),
+            &stop,
+        )?;
+        let Ok(IndexResponse::Recommendations(others)) = self.request_search(
+            IndexRequest::QuickRecommendations {
+                category,
+                context: ranking_context_to_dto(context, paths),
+            },
+            generation,
+        ) else {
+            return None;
+        };
+        let groups = [
+            RecommendationGroup::UsedApp,
+            RecommendationGroup::NewFile,
+            RecommendationGroup::UsedFile,
+            RecommendationGroup::App,
+            RecommendationGroup::ModifiedFile,
+        ];
+        rows.extend(
+            others
+                .into_iter()
+                .filter_map(|row| Some((*groups.get(row.group as usize)?, row.item))),
+        );
+        (rev == self.search_revision() && !stop()).then(|| browse::select_recommendations(rows))
+    }
+
+    pub fn browse(
+        &self,
+        request: &BrowseRequest,
+        generation: u64,
+    ) -> std::result::Result<BrowsePage, BrowseError> {
+        let revision = self.search_revision();
+        let stop = || !self.current_query(generation);
+        if stop() {
+            return Err(BrowseError::Cancelled);
+        }
+        if !self.shared.connected.load(Ordering::Acquire) {
+            return self.shared.local_fallback.with_store(|store| {
+                browse::browse_stores(&[store], request, self.search_revision(), &stop)
+            });
+        }
+        if request.cursor.as_ref().is_some_and(|cursor| {
+            cursor.revision.session != revision.session
+                || cursor.revision.apps != revision.apps
+                || cursor.revision.volumes != revision.volumes
+        }) {
+            return Err(BrowseError::CursorInvalid);
+        }
+        let paths = if request.category == FileCategory::App {
+            self.catalog_paths()
+        } else {
+            Vec::new()
+        };
+        if paths.len() > 50_000 {
+            handle_disconnect(
+                &self.shared,
+                self.shared.connection_epoch.load(Ordering::Acquire),
+            );
+            return Err(BrowseError::Unavailable("目录索引正在准备".into()));
+        }
+        let cursor = request.cursor.as_ref().map(|cursor| {
+            let mut cursor = cursor.clone();
+            cursor.revision.session = 0;
+            cursor.revision.apps = 0;
+            cursor.revision.volumes = 0;
+            browse_cursor_to_dto(cursor)
+        });
+        let response = self.request_search(
+            IndexRequest::Browse {
+                category: request.category,
+                page_size: request.page_size,
+                cursor,
+                app_paths: paths,
+            },
+            generation,
+        )?;
+        let IndexResponse::BrowsePage {
+            mut items,
+            counts,
+            next,
+            revision: remote_revision,
+        } = response
+        else {
+            return Err(BrowseError::Unavailable("索引页暂时不可用".into()));
+        };
+        if revision != self.search_revision() {
+            return Err(BrowseError::CursorInvalid);
+        }
+        let mut counts = category_counts_from_dto(counts);
+        let remote_revision = search_revision_from_dto(remote_revision);
+        let page_revision = SearchRevision {
+            files: remote_revision.files,
+            config: remote_revision.config,
+            ..revision
+        };
+        if request.category == FileCategory::App {
+            let local_req = BrowseRequest {
+                cursor: request.cursor.as_ref().map(|cursor| BrowseCursor {
+                    revision,
+                    ..cursor.clone()
+                }),
+                ..request.clone()
+            };
+            let apps = self.shared.apps_store.read();
+            let local = browse::browse_stores(&[&apps], &local_req, revision, &stop)?;
+            counts.merge(local.counts);
+            items.extend(local.items);
+            return Ok(merge_pages(
+                items,
+                counts,
+                request,
+                page_revision,
+                next.is_some() || local.next_cursor.is_some(),
+            ));
+        }
+        Ok(BrowsePage {
+            items,
+            counts,
+            next_cursor: next.map(|cursor| BrowseCursor {
+                revision: page_revision,
+                ..browse_cursor_from_dto(cursor)
+            }),
+            revision: page_revision,
+        })
     }
 
     /// Runs a cancellable search, merging local launcher apps with remote hits when connected.
@@ -788,6 +1098,30 @@ fn resolved_roots_and_keys(
         })
         .unzip();
     (dedup_roots(paths), keys)
+}
+
+fn merge_pages(
+    mut items: Vec<SearchResultItem>,
+    counts: CategoryCounts,
+    request: &BrowseRequest,
+    revision: SearchRevision,
+    has_source_next: bool,
+) -> BrowsePage {
+    items.sort_by_cached_key(|item| (std::cmp::Reverse(item.score), dedup_key(item)));
+    let more = has_source_next || items.len() > request.page_size as usize;
+    items.truncate(request.page_size as usize);
+    let next_cursor = items.last().filter(|_| more).map(|item| BrowseCursor {
+        revision,
+        category: request.category,
+        last_modified_ts: item.score,
+        last_path_key: dedup_key(item),
+    });
+    BrowsePage {
+        items,
+        counts,
+        next_cursor,
+        revision,
+    }
 }
 
 fn roots_request(shared: &ClientShared, roots: &[PathBuf]) -> IndexRequest {

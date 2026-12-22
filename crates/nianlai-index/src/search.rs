@@ -234,7 +234,15 @@ impl SearchEngine {
         my_gen: u64,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
         self.search_impl(
-            store, query, category, limit, mru_boost, None, latest_gen, my_gen,
+            store,
+            query,
+            category,
+            limit,
+            mru_boost,
+            None,
+            &HashSet::new(),
+            latest_gen,
+            my_gen,
         )
     }
 
@@ -246,6 +254,7 @@ impl SearchEngine {
         category: FileCategory,
         limit: usize,
         context: &RankingContext,
+        catalog_paths: &HashSet<String>,
         latest_gen: &AtomicU64,
         my_gen: u64,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
@@ -266,6 +275,7 @@ impl SearchEngine {
             limit,
             &usage,
             Some(context.now_ms),
+            catalog_paths,
             latest_gen,
             my_gen,
         )
@@ -280,6 +290,7 @@ impl SearchEngine {
         limit: usize,
         mru_boost: &HashMap<String, i64>,
         now_ms: Option<i64>,
+        catalog_paths: &HashSet<String>,
         latest_gen: &AtomicU64,
         my_gen: u64,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
@@ -425,9 +436,12 @@ impl SearchEngine {
                             continue;
                         };
 
-                        if node.category == FileCategory::App && !app_keys.is_empty() {
+                        if node.category == FileCategory::App
+                            && (!app_keys.is_empty() || !catalog_paths.is_empty())
+                        {
                             let full_path = store.materialize_path(node.parent, name);
-                            if app_keys.contains(&normalize_dir_key(&full_path)) {
+                            let path = normalize_dir_key(&full_path);
+                            if app_keys.contains(&path) || catalog_paths.contains(&path) {
                                 continue;
                             }
                         }

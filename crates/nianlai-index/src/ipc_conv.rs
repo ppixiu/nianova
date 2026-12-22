@@ -231,3 +231,84 @@ pub fn bound_root_to_dto(root: &crate::BoundRoot) -> nianlai_ipc::BoundRootDto {
             }),
     }
 }
+
+use crate::browse::{BrowseCursor, SearchRevision};
+use crate::ranking::{RankingContext, UsageStats};
+use nianlai_ipc::protocol::{BrowseCursorDto, BrowseRevisionDto, SearchContextDto, UsageDto};
+
+pub fn ranking_context_to_dto(
+    context: &RankingContext,
+    app_paths: Vec<String>,
+) -> SearchContextDto {
+    SearchContextDto {
+        now_ms: context.now_ms,
+        app_paths,
+        usage: context
+            .usage
+            .iter()
+            .take(5000)
+            .map(|(path, stats)| UsageDto {
+                path: path.clone(),
+                open_count: stats.open_count,
+                last_opened_at_ms: stats.last_opened_at_ms,
+            })
+            .collect(),
+    }
+}
+
+pub fn ranking_context_from_dto(context: SearchContextDto) -> RankingContext {
+    RankingContext {
+        now_ms: context.now_ms,
+        usage: context
+            .usage
+            .into_iter()
+            .map(|row| {
+                (
+                    crate::exclusion::normalize_dir_key(&row.path),
+                    UsageStats {
+                        open_count: row.open_count,
+                        last_opened_at_ms: row.last_opened_at_ms,
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+pub fn search_revision_to_dto(revision: SearchRevision) -> BrowseRevisionDto {
+    BrowseRevisionDto {
+        session: revision.session,
+        files: revision.files,
+        apps: revision.apps,
+        config: revision.config,
+        volumes: revision.volumes,
+    }
+}
+
+pub fn search_revision_from_dto(revision: BrowseRevisionDto) -> SearchRevision {
+    SearchRevision {
+        session: revision.session,
+        files: revision.files,
+        apps: revision.apps,
+        config: revision.config,
+        volumes: revision.volumes,
+    }
+}
+
+pub fn browse_cursor_to_dto(cursor: BrowseCursor) -> BrowseCursorDto {
+    BrowseCursorDto {
+        revision: search_revision_to_dto(cursor.revision),
+        category: cursor.category,
+        last_modified_ts: cursor.last_modified_ts,
+        last_path_key: cursor.last_path_key,
+    }
+}
+
+pub fn browse_cursor_from_dto(cursor: BrowseCursorDto) -> BrowseCursor {
+    BrowseCursor {
+        revision: search_revision_from_dto(cursor.revision),
+        category: cursor.category,
+        last_modified_ts: cursor.last_modified_ts,
+        last_path_key: cursor.last_path_key,
+    }
+}

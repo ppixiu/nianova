@@ -1,6 +1,7 @@
 //! Compact in-memory file index, exclusion matcher, and pinyin/fuzzy ranking engine.
 
 pub mod arena;
+pub mod browse;
 pub mod client;
 pub mod engine;
 pub mod exclusion;

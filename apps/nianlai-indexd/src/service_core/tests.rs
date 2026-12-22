@@ -875,3 +875,78 @@ fn superseded_usn_query_does_not_return_stale_hits() {
     );
     state.stop_all();
 }
+
+#[test]
+fn browse_remote_and_local_return_same_order() {
+    use nianlai_index::browse::BrowseRequest;
+    use nianlai_index::client::RankedQuery;
+    use nianlai_index::ranking::RankingContext;
+    let tmp = TempDir::new().unwrap();
+    for name in ["alpha.txt", "alphabet.txt", "beta.txt"] {
+        std::fs::write(tmp.path().join(name), b"fixture").unwrap();
+    }
+    let roots = vec![tmp.path().to_owned()];
+    let (name, server) = fixture();
+    let remote = HybridIndexEngine::with_intervals(
+        config(),
+        Some(name),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(200),
+    )
+    .unwrap();
+    let local = HybridIndexEngine::new(config(), None).unwrap();
+    remote.apply_roots(roots.clone());
+    local.apply_roots(roots);
+    wait_until("both query views", || {
+        local.stats().file_count == 3
+            && remote.stats().mode == nianlai_index::IndexMode::ServiceConnected
+            && remote.stats().file_count == 3
+    });
+    for engine in [&local, &remote] {
+        let req = BrowseRequest {
+            category: FileCategory::All,
+            page_size: 2,
+            cursor: None,
+        };
+        let first = engine.browse(&req, engine.next_query_gen()).unwrap();
+        let next = engine
+            .browse(
+                &BrowseRequest {
+                    cursor: first.next_cursor,
+                    ..req
+                },
+                engine.next_query_gen(),
+            )
+            .unwrap();
+        assert_eq!(next.items.len(), 1);
+        let names: HashSet<_> = first
+            .items
+            .into_iter()
+            .chain(next.items)
+            .map(|item| item.title)
+            .collect();
+        assert_eq!(
+            names,
+            ["alpha.txt", "alphabet.txt", "beta.txt"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        let query = RankedQuery {
+            query: "alpha.txt".to_owned(),
+            category: FileCategory::All,
+            limit: 10,
+            context: Arc::new(RankingContext::default()),
+        };
+        assert_eq!(
+            engine
+                .search_ranked(&query, engine.next_query_gen())
+                .unwrap()
+                .0[0]
+                .title,
+            "alpha.txt"
+        );
+    }
+    drop(server);
+}

@@ -4,7 +4,7 @@ use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
 /// Default platform pipe identifier for the Nianlai index daemon.
-pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v2";
+pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v3";
 
 /// High-level operating mode reported by the index subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,6 +109,43 @@ pub struct SearchHitDto {
     pub score: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageDto {
+    pub path: String,
+    pub open_count: u64,
+    pub last_opened_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchContextDto {
+    pub now_ms: i64,
+    pub usage: Vec<UsageDto>,
+    pub app_paths: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseRevisionDto {
+    pub session: u64,
+    pub files: u64,
+    pub apps: u64,
+    pub config: u64,
+    pub volumes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseCursorDto {
+    pub revision: BrowseRevisionDto,
+    pub category: FileCategory,
+    pub last_modified_ts: i64,
+    pub last_path_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendationDto {
+    pub group: u8,
+    pub item: SearchResultItem,
+}
+
 /// Client-to-daemon IPC requests.
 ///
 /// Per ADR-004, this protocol is strictly limited to indexing, status, and read-only querying;
@@ -137,6 +174,23 @@ pub enum IndexRequest {
         limit: usize,
         mru_boost: Vec<(String, i64)>,
     },
+    RankedQuery {
+        request_id: u64,
+        query: String,
+        category: FileCategory,
+        limit: usize,
+        context: SearchContextDto,
+    },
+    QuickRecommendations {
+        category: FileCategory,
+        context: SearchContextDto,
+    },
+    Browse {
+        category: FileCategory,
+        page_size: u16,
+        cursor: Option<BrowseCursorDto>,
+        app_paths: Vec<String>,
+    },
 }
 
 /// Daemon-to-client IPC responses.
@@ -153,6 +207,13 @@ pub enum IndexResponse {
         request_id: u64,
         hits: Vec<SearchHitDto>,
         counts: CategoryCountsDto,
+    },
+    Recommendations(Vec<RecommendationDto>),
+    BrowsePage {
+        items: Vec<SearchResultItem>,
+        counts: CategoryCountsDto,
+        next: Option<BrowseCursorDto>,
+        revision: BrowseRevisionDto,
     },
     Error {
         code: String,

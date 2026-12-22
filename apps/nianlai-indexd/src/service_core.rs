@@ -10,11 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use nianlai_ext_sdk::{FileCategory, SearchResultItem};
+use nianlai_index::browse::{self, BrowseError, BrowseRequest, SearchRevision};
+use nianlai_index::ipc_conv::{
+    browse_cursor_from_dto, browse_cursor_to_dto, ranking_context_from_dto, search_revision_to_dto,
+};
 use nianlai_index::{
     BoundRoot, CategoryCounts, ExclusionConfig, ExclusionMatcher, FallbackIndexEngine, IndexStore,
     RootChangeOutcome, SearchEngine, UsnVolumeIndex, VolumeRegistry, category_counts_to_dto,
     exclusion_config_from_dto, plan_root_change, rule_diff_to_dto,
 };
+use nianlai_ipc::protocol::{RecommendationDto, SearchContextDto};
 use nianlai_ipc::{
     BoundRootDto, CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
     IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto, read_frame,
@@ -113,6 +118,7 @@ struct IndexdState {
     pending_groups: Mutex<Option<HashSet<Option<String>>>>,
     capture_cancel: Mutex<Arc<AtomicBool>>,
     query_gen: AtomicU64,
+    view_gen: AtomicU64,
     active_rebuilds: Arc<AtomicUsize>,
     rebuild_lock: Mutex<()>,
     lifecycle_lock: Mutex<()>,
@@ -159,6 +165,7 @@ impl IndexdState {
             pending_groups: Mutex::new(Some(HashSet::new())),
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             query_gen: AtomicU64::new(0),
+            view_gen: AtomicU64::new(0),
             active_rebuilds: Arc::new(AtomicUsize::new(0)),
             rebuild_lock: Mutex::new(()),
             lifecycle_lock: Mutex::new(()),
@@ -234,6 +241,7 @@ impl IndexdState {
     }
 
     fn store_usn_counts(&self, files: usize, dirs: usize) {
+        self.view_gen.fetch_add(1, Ordering::AcqRel);
         self.usn_file_count.store(files, Ordering::Release);
         self.usn_dir_count.store(dirs, Ordering::Release);
     }
@@ -337,6 +345,127 @@ impl IndexdState {
                 let _life = self.lifecycle_lock.lock();
                 self.request_rebuild();
                 IndexResponse::Ack
+            }
+            IndexRequest::RankedQuery {
+                request_id,
+                query,
+                category,
+                limit,
+                context,
+            } => {
+                if !valid_search_context(&context) || query.len() > 32_768 {
+                    return query_error("invalid_ranked_query");
+                }
+                let paths = context
+                    .app_paths
+                    .iter()
+                    .map(|path| normalize_match_key(path))
+                    .collect::<HashSet<_>>();
+                let context = ranking_context_from_dto(context);
+                let limit = limit.min(MAX_QUERY_LIMIT);
+                self.with_query_stores(|stores, generation, _rev| {
+                    let mut counts = CategoryCounts::default();
+                    let mut hits = Vec::new();
+                    for store in stores {
+                        let Some((rows, tally)) = self.search_engine.search_ranked_with_scores(
+                            store,
+                            &query,
+                            category,
+                            limit,
+                            &context,
+                            &paths,
+                            &self.query_gen,
+                            generation,
+                        ) else {
+                            return query_error("cancelled");
+                        };
+                        counts.merge(tally);
+                        hits.extend(
+                            rows.into_iter()
+                                .map(|(item, score)| SearchHitDto { item, score }),
+                        );
+                    }
+                    hits.sort_by_cached_key(|hit| {
+                        (std::cmp::Reverse(hit.score), item_dedup_key(&hit.item))
+                    });
+                    hits.truncate(limit);
+                    IndexResponse::QueryResult {
+                        request_id,
+                        hits,
+                        counts: category_counts_to_dto(counts),
+                    }
+                })
+            }
+            IndexRequest::QuickRecommendations { category, context } => {
+                if !valid_search_context(&context) {
+                    return query_error("invalid_recommendations");
+                }
+                let paths = context
+                    .app_paths
+                    .iter()
+                    .map(|path| normalize_match_key(path))
+                    .collect::<HashSet<_>>();
+                let context = ranking_context_from_dto(context);
+                self.with_query_stores(|stores, generation, _rev| {
+                    browse::recommendation_candidates(stores, category, &context, &paths, &|| {
+                        self.query_gen.load(Ordering::Acquire) != generation
+                    })
+                    .map_or_else(
+                        || query_error("cancelled"),
+                        |rows| {
+                            IndexResponse::Recommendations(
+                                rows.into_iter()
+                                    .map(|(group, item)| RecommendationDto {
+                                        group: group as u8,
+                                        item,
+                                    })
+                                    .collect(),
+                            )
+                        },
+                    )
+                })
+            }
+            IndexRequest::Browse {
+                category,
+                page_size,
+                cursor,
+                app_paths,
+            } => {
+                if !valid_app_paths(&app_paths)
+                    || cursor.as_ref().is_some_and(|c| {
+                        c.last_path_key.contains('\0') || c.last_path_key.len() > 32_768
+                    })
+                {
+                    return query_error("invalid_browse_request");
+                }
+                let req = BrowseRequest {
+                    category,
+                    page_size,
+                    cursor: cursor.map(browse_cursor_from_dto),
+                };
+                let app_paths = app_paths
+                    .iter()
+                    .map(|path| normalize_match_key(path))
+                    .collect();
+                self.with_query_stores(|stores, generation, revision| {
+                    match browse::browse_stores_filtered(
+                        stores,
+                        &req,
+                        revision,
+                        &app_paths,
+                        &|| self.query_gen.load(Ordering::Acquire) != generation,
+                    ) {
+                        Ok(page) => IndexResponse::BrowsePage {
+                            items: page.items,
+                            counts: category_counts_to_dto(page.counts),
+                            next: page.next_cursor.map(browse_cursor_to_dto),
+                            revision: search_revision_to_dto(page.revision),
+                        },
+                        Err(BrowseError::CursorInvalid) => query_error("cursor_invalid"),
+                        Err(BrowseError::Cancelled) => query_error("cancelled"),
+                        Err(BrowseError::Unavailable(_)) => query_error("invalid_browse_request"),
+                    }
+                })
             }
             IndexRequest::Query {
                 request_id,
@@ -649,6 +778,48 @@ impl IndexdState {
             offline_roots: roots.as_ref().map_or(0, VolumeRegistry::offline_count),
             volume_epoch: roots.as_ref().map_or(0, VolumeRegistry::epoch),
         }
+    }
+
+    fn with_query_stores(
+        &self,
+        f: impl FnOnce(&[&IndexStore], u64, SearchRevision) -> IndexResponse,
+    ) -> IndexResponse {
+        let (uses_usn, uses_fallback, generation) = {
+            let _life = self.lifecycle_lock.lock();
+            if self.stop_flag.load(Ordering::Acquire) {
+                return query_error("cancelled");
+            }
+            self.cancel_queries();
+            let layout = self.volumes.read();
+            (
+                !layout.usn_volumes.is_empty(),
+                !layout.fallback_roots.is_empty(),
+                self.query_gen.load(Ordering::Acquire),
+            )
+        };
+        let usn = self.usn_store.read();
+        self.fallback_engine.with_store(|fallback| {
+            let mut stores: Vec<&IndexStore> = Vec::with_capacity(2);
+            if uses_usn {
+                stores.push(&usn);
+            }
+            if uses_fallback {
+                stores.push(fallback);
+            }
+            let revision = SearchRevision {
+                files: self.view_gen.load(Ordering::Acquire),
+                config: self.fallback_engine.data_revision(),
+                ..Default::default()
+            };
+            if self.query_gen.load(Ordering::Acquire) != generation {
+                return query_error("cancelled");
+            }
+            let response = f(&stores, generation, revision);
+            if self.query_gen.load(Ordering::Acquire) != generation {
+                return query_error("cancelled");
+            }
+            response
+        })
     }
 
     fn execute_query(
@@ -1582,6 +1753,30 @@ fn split_roots_by_volume(roots: &[PathBuf]) -> Vec<(Option<String>, Vec<PathBuf>
         .into_iter()
         .filter_map(|key| groups.remove(&key).map(|roots| (key, roots)))
         .collect()
+}
+
+fn valid_app_paths(paths: &[String]) -> bool {
+    paths.len() <= 50_000
+        && paths
+            .iter()
+            .all(|p| !p.is_empty() && !p.contains('\0') && p.len() <= 32_768)
+}
+
+fn valid_search_context(context: &SearchContextDto) -> bool {
+    context.now_ms >= 0
+        && context.usage.len() <= MAX_MRU_BOOST
+        && valid_app_paths(&context.app_paths)
+        && context
+            .usage
+            .iter()
+            .all(|row| !row.path.is_empty() && !row.path.contains('\0') && row.path.len() <= 32_768)
+}
+
+fn query_error(code: &str) -> IndexResponse {
+    IndexResponse::Error {
+        code: code.to_owned(),
+        message: code.to_owned(),
+    }
 }
 
 fn parse_bound_root(dto: BoundRootDto) -> std::result::Result<BoundRoot, String> {
