@@ -372,6 +372,36 @@ impl HybridIndexEngine {
         .resolve(&volumes)
     }
 
+    /// Returns a freshly checked identity for shell operations on a selected mount.
+    pub fn verify_volume_path(&self, path: &Path) -> bool {
+        let expected = self.volume_path_key(path);
+        if expected.is_none() {
+            return self
+                .shared
+                .bound_roots
+                .lock()
+                .as_ref()
+                .is_none_or(|registry| {
+                    !registry.roots().iter().any(|root| {
+                        crate::engine::is_same_or_descendant(
+                            &crate::engine::normalize_root_key(path),
+                            &crate::engine::normalize_root_key(&root.configured_path),
+                        )
+                    })
+                });
+        }
+        self.shared
+            .volume_backend
+            .volumes()
+            .ok()
+            .and_then(|volumes| {
+                bind_root(path, &volumes).map(|(volume, relative)| {
+                    (volume.key(), normalize_dir_key(&relative.to_string_lossy()))
+                })
+            })
+            == expected
+    }
+
     pub fn offline_root_count(&self) -> usize {
         self.shared
             .bound_roots

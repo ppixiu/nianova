@@ -887,25 +887,72 @@ impl UiController {
         cx: &mut App,
     ) -> Result<async_channel::Receiver<nianlai_ext_sdk::Result<RuleDiff>>> {
         ExclusionMatcher::compile(&config)?;
-        let db = self.services.storage.db();
-        let previous = db.list_exclusion_rules()?;
-        db.replace_exclusion_rules(&exclusion_rules_to_records(&config.rules))?;
-        if let Err(err) = self.persist_settings(|settings| {
-            settings.exclude_hidden = config.exclude_hidden;
-            settings.exclude_system = config.exclude_system;
-            settings.max_file_size_bytes = config.max_file_size_bytes;
-        }) {
-            if let Err(rollback) = db.replace_exclusion_rules(&previous) {
-                tracing::error!(%rollback, "failed to restore exclusion rules");
+        let services = self.services.clone();
+        let previous_task = self.inner.borrow_mut().index_update.take();
+        let (tx, rx) = async_channel::bounded(1);
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous_task {
+                previous.await;
             }
-            return Err(err);
-        }
-        let effective = effective_exclusions(self.services.storage.as_ref(), config);
-        Ok(self.enqueue_index_update(cx, move |engine| engine.apply_exclusion_config(effective)))
+            let observed = cx
+                .background_executor()
+                .spawn(async move { PlatformVolumes.volumes() })
+                .await
+                .unwrap_or_default();
+            let result = (|| -> nianlai_ext_sdk::Result<_> {
+                let db = services.storage.db();
+                let previous = db.list_exclusion_rules()?;
+                let mut next = services.settings.read().clone();
+                next.exclusion_volume_bindings.retain(|id, _| {
+                    previous.iter().any(|old| {
+                        &old.id == id
+                            && config
+                                .rules
+                                .iter()
+                                .any(|rule| &rule.id == id && rule.pattern == old.pattern)
+                    })
+                });
+                let bound = configured_bound_exclusions(&mut next, &config, &observed);
+                db.replace_exclusion_rules(&exclusion_rules_to_records(&config.rules))?;
+                next.exclude_hidden = config.exclude_hidden;
+                next.exclude_system = config.exclude_system;
+                next.max_file_size_bytes = config.max_file_size_bytes;
+                if let Err(err) = next.save(services.storage.as_ref()) {
+                    if let Err(rollback) = db.replace_exclusion_rules(&previous) {
+                        tracing::error!(%rollback, "failed to restore exclusion rules");
+                    }
+                    return Err(err);
+                }
+                *services.settings.write() = next;
+                Ok(bound)
+            })();
+            let result = match result {
+                Ok(bound) => {
+                    let effective = effective_exclusions(services.storage.as_ref(), config);
+                    let engine = services.index_engine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            engine.set_bound_exclusions(bound);
+                            engine.apply_exclusion_config(effective)
+                        })
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.try_send(result);
+            services.events.publish(&CoreEvent::IndexStatusChanged);
+            cx.update(|cx| cx.refresh_windows());
+        });
+        self.inner.borrow_mut().index_update = Some(task);
+        Ok(rx)
     }
 
     /// Persists index root directories and restarts background scanning.
-    pub fn save_index_roots(&self, roots: Vec<String>, cx: &mut App) -> Result<()> {
+    pub fn save_index_roots(
+        &self,
+        roots: Vec<String>,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<()>>> {
         let cleaned: Vec<String> = roots
             .into_iter()
             .map(|r| r.trim().to_owned())
@@ -914,26 +961,53 @@ impl UiController {
         if cleaned.len() > 64 {
             anyhow::bail!("最多可配置 64 个索引目录");
         }
-        let observed = PlatformVolumes.volumes().context("无法读取卷信息")?;
-        let mut bound = Vec::new();
-        self.persist_settings(|s| {
-            s.index_roots = cleaned;
-            // The explicit edit is the confirmation for a formerly offline root.
-            s.index_root_bindings.retain(|_, binding| binding.is_some());
-            bound = configured_bound_roots(s, &observed);
-        })?;
-        self.enqueue_index_update(cx, move |engine| {
-            #[cfg(windows)]
-            {
-                engine.apply_bound_roots(bound)
+        let services = self.services.clone();
+        // Keep GPUI values on the main thread; only the storage and engine enter the background task.
+        let storage = services.storage.clone();
+        let previous = self.inner.borrow_mut().index_update.take();
+        let (tx, rx) = async_channel::bounded(1);
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                previous.await;
             }
-            #[cfg(not(windows))]
-            {
-                engine.apply_roots(bound.into_iter().map(|root| root.configured_path).collect())
+            let result = cx
+                .background_executor()
+                .spawn(async move { PlatformVolumes.volumes().context("无法读取卷信息") })
+                .await
+                .and_then(|observed| {
+                    let mut next = services.settings.read().clone();
+                    next.index_roots = cleaned;
+                    next.index_root_bindings
+                        .retain(|_, binding| binding.is_some());
+                    let bound = configured_bound_roots(&mut next, &observed);
+                    next.save(storage.as_ref())?;
+                    *services.settings.write() = next;
+                    Ok(bound)
+                });
+            match result {
+                Ok(bound) => {
+                    let engine = services.index_engine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            #[cfg(windows)]
+                            engine.apply_bound_roots(bound);
+                            #[cfg(not(windows))]
+                            engine.apply_roots(
+                                bound.into_iter().map(|root| root.configured_path).collect(),
+                            );
+                        })
+                        .await;
+                    let _ = tx.try_send(Ok(()));
+                    services.events.publish(&CoreEvent::IndexStatusChanged);
+                    cx.update(|cx| cx.refresh_windows());
+                }
+                Err(err) => {
+                    let _ = tx.try_send(Err(err));
+                }
             }
         });
-        cx.refresh_windows();
-        Ok(())
+        self.inner.borrow_mut().index_update = Some(task);
+        Ok(rx)
     }
 
     /// Enables or disables an extension, persists `disabled_extensions`, and syncs OS hotkeys.
@@ -1397,24 +1471,25 @@ impl UiController {
             CMD_FILE_OPEN => {
                 let file_ops = Arc::clone(&self.services.file_ops);
                 let storage = Arc::clone(&self.services.storage);
+                let index = self.services.index_engine.clone();
                 let path = PathBuf::from(&entry.path);
                 let path_str = entry.path.clone();
                 let name = entry.name.clone();
                 let category_label = entry.category.label();
                 std::thread::Builder::new()
                     .name("nianlai-shell-open".into())
-                    .spawn(move || match file_ops.open_path(&path) {
-                        Ok(()) => {
-                            if let Err(err) =
-                                storage
-                                    .db()
-                                    .record_mru_open(&path_str, &name, category_label)
-                            {
-                                tracing::warn!(error = %err, "failed to record MRU open");
+                    .spawn(move || {
+                        if !index.verify_volume_path(&path) { return; }
+                        let identity = index.volume_path_key(&path);
+                        match file_ops.open_path(&path) {
+                            Ok(()) if index.verify_volume_path(&path) && identity == index.volume_path_key(&path) => {
+                                let (volume, key) = identity.as_ref().map_or((None, path_str.as_str()), |(volume, key)| (Some(volume.as_str()), key.as_str()));
+                                if let Err(err) = storage.db().record_mru_with_volume(&path_str, &name, category_label, volume, key) {
+                                    tracing::warn!(error = %err, "failed to record MRU open");
+                                }
                             }
-                        }
-                        Err(err) => {
-                            tracing::error!(path = %path_str, error = %err, "failed to open path");
+                            Err(err) => tracing::error!(path = %path_str, error = %err, "failed to open path"),
+                            Ok(()) => {}
                         }
                     })
                     .with_context(|| format!("无法启动打开线程：{}", entry.name))?;

@@ -750,7 +750,22 @@ impl SearchView {
                 for (rank, row) in mru_rows.into_iter().enumerate() {
                     let freq_bonus = (row.open_count.min(50) as i64) * 80;
                     let recency_bonus = (100i64.saturating_sub(rank as i64)) * 5;
-                    mru_boost.insert(row.path, freq_bonus + recency_bonus);
+                    let path = if let Some(volume) = &row.volume_key {
+                        let Some(path) = index_engine.resolve_volume_path(volume, &row.key_path)
+                        else {
+                            continue;
+                        };
+                        path.to_string_lossy().into_owned()
+                    } else {
+                        if index_engine
+                            .volume_path_key(std::path::Path::new(&row.path))
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        row.path
+                    };
+                    mru_boost.insert(path, freq_bonus + recency_bonus);
                 }
 
                 let (mut index_items, counts) =

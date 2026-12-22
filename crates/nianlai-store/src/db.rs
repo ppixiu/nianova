@@ -49,6 +49,10 @@ pub struct MruEntry {
     pub kind: String,
     pub open_count: u64,
     pub last_opened_at: i64,
+    #[serde(default)]
+    pub volume_key: Option<String>,
+    #[serde(default)]
+    pub key_path: String,
 }
 
 /// Persisted exclusion rule row.
@@ -189,7 +193,18 @@ impl DbHandle {
     }
 
     pub fn record_mru_open(&self, path: &str, title: &str, kind: &str) -> Result<()> {
-        if path.is_empty() {
+        self.record_mru_with_volume(path, title, kind, None, path)
+    }
+
+    pub fn record_mru_with_volume(
+        &self,
+        path: &str,
+        title: &str,
+        kind: &str,
+        volume_key: Option<&str>,
+        key_path: &str,
+    ) -> Result<()> {
+        if path.is_empty() || key_path.is_empty() {
             return Err(NianlaiError::InvalidInput(
                 "mru path cannot be empty".into(),
             ));
@@ -197,14 +212,15 @@ impl DbHandle {
         let now = now_millis();
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO mru_entries (path, title, kind, open_count, last_opened_at)
-             VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT(path) DO UPDATE SET
+            "INSERT INTO mru_entries (path, title, kind, open_count, last_opened_at, volume_key, key_path)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+             ON CONFLICT(volume_key, key_path) DO UPDATE SET
+                 path = excluded.path,
                  title = excluded.title,
                  kind = excluded.kind,
-                 open_count = mru_entries.open_count + 1,
+                 open_count = MIN(mru_entries.open_count, 9223372036854775806) + 1,
                  last_opened_at = excluded.last_opened_at",
-            params![path, title, kind, now],
+            params![path, title, kind, now, volume_key.unwrap_or_default(), key_path],
         )
         .map_err(db_err)?;
         Ok(())
@@ -218,7 +234,7 @@ impl DbHandle {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT path, title, kind, open_count, last_opened_at
+                "SELECT path, title, kind, open_count, last_opened_at, volume_key, key_path
                  FROM mru_entries
                  ORDER BY last_opened_at DESC, open_count DESC, path ASC
                  LIMIT ?1",
@@ -227,12 +243,15 @@ impl DbHandle {
         let rows = stmt
             .query_map(params![limit_i64], |row| {
                 let count: i64 = row.get(3)?;
+                let volume: String = row.get(5)?;
                 Ok(MruEntry {
                     path: row.get(0)?,
                     title: row.get(1)?,
                     kind: row.get(2)?,
                     open_count: u64::try_from(count).unwrap_or(0),
                     last_opened_at: row.get(4)?,
+                    volume_key: (!volume.is_empty()).then_some(volume),
+                    key_path: row.get(6)?,
                 })
             })
             .map_err(db_err)?;
@@ -328,6 +347,26 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         tracing::info!(version = 1, "applied sqlite schema migration");
+    }
+
+    if current_version < 2 {
+        let tx = conn.transaction().map_err(db_err)?;
+        tx.execute_batch("ALTER TABLE mru_entries RENAME TO mru_entries_v1;
+            CREATE TABLE mru_entries (
+                path TEXT NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL,
+                open_count INTEGER NOT NULL, last_opened_at INTEGER NOT NULL,
+                volume_key TEXT NOT NULL DEFAULT '', key_path TEXT NOT NULL,
+                PRIMARY KEY (volume_key, key_path)
+            );
+            INSERT INTO mru_entries (path, title, kind, open_count, last_opened_at, volume_key, key_path)
+                SELECT path, title, kind, open_count, last_opened_at, '', path FROM mru_entries_v1;
+            DROP TABLE mru_entries_v1;").map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![now_millis()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
     }
 
     Ok(())

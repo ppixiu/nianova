@@ -625,21 +625,36 @@ impl SettingsView {
             .controller
             .save_index_roots(self.draft_roots.clone(), cx)
         {
-            Ok(()) => self.set_feedback(
-                self.blocking_rule_message()
-                    .unwrap_or_else(|| "索引目录已保存".into()),
-                false,
-            ),
-            Err(err) => {
-                self.draft_roots = self
-                    .controller
-                    .services()
-                    .settings
-                    .read()
-                    .index_roots
-                    .clone();
-                self.set_feedback(err.to_string(), true);
+            Ok(result) => {
+                self.set_feedback("正在保存索引目录…", false);
+                cx.spawn(async move |weak, cx| {
+                    let Ok(result) = result.recv().await else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => this.set_feedback(
+                                this.blocking_rule_message()
+                                    .unwrap_or_else(|| "索引目录已保存".into()),
+                                false,
+                            ),
+                            Err(err) => {
+                                this.draft_roots = this
+                                    .controller
+                                    .services()
+                                    .settings
+                                    .read()
+                                    .index_roots
+                                    .clone();
+                                this.set_feedback(err.to_string(), true);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
+            Err(err) => self.set_feedback(err.to_string(), true),
         }
         cx.notify();
     }
@@ -1381,9 +1396,11 @@ impl SettingsView {
                                     .child(section_header("当前索引模式", cx))
                                     .child(
                                         Label::new(format!(
-                                            "共 {} 个文件 · {} 个目录{}",
+                                            "共 {} 个文件 · {} 个目录 · {} 个程序{}{}",
                                             stats.file_count,
                                             stats.dir_count,
+                                            stats.app_count,
+                                            if stats.offline_roots > 0 { format!(" · {} 个目录离线", stats.offline_roots) } else { String::new() },
                                             if stats.is_scanning { " · 扫描中…" } else { "" }
                                         ))
                                         .id("indexing-stats-label")

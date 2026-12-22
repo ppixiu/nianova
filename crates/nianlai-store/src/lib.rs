@@ -387,7 +387,7 @@ mod tests {
         let db_path = tmp.path().join("data").join("nianlai.db");
 
         let db = DbHandle::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
+        assert_eq!(db.schema_version().unwrap(), 2);
         let journal_mode: String = rusqlite::Connection::open(&db_path)
             .unwrap()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
@@ -396,7 +396,7 @@ mod tests {
 
         // Re-opening must be idempotent
         let db2 = DbHandle::open(&db_path).unwrap();
-        assert_eq!(db2.schema_version().unwrap(), 1);
+        assert_eq!(db2.schema_version().unwrap(), 2);
 
         // App settings CRUD
         db2.set_app_setting("ui.theme", &json!("sakura")).unwrap();
@@ -509,4 +509,52 @@ mod tests {
         assert_eq!(storage.info().scope, StorageScope::User);
         assert_eq!(storage.info().root_dir, tmp.path());
     }
+}
+#[test]
+fn volume_history_does_not_follow_drive_letter() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = crate::DbHandle::open(&temp.path().join("history.sqlite3")).unwrap();
+    db.record_mru_open("E:/old.txt", "old", "file").unwrap();
+    db.record_mru_with_volume(
+        "E:/docs/item.txt",
+        "A",
+        "file",
+        Some("volume-a"),
+        "docs/item.txt",
+    )
+    .unwrap();
+    db.record_mru_with_volume(
+        "F:/docs/item.txt",
+        "A",
+        "file",
+        Some("volume-a"),
+        "docs/item.txt",
+    )
+    .unwrap();
+    db.record_mru_with_volume(
+        "E:/docs/item.txt",
+        "B",
+        "file",
+        Some("volume-b"),
+        "docs/item.txt",
+    )
+    .unwrap();
+    let rows = db.list_mru(10).unwrap();
+    assert_eq!(rows.len(), 3);
+    let a = rows
+        .iter()
+        .find(|row| row.volume_key.as_deref() == Some("volume-a"))
+        .unwrap();
+    assert_eq!(a.open_count, 2);
+    assert_eq!(a.path, "F:/docs/item.txt");
+    assert_eq!(a.key_path, "docs/item.txt");
+    let b = rows
+        .iter()
+        .find(|row| row.volume_key.as_deref() == Some("volume-b"))
+        .unwrap();
+    assert_eq!(b.open_count, 1);
+    assert!(
+        rows.iter()
+            .any(|row| row.volume_key.is_none() && row.path == "E:/old.txt")
+    );
 }
