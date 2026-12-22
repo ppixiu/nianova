@@ -482,6 +482,59 @@ fn idempotent_set_roots_and_exclusions_do_not_rebuild_and_status_matches() {
     );
 }
 
+#[test]
+fn incremental_remote_local_parity() {
+    let tmp = TempDir::new().unwrap();
+    let root_a = tmp.path().join("first");
+    let root_b = tmp.path().join("second");
+    for (root, name) in [(&root_a, "alpha.txt"), (&root_b, "beta.txt")] {
+        std::fs::create_dir(root).unwrap();
+        std::fs::write(root.join(name), b"valid").unwrap();
+    }
+    let service = Arc::new(IndexdState::new().unwrap());
+    let local = FallbackIndexEngine::new(config()).unwrap();
+    for roots in [
+        vec![root_a.clone()],
+        vec![root_a, root_b.clone()],
+        vec![root_b],
+    ] {
+        service.apply_roots(roots.clone());
+        local.apply_roots(roots.clone());
+        wait_until("both backends ready", || {
+            !local.stats().is_scanning && !service.status_snapshot().is_scanning
+        });
+        let mut serial = Vec::new();
+        let mut remote = Vec::new();
+        for query in ["alpha.txt", "beta.txt"] {
+            serial.extend(
+                local
+                    .search(
+                        query,
+                        FileCategory::Document,
+                        10,
+                        &HashMap::new(),
+                        local.next_query_gen(),
+                    )
+                    .unwrap()
+                    .0
+                    .into_iter()
+                    .map(|hit| hit.title),
+            );
+            remote.extend(
+                service
+                    .execute_query(query, FileCategory::Document, 10, vec![])
+                    .0
+                    .into_iter()
+                    .map(|hit| hit.item.title),
+            );
+        }
+        assert_eq!(serial, remote);
+        assert_eq!(local.stats().file_count, roots.len());
+        assert_eq!(service.status_snapshot().file_count, roots.len());
+    }
+    service.stop_all();
+}
+
 #[cfg(windows)]
 fn incremental_service_fixture() -> Arc<IndexdState> {
     let state = Arc::new(IndexdState::new().unwrap());
