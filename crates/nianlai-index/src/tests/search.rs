@@ -381,13 +381,23 @@ fn benchmark_size(size: usize) {
 
     let engine = SearchEngine::new();
     let cancel = AtomicU64::new(1);
-    let mru = HashMap::new();
+    let context = crate::ranking::RankingContext::default();
+    let catalog = std::collections::HashSet::new();
     for q in ["jidubaogao", "jdbg", "yinhang", "designspec"] {
         let mut samples = Vec::new();
         for _ in 0..21 {
             let t0 = Instant::now();
             let (hits, counts) = engine
-                .search(&store, q, FileCategory::All, 50, &mru, &cancel, 1)
+                .search_ranked_with_scores(
+                    &store,
+                    q,
+                    FileCategory::All,
+                    50,
+                    &context,
+                    &catalog,
+                    &cancel,
+                    1,
+                )
                 .unwrap();
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(hits.len(), 50);

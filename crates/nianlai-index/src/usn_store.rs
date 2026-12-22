@@ -26,6 +26,7 @@ const NODE_FLAG_SYSTEM: u8 = 1 << 2;
 #[derive(Clone, Copy, Debug)]
 struct CompactUsnNode {
     frn: u64,
+    created_ts: u64,
     parent_frn: u64,
     name_off: u32,
     name_len: u16,
@@ -359,6 +360,11 @@ impl UsnVolumeIndex {
                     ) {
                         continue;
                     }
+                    if let Some(created) = created_ts
+                        && let Some(&idx) = self.frn_to_idx.get(&entry.frn)
+                    {
+                        self.nodes[idx as usize].created_ts = created;
+                    }
                     children.on_insert(old_parent, entry.frn, entry.parent_frn);
 
                     let new_path = self.resolve_raw_path(entry.frn);
@@ -448,7 +454,7 @@ impl UsnVolumeIndex {
                         changed |=
                             self.reindex_subtree(*frn, was_visible, &mut children, matcher, store);
                     } else if let Some(resolved) = self.resolve_allowed_entry(*frn, matcher) {
-                        store.upsert_entry(&resolved);
+                        store.upsert_entry_with_created(&resolved, self.created_ts(*frn));
                         changed = true;
                     }
                 }
@@ -633,6 +639,7 @@ impl UsnVolumeIndex {
         };
         self.nodes.push(CompactUsnNode {
             frn,
+            created_ts: 0,
             parent_frn,
             name_off,
             name_len,
@@ -641,6 +648,12 @@ impl UsnVolumeIndex {
         });
         self.frn_to_idx.insert(frn, idx);
         true
+    }
+
+    fn created_ts(&self, frn: u64) -> Option<u64> {
+        self.get_node(frn)
+            .map(|node| node.created_ts)
+            .filter(|ts| *ts != 0)
     }
 
     fn remove_single_node(&mut self, frn: u64, children: &mut ChildrenIndex) {
@@ -853,7 +866,7 @@ impl UsnVolumeIndex {
             return false;
         };
 
-        store.upsert_entry(&root_entry);
+        store.upsert_entry_with_created(&root_entry, self.created_ts(root_frn));
         if !was_visible {
             self.needs_refresh = true;
             return true;
@@ -873,7 +886,7 @@ impl UsnVolumeIndex {
                     }
                     if let Some(resolved) = self.resolve_allowed_entry(child_frn, matcher) {
                         let is_dir = resolved.is_dir;
-                        store.upsert_entry(&resolved);
+                        store.upsert_entry_with_created(&resolved, self.created_ts(child_frn));
                         if is_dir {
                             queue.push_back(child_frn);
                         }

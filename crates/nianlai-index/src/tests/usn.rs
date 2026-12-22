@@ -348,3 +348,51 @@ fn usn_explicit_root_below_dev_preset_accepts_nested_changes_and_pruning() {
     assert_eq!(store.prune(&matcher), 0);
     assert_eq!(store.len(), 4);
 }
+
+#[test]
+fn created_time_survives_usn_file_rename() {
+    let root = PathBuf::from(r"C:\work");
+    let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
+    let mut store = IndexStore::new();
+    let mut index = UsnVolumeIndex::from_snapshot(
+        UsnSnapshot {
+            volume_root: r"C:\".into(),
+            cursor: UsnJournalCursor {
+                journal_id: 1,
+                next_usn: 1,
+            },
+            entries: vec![entry(10, 5, "work", true)],
+        },
+        &[root],
+        &matcher,
+        &mut store,
+    );
+    assert!(index.apply_events(
+        &[UsnRecordEvent::CreatedAt(
+            entry(11, 10, "old.txt", false),
+            1_700_000_000
+        )],
+        &matcher,
+        &mut store
+    ));
+    assert!(index.apply_events(
+        &[UsnRecordEvent::Rename {
+            frn: 11,
+            parent_frn: 10,
+            name: "renamed.txt".into(),
+            is_dir: false,
+            is_hidden: false,
+            is_system: false
+        }],
+        &matcher,
+        &mut store
+    ));
+    let idx = store
+        .files()
+        .iter()
+        .position(|file| {
+            file.alive && store.pool_str(file.name_off, file.name_len) == "renamed.txt"
+        })
+        .unwrap();
+    assert_eq!(store.created_ts(idx), Some(1_700_000_000));
+}
