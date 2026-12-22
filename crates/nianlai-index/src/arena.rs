@@ -144,6 +144,7 @@ pub struct FileNode {
     pub category: FileCategory,
     pub size_bytes: u64,
     pub modified_ts: i64,
+    pub(crate) created_ts: u64,
     pub flags: u8,
     pub alive: bool,
 }
@@ -357,6 +358,7 @@ impl IndexStore {
             category,
             size_bytes,
             modified_ts,
+            created_ts: 0,
             flags,
             alive: true,
         });
@@ -373,6 +375,27 @@ impl IndexStore {
 
     /// Inserts or updates a file or directory entry by path.
     pub fn upsert_entry(&mut self, entry: &FileEntry) {
+        self.upsert_entry_with_created(entry, None);
+    }
+
+    pub fn created_ts(&self, file_idx: usize) -> Option<u64> {
+        self.files
+            .get(file_idx)
+            .filter(|file| file.alive && file.created_ts != 0)
+            .map(|file| file.created_ts)
+    }
+
+    pub(crate) fn set_created_ts(&mut self, file_idx: usize, created: Option<u64>) {
+        if let Some(ts) = created {
+            self.files[file_idx].created_ts = ts;
+        }
+    }
+
+    pub(crate) fn set_last_created_ts(&mut self, created: Option<u64>) {
+        self.set_created_ts(self.files.len() - 1, created);
+    }
+
+    pub fn upsert_entry_with_created(&mut self, entry: &FileEntry, created_ts: Option<u64>) {
         let parent_str = if entry.parent_dir.is_empty() {
             Path::new(&entry.path)
                 .parent()
@@ -413,6 +436,7 @@ impl IndexStore {
             node.size_bytes = entry.size_bytes;
             node.modified_ts = entry.modified_ts;
             node.flags = flags;
+            self.set_created_ts(idx, created_ts);
             return;
         }
 
@@ -426,6 +450,7 @@ impl IndexStore {
             entry.is_hidden,
             entry.is_system,
         );
+        self.set_last_created_ts(created_ts);
     }
 
     /// Marks the file or directory subtree at `path` as dead.
@@ -854,6 +879,7 @@ impl IndexStore {
                 category: category_to_u8(node.category),
                 size_bytes: node.size_bytes,
                 modified_ts: node.modified_ts,
+                created_ts: node.created_ts,
                 flags: node.flags,
             });
         }
@@ -971,6 +997,7 @@ impl IndexStore {
                 category,
                 size_bytes: file.size_bytes,
                 modified_ts: file.modified_ts,
+                created_ts: file.created_ts,
                 flags: file.flags,
                 alive: true,
             });
@@ -1190,6 +1217,7 @@ impl IndexStore {
         }
         if !self.files[index].alive {
             self.files[index].alive = true;
+            self.files[index].created_ts = 0;
             self.alive_files += 1;
             self.alive_regular_files += usize::from(!is_dir);
         }

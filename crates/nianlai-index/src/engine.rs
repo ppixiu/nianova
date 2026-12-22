@@ -34,6 +34,7 @@ const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 struct ScannedFile {
+    created_ts: Option<u64>,
     name: String,
     ext: String,
     category: FileCategory,
@@ -89,7 +90,7 @@ fn notify_snapshot(callback_slot: &Mutex<Option<SnapshotCallback>>) {
 
 enum PathSyncPlan {
     Remove,
-    UpsertFile(FileEntry),
+    UpsertFile(FileEntry, Option<u64>),
     MergeDir(Vec<ScannedDir>),
     Noop,
 }
@@ -1126,14 +1127,14 @@ impl ScanWorker {
                     target.remove_path(path);
                     before != (target.len(), target.dir_count())
                 }
-                PathSyncPlan::UpsertFile(entry) => {
+                PathSyncPlan::UpsertFile(entry, created) => {
                     if target
                         .dir_id_by_path(&normalize_path_for_match(path))
                         .is_some_and(|id| target.dirs()[id as usize].alive)
                     {
                         target.remove_path(path);
                     }
-                    target.upsert_entry(&entry);
+                    target.upsert_entry_with_created(&entry, created);
                     true
                 }
                 PathSyncPlan::MergeDir(scanned) => {
@@ -1229,19 +1230,22 @@ impl ScanWorker {
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            PathSyncPlan::UpsertFile(FileEntry {
-                id: 0,
-                category: FileCategory::from_extension(&ext, false),
-                name,
-                path: path.to_string_lossy().into_owned(),
-                parent_dir,
-                extension: ext,
-                size_bytes,
-                modified_ts,
-                is_dir: false,
-                is_hidden,
-                is_system,
-            })
+            PathSyncPlan::UpsertFile(
+                FileEntry {
+                    id: 0,
+                    category: FileCategory::from_extension(&ext, false),
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                    parent_dir,
+                    extension: ext,
+                    size_bytes,
+                    modified_ts,
+                    is_dir: false,
+                    is_hidden,
+                    is_system,
+                },
+                created_timestamp(&meta),
+            )
         } else {
             PathSyncPlan::Noop
         }
@@ -1428,6 +1432,7 @@ fn walk_dir<'scope>(
                 continue;
             }
             files.push(ScannedFile {
+                created_ts: created_timestamp(&meta),
                 category: FileCategory::from_extension(&ext, false),
                 name,
                 ext,
@@ -1505,6 +1510,7 @@ fn insert_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                 file.is_hidden,
                 file.is_system,
             );
+            store.set_last_created_ts(file.created_ts);
         }
     }
 }
@@ -1554,6 +1560,7 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                     file.is_hidden,
                     file.is_system,
                 );
+                store.set_created_ts(idx, file.created_ts);
             } else {
                 store.insert_file(
                     dir_id,
@@ -1565,9 +1572,19 @@ fn merge_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
                     file.is_hidden,
                     file.is_system,
                 );
+                store.set_last_created_ts(file.created_ts);
             }
         }
     }
+}
+
+fn created_timestamp(meta: &Metadata) -> Option<u64> {
+    meta.created()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|age| age.as_secs())
+        .filter(|ts| *ts > 0)
 }
 
 #[cfg(windows)]

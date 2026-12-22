@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn created_time_is_not_scan_time() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("old.txt");
+    let row = make_entry(
+        &path.to_string_lossy(),
+        "old.txt",
+        &tmp.path().to_string_lossy(),
+        "txt",
+        false,
+    );
+    let mut store = IndexStore::new();
+    store.upsert_entry(&row);
+    assert_eq!(store.created_ts(0), None);
+    store.upsert_entry_with_created(&row, Some(1_700_000_000));
+    store.upsert_entry(&row);
+    assert_eq!(store.created_ts(0), Some(1_700_000_000));
+    let snapshot = store.export_snapshot().unwrap();
+    let mut restored = IndexStore::new();
+    restored.load_snapshot(snapshot).unwrap();
+    assert_eq!(restored.created_ts(0), Some(1_700_000_000));
+    restored.remove_path(&path);
+    restored.upsert_entry(&row);
+    assert_eq!(restored.created_ts(0), None);
+}
+
+#[test]
 fn incremental_file_count_excludes_directories() {
     let root = std::env::temp_dir().join("count");
     let kept = root.join("keep");

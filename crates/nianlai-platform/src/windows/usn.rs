@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Ioctl::{
 
 use crate::usn::{
     UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnUnavailableReason,
-    parse_usn_record_v2_buffer, usn_record_to_event,
+    parse_usn_record_v2_buffer, parse_usn_records, usn_record_to_event,
 };
 use crate::windows::{OwnedHandle, to_wide_null};
 
@@ -284,14 +284,20 @@ pub fn read_ntfs_usn_changes(
     // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked above.
     let byte_slice =
         unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize) };
-    let (next_cursor, batch) = parse_usn_record_v2_buffer(byte_slice);
+    let (next_cursor, batch) = parse_usn_records(byte_slice);
     let updated_cursor = UsnJournalCursor {
         journal_id: cursor.journal_id,
         next_usn: next_cursor.unwrap_or(cursor.next_usn),
     };
     let events = batch
         .into_iter()
-        .filter_map(|(reason, entry)| usn_record_to_event(reason, entry))
+        .filter_map(|(reason, entry, created)| {
+            let event = usn_record_to_event(reason, entry)?;
+            Some(match (event, created) {
+                (UsnRecordEvent::Create(entry), Some(ts)) => UsnRecordEvent::CreatedAt(entry, ts),
+                (event, _) => event,
+            })
+        })
         .collect();
     Ok((updated_cursor, events))
 }

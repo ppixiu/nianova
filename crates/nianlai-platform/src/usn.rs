@@ -49,6 +49,7 @@ pub struct UsnSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UsnRecordEvent {
     Create(UsnVolumeEntry),
+    CreatedAt(UsnVolumeEntry, u64),
     Delete {
         frn: u64,
     },
@@ -97,6 +98,19 @@ impl std::error::Error for UsnUnavailableReason {}
 /// past unparsed records. Empty-name records and reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`)
 /// are skipped to avoid invalid names and duplicating junctions/symlinks.
 pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> (Option<i64>, Vec<(u32, UsnVolumeEntry)>) {
+    let (next, records) = parse_usn_records(buf);
+    (
+        next,
+        records
+            .into_iter()
+            .map(|(reason, entry, _)| (reason, entry))
+            .collect(),
+    )
+}
+
+pub(crate) fn parse_usn_records(
+    buf: &[u8],
+) -> (Option<i64>, Vec<(u32, UsnVolumeEntry, Option<u64>)>) {
     if buf.len() < 8 {
         return (None, Vec::new());
     }
@@ -166,7 +180,12 @@ pub fn parse_usn_record_v2_buffer(buf: &[u8]) -> (Option<i64>, Vec<(u32, UsnVolu
                     is_hidden: (attrs & FILE_ATTRIBUTE_HIDDEN) != 0,
                     is_system: (attrs & FILE_ATTRIBUTE_SYSTEM) != 0,
                 };
-                records.push((reason, entry));
+                let timestamp = u64::from_le_bytes(rec[32..40].try_into().expect("8-byte slice"));
+                let created = timestamp
+                    .checked_sub(116_444_736_000_000_000)
+                    .map(|ticks| ticks / 10_000_000)
+                    .filter(|ts| *ts > 0);
+                records.push((reason, entry, created));
             }
         }
 

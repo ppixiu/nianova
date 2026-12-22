@@ -13,7 +13,7 @@ use crate::exclusion::{
 /// Magic bytes identifying a Nianlai compact binary index snapshot.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"NLIDX001";
 /// Current binary snapshot schema version.
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 /// Fixed header size: 8-byte magic + 4-byte little-endian version.
 const HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + std::mem::size_of::<u32>();
 
@@ -59,6 +59,7 @@ pub(crate) struct FileNodeSnap {
     pub category: u8,
     pub size_bytes: u64,
     pub modified_ts: i64,
+    pub created_ts: u64,
     pub flags: u8,
 }
 
@@ -699,6 +700,7 @@ mod tests {
                     category: category_to_u8(FileCategory::Document),
                     size_bytes: 1,
                     modified_ts: 1,
+                    created_ts: 0,
                     flags: 0,
                 }],
                 explicit_root_keys: Vec::new(),

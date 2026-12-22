@@ -330,7 +330,11 @@ impl UsnVolumeIndex {
 
         for event in events {
             match event {
-                UsnRecordEvent::Create(entry) => {
+                UsnRecordEvent::Create(entry) | UsnRecordEvent::CreatedAt(entry, _) => {
+                    let created_ts = match event {
+                        UsnRecordEvent::CreatedAt(_, ts) => Some(*ts),
+                        _ => None,
+                    };
                     if entry.name.len() > u16::MAX as usize {
                         continue;
                     }
@@ -365,7 +369,7 @@ impl UsnVolumeIndex {
                     }
 
                     if let Some(resolved) = self.resolve_allowed_entry(entry.frn, matcher) {
-                        store.upsert_entry(&resolved);
+                        store.upsert_entry_with_created(&resolved, created_ts);
                         changed = true;
                     } else if let Some(ref p) = new_path {
                         changed |= remove_path_if_present(store, Path::new(p));
