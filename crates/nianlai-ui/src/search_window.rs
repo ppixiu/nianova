@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::search_session::{BrowseSession, result_key, selected_index};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
     input::{Input, InputEvent, InputState},
@@ -26,6 +27,9 @@ use nianlai_ext_sdk::{
     ChunkedTextSource, FileCategory, FileEntry, HostCapability, PreviewContent,
     PreviewProviderInfo, ResolvedContextAction, SearchQuery, SearchResultItem, TextChunk,
 };
+use nianlai_index::browse::{BrowseError, BrowseRequest};
+use nianlai_index::client::{HybridIndexEngine, RankedQuery};
+use nianlai_index::ranking::{RankingContext, UsageStats};
 use nianlai_index::{CategoryCounts, IndexStats};
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
 
@@ -42,6 +46,45 @@ pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(30);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
+fn ranking_context(
+    storage: &dyn nianlai_store::AppStorage,
+    engine: &HybridIndexEngine,
+) -> RankingContext {
+    let usage = storage
+        .db()
+        .list_usage_candidates(5000)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            let path = if let Some(volume) = &row.volume_key {
+                engine
+                    .resolve_volume_path(volume, &row.key_path)?
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                if engine.volume_path_key(Path::new(&row.path)).is_some() {
+                    return None;
+                }
+                row.path
+            };
+            let key = path.replace('\\', "/");
+            #[cfg(windows)]
+            let key = key.to_lowercase();
+            Some((
+                key,
+                UsageStats {
+                    open_count: row.open_count,
+                    last_opened_at_ms: Some(row.last_opened_at),
+                },
+            ))
+        })
+        .collect();
+    RankingContext {
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        usage,
+    }
+}
+
 const QUICK_RESULT_LIMIT: usize = 50;
 const FULL_RESULT_LIMIT: usize = 200;
 const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
@@ -265,6 +308,7 @@ pub struct SearchView {
     text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
     query_gen: ResultGeneration,
+    browse: BrowseSession,
     latest_query_gen: Arc<AtomicU64>,
     preview_gen: u64,
     latest_preview_gen: Arc<AtomicU64>,
@@ -412,6 +456,7 @@ impl SearchView {
             text_stream: None,
             preview_error: None,
             query_gen: ResultGeneration::default(),
+            browse: BrowseSession::default(),
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
             latest_preview_gen: Arc::new(AtomicU64::new(0)),
@@ -709,6 +754,11 @@ impl SearchView {
     }
 
     fn schedule_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        if self.mode == SearchMode::Full && self.query_text.trim().is_empty() {
+            self.schedule_browse(true, cx);
+            return;
+        }
+        self.browse = BrowseSession::default();
         let services = self.controller.services().clone();
         let my_gen = services.index_engine.next_query_gen();
         self.query_gen.request(my_gen);
@@ -745,31 +795,27 @@ impl SearchView {
                 if latest_query_gen.load(Ordering::Relaxed) != my_gen {
                     return None;
                 }
-                let mru_rows = storage.db().list_mru(100).unwrap_or_default();
-                let mut mru_boost = HashMap::with_capacity(mru_rows.len());
-                for (rank, row) in mru_rows.into_iter().enumerate() {
-                    let freq_bonus = (row.open_count.min(50) as i64) * 80;
-                    let recency_bonus = (100i64.saturating_sub(rank as i64)) * 5;
-                    let path = if let Some(volume) = &row.volume_key {
-                        let Some(path) = index_engine.resolve_volume_path(volume, &row.key_path)
-                        else {
-                            continue;
-                        };
-                        path.to_string_lossy().into_owned()
-                    } else {
-                        if index_engine
-                            .volume_path_key(std::path::Path::new(&row.path))
-                            .is_some()
-                        {
-                            continue;
+                let context = Arc::new(ranking_context(storage.as_ref(), &index_engine));
+                let (mut index_items, counts) = if query.trim().is_empty() {
+                    let items = index_engine.quick_recommendations(category, &context, my_gen)?;
+                    let mut counts = CategoryCounts::default();
+                    for item in &items {
+                        if let Some(entry) = &item.file_entry {
+                            counts.inc(entry.category);
                         }
-                        row.path
-                    };
-                    mru_boost.insert(path, freq_bonus + recency_bonus);
-                }
-
-                let (mut index_items, counts) =
-                    index_engine.search(&query, category, limit, &mru_boost, my_gen)?;
+                    }
+                    (items, counts)
+                } else {
+                    index_engine.search_ranked(
+                        &RankedQuery {
+                            query: query.clone(),
+                            category,
+                            limit,
+                            context,
+                        },
+                        my_gen,
+                    )?
+                };
 
                 let trimmed = query.trim();
                 let mut merged = Vec::new();
@@ -812,6 +858,11 @@ impl SearchView {
                 }
                 this.result_item_sizes =
                     Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
+                let selected = this
+                    .results
+                    .get(this.selected_idx)
+                    .map(|row| row.id.as_str());
+                this.selected_idx = selected_index(&items, selected.as_deref(), this.selected_idx);
                 this.results = items;
                 this.category_counts = counts;
                 this.index_stats = stats;
@@ -823,6 +874,97 @@ impl SearchView {
                 }
                 if this.visible && this.index_stats.is_scanning {
                     this.ensure_scan_poll(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_browse(&mut self, reset: bool, cx: &mut Context<Self>) {
+        if !self.visible || self.mode != SearchMode::Full || !self.query_text.trim().is_empty() {
+            return;
+        }
+        let cursor = if reset {
+            None
+        } else {
+            self.browse.cursor().cloned()
+        };
+        if !reset && (cursor.is_none() || self.browse.loading()) {
+            return;
+        }
+        let engine = self.controller.services().index_engine.clone();
+        let generation = engine.next_query_gen();
+        if !self.browse.begin(generation, reset) {
+            return;
+        }
+        if reset {
+            self.query_gen.request(generation);
+            self.latest_query_gen.store(generation, Ordering::Relaxed);
+            self.invalidate_preview(cx);
+        }
+        let request = BrowseRequest {
+            category: self.selected_category,
+            page_size: 100,
+            cursor,
+        };
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let page = engine.browse(&request, generation);
+                    (page, engine.stats())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.visible
+                    || this.mode != SearchMode::Full
+                    || !this.query_text.trim().is_empty()
+                {
+                    return;
+                }
+                match result.0 {
+                    Ok(page) => {
+                        if !this.browse.accept(generation, page.next_cursor) {
+                            return;
+                        }
+                        let previous = this
+                            .results
+                            .get(this.selected_idx)
+                            .map(|row| row.id.clone());
+                        if reset {
+                            this.results = page.items;
+                            this.category_counts = page.counts;
+                        } else {
+                            this.results.extend(page.items);
+                        }
+                        this.selected_idx =
+                            selected_index(&this.results, previous.as_deref(), this.selected_idx);
+                        this.result_item_sizes =
+                            Rc::new(vec![
+                                size(px(0.), px(this.result_row_height));
+                                this.results.len()
+                            ]);
+                        if reset && this.query_gen.publish(generation) && this.show_preview {
+                            this.schedule_preview(false, cx);
+                        }
+                        this.index_stats = result.1;
+                        this.status_message = None;
+                        if this.index_stats.is_scanning {
+                            this.ensure_scan_poll(cx);
+                        }
+                    }
+                    Err(error) => {
+                        let cursor = this.browse.cursor().cloned();
+                        if !this.browse.accept(generation, cursor) {
+                            return;
+                        }
+                        if matches!(error, BrowseError::CursorInvalid) && !reset {
+                            this.schedule_browse(true, cx);
+                        } else if !matches!(error, BrowseError::Cancelled) {
+                            this.status_message = Some("索引页正在更新，可重新加载".into());
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -1214,10 +1356,10 @@ impl Render for SearchView {
             )
         };
 
-        let status_left = if self.query_gen.published.is_none() {
-            "搜索中…".to_owned()
-        } else if let Some(ref msg) = self.status_message {
+        let status_left = if let Some(ref msg) = self.status_message {
             msg.clone()
+        } else if self.browse.loading() || self.query_gen.published.is_none() {
+            "搜索中…".to_owned()
         } else if is_full {
             status_summary
         } else {
@@ -1262,6 +1404,9 @@ impl Render for SearchView {
                             && this.selected_idx + 1 < this.results.len() =>
                     {
                         this.select_index(this.selected_idx + 1, cx);
+                    }
+                    "down" if this.rename_target.is_none() && this.browse.cursor().is_some() => {
+                        this.schedule_browse(false, cx);
                     }
                     _ => {}
                 }
@@ -1476,10 +1621,17 @@ impl Render for SearchView {
                                 .w_full()
                                 .pt_1p5()
                                 .when(!pending && is_results_empty && is_empty_query, |el| {
-                                    el.child(empty_state(
-                                        "开始搜索",
-                                        "输入关键词或拼音开始搜索文件与应用",
-                                    ))
+                                    if is_full {
+                                        el.child(empty_state(
+                                            "没有可浏览的文件",
+                                            "在索引设置中查看目录和扫描状态",
+                                        ))
+                                    } else {
+                                        el.child(empty_state(
+                                            "开始搜索",
+                                            "输入关键词或拼音搜索文件与应用",
+                                        ))
+                                    }
                                 })
                                 .when(!pending && is_results_empty && !is_empty_query, |el| {
                                     el.child(empty_state(
@@ -1487,38 +1639,68 @@ impl Render for SearchView {
                                         "试试更短的关键词、拼音全拼或首字母",
                                     ))
                                 })
-                                .when(!pending && !is_results_empty, |el| {
-                                    el.child(
-                                        v_virtual_list(
-                                            view_entity,
-                                            "search-results-vlist",
-                                            item_sizes,
-                                            move |this, range, _window, cx| {
-                                                let mut rows = Vec::with_capacity(range.len());
-                                                for idx in range {
-                                                    if let Some(item) =
-                                                        this.results.get(idx).cloned()
+                                .when(
+                                    (!pending || is_full && is_empty_query) && !is_results_empty,
+                                    |el| {
+                                        el.child(
+                                            v_virtual_list(
+                                                view_entity,
+                                                "search-results-vlist",
+                                                item_sizes,
+                                                move |this, range, _window, cx| {
+                                                    if this.mode == SearchMode::Full
+                                                        && this.query_text.trim().is_empty()
+                                                        && this.browse.cursor().is_some()
+                                                        && !this.browse.loading()
+                                                        && range.end.saturating_add(20)
+                                                            >= this.results.len()
                                                     {
-                                                        rows.push(this.render_result_row(
-                                                            idx,
-                                                            item,
-                                                            path_max_chars,
-                                                            cx,
-                                                        ));
+                                                        let weak = cx.entity().downgrade();
+                                                        cx.defer(move |cx| {
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.schedule_browse(false, cx)
+                                                            });
+                                                        });
                                                     }
-                                                }
-                                                rows
-                                            },
+                                                    let mut rows = Vec::with_capacity(range.len());
+                                                    for idx in range {
+                                                        if let Some(item) =
+                                                            this.results.get(idx).cloned()
+                                                        {
+                                                            rows.push(this.render_result_row(
+                                                                idx,
+                                                                item,
+                                                                path_max_chars,
+                                                                cx,
+                                                            ));
+                                                        }
+                                                    }
+                                                    rows
+                                                },
+                                            )
+                                            .track_scroll(&self.result_scroll),
                                         )
-                                        .track_scroll(&self.result_scroll),
-                                    )
-                                }),
+                                    },
+                                ),
                         ),
                     )
                     // Right preview panel (Full mode, auto-hidden when preview module is inactive)
                     .when(preview_visible, |el| {
                         el.child(self.render_preview_panel(selected_entry, window, cx))
                     }),
+            )
+            .when(
+                is_full
+                    && is_empty_query
+                    && self.browse.cursor().is_some()
+                    && !self.browse.loading(),
+                |el| {
+                    el.child(div().px_3().py_1().child(
+                        ghost_button("browse-next", "载入更多文件", cx).on_click(
+                            cx.listener(|this, _, _, cx| this.schedule_browse(false, cx)),
+                        ),
+                    ))
+                },
             )
             // Bottom status bar
             .child(StatusBar::new().left(status_left).when(is_full, |bar| {

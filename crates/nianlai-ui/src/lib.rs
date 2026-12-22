@@ -4,6 +4,7 @@ pub mod assets;
 pub use nianlai_design as design;
 pub mod format;
 pub mod runtime;
+mod search_session;
 pub mod search_window;
 mod settings_features;
 mod settings_hotkeys;
