@@ -8,6 +8,7 @@ pub mod traits;
 pub mod tray;
 pub mod types;
 pub mod usn;
+pub mod volumes;
 
 #[cfg(target_os = "windows")]
 pub mod windows;
@@ -40,6 +41,7 @@ pub use usn::{
     UsnUnavailableReason, UsnVolumeEntry, parse_usn_record_v2_buffer, read_ntfs_usn_changes,
     snapshot_ntfs_volume, usn_record_to_event,
 };
+pub use volumes::{PlatformVolumes, VolumeBackend, VolumeDescriptor, VolumeIdentity, bind_root};
 
 #[cfg(target_os = "windows")]
 pub use windows::{

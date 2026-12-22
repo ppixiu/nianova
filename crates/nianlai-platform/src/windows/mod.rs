@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod ipc;
 pub mod usn;
+pub(crate) mod volumes;
 
 pub use clipboard::WindowsClipboard;
 
