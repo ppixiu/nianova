@@ -9,6 +9,7 @@ pub mod root_delta;
 pub mod search;
 pub mod snapshot;
 pub mod usn_store;
+pub mod volume_registry;
 
 pub use arena::{
     CategoryCounts, DirNode, FLAG_HAS_CJK, FLAG_HIDDEN, FLAG_IS_DIR, FLAG_SYSTEM, FileNode,
@@ -31,6 +32,7 @@ pub use root_delta::{RootChangeOutcome, RootDelta, ScanRegion, plan_root_change}
 pub use search::SearchEngine;
 pub use snapshot::{MAX_SNAPSHOT_BYTES, SnapshotLoadStatus, exclusion_config_hash};
 pub use usn_store::UsnVolumeIndex;
+pub use volume_registry::{BoundRoot, VolumeDelta, VolumeRegistry, relative_volume_path};
 
 #[cfg(test)]
 mod tests;

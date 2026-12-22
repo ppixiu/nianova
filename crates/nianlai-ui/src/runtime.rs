@@ -16,17 +16,18 @@ use gpui_kit::{
 use nianlai_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
     CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus, ExtensionManager,
-    MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
+    MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding,
+    ThemeId,
 };
 use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, StorageBucket};
 use nianlai_index::{
-    ExclusionConfig, ExclusionMatcher, ExclusionRule, HybridIndexEngine, RuleDiff,
+    BoundRoot, ExclusionConfig, ExclusionMatcher, ExclusionRule, HybridIndexEngine, RuleDiff,
     preset_rule_packs,
 };
 use nianlai_platform::{
-    AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformWindow,
-    PlatformWindowShim as _, ThumbnailProvider, compute_search_rects, compute_tray_popover_rect,
-    dp_to_px,
+    AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformVolumes,
+    PlatformWindow, PlatformWindowShim as _, ThumbnailProvider, VolumeBackend, VolumeDescriptor,
+    VolumeIdentity, compute_search_rects, compute_tray_popover_rect, dp_to_px,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
@@ -154,6 +155,83 @@ pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool
         .db()
         .set_app_setting(EXCLUSIONS_SEEDED_KEY, &serde_json::json!(true))?;
     Ok(seeded)
+}
+
+pub fn configured_bound_roots(
+    settings: &mut AppSettings,
+    observed: &[VolumeDescriptor],
+) -> Vec<BoundRoot> {
+    settings
+        .index_root_bindings
+        .retain(|path, _| settings.index_roots.contains(path));
+    settings
+        .index_roots
+        .iter()
+        .map(|path| {
+            let binding = settings
+                .index_root_bindings
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let bound = BoundRoot::bind(PathBuf::from(path), observed);
+                    bound.volume.map(|volume| RootVolumeBinding {
+                        volume_guid: volume.guid,
+                        volume_serial: volume.serial,
+                        relative_path: bound.relative_path.to_string_lossy().into_owned(),
+                    })
+                });
+            to_bound_root(PathBuf::from(path), binding.as_ref())
+        })
+        .collect()
+}
+
+fn to_bound_root(path: PathBuf, binding: Option<&RootVolumeBinding>) -> BoundRoot {
+    BoundRoot {
+        configured_path: path,
+        volume: binding.map(|b| VolumeIdentity {
+            guid: b.volume_guid.clone(),
+            serial: b.volume_serial,
+        }),
+        relative_path: binding
+            .map(|b| PathBuf::from(&b.relative_path))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn configured_bound_exclusions(
+    settings: &mut AppSettings,
+    config: &ExclusionConfig,
+    observed: &[VolumeDescriptor],
+) -> Vec<(String, BoundRoot)> {
+    settings
+        .exclusion_volume_bindings
+        .retain(|id, _| config.rules.iter().any(|rule| &rule.id == id));
+    config
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let path = PathBuf::from(&rule.pattern);
+            if rule.kind != nianlai_index::ExclusionRuleKind::Directory
+                || !path.is_absolute()
+                || rule.id.starts_with("runtime.")
+            {
+                return None;
+            }
+            if let Some(binding) = settings.exclusion_volume_bindings.get(&rule.id) {
+                return Some((rule.id.clone(), to_bound_root(path, Some(binding))));
+            }
+            let bound = BoundRoot::bind(path, observed);
+            let volume = bound.volume.as_ref()?;
+            settings.exclusion_volume_bindings.insert(
+                rule.id.clone(),
+                RootVolumeBinding {
+                    volume_guid: volume.guid.clone(),
+                    volume_serial: volume.serial,
+                    relative_path: bound.relative_path.to_string_lossy().into_owned(),
+                },
+            );
+            Some((rule.id.clone(), bound))
+        })
+        .collect()
 }
 
 /// Keep runtime writes out of the watcher without exposing internal paths as editable rules.
@@ -833,9 +911,27 @@ impl UiController {
             .map(|r| r.trim().to_owned())
             .filter(|r| !r.is_empty())
             .collect();
-        self.persist_settings(|s| s.index_roots = cleaned.clone())?;
-        let path_roots: Vec<PathBuf> = cleaned.into_iter().map(PathBuf::from).collect();
-        self.enqueue_index_update(cx, move |engine| engine.apply_roots(path_roots));
+        if cleaned.len() > 64 {
+            anyhow::bail!("最多可配置 64 个索引目录");
+        }
+        let observed = PlatformVolumes.volumes().context("无法读取卷信息")?;
+        let mut bound = Vec::new();
+        self.persist_settings(|s| {
+            s.index_roots = cleaned;
+            // The explicit edit is the confirmation for a formerly offline root.
+            s.index_root_bindings.retain(|_, binding| binding.is_some());
+            bound = configured_bound_roots(s, &observed);
+        })?;
+        self.enqueue_index_update(cx, move |engine| {
+            #[cfg(windows)]
+            {
+                engine.apply_bound_roots(bound)
+            }
+            #[cfg(not(windows))]
+            {
+                engine.apply_roots(bound.into_iter().map(|root| root.configured_path).collect())
+            }
+        });
         cx.refresh_windows();
         Ok(())
     }

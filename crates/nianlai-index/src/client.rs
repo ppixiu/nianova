@@ -1,7 +1,7 @@
 //! Hybrid IPC client state machine connecting to `nianlai-indexd` with automatic local fallback.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -12,7 +12,9 @@ use nianlai_ipc::{
     CategoryCountsDto, IndexRequest, IndexResponse, IndexStatusDto, PROTOCOL_VERSION, SearchHitDto,
     VolumeBackendStatusDto, read_frame, write_frame,
 };
-use nianlai_platform::PlatformIpcStream;
+use nianlai_platform::{
+    PlatformIpcStream, PlatformVolumes, VolumeBackend, VolumeDescriptor, bind_root,
+};
 use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, warn};
 
@@ -23,6 +25,7 @@ use crate::ipc_conv::{
     category_counts_from_dto, exclusion_config_to_dto, index_mode_from_dto, rule_diff_from_dto,
 };
 use crate::snapshot::SnapshotLoadStatus;
+use crate::{BoundRoot, VolumeRegistry};
 
 const DEFAULT_CONNECT_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,6 +46,10 @@ struct ClientShared {
     connection_epoch: AtomicU64,
     lifecycle_lock: Mutex<()>,
     current_config: RwLock<ExclusionConfig>,
+    volume_backend: Arc<dyn VolumeBackend>,
+    volumes: RwLock<Vec<VolumeDescriptor>>,
+    bound_roots: Mutex<Option<VolumeRegistry>>,
+    bound_exclusions: RwLock<Vec<(String, BoundRoot)>>,
     roots_initialized: AtomicBool,
     last_roots: RwLock<Vec<PathBuf>>,
     remote: Mutex<Option<PlatformIpcStream>>,
@@ -84,9 +91,27 @@ impl HybridIndexEngine {
         poll_interval: Duration,
         connect_timeout: Duration,
     ) -> Result<Self> {
+        Self::with_volume_backend(
+            config,
+            pipe_name,
+            connect_retry,
+            poll_interval,
+            connect_timeout,
+            Arc::new(PlatformVolumes),
+        )
+    }
+
+    pub fn with_volume_backend(
+        config: ExclusionConfig,
+        pipe_name: Option<String>,
+        connect_retry: Duration,
+        poll_interval: Duration,
+        connect_timeout: Duration,
+        volume_backend: Arc<dyn VolumeBackend>,
+    ) -> Result<Self> {
         let local_fallback = Arc::new(FallbackIndexEngine::new(config.clone())?);
         let shared = Arc::new(ClientShared {
-            pipe_name: pipe_name.clone(),
+            pipe_name,
             connect_retry,
             poll_interval,
             connect_timeout,
@@ -99,6 +124,10 @@ impl HybridIndexEngine {
             connection_epoch: AtomicU64::new(0),
             lifecycle_lock: Mutex::new(()),
             current_config: RwLock::new(config),
+            volume_backend,
+            volumes: RwLock::new(Vec::new()),
+            bound_roots: Mutex::new(None),
+            bound_exclusions: RwLock::new(Vec::new()),
             roots_initialized: AtomicBool::new(false),
             last_roots: RwLock::new(Vec::new()),
             remote: Mutex::new(None),
@@ -135,7 +164,7 @@ impl HybridIndexEngine {
                 }
             }));
 
-        let health_thread = if pipe_name.is_some() {
+        let health_thread = {
             let thread_shared = Arc::clone(&shared);
             match std::thread::Builder::new()
                 .name("nianlai-index-ipc-health".into())
@@ -147,8 +176,6 @@ impl HybridIndexEngine {
                     None
                 }
             }
-        } else {
-            None
         };
 
         Ok(Self {
@@ -286,6 +313,73 @@ impl HybridIndexEngine {
         .unwrap_or_default()
     }
 
+    /// Reconciles configured roots with the current mount identities.
+    pub fn apply_bound_roots(&self, roots: Vec<BoundRoot>) -> crate::RootChangeOutcome {
+        let observed = self.shared.volume_backend.volumes();
+        self.transition(|shared| {
+            if let Ok(observed) = observed {
+                *shared.volumes.write() = observed;
+            }
+            shared
+                .bound_roots
+                .lock()
+                .get_or_insert_with(VolumeRegistry::default)
+                .replace(roots);
+            reconcile_volumes_locked(shared, true)
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn set_bound_exclusions(&self, rules: Vec<(String, BoundRoot)>) {
+        self.transition(|shared| {
+            *shared.bound_exclusions.write() = rules;
+            if shared.bound_roots.lock().is_some() {
+                reconcile_volumes_locked(shared, true);
+            }
+        });
+    }
+
+    /// Sets the expected mount identities before loading the cached file index.
+    pub fn prepare_bound_snapshot(
+        &self,
+        roots: &[BoundRoot],
+        observed: &[VolumeDescriptor],
+    ) -> Vec<PathBuf> {
+        *self.shared.volumes.write() = observed.to_vec();
+        let (paths, keys) = resolved_roots_and_keys(roots, observed);
+        self.shared.local_fallback.set_snapshot_volume_keys(keys);
+        paths
+    }
+
+    pub fn volume_path_key(&self, path: &Path) -> Option<(String, String)> {
+        let (identity, relative) = bind_root(path, &self.shared.volumes.read())?;
+        Some((
+            identity.key(),
+            normalize_dir_key(&relative.to_string_lossy()),
+        ))
+    }
+
+    pub fn resolve_volume_path(&self, volume_key: &str, key_path: &str) -> Option<PathBuf> {
+        let volumes = self.shared.volumes.read();
+        let volume = volumes
+            .iter()
+            .find(|volume| volume.identity.key() == volume_key)?;
+        BoundRoot {
+            configured_path: PathBuf::new(),
+            volume: Some(volume.identity.clone()),
+            relative_path: PathBuf::from(key_path),
+        }
+        .resolve(&volumes)
+    }
+
+    pub fn offline_root_count(&self) -> usize {
+        self.shared
+            .bound_roots
+            .lock()
+            .as_ref()
+            .map_or(0, VolumeRegistry::offline_count)
+    }
+
     /// Serialize state mutation with handshake publication and disconnection.
     /// Never invoke the public status callback under the lifecycle mutex.
     fn transition<T>(&self, update: impl FnOnce(&ClientShared) -> T) -> Option<T> {
@@ -311,6 +405,7 @@ impl HybridIndexEngine {
         self.transition(|shared| {
             let diff = shared.current_config.read().diff(&next);
             *shared.current_config.write() = next.clone();
+            let next = resolved_exclusions(shared, next);
             if !shared.connected.load(Ordering::Acquire) {
                 return shared.local_fallback.apply_exclusion_config(next);
             }
@@ -381,9 +476,14 @@ impl HybridIndexEngine {
                 last_updated_ts: status.last_updated_ts,
                 is_paused: paused,
                 is_scanning: status.is_scanning,
+                app_count: self.shared.apps_store.read().apps_slice().len(),
+                offline_roots: status.offline_roots.max(self.offline_root_count()),
             };
         }
-        self.shared.local_fallback.stats()
+        IndexStats {
+            offline_roots: self.offline_root_count(),
+            ..self.shared.local_fallback.stats()
+        }
     }
 
     /// Returns per-volume backend statuses reported by `nianlai-indexd`, or empty when disconnected.
@@ -576,6 +676,23 @@ impl Drop for HybridIndexEngine {
 
 fn health_loop(shared: Arc<ClientShared>) {
     while !shared.stop_flag.load(Ordering::Acquire) {
+        let check_volumes = shared.bound_roots.lock().is_some();
+        if check_volumes && let Ok(observed) = shared.volume_backend.volumes() {
+            let changed = {
+                let _life = shared.lifecycle_lock.lock();
+                let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
+                *shared.volumes.write() = observed;
+                let outcome = reconcile_volumes_locked(&shared, false);
+                if outcome.changed {
+                    shared.state_version.fetch_add(1, Ordering::AcqRel);
+                }
+                outcome.changed
+            };
+            if changed {
+                flush_snapshot_notification(&shared);
+                notify_status(&shared.status_callback);
+            }
+        }
         if shared.connected.load(Ordering::Acquire) {
             let epoch = shared.connection_epoch.load(Ordering::Acquire);
             let version = shared.state_version.load(Ordering::Acquire);
@@ -611,9 +728,134 @@ fn health_loop(shared: Arc<ClientShared>) {
             if try_connect_and_sync(&shared) {
                 wait_or_wake(&shared, shared.poll_interval);
             } else {
-                wait_or_wake(&shared, shared.connect_retry);
+                wait_or_wake(
+                    &shared,
+                    if check_volumes {
+                        shared.poll_interval
+                    } else {
+                        shared.connect_retry
+                    },
+                );
             }
         }
+    }
+}
+
+fn resolved_roots_and_keys(
+    roots: &[BoundRoot],
+    volumes: &[VolumeDescriptor],
+) -> (Vec<PathBuf>, Vec<String>) {
+    let (paths, keys): (Vec<_>, Vec<_>) = roots
+        .iter()
+        .filter_map(|root| {
+            let path = root.resolve(volumes)?;
+            let key = format!(
+                "{}|{}",
+                normalize_dir_key(&path.to_string_lossy()),
+                root.volume.as_ref()?.key()
+            );
+            Some((path, key))
+        })
+        .unzip();
+    (dedup_roots(paths), keys)
+}
+
+fn roots_request(shared: &ClientShared, roots: &[PathBuf]) -> IndexRequest {
+    if let Some(registry) = shared.bound_roots.lock().as_ref() {
+        IndexRequest::SetBoundRoots {
+            roots: registry
+                .roots()
+                .iter()
+                .map(|root| {
+                    let mut dto = crate::ipc_conv::bound_root_to_dto(root);
+                    dto.resolved_path = root
+                        .resolve(&shared.volumes.read())
+                        .map(|path| path.to_string_lossy().into_owned());
+                    dto
+                })
+                .collect(),
+        }
+    } else {
+        IndexRequest::SetRoots {
+            roots: roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+}
+
+fn resolved_exclusions(shared: &ClientShared, mut config: ExclusionConfig) -> ExclusionConfig {
+    let volumes = shared.volumes.read();
+    let bindings = shared.bound_exclusions.read();
+    for rule in &mut config.rules {
+        if let Some((_, root)) = bindings.iter().find(|(id, root)| {
+            id == &rule.id
+                && normalize_dir_key(&root.configured_path.to_string_lossy())
+                    == normalize_dir_key(&rule.pattern)
+        }) && let Some(path) = root.resolve(&volumes)
+        {
+            rule.pattern = path.to_string_lossy().into_owned();
+        }
+    }
+    config
+}
+
+// Serialized with user configuration and connection transitions. Reapply exclusions before
+// adding any resolved path so the first results from a remounted device use the same rules.
+fn reconcile_volumes_locked(shared: &ClientShared, force: bool) -> crate::RootChangeOutcome {
+    let (delta, keys) = {
+        let mut registry = shared.bound_roots.lock();
+        let Some(registry) = registry.as_mut() else {
+            return Default::default();
+        };
+        let volumes = shared.volumes.read();
+        let delta = registry.reconcile(&volumes);
+        let (_, keys) = resolved_roots_and_keys(registry.roots(), &volumes);
+        (delta, keys)
+    };
+    if !delta.changed && !force {
+        return Default::default();
+    }
+    shared.query_gen.fetch_add(1, Ordering::AcqRel);
+    let first = !shared.roots_initialized.swap(true, Ordering::AcqRel);
+    let roots = dedup_roots(delta.online_roots);
+    *shared.last_roots.write() = roots.clone();
+    let config = resolved_exclusions(shared, shared.current_config.read().clone());
+    let outcome = if shared.connected.load(Ordering::Acquire) {
+        let req = IndexRequest::SetExclusions {
+            config: exclusion_config_to_dto(&config),
+        };
+        if !matches!(
+            send_on_remote(&shared.remote, &req),
+            Ok(IndexResponse::ExclusionsApplied(_))
+        ) || !matches!(
+            send_on_remote(&shared.remote, &roots_request(shared, &roots)),
+            Ok(IndexResponse::Ack)
+        ) || !refresh_remote_status(shared)
+        {
+            disconnect_locked(shared);
+        }
+        crate::RootChangeOutcome {
+            changed: delta.changed,
+            ..Default::default()
+        }
+    } else {
+        // Remove obsolete paths before a relaxed rule can cause any old roots to be rescanned.
+        let _ = shared.local_fallback.apply_exclusion_config(config);
+        shared.local_fallback.set_snapshot_volume_keys(keys);
+        let outcome = shared.local_fallback.apply_roots(roots.clone());
+        if first && !outcome.changed && !roots.is_empty() {
+            shared.local_fallback.start_full_scan(roots);
+        }
+        outcome
+    };
+    if first || force {
+        wake_health(shared);
+    }
+    crate::RootChangeOutcome {
+        changed: outcome.changed || delta.changed,
+        ..outcome
     }
 }
 
@@ -666,7 +908,7 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             return false;
         }
         let ver = shared.state_version.load(Ordering::Acquire);
-        let cfg = shared.current_config.read().clone();
+        let cfg = resolved_exclusions(shared, shared.current_config.read().clone());
         let paused = shared.paused.load(Ordering::Acquire);
         let roots = shared.last_roots.read().clone();
 
@@ -688,17 +930,9 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
         }
 
         // Always send SetRoots (even when empty) so stale roots on indexd are cleared on reconnect.
-        let root_strings = roots
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        let request = roots_request(shared, &roots);
         if !matches!(
-            send_round_trip(
-                &mut stream,
-                &IndexRequest::SetRoots {
-                    roots: root_strings
-                }
-            ),
+            send_round_trip(&mut stream, &request),
             Ok(IndexResponse::Ack)
         ) {
             return false;
@@ -781,7 +1015,10 @@ fn disconnect_locked(shared: &ClientShared) {
         return;
     }
     let fallback = &shared.local_fallback;
-    if let Err(err) = fallback.sync_config_only(shared.current_config.read().clone()) {
+    if let Err(err) = fallback.sync_config_only(resolved_exclusions(
+        shared,
+        shared.current_config.read().clone(),
+    )) {
         warn!("failed to apply exclusion config on disconnect: {err}");
     }
     fallback.sync_paused_only(shared.paused.load(Ordering::Acquire));
@@ -966,7 +1203,7 @@ mod tests {
         assert!(!engine.shared.roots_initialized.load(Ordering::Acquire));
         engine.start_full_scan(Vec::new());
         assert!(engine.shared.roots_initialized.load(Ordering::Acquire));
-        assert!(*engine.shared.wake_flag.lock());
+        // The health thread can consume the wake immediately.
     }
 
     #[test]

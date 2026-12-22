@@ -52,6 +52,8 @@ pub struct IndexStats {
     pub last_updated_ts: i64,
     pub is_paused: bool,
     pub is_scanning: bool,
+    pub app_count: usize,
+    pub offline_roots: usize,
 }
 
 /// Per-category match counts computed before applying the selected category filter.

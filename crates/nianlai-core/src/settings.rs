@@ -89,6 +89,14 @@ pub struct ExclusionRuleSetting {
     pub source_pack: Option<String>,
 }
 
+/// A selected path relative to its original mounted volume.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootVolumeBinding {
+    pub volume_guid: String,
+    pub volume_serial: u32,
+    pub relative_path: String,
+}
+
 /// Persisted application-wide configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -97,6 +105,8 @@ pub struct AppSettings {
     pub auto_launch: bool,
     pub index_paused: bool,
     pub index_roots: Vec<String>,
+    pub index_root_bindings: BTreeMap<String, Option<RootVolumeBinding>>,
+    pub exclusion_volume_bindings: BTreeMap<String, RootVolumeBinding>,
     pub hotkey_overrides: BTreeMap<String, HotkeySpec>,
     pub enabled_extensions: BTreeSet<String>,
     pub disabled_extensions: BTreeSet<String>,
@@ -118,6 +128,8 @@ impl Default for AppSettings {
             auto_launch: false,
             index_paused: false,
             index_roots: Vec::new(),
+            index_root_bindings: BTreeMap::new(),
+            exclusion_volume_bindings: BTreeMap::new(),
             hotkey_overrides: BTreeMap::new(),
             enabled_extensions: BTreeSet::new(),
             disabled_extensions: BTreeSet::new(),

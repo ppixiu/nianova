@@ -16,7 +16,7 @@ pub use host::{ExtensionManager, ExtensionStatus};
 pub use hotkeys::{HotkeyBinding, HotkeyManager};
 pub use settings::{
     AppSettings, DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, ExclusionRuleSetting, MAX_FONT_SIZE,
-    MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
+    MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding, ThemeId,
 };
 
 #[cfg(test)]

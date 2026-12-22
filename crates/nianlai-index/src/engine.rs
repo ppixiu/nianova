@@ -132,6 +132,7 @@ pub struct FallbackIndexEngine {
     last_updated_ts: Arc<AtomicI64>,
     roots: Arc<RwLock<Vec<PathBuf>>>,
     complete_roots: Arc<RwLock<Vec<PathBuf>>>,
+    snapshot_volume_keys: RwLock<Vec<String>>,
     search_engine: SearchEngine,
     // Serializes root, rule and pause transitions. Worker commits use store.write().
     lifecycle: Mutex<()>,
@@ -171,6 +172,7 @@ impl FallbackIndexEngine {
             last_updated_ts: Arc::new(AtomicI64::new(0)),
             roots: Arc::new(RwLock::new(Vec::new())),
             complete_roots: Arc::new(RwLock::new(Vec::new())),
+            snapshot_volume_keys: RwLock::new(Vec::new()),
             #[cfg(test)]
             scan_gate: Mutex::new(None),
             search_engine: SearchEngine::new(),
@@ -224,7 +226,7 @@ impl FallbackIndexEngine {
     }
 
     fn capture_snapshot(&self) -> Result<(u64, Option<Vec<u8>>)> {
-        let (generation, saved_at_ts, roots, hash, snapshot) = {
+        let (generation, saved_at_ts, roots, hash, snapshot, volume_keys) = {
             let store = self.store.read();
             let generation = self.data_gen.load(Ordering::Acquire);
             let roots = self.roots.read().clone();
@@ -239,11 +241,12 @@ impl FallbackIndexEngine {
                 roots,
                 exclusion_config_hash(&self.config.read()),
                 store.export_snapshot()?,
+                self.snapshot_volume_keys.read().clone(),
             )
         };
         Ok((
             generation,
-            encode_snapshot(saved_at_ts, &roots, hash, snapshot)?,
+            encode_snapshot(saved_at_ts, &roots, hash, snapshot, volume_keys)?,
         ))
     }
 
@@ -260,6 +263,13 @@ impl FallbackIndexEngine {
         Ok(())
     }
 
+    pub(crate) fn set_snapshot_volume_keys(&self, mut keys: Vec<String>) {
+        keys.sort_unstable();
+        keys.dedup();
+        let _store = self.store.write();
+        *self.snapshot_volume_keys.write() = keys;
+    }
+
     /// Hydrates a validated cache before attaching the generation's watcher.
     pub fn load_snapshot_bytes(
         &self,
@@ -270,7 +280,12 @@ impl FallbackIndexEngine {
         let writer = self.persist_lock.lock();
         let (file_count, dir_count, saved_at_ts) = {
             let mut store = self.store.write();
-            let payload = match decode_snapshot(bytes, expected_roots, &self.config.read()) {
+            let payload = match decode_snapshot(
+                bytes,
+                expected_roots,
+                &self.config.read(),
+                &self.snapshot_volume_keys.read(),
+            ) {
                 DecodeOutcome::Payload(p) => p,
                 DecodeOutcome::MismatchedConfig => {
                     return Ok(SnapshotLoadStatus::MismatchedConfig);
@@ -601,6 +616,8 @@ impl FallbackIndexEngine {
             last_updated_ts: self.last_updated_ts.load(Ordering::Relaxed),
             is_paused,
             is_scanning,
+            app_count: store.apps_slice().len(),
+            offline_roots: 0,
         }
     }
 

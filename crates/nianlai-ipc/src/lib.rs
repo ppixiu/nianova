@@ -8,9 +8,9 @@ pub use framing::{
     read_frame, write_frame,
 };
 pub use protocol::{
-    CategoryCountsDto, DEFAULT_PIPE_NAME, ExclusionConfigDto, ExclusionRuleDto,
+    BoundRootDto, CategoryCountsDto, DEFAULT_PIPE_NAME, ExclusionConfigDto, ExclusionRuleDto,
     ExclusionRuleKindDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto, RuleDiffDto,
-    SearchHitDto, VolumeBackendStatusDto,
+    SearchHitDto, VolumeBackendStatusDto, VolumeIdentityDto,
 };
 
 #[cfg(test)]
@@ -18,6 +18,16 @@ mod tests {
     use std::io::{Cursor, ErrorKind};
 
     use nianlai_ext_sdk::{FileCategory, FileEntry, SearchResultItem};
+
+    #[test]
+    fn volume_v1_frame_rejects_incompatible_peer() {
+        let mut frame = encode_header(PROTOCOL_MAGIC, 1, 1).to_vec();
+        frame.push(0);
+        assert!(matches!(
+            read_frame::<_, IndexRequest>(&mut Cursor::new(frame)),
+            Err(IpcFrameError::UnsupportedVersion { actual: 1, .. })
+        ));
+    }
 
     use super::*;
 
@@ -153,6 +163,8 @@ mod tests {
                     },
                 ],
                 service_version: "0.1.0".into(),
+                offline_roots: 0,
+                volume_epoch: 0,
             }),
             IndexResponse::ExclusionsApplied(RuleDiffDto {
                 has_additions: true,

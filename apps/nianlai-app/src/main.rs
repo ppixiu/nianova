@@ -591,6 +591,24 @@ fn run(cli: CliArgs) -> Result<()> {
         storage.as_ref(),
         load_exclusion_config(storage.as_ref(), &settings),
     );
+    let observed_volumes = if cli.smoke_test {
+        Vec::new()
+    } else {
+        nianlai_platform::VolumeBackend::volumes(&nianlai_platform::PlatformVolumes)
+            .unwrap_or_default()
+    };
+    let original_settings = settings.clone();
+    let bound_roots = nianlai_ui::runtime::configured_bound_roots(&mut settings, &observed_volumes);
+    let bound_exclusions = nianlai_ui::runtime::configured_bound_exclusions(
+        &mut settings,
+        &exclusion_config,
+        &observed_volumes,
+    );
+    if !cli.smoke_test && settings != original_settings {
+        settings
+            .save(storage.as_ref())
+            .map_err(|err| anyhow!("{err}"))?;
+    }
     // Portable mode does not auto-install/register `nianlai-indexd`, yet still attempts
     // to connect and falls back automatically per `docs/architecture.md` §5.9.1.
     let index_engine = Arc::new(
@@ -601,6 +619,7 @@ fn run(cli: CliArgs) -> Result<()> {
         .map_err(|err| anyhow!("{err}"))?,
     );
     index_engine.set_paused(settings.index_paused);
+    index_engine.set_bound_exclusions(bound_exclusions);
 
     let events = EventBus::new();
     let (hotkey_tx, hotkey_rx) = async_channel::unbounded::<HotkeyEvent>();
@@ -713,7 +732,13 @@ fn run(cli: CliArgs) -> Result<()> {
     }
 
     if !cli.smoke_test {
-        let roots: Vec<PathBuf> = settings.index_roots.iter().map(PathBuf::from).collect();
+        #[cfg(windows)]
+        let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
+        #[cfg(not(windows))]
+        let roots: Vec<PathBuf> = bound_roots
+            .iter()
+            .map(|root| root.configured_path.clone())
+            .collect();
         if !roots.is_empty()
             && let Some(ref cache_store) = index_cache_store
         {
@@ -751,6 +776,9 @@ fn run(cli: CliArgs) -> Result<()> {
             }
         }
         tracing::info!(roots = ?roots, "configuring initial directory scan");
+        #[cfg(windows)]
+        index_engine.apply_bound_roots(bound_roots);
+        #[cfg(not(windows))]
         index_engine.start_full_scan(roots);
     } else {
         tracing::info!("smoke-test mode: skipping full directory scan");

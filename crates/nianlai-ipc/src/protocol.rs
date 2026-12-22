@@ -4,7 +4,7 @@ use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
 /// Default platform pipe identifier for the Nianlai index daemon.
-pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v1";
+pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v2";
 
 /// High-level operating mode reported by the index subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,6 +32,22 @@ pub struct IndexStatusDto {
     pub is_scanning: bool,
     pub volumes: Vec<VolumeBackendStatusDto>,
     pub service_version: String,
+    pub offline_roots: usize,
+    pub volume_epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeIdentityDto {
+    pub guid: String,
+    pub serial: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundRootDto {
+    pub configured_path: String,
+    pub resolved_path: Option<String>,
+    pub volume: Option<VolumeIdentityDto>,
+    pub relative_path: String,
 }
 
 /// Kind of path/file exclusion rule.
@@ -103,6 +119,9 @@ pub enum IndexRequest {
     GetStatus,
     SetRoots {
         roots: Vec<String>,
+    },
+    SetBoundRoots {
+        roots: Vec<BoundRootDto>,
     },
     SetExclusions {
         config: ExclusionConfigDto,

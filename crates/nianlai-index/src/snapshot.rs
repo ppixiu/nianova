@@ -13,7 +13,7 @@ use crate::exclusion::{
 /// Magic bytes identifying a Nianlai compact binary index snapshot.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"NLIDX001";
 /// Current binary snapshot schema version.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 /// Fixed header size: 8-byte magic + 4-byte little-endian version.
 const HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + std::mem::size_of::<u32>();
 
@@ -77,6 +77,7 @@ pub(crate) struct SnapshotPayload {
     pub version: u32,
     pub saved_at_ts: i64,
     pub roots: Vec<String>,
+    pub volume_keys: Vec<String>,
     pub exclusion_hash: u64,
     pub store: IndexStoreSnapshot,
 }
@@ -115,6 +116,7 @@ pub(crate) fn encode_snapshot(
     roots: &[PathBuf],
     exclusion_hash: u64,
     store: IndexStoreSnapshot,
+    volume_keys: Vec<String>,
 ) -> Result<Option<Vec<u8>>> {
     let norm_roots = normalize_root_set(roots);
     if norm_roots.is_empty() {
@@ -126,6 +128,7 @@ pub(crate) fn encode_snapshot(
         version: SNAPSHOT_VERSION,
         saved_at_ts,
         roots: norm_roots,
+        volume_keys,
         exclusion_hash,
         store,
     };
@@ -149,6 +152,7 @@ pub(crate) fn decode_snapshot(
     bytes: &[u8],
     expected_roots: &[PathBuf],
     expected_config: &ExclusionConfig,
+    volume_keys: &[String],
 ) -> DecodeOutcome {
     if bytes.len() < HEADER_LEN || bytes.len() > MAX_SNAPSHOT_BYTES {
         return DecodeOutcome::InvalidOrCorrupt;
@@ -180,7 +184,7 @@ pub(crate) fn decode_snapshot(
         return DecodeOutcome::InvalidOrCorrupt;
     }
     let expected_root_set = normalize_root_set(expected_roots);
-    if *payload_roots != expected_root_set {
+    if *payload_roots != expected_root_set || payload.volume_keys != volume_keys {
         return DecodeOutcome::MismatchedConfig;
     }
     let expected_hash = exclusion_config_hash(expected_config);
@@ -604,7 +608,8 @@ mod tests {
             decode_snapshot(
                 &vec![0u8; MAX_SNAPSHOT_BYTES + 1],
                 &[root.to_path_buf()],
-                &base_cfg
+                &base_cfg,
+                &[],
             )
             .status_for_test(),
             SnapshotLoadStatus::InvalidOrCorrupt
@@ -674,6 +679,7 @@ mod tests {
             version: SNAPSHOT_VERSION,
             saved_at_ts: 1_700_000_000,
             roots: vec![normalize_dir_key(&root.to_string_lossy())],
+            volume_keys: Vec::new(),
             exclusion_hash: exclusion_config_hash(&base_cfg),
             store: IndexStoreSnapshot {
                 pool: "你好.txt".into(),
@@ -841,6 +847,25 @@ mod tests {
         engine.persist_snapshot(|_| Ok(())).unwrap();
         assert!(!engine.is_snapshot_dirty());
         engine.stop();
+    }
+
+    #[test]
+    fn volume_snapshot_identity_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("file.txt"), b"file").unwrap();
+        let roots = vec![tmp.path().to_owned()];
+        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        engine.set_snapshot_volume_keys(vec!["first".into()]);
+        engine.start_full_scan(roots.clone());
+        engine.wait_for_scan_test();
+        let bytes = engine.export_snapshot_bytes().unwrap().unwrap();
+        let other = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
+        other.set_snapshot_volume_keys(vec!["replacement".into()]);
+        assert_eq!(
+            other.load_snapshot_bytes(&bytes, &roots).unwrap(),
+            SnapshotLoadStatus::MismatchedConfig
+        );
+        assert_eq!(other.stats().file_count, 0);
     }
 
     #[test]

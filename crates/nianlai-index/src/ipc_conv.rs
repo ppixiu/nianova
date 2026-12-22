@@ -217,3 +217,17 @@ impl From<RuleDiffDto> for RuleDiff {
         rule_diff_from_dto(value)
     }
 }
+pub fn bound_root_to_dto(root: &crate::BoundRoot) -> nianlai_ipc::BoundRootDto {
+    nianlai_ipc::BoundRootDto {
+        resolved_path: None,
+        configured_path: root.configured_path.to_string_lossy().into_owned(),
+        relative_path: root.relative_path.to_string_lossy().into_owned(),
+        volume: root
+            .volume
+            .as_ref()
+            .map(|volume| nianlai_ipc::VolumeIdentityDto {
+                guid: volume.guid.clone(),
+                serial: volume.serial,
+            }),
+    }
+}

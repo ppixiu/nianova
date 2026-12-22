@@ -11,18 +11,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use nianlai_index::{
-    CategoryCounts, ExclusionConfig, ExclusionMatcher, FallbackIndexEngine, IndexStore,
-    RootChangeOutcome, SearchEngine, UsnVolumeIndex, category_counts_to_dto,
+    BoundRoot, CategoryCounts, ExclusionConfig, ExclusionMatcher, FallbackIndexEngine, IndexStore,
+    RootChangeOutcome, SearchEngine, UsnVolumeIndex, VolumeRegistry, category_counts_to_dto,
     exclusion_config_from_dto, plan_root_change, rule_diff_to_dto,
 };
 use nianlai_ipc::{
-    CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto, IpcFrameError,
-    PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto, read_frame, write_frame,
+    BoundRootDto, CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
+    IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto, read_frame,
+    write_frame,
 };
 use nianlai_platform::{
-    PlatformIpcListener, PlatformIpcStream, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE,
-    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent,
-    UsnSnapshot, UsnUnavailableReason, read_ntfs_usn_changes,
+    PlatformIpcListener, PlatformIpcStream, PlatformVolumes, USN_REASON_BASIC_INFO_CHANGE,
+    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor,
+    UsnRecordEvent, UsnSnapshot, UsnUnavailableReason, VolumeBackend, VolumeIdentity,
+    read_ntfs_usn_changes,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -114,6 +116,10 @@ struct IndexdState {
     active_rebuilds: Arc<AtomicUsize>,
     rebuild_lock: Mutex<()>,
     lifecycle_lock: Mutex<()>,
+    volume_transition: Mutex<()>,
+    bound_roots: Mutex<Option<VolumeRegistry>>,
+    authorized_mounts: RwLock<HashSet<PathBuf>>,
+    volumes_backend: Arc<dyn VolumeBackend>,
     rebuild_threads: Mutex<Vec<JoinHandle<()>>>,
     usn_store: Arc<RwLock<IndexStore>>,
     usn_file_count: AtomicUsize,
@@ -156,6 +162,10 @@ impl IndexdState {
             active_rebuilds: Arc::new(AtomicUsize::new(0)),
             rebuild_lock: Mutex::new(()),
             lifecycle_lock: Mutex::new(()),
+            volume_transition: Mutex::new(()),
+            bound_roots: Mutex::new(None),
+            authorized_mounts: RwLock::new(HashSet::new()),
+            volumes_backend: Arc::new(PlatformVolumes),
             rebuild_threads: Mutex::new(Vec::new()),
             usn_store: Arc::new(RwLock::new(IndexStore::new())),
             usn_file_count: AtomicUsize::new(0),
@@ -254,8 +264,41 @@ impl IndexdState {
                         }
                     }
                 }
+                let _bound_change = self.volume_transition.lock();
+                *self.bound_roots.lock() = None;
                 self.apply_roots(dedup_roots(validated));
                 IndexResponse::Ack
+            }
+            IndexRequest::SetBoundRoots { roots } => {
+                if roots.len() > MAX_ROOTS {
+                    return IndexResponse::Error {
+                        code: "too_many_roots".into(),
+                        message: format!("at most {MAX_ROOTS} roots"),
+                    };
+                }
+                let authorized = roots
+                    .iter()
+                    .filter_map(|root| root.resolved_path.as_deref())
+                    .map(validate_index_root)
+                    .collect::<std::result::Result<HashSet<_>, _>>();
+                let parsed: std::result::Result<Vec<_>, _> =
+                    roots.into_iter().map(parse_bound_root).collect();
+                match (parsed, authorized) {
+                    (Ok(roots), Ok(authorized)) => {
+                        let _transition = self.volume_transition.lock();
+                        *self.authorized_mounts.write() = authorized;
+                        self.bound_roots
+                            .lock()
+                            .get_or_insert_with(VolumeRegistry::default)
+                            .replace(roots);
+                        self.reconcile_volumes();
+                        IndexResponse::Ack
+                    }
+                    (Err(message), _) | (_, Err(message)) => IndexResponse::Error {
+                        code: "invalid_root_binding".into(),
+                        message,
+                    },
+                }
             }
             IndexRequest::SetExclusions { config } => {
                 if config.rules.len() > MAX_RULES {
@@ -309,6 +352,35 @@ impl IndexdState {
                     counts,
                 }
             }
+        }
+    }
+
+    // The volume transition lock serializes this poll with SetBoundRoots and SetRoots.
+    fn reconcile_volumes(self: &Arc<Self>) {
+        if self.bound_roots.lock().is_none() || self.stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let observed = match self.volumes_backend.volumes() {
+            Ok(volumes) => volumes,
+            Err(err) => {
+                debug!(%err, "volume probe failed");
+                return;
+            }
+        };
+        let delta = self
+            .bound_roots
+            .lock()
+            .as_mut()
+            .map(|registry| registry.reconcile(&observed));
+        if let Some(delta) = delta {
+            let mounts = self.authorized_mounts.read();
+            let roots = delta
+                .online_roots
+                .into_iter()
+                .filter(|path| mounts.contains(path))
+                .collect();
+            drop(mounts);
+            self.apply_roots(roots);
         }
     }
 
@@ -564,6 +636,7 @@ impl IndexdState {
             IndexModeDto::ServiceConnected
         };
 
+        let roots = self.bound_roots.lock();
         IndexStatusDto {
             mode,
             file_count,
@@ -573,6 +646,8 @@ impl IndexdState {
             is_scanning,
             volumes,
             service_version: SERVICE_VERSION.to_owned(),
+            offline_roots: roots.as_ref().map_or(0, VolumeRegistry::offline_count),
+            volume_epoch: roots.as_ref().map_or(0, VolumeRegistry::epoch),
         }
     }
 
@@ -1167,6 +1242,7 @@ pub struct IndexdServer {
     active_clients: Arc<AtomicUsize>,
     client_threads: Mutex<Vec<JoinHandle<()>>>,
     accept_running: AtomicBool,
+    volume_monitor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl IndexdServer {
@@ -1182,6 +1258,7 @@ impl IndexdServer {
             active_clients: Arc::new(AtomicUsize::new(0)),
             client_threads: Mutex::new(Vec::new()),
             accept_running: AtomicBool::new(false),
+            volume_monitor: Mutex::new(None),
         })
     }
 
@@ -1194,6 +1271,22 @@ impl IndexdServer {
     pub fn run(&self) {
         self.accept_running.store(true, Ordering::Release);
         info!(pipe = %self.pipe_name, version = SERVICE_VERSION, "nianlai-indexd IPC server listening");
+
+        let state = Arc::clone(&self.state);
+        if let Ok(thread) = std::thread::Builder::new()
+            .name("nianlai-volume-monitor".into())
+            .spawn(move || {
+                while !state.stop_flag.load(Ordering::Acquire) {
+                    {
+                        let _transition = state.volume_transition.lock();
+                        state.reconcile_volumes();
+                    }
+                    std::thread::park_timeout(Duration::from_secs(2));
+                }
+            })
+        {
+            *self.volume_monitor.lock() = Some(thread);
+        }
 
         while !self.state.stop_flag.load(Ordering::Acquire) {
             let stream = match self.listener.accept() {
@@ -1259,6 +1352,10 @@ impl IndexdServer {
     /// wake connect), and wakes the blocking `accept()` call.
     pub fn stop(&self) {
         self.state.stop_all();
+        if let Some(thread) = self.volume_monitor.lock().take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
         self.join_client_threads();
         if self.accept_running.load(Ordering::Acquire) {
             // Wake the blocking ConnectNamedPipe call cleanly after client handles drop.
@@ -1485,6 +1582,34 @@ fn split_roots_by_volume(roots: &[PathBuf]) -> Vec<(Option<String>, Vec<PathBuf>
         .into_iter()
         .filter_map(|key| groups.remove(&key).map(|roots| (key, roots)))
         .collect()
+}
+
+fn parse_bound_root(dto: BoundRootDto) -> std::result::Result<BoundRoot, String> {
+    let configured_path = validate_index_root(&dto.configured_path)?;
+    if dto.relative_path.contains('\0') || dto.relative_path.len() > 32_768 {
+        return Err("invalid relative path".into());
+    }
+    let relative_path = PathBuf::from(dto.relative_path);
+    if !nianlai_index::relative_volume_path(&relative_path) {
+        return Err("path must stay under its volume mount".into());
+    }
+    let volume = dto
+        .volume
+        .map(|v| {
+            if v.guid.is_empty() || v.guid.len() > 128 || v.guid.contains('\0') {
+                return Err("invalid volume identity".to_owned());
+            }
+            Ok(VolumeIdentity {
+                guid: v.guid,
+                serial: v.serial,
+            })
+        })
+        .transpose()?;
+    Ok(BoundRoot {
+        configured_path,
+        relative_path,
+        volume,
+    })
 }
 
 /// Validates a root path received in `IndexRequest::SetRoots`.
