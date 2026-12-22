@@ -5,6 +5,7 @@ pub mod client;
 pub mod engine;
 pub mod exclusion;
 pub mod ipc_conv;
+pub mod ranking;
 pub mod root_delta;
 pub mod search;
 pub mod snapshot;

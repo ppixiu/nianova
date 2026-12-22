@@ -14,6 +14,7 @@ use rayon::prelude::*;
 
 use crate::arena::{CategoryCounts, FLAG_HAS_CJK, FLAG_IS_DIR, IndexStore, NO_PARENT, has_cjk};
 use crate::exclusion::normalize_dir_key;
+use crate::ranking::{RankingContext, context_bonus, rank_score};
 
 const SCORE_EXACT_NAME: i64 = 10_000;
 const SCORE_EXACT_STEM: i64 = 9_500;
@@ -75,6 +76,7 @@ struct Ranked<'a> {
     name_len: usize,
     name: &'a str,
     source: CandidateRef,
+    path_key: Option<String>,
 }
 
 impl Ranked<'_> {
@@ -82,6 +84,7 @@ impl Ranked<'_> {
         other
             .score
             .cmp(&self.score)
+            .then_with(|| self.path_key.cmp(&other.path_key))
             .then_with(|| self.name_len.cmp(&other.name_len))
             .then_with(|| self.name.cmp(other.name))
             .then_with(|| self.source.cmp(&other.source))
@@ -227,6 +230,56 @@ impl SearchEngine {
         category: FileCategory,
         limit: usize,
         mru_boost: &HashMap<String, i64>,
+        latest_gen: &AtomicU64,
+        my_gen: u64,
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
+        self.search_impl(
+            store, query, category, limit, mru_boost, None, latest_gen, my_gen,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_ranked_with_scores(
+        &self,
+        store: &IndexStore,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        context: &RankingContext,
+        latest_gen: &AtomicU64,
+        my_gen: u64,
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
+        let usage = context
+            .usage
+            .iter()
+            .map(|(path, stats)| {
+                (
+                    path.clone(),
+                    context_bonus(false, Some(stats), None, context.now_ms),
+                )
+            })
+            .collect();
+        self.search_impl(
+            store,
+            query,
+            category,
+            limit,
+            &usage,
+            Some(context.now_ms),
+            latest_gen,
+            my_gen,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_impl(
+        &self,
+        store: &IndexStore,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        mru_boost: &HashMap<String, i64>,
+        now_ms: Option<i64>,
         latest_gen: &AtomicU64,
         my_gen: u64,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
@@ -379,15 +432,20 @@ impl SearchEngine {
                             }
                         }
 
-                        if !file_boosts.is_empty()
-                            && let Some(&boost) = file_boosts.get(&idx)
-                        {
-                            final_score = final_score.saturating_add(boost);
-                        }
-
-                        if node.category == FileCategory::App {
-                            final_score = final_score.saturating_add(APP_BONUS);
-                        }
+                        let boost = file_boosts.get(&idx).copied().unwrap_or(0);
+                        let is_app = node.category == FileCategory::App;
+                        final_score = if let Some(now) = now_ms {
+                            rank_score(
+                                final_score,
+                                boost + context_bonus(is_app, None, store.created_ts(idx), now),
+                            )
+                        } else {
+                            final_score.saturating_add(boost).saturating_add(if is_app {
+                                APP_BONUS
+                            } else {
+                                0
+                            })
+                        };
 
                         local.counts.inc(node.category);
 
@@ -399,6 +457,9 @@ impl SearchEngine {
                                 name_len: name.chars().count(),
                                 name,
                                 source: CandidateRef::File(idx),
+                                path_key: now_ms.map(|_| {
+                                    normalize_dir_key(&store.materialize_path(node.parent, name))
+                                }),
                             });
                         }
                     }
@@ -445,9 +506,12 @@ impl SearchEngine {
             let Some(mut final_score) = score else {
                 continue;
             };
-            final_score = final_score.saturating_add(APP_BONUS);
-            final_score =
-                final_score.saturating_add(lookup_boost(mru_boost, &boost_norm, &app.path));
+            let boost = lookup_boost(mru_boost, &boost_norm, &app.path);
+            final_score = if now_ms.is_some() {
+                rank_score(final_score, boost + 100)
+            } else {
+                final_score.saturating_add(APP_BONUS).saturating_add(boost)
+            };
 
             acc.counts.inc(app.category);
             if (category == FileCategory::All || app.category == category)
@@ -458,6 +522,7 @@ impl SearchEngine {
                     name_len: app.name.chars().count(),
                     name: &app.name,
                     source: CandidateRef::App(app_idx),
+                    path_key: now_ms.map(|_| normalize_dir_key(&app.path)),
                 });
             }
         }
@@ -497,6 +562,7 @@ impl SearchEngine {
                     name_len: app.name.chars().count(),
                     name: &app.name,
                     source: CandidateRef::App(app_idx),
+                    path_key: None,
                 });
             }
         }
@@ -526,6 +592,7 @@ impl SearchEngine {
                     name_len: name.chars().count(),
                     name,
                     source: CandidateRef::File(idx),
+                    path_key: None,
                 });
             }
         }
@@ -867,6 +934,7 @@ mod tests {
             name_len: name.chars().count(),
             name,
             source: CandidateRef::File(0),
+            path_key: None,
         }
     }
 

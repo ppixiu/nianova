@@ -259,6 +259,63 @@ impl DbHandle {
             .map_err(db_err)
     }
 
+    /// Gives recently used and frequently used entries each a bounded share of the candidates.
+    pub fn list_usage_candidates(&self, limit: usize) -> Result<Vec<MruEntry>> {
+        let limit = limit.min(5000);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let load = |order: &str| -> Result<Vec<MruEntry>> {
+            let query = format!(
+                "SELECT path, title, kind, open_count, last_opened_at, volume_key, key_path FROM mru_entries ORDER BY {order} LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&query).map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| {
+                    let count: i64 = row.get(3)?;
+                    let volume: String = row.get(5)?;
+                    Ok(MruEntry {
+                        path: row.get(0)?,
+                        title: row.get(1)?,
+                        kind: row.get(2)?,
+                        open_count: u64::try_from(count).unwrap_or(0),
+                        last_opened_at: row.get(4)?,
+                        volume_key: (!volume.is_empty()).then_some(volume),
+                        key_path: row.get(6)?,
+                    })
+                })
+                .map_err(db_err)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)
+        };
+        let recent = load("last_opened_at DESC, open_count DESC, path ASC, volume_key ASC")?;
+        let frequent = load("open_count DESC, last_opened_at DESC, path ASC, volume_key ASC")?;
+        let mut result = Vec::with_capacity(limit);
+        let mut seen = std::collections::HashSet::new();
+        let mut recent = recent.into_iter();
+        let mut frequent = frequent.into_iter();
+        while result.len() < limit {
+            let mut had_candidate = false;
+            for source in [&mut recent, &mut frequent] {
+                for row in source.by_ref() {
+                    had_candidate = true;
+                    if seen.insert((row.volume_key.clone(), row.key_path.clone())) {
+                        result.push(row);
+                        break;
+                    }
+                }
+                if result.len() == limit {
+                    break;
+                }
+            }
+            if !had_candidate {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
     pub fn list_exclusion_rules(&self) -> Result<Vec<ExclusionRuleRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn
