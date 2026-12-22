@@ -7,6 +7,34 @@ use raw_window_handle::HasWindowHandle;
 
 use crate::types::PhysRect;
 
+#[derive(Clone, Debug, Default)]
+pub struct DefaultSearchLocations {
+    pub user_roots: Vec<PathBuf>,
+    pub start_menu: Vec<PathBuf>,
+    pub install_roots: Vec<PathBuf>,
+    pub system_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AppDiscoveryOptions {
+    pub start_menu: Vec<PathBuf>,
+    pub install_roots: Vec<PathBuf>,
+    pub system_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinAppScope {
+    InstalledApps,
+    SystemTools,
+}
+
+#[derive(Clone, Debug)]
+pub struct DiscoveredApp {
+    pub entry: FileEntry,
+    pub scope: BuiltinAppScope,
+    pub root: PathBuf,
+}
+
 /// Resolves OS-standard base directories without appending product names.
 pub trait AppDirsBackend: Send + Sync {
     /// Returns the user-scoped base data directory (e.g. `%LOCALAPPDATA%` on Windows).
@@ -18,6 +46,13 @@ pub trait AppDirsBackend: Send + Sync {
     /// Returns default user directories to seed file indexing on first run.
     fn default_index_roots(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    fn default_search_locations(&self) -> DefaultSearchLocations {
+        DefaultSearchLocations {
+            user_roots: self.default_index_roots(),
+            ..Default::default()
+        }
     }
 }
 

@@ -521,23 +521,12 @@ fn dispatch_core_command(
     }
 }
 
-fn load_initial_settings(
-    storage: &dyn AppStorage,
-    persist: bool,
-    default_roots: impl FnOnce() -> Vec<PathBuf>,
-) -> Result<AppSettings> {
-    if let Some(settings) = AppSettings::load_optional(storage).map_err(|err| anyhow!("{err}"))? {
-        return Ok(settings);
-    }
-    let settings = AppSettings {
-        index_roots: default_roots()
-            .into_iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect(),
-        ..AppSettings::default()
-    };
-    if persist && let Err(err) = settings.save(storage) {
-        tracing::warn!(error = %err, "failed to save seeded default index roots");
+fn load_initial_settings(storage: &dyn AppStorage, persist: bool) -> Result<AppSettings> {
+    let previous = AppSettings::load_optional(storage).map_err(|err| anyhow!("{err}"))?;
+    let existed = previous.is_some();
+    let mut settings = previous.unwrap_or_default();
+    if nianlai_core::settings::migrate_builtin_scopes(&mut settings, existed) && persist {
+        settings.save(storage).map_err(|err| anyhow!("{err}"))?;
     }
     Ok(settings)
 }
@@ -580,9 +569,7 @@ fn run(cli: CliArgs) -> Result<()> {
         tracing::warn!(error = %err, "failed to clear stale temp bucket on startup");
     }
 
-    let mut settings = load_initial_settings(storage.as_ref(), !cli.smoke_test, || {
-        app_dirs.default_index_roots()
-    })?;
+    let mut settings = load_initial_settings(storage.as_ref(), !cli.smoke_test)?;
 
     if let Err(err) = seed_preset_exclusions_if_needed(storage.as_ref()) {
         tracing::warn!(error = %err, "failed to seed preset exclusion rules");
@@ -598,7 +585,16 @@ fn run(cli: CliArgs) -> Result<()> {
             .unwrap_or_default()
     };
     let original_settings = settings.clone();
-    let bound_roots = nianlai_ui::runtime::configured_bound_roots(&mut settings, &observed_volumes);
+    let search_locations = if cli.smoke_test {
+        Default::default()
+    } else {
+        app_dirs.default_search_locations()
+    };
+    let bound_roots = nianlai_ui::runtime::effective_bound_roots(
+        &mut settings,
+        &search_locations,
+        &observed_volumes,
+    );
     let bound_exclusions = nianlai_ui::runtime::configured_bound_exclusions(
         &mut settings,
         &exclusion_config,
@@ -1250,12 +1246,12 @@ mod tests {
             root: dir.path().to_owned(),
         })
         .unwrap();
-        let mut settings =
-            load_initial_settings(&storage, true, || vec![dir.path().to_owned()]).unwrap();
-        assert_eq!(settings.index_roots.len(), 1);
+        let mut settings = load_initial_settings(&storage, true).unwrap();
+        assert!(settings.index_roots.is_empty());
+        assert!(settings.builtin_scopes.unwrap().user_locations);
         settings.index_roots.clear();
         settings.save(&storage).unwrap();
-        let next = load_initial_settings(&storage, true, || panic!("unexpected re-seed")).unwrap();
+        let next = load_initial_settings(&storage, true).unwrap();
         assert!(next.index_roots.is_empty());
     }
 

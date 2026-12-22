@@ -129,10 +129,9 @@ fn path_to_wide_null(path: &Path) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn known_folder_program_data() -> Option<PathBuf> {
+fn known_folder(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
     let mut path_ptr: windows_sys::core::PWSTR = ptr::null_mut();
-    let hr =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, ptr::null_mut(), &mut path_ptr) };
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, ptr::null_mut(), &mut path_ptr) };
     if path_ptr.is_null() {
         return None;
     }
@@ -165,7 +164,7 @@ impl AppDirsBackend for WindowsAppDirs {
     }
 
     fn machine_data_base_dir(&self) -> Option<PathBuf> {
-        known_folder_program_data().or_else(|| {
+        known_folder(&FOLDERID_ProgramData).or_else(|| {
             std::env::var_os("ProgramData")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -179,6 +178,60 @@ impl AppDirsBackend for WindowsAppDirs {
             dirs::download_dir(),
         ])
     }
+    fn default_search_locations(&self) -> crate::DefaultSearchLocations {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+            FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Videos,
+        };
+        let local = |candidates| {
+            dedup_existing_dirs(candidates)
+                .into_iter()
+                .filter(|path| {
+                    matches!(path.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+                })
+                .collect()
+        };
+        crate::DefaultSearchLocations {
+            user_roots: local(
+                [
+                    FOLDERID_Desktop,
+                    FOLDERID_Documents,
+                    FOLDERID_Downloads,
+                    FOLDERID_Pictures,
+                    FOLDERID_Videos,
+                    FOLDERID_Music,
+                ]
+                .map(|folder| known_folder(&folder))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ),
+            start_menu: local(
+                [FOLDERID_Programs, FOLDERID_CommonPrograms]
+                    .map(|folder| known_folder(&folder))
+                    .into(),
+            ),
+            install_roots: local(vec![
+                known_folder(&FOLDERID_LocalAppData).map(|p| p.join("Programs")),
+                known_folder(&FOLDERID_ProgramFiles),
+                known_folder(&FOLDERID_ProgramFilesX86),
+            ]),
+            system_dir: windows_system_directory(),
+        }
+    }
+}
+
+fn windows_system_directory() -> Option<PathBuf> {
+    let mut buf = [0u16; 32768];
+    // SAFETY: the API writes at most the given number of UTF-16 code units.
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
 fn dedup_existing_dirs(candidates: impl IntoIterator<Item = Option<PathBuf>>) -> Vec<PathBuf> {

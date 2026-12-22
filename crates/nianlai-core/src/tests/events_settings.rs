@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn scope_migration_respects_explicit_empty() {
+    use crate::settings::{BuiltinScopeSettings, migrate_builtin_scopes};
+    let mut legacy = AppSettings::default();
+    assert!(migrate_builtin_scopes(&mut legacy, true));
+    assert_eq!(
+        legacy.builtin_scopes,
+        Some(BuiltinScopeSettings {
+            user_locations: false,
+            installed_apps: true,
+            system_tools: false,
+            start_menu_only: true,
+        })
+    );
+    assert!(!migrate_builtin_scopes(&mut legacy, true));
+    let mut fresh = AppSettings::default();
+    assert!(migrate_builtin_scopes(&mut fresh, false));
+    assert_eq!(fresh.builtin_scopes, Some(BuiltinScopeSettings::enabled()));
+    let mut old = AppSettings {
+        index_roots: vec!["D:/Documents".into()],
+        ..AppSettings::default()
+    };
+    assert!(migrate_builtin_scopes(&mut old, true));
+    assert_eq!(old.index_roots, vec!["D:/Documents"]);
+    assert!(!old.builtin_scopes.unwrap().user_locations);
+}
+
+#[test]
 fn event_bus_subscribe_publish_unsubscribe_and_reentrant_safety() {
     let bus = EventBus::new();
     let received = Arc::new(Mutex::new(Vec::new()));

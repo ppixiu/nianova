@@ -157,6 +157,80 @@ pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool
     Ok(seeded)
 }
 
+pub struct ResolvedSearchScope {
+    pub file_roots: Vec<PathBuf>,
+    pub apps: nianlai_platform::AppDiscoveryOptions,
+}
+
+pub fn resolve_search_scope(
+    settings: &AppSettings,
+    locations: &nianlai_platform::DefaultSearchLocations,
+) -> ResolvedSearchScope {
+    let scope = settings
+        .builtin_scopes
+        .unwrap_or_else(nianlai_core::settings::BuiltinScopeSettings::enabled);
+    let mut roots: Vec<_> = settings.index_roots.iter().map(PathBuf::from).collect();
+    if scope.user_locations {
+        roots.extend(locations.user_roots.iter().cloned());
+    }
+    ResolvedSearchScope {
+        file_roots: nianlai_index::plan_root_change(&[], &roots).roots,
+        apps: nianlai_platform::AppDiscoveryOptions {
+            start_menu: if scope.installed_apps {
+                locations.start_menu.clone()
+            } else {
+                Vec::new()
+            },
+            install_roots: if scope.installed_apps && !scope.start_menu_only {
+                locations.install_roots.clone()
+            } else {
+                Vec::new()
+            },
+            system_dir: if scope.system_tools {
+                locations.system_dir.clone()
+            } else {
+                None
+            },
+        },
+    }
+}
+
+pub fn effective_bound_roots(
+    settings: &mut AppSettings,
+    locations: &nianlai_platform::DefaultSearchLocations,
+    observed: &[VolumeDescriptor],
+) -> Vec<BoundRoot> {
+    let mut bound = configured_bound_roots(settings, observed);
+    if settings
+        .builtin_scopes
+        .is_some_and(|scope| scope.user_locations)
+    {
+        bound.extend(
+            locations
+                .user_roots
+                .iter()
+                .cloned()
+                .map(|path| BoundRoot::bind(path, observed)),
+        );
+    }
+    let mut unique = std::collections::HashSet::new();
+    bound.retain(|root| unique.insert(normalize_path_key(&root.configured_path)));
+    bound
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let input = nianlai_platform::volumes::normal_drive_path(path);
+    let key = input
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
+    #[cfg(windows)]
+    return key.to_lowercase();
+    #[cfg(not(windows))]
+    key
+}
+
 pub fn configured_bound_roots(
     settings: &mut AppSettings,
     observed: &[VolumeDescriptor],
@@ -979,7 +1053,13 @@ impl UiController {
                     next.index_roots = cleaned;
                     next.index_root_bindings
                         .retain(|_, binding| binding.is_some());
-                    let bound = configured_bound_roots(&mut next, &observed);
+                    let bound = effective_bound_roots(
+                        &mut next,
+                        &nianlai_platform::AppDirsBackend::default_search_locations(
+                            &nianlai_platform::PlatformAppDirs,
+                        ),
+                        &observed,
+                    );
                     next.save(storage.as_ref())?;
                     *services.settings.write() = next;
                     Ok(bound)
