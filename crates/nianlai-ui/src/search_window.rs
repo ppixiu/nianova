@@ -36,6 +36,7 @@ use nianlai_index::ranked_page::RankedPageRequest;
 use nianlai_index::ranking::{RankingContext, UsageStats};
 use nianlai_index::{CategoryCounts, IndexStats};
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
+use nianlai_ui_sdk::is_hiding_windows_for_desktop_capture;
 
 use crate::assets::{claim_image, image_source_from_png_bytes, release_image};
 use crate::design::{
@@ -43,10 +44,7 @@ use crate::design::{
     primary_button, progress_bar, separator, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
-use crate::runtime::{
-    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController,
-    is_hiding_windows_for_desktop_capture,
-};
+use crate::runtime::{AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController};
 
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Ignore transient deactivation bounces immediately after showing a popup window.

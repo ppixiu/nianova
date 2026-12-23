@@ -10,15 +10,14 @@ use gpui_kit::*;
 use nianlai_core::CMD_SEARCH_TOGGLE;
 use nianlai_ext_sdk::TrayEntryContribution;
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
+use nianlai_ui_sdk::is_hiding_windows_for_desktop_capture;
 
 use crate::assets::nianlai_mascot_source;
 use crate::design::{
     design_tokens, ghost_button, kbd, primary_button, separator, status_badge, surface_card,
     tonal_button,
 };
-use crate::runtime::{
-    SearchMode, SettingsTab, UiController, is_hiding_windows_for_desktop_capture,
-};
+use crate::runtime::{SearchMode, SettingsTab, UiController};
 
 pub const POPOVER_WIDTH_DP: f32 = 300.0;
 pub const POPOVER_HEIGHT_DP: f32 = 320.0;

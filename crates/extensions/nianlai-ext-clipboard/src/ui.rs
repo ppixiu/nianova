@@ -28,7 +28,7 @@ use nianlai_ui_sdk::design::{
 };
 use nianlai_ui_sdk::{
     ExtensionUiContext, SettingsPanelFactory, WindowAnchorRect, WindowSlotContext,
-    WindowSlotFactory,
+    WindowSlotFactory, is_hiding_windows_for_desktop_capture,
 };
 use parking_lot::Mutex;
 
@@ -44,6 +44,30 @@ const POPUP_HEIGHT_DP: f32 = 620.0;
 const POPUP_MARGIN_DP: f32 = 24.0;
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(150);
+
+fn should_close_on_blur(
+    allowed: bool,
+    closing: bool,
+    temporarily_hidden: bool,
+    elapsed: Duration,
+) -> bool {
+    allowed && !closing && !temporarily_hidden && elapsed >= BLUR_GRACE_PERIOD
+}
+
+#[cfg(test)]
+#[test]
+fn clipboard_blur_close_preserves_temporarily_hidden_window() {
+    assert!(should_close_on_blur(true, false, false, BLUR_GRACE_PERIOD));
+    assert!(!should_close_on_blur(true, false, true, BLUR_GRACE_PERIOD));
+    assert!(!should_close_on_blur(true, true, false, BLUR_GRACE_PERIOD));
+    assert!(!should_close_on_blur(
+        false,
+        false,
+        false,
+        BLUR_GRACE_PERIOD
+    ));
+    assert!(!should_close_on_blur(true, false, false, Duration::ZERO));
+}
 
 fn compute_popup_bounds(work: Option<WindowAnchorRect>) -> Bounds<gpui_kit::Pixels> {
     if let Some(r) = work.filter(|r| r.w > 0.0 && r.h > 0.0) {
@@ -301,10 +325,14 @@ impl ClipboardView {
         );
 
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !this.allow_blur_hide || this.closing {
-                return;
-            }
-            if !window.is_window_active() && this.shown_at.elapsed() >= BLUR_GRACE_PERIOD {
+            if !window.is_window_active()
+                && should_close_on_blur(
+                    this.allow_blur_hide,
+                    this.closing,
+                    is_hiding_windows_for_desktop_capture(cx),
+                    this.shown_at.elapsed(),
+                )
+            {
                 this.close_self(window, cx);
             }
         });

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{AnyElement, App, DisplayId, Task, Window};
+use gpui_kit::{AnyElement, App, DisplayId, Global, Task, Window};
 pub use nianlai_design as design;
 use nianlai_ext_sdk::{
     ExtensionStorage, FileEntry, HostClipboard, HostFileExporter, HostNotifier, NianlaiError,
@@ -20,7 +20,30 @@ use nianlai_ext_sdk::{
 pub type SettingsChangedCallback = Arc<dyn Fn(&mut App) + Send + Sync>;
 
 /// Restores still-open windows after a desktop snapshot has been taken or cancelled.
-pub type RestoreCaptureWindows = Box<dyn FnOnce(&mut App) + Send>;
+pub type RestoreCaptureWindows = Box<dyn FnOnce(&mut App) -> Task<()> + Send>;
+
+#[derive(Default)]
+struct DesktopCaptureWindowHiding(usize);
+impl Global for DesktopCaptureWindowHiding {}
+
+/// Tracks a host-initiated native hide, including its queued activation events.
+/// The host pairs each start with an end once those events have been delivered.
+pub fn set_desktop_capture_window_hiding(cx: &mut App, hiding: bool) {
+    if hiding {
+        cx.default_global::<DesktopCaptureWindowHiding>().0 += 1;
+    } else if cx.try_global::<DesktopCaptureWindowHiding>().is_some() {
+        let depth = &mut cx.global_mut::<DesktopCaptureWindowHiding>().0;
+        *depth -= 1;
+        if *depth == 0 {
+            cx.remove_global::<DesktopCaptureWindowHiding>();
+        }
+    }
+}
+
+/// Distinguishes capture's transient native hide from an ordinary loss of focus.
+pub fn is_hiding_windows_for_desktop_capture(cx: &App) -> bool {
+    cx.try_global::<DesktopCaptureWindowHiding>().is_some()
+}
 
 /// Prompts for a PNG destination and writes to the exact path the user confirms.
 /// Returns false when the dialog is cancelled.
@@ -209,7 +232,7 @@ pub trait HostWindowActions: Send + Sync {
 
     /// Hides the application's visible windows. Await this before reading desktop pixels.
     fn hide_for_desktop_capture(&self, _cx: &mut App) -> Task<Result<RestoreCaptureWindows>> {
-        Task::ready(Ok(Box::new(|_| {})))
+        Task::ready(Ok(Box::new(|_| Task::ready(()))))
     }
 
     /// Resolves the exact GPUI display for a platform snapshot monitor, without nearest-display fallback.

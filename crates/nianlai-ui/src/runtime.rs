@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Global,
-    Pixels, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, open_window, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Pixels,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    open_window, px, size,
 };
 use nianlai_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
@@ -35,7 +35,7 @@ use nianlai_platform::{
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
     ExtensionUiContext, HostWindowActions, RestoreCaptureWindows, UiContributionRegistry,
-    WindowAnchorRect, WindowSlotContext,
+    WindowAnchorRect, WindowSlotContext, set_desktop_capture_window_hiding,
 };
 use parking_lot::RwLock;
 
@@ -559,13 +559,6 @@ fn find_display_for_rect(target_phys: PhysRect, target_dpi: u32, cx: &App) -> Op
 
 pub(crate) struct PlatformHostWindowActions;
 
-struct DesktopCaptureWindowHiding;
-impl Global for DesktopCaptureWindowHiding {}
-
-pub(crate) fn is_hiding_windows_for_desktop_capture(cx: &App) -> bool {
-    cx.try_global::<DesktopCaptureWindowHiding>().is_some()
-}
-
 pub(crate) fn hide_visible_windows<T: Copy>(
     windows: impl IntoIterator<Item = T>,
     visible: impl Fn(T) -> bool,
@@ -651,7 +644,7 @@ impl HostWindowActions for PlatformHostWindowActions {
                     .into_iter()
                     .filter_map(|handle| capture_hwnd(handle, cx).map(|hwnd| (handle, hwnd)))
                     .collect();
-                cx.set_global(DesktopCaptureWindowHiding);
+                set_desktop_capture_window_hiding(cx, true);
                 windows
             });
             // ShowWindow can synchronously call back into GPUI. Neither App nor a window may be borrowed here.
@@ -667,7 +660,7 @@ impl HostWindowActions for PlatformHostWindowActions {
             // Drain those events before restoring ordinary blur behavior.
             cx.foreground_executor().spawn(async {}).await;
             cx.update(|cx| {
-                cx.remove_global::<DesktopCaptureWindowHiding>();
+                set_desktop_capture_window_hiding(cx, false);
             });
             let hidden = hidden?;
             let restore: RestoreCaptureWindows = Box::new(move |cx| {
@@ -688,7 +681,6 @@ impl HostWindowActions for PlatformHostWindowActions {
                         },
                     );
                 })
-                .detach();
             });
             Ok(restore)
         })
