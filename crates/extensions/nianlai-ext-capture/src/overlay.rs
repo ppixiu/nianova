@@ -294,6 +294,16 @@ impl OverlayEdit {
         })
     }
 
+    // Commit remains local to the editor's monitor. Any overlay may cancel it.
+    fn take_text_edit(&mut self, commit_monitor: Option<u64>) -> Option<ScreenPoint> {
+        let (monitor, origin) = self.text_at?;
+        if commit_monitor.is_some_and(|owner| owner != monitor) {
+            return None;
+        }
+        self.text_at = None;
+        Some(origin)
+    }
+
     fn history(&mut self, redo: bool) -> bool {
         if self.busy.is_some() || self.drag.is_some() || self.text_at.is_some() {
             return false;
@@ -517,13 +527,9 @@ impl OverlayView {
 
     fn finish_text(&mut self, value: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let mut edit = self.session.edit.lock();
-        let Some((_, origin)) = edit
-            .text_at
-            .filter(|(monitor, _)| *monitor == self.monitor.id)
-        else {
+        let Some(origin) = edit.take_text_edit(value.map(|_| self.monitor.id)) else {
             return;
         };
-        edit.text_at = None;
         let changed = value.is_some_and(|value| edit.commit_text(origin, value));
         drop(edit);
         self.focus.focus(window, cx);
@@ -928,4 +934,29 @@ fn paint_draft(
             Annotation::Text { .. } => {}
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OverlayEdit, ScreenPoint, ScreenRect};
+
+    #[test]
+    fn another_monitor_can_cancel_but_cannot_commit_a_text_edit() {
+        let mut edit = OverlayEdit::default();
+        edit.set_selection(
+            ScreenRect {
+                x: -10,
+                y: 0,
+                width: 50,
+                height: 30,
+            },
+            1,
+        );
+        edit.text_at = Some((1, ScreenPoint { x: 12, y: 8 }));
+        assert_eq!(edit.take_text_edit(Some(2)), None);
+        assert!(edit.text_at.is_some());
+        assert_eq!(edit.take_text_edit(None), Some(ScreenPoint { x: 12, y: 8 }));
+        assert!(edit.text_at.is_none());
+        assert!(edit.editor().unwrap().annotations().is_empty());
+    }
 }
