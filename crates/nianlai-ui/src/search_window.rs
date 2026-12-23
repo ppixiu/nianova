@@ -2050,6 +2050,7 @@ impl SearchView {
                         let title = SharedString::from(item.title);
                         let style = HighlightStyle {
                             color: Some(cx.theme().list_highlight_foreground),
+                            font_weight: Some(FontWeight::SEMIBOLD),
                             ..Default::default()
                         };
                         div()

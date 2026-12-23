@@ -231,6 +231,12 @@ fn add_file(
     if ext == "lnk"
         && let Some((target, arguments)) = super::shell_apps::shortcut_target(path)
     {
+        if !target
+            .file_stem()
+            .is_some_and(|stem| launchable_name(&stem.to_string_lossy()))
+        {
+            return;
+        }
         launch_target = checked_launch_target(target, arguments, permit);
         if launch_target.is_none() {
             return;
@@ -271,10 +277,18 @@ fn add_file(
 }
 
 pub(super) fn launchable_name(name: &str) -> bool {
-    let key = name.to_ascii_lowercase();
-    !key.contains("uninstall")
-        && !key.contains("卸载")
-        && !matches!(key.as_str(), "update" | "updater" | "unins000" | "setup")
+    let key = name.trim().to_ascii_lowercase();
+    let uninstall_action = key.starts_with("uninstall ") || key.starts_with("卸载");
+    let inno_uninstaller = key.strip_prefix("unins").is_some_and(|number| {
+        number.len() == 3 && number.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    // Product names can contain "uninstall", including names such as HiBit Uninstaller.
+    !uninstall_action
+        && !inno_uninstaller
+        && !matches!(
+            key.as_str(),
+            "uninstall" | "uninst" | "update" | "updater" | "setup"
+        )
 }
 
 pub(super) fn checked_launch_target(

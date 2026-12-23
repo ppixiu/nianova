@@ -1338,6 +1338,45 @@ mod tests {
     }
 
     #[test]
+    fn app_discovery_keeps_programs_named_uninstaller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = tmp.path().join("Start Menu");
+        let installed = tmp.path().join("Programs");
+        fs::create_dir(&start).unwrap();
+        fs::create_dir(&installed).unwrap();
+        for name in [
+            "HiBit Uninstaller.lnk",
+            "Geek Uninstaller.lnk",
+            "Uninstall HiBit.lnk",
+            "卸载HiBit Uninstaller.lnk",
+        ] {
+            fs::write(start.join(name), []).unwrap();
+        }
+        for name in [
+            "HiBitUninstaller.exe",
+            "uninstall.exe",
+            "unins001.exe",
+            "setup.exe",
+            "updater.exe",
+        ] {
+            fs::write(installed.join(name), []).unwrap();
+        }
+        let apps = WindowsFileOps.discover_apps(&crate::AppDiscoveryOptions {
+            start_menu: vec![start],
+            install_roots: vec![installed],
+            ..Default::default()
+        });
+        let names: Vec<_> = apps
+            .iter()
+            .map(|app| app.file().unwrap().name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Geek Uninstaller", "HiBit Uninstaller", "HiBitUninstaller"]
+        );
+    }
+
+    #[test]
     fn normalize_data_root_handles_case_slashes_and_extended_prefix() {
         let a = normalize_data_root(Path::new(r"\\?\C:\Users\Test\Data\"));
         let b = normalize_data_root(Path::new(r"c:/users/test/data"));
