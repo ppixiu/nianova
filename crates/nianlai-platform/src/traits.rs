@@ -231,6 +231,11 @@ pub trait PlatformWindowShim {
     /// Moves and resizes `hwnd` in physical pixels without activating it.
     fn set_window_bounds_phys(hwnd: isize, rect: PhysRect, ensure_topmost: bool) -> bool;
 
+    /// Moves and resizes `hwnd` to exact physical bounds, retrying across `WM_DPICHANGED`.
+    fn set_window_bounds_phys_exact(hwnd: isize, rect: PhysRect, ensure_topmost: bool) -> bool {
+        Self::set_window_bounds_phys(hwnd, rect, ensure_topmost)
+    }
+
     /// Returns the outer window rectangle in physical pixels.
     fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect>;
 
@@ -263,6 +268,21 @@ pub trait PlatformWindowShim {
 
     /// Returns `(work_area, effective_dpi)` for the monitor nearest physical point `(x, y)`.
     fn monitor_work_area_and_dpi_for_point(x: i32, y: i32) -> (PhysRect, u32);
+
+    /// Returns `(work_area, effective_dpi)` for the monitor under the current cursor or foreground window.
+    fn monitor_work_area_and_dpi_for_cursor() -> (PhysRect, u32) {
+        Self::monitor_work_area_and_dpi_for_point(0, 0)
+    }
+
+    /// Returns the current cursor position in physical virtual-desktop pixels, if available.
+    fn cursor_position_phys() -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Returns the native monitor ID matching GPUI's `DisplayId` for physical point `(x, y)`.
+    fn monitor_id_for_point(_x: i32, _y: i32) -> Option<u64> {
+        None
+    }
 
     /// Returns the primary monitor work area in physical pixels.
     fn primary_work_area() -> PhysRect;

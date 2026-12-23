@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{AnyElement, AnyWindowHandle, App, DisplayId, Global, Task, Window};
+use gpui_kit::{AnyElement, AnyWindowHandle, App, Bounds, DisplayId, Global, Pixels, Task, Window};
 pub use nianlai_design as design;
 use nianlai_ext_sdk::{
     ExtensionStorage, FileEntry, HostClipboard, HostFileExporter, HostNotifier, NianlaiError,
-    Result, ScreenMonitor, validate_namespaced_id,
+    Result, ScreenMonitor, ScreenRect, validate_namespaced_id,
 };
 
 /// Callback notifying the host that a plugin updated its own persisted settings.
@@ -214,10 +214,41 @@ pub struct WindowAnchorRect {
     pub dpi: u32,
 }
 
+/// Resolved popup placement for standalone plugin windows across mixed-DPI monitors.
+#[derive(Clone, Copy, Debug)]
+pub struct PopupWindowPlacement {
+    pub logical_bounds: Bounds<Pixels>,
+    pub display_id: Option<DisplayId>,
+    pub physical_bounds: ScreenRect,
+}
+
 /// OS-agnostic host window helpers supplied to standalone plugin windows.
 pub trait HostWindowActions: Send + Sync {
     /// Returns the work-area bounds and effective DPI of the active target monitor, if available.
     fn active_monitor_bounds(&self) -> Option<WindowAnchorRect>;
+
+    /// Computes a cursor-anchored popup placement on the monitor currently under the pointer,
+    /// flipping/clamping against screen work-area edges so the window stays completely visible.
+    fn cursor_popup_placement(
+        &self,
+        _width_dp: f32,
+        _height_dp: f32,
+        _cx: &App,
+    ) -> Option<PopupWindowPlacement> {
+        None
+    }
+
+    /// Places `window` at exact `physical_bounds` (converging across mixed-DPI transitions)
+    /// and focuses it using the host platform's safe focus path outside GPUI borrows.
+    fn place_and_focus_window(
+        &self,
+        window: &Window,
+        _physical_bounds: ScreenRect,
+        _ensure_topmost: bool,
+        cx: &mut App,
+    ) {
+        self.force_foreground_window(window, cx);
+    }
 
     /// Brings `window` to the foreground using the host platform's safe focus path.
     ///
@@ -240,7 +271,7 @@ pub trait HostWindowActions: Send + Sync {
         None
     }
 
-    /// Positions a hidden capture surface at the snapshot's exact client bounds before showing it.
+    /// Places a capture surface at the snapshot's exact physical client bounds and ensures it is visible.
     fn show_capture_surface(
         &self,
         _window: AnyWindowHandle,

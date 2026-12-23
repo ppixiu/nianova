@@ -1,4 +1,4 @@
-//! Frameless tray popover view anchored near the system tray icon.
+//! Frameless tray popover view matching the Material 3 custom panel in `docs/拈来 软件说明.html`.
 
 use std::time::{Duration, Instant};
 
@@ -13,30 +13,65 @@ use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 use nianlai_ui_sdk::is_hiding_windows_for_desktop_capture;
 
 use crate::assets::nianlai_mascot_source;
-use crate::design::{
-    design_tokens, ghost_button, kbd, primary_button, separator, status_badge, surface_card,
-    tonal_button,
-};
+use crate::design::{danger_button, design_tokens, plugin_icon, primary_button};
 use crate::runtime::{SearchMode, SettingsTab, UiController};
 
-pub const POPOVER_WIDTH_DP: f32 = 300.0;
-pub const POPOVER_HEIGHT_DP: f32 = 320.0;
-const OFFICIAL_ENTRY_ROW_DP: f32 = 40.0;
-const MAX_HEIGHT_OFFICIAL_ENTRIES: usize = 4;
+/// Matches `.tray-panel { width: 368px; }` in `docs/拈来 软件说明.html`.
+pub const POPOVER_WIDTH_DP: f32 = 368.0;
+pub const POPOVER_HEIGHT_DP: f32 = 322.0;
+const GRID_ROW_HEIGHT_DP: f32 = 56.0;
+const MAX_GRID_ROWS: usize = 3;
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(150);
 
-/// Computes tray popover height in logical dp for `official_entry_count` active official entries.
+/// Computes tray popover height in logical dp for `official_entry_count` active official entries
+/// arranged in the 2-column quick-action grid alongside Quick Search and Full Search.
 pub fn compute_tray_popover_height(official_entry_count: usize) -> f32 {
-    POPOVER_HEIGHT_DP
-        + (official_entry_count.min(MAX_HEIGHT_OFFICIAL_ENTRIES) as f32 * OFFICIAL_ENTRY_ROW_DP)
+    let total_entries = 2 + official_entry_count;
+    let rows = total_entries.div_ceil(2).clamp(1, MAX_GRID_ROWS);
+    let extra_rows = rows.saturating_sub(1);
+    POPOVER_HEIGHT_DP + (extra_rows as f32 * GRID_ROW_HEIGHT_DP)
 }
 
-/// Custom frameless tray popover with core official quick actions and live index stats.
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        let remaining = s.len() - idx;
+        if idx > 0 && remaining.is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct ResolvedTrayEntry {
+    entry: TrayEntryContribution,
+    icon_key: Option<String>,
+    hotkey_hint: Option<String>,
+}
+
+enum TrayGridAction {
+    Search(SearchMode),
+    Command(String),
+}
+
+struct TrayGridTile {
+    id: String,
+    label: String,
+    icon_key: Option<String>,
+    hotkey_hint: Option<String>,
+    action: TrayGridAction,
+}
+
+/// Custom frameless tray popover with mascot status header, 2-column entry grid,
+/// inline switches, and Settings / Quit footer buttons.
 pub struct TrayPopoverView {
     controller: UiController,
     focus_handle: FocusHandle,
     quick_hotkey_hint: Option<String>,
-    official_entries: Vec<(TrayEntryContribution, Option<String>)>,
+    official_entries: Vec<ResolvedTrayEntry>,
     closing_by_action: bool,
     status_error: Option<String>,
     _activation_sub: Subscription,
@@ -54,22 +89,24 @@ fn read_quick_hotkey_hint(controller: &UiController) -> Option<String> {
         .map(|b| b.current.display())
 }
 
-fn read_official_tray_entries(
-    controller: &UiController,
-) -> Vec<(TrayEntryContribution, Option<String>)> {
-    let (entries, bindings) = {
-        let mgr = controller.services().ext_manager.read();
-        (mgr.official_tray_entries(), mgr.hotkeys().list())
-    };
+fn read_official_tray_entries(controller: &UiController) -> Vec<ResolvedTrayEntry> {
+    let mgr = controller.services().ext_manager.read();
+    let entries = mgr.official_tray_entries();
+    let bindings = mgr.hotkeys().list();
     entries
         .into_iter()
         .map(|entry| {
-            let live_hint = bindings
+            let icon_key = mgr.icon_key_for_command(&entry.command_id);
+            let hotkey_hint = bindings
                 .iter()
                 .find(|b| b.command_id == entry.command_id)
                 .map(|b| b.current.display())
                 .or_else(|| entry.hotkey_hint.clone());
-            (entry, live_hint)
+            ResolvedTrayEntry {
+                entry,
+                icon_key,
+                hotkey_hint,
+            }
         })
         .collect()
 }
@@ -78,6 +115,7 @@ impl TrayPopoverView {
     pub fn new(
         controller: UiController,
         icon_rect: Option<PhysRect>,
+        target_phys: PhysRect,
         allow_blur_close: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -106,13 +144,16 @@ impl TrayPopoverView {
                 ?actual,
                 "TrayPopover created"
             );
-            // Defer Win32 ShowWindow/SetForegroundWindow/SetFocus outside GPUI's App borrow.
+            // Defer Win32 exact positioning and focus outside GPUI's App borrow so mixed-DPI
+            // WM_DPICHANGED scaling cannot distort size or position.
             cx.spawn(async move |_, cx| {
+                let _ = PlatformWindow::set_window_bounds_phys_exact(hwnd, target_phys, true);
                 let fg_ok = PlatformWindow::force_foreground(hwnd);
                 tracing::debug!(
                     hwnd = format_args!("0x{hwnd:x}"),
                     fg_ok,
-                    "TrayPopover deferred force_foreground"
+                    ?target_phys,
+                    "TrayPopover deferred positioning and force_foreground"
                 );
                 let _ = win_handle.update(cx, |_, window, cx| {
                     focus_for_fg.focus(window, cx);
@@ -171,25 +212,132 @@ impl TrayPopoverView {
         self.controller.on_popover_closed(None);
         window.remove_window();
     }
+
+    fn build_grid_tiles(&self) -> Vec<TrayGridTile> {
+        let mut tiles = Vec::with_capacity(2 + self.official_entries.len());
+        tiles.push(TrayGridTile {
+            id: "tray-entry-quick".to_owned(),
+            label: "快搜".to_owned(),
+            icon_key: Some("search".to_owned()),
+            hotkey_hint: self.quick_hotkey_hint.clone(),
+            action: TrayGridAction::Search(SearchMode::Quick),
+        });
+        tiles.push(TrayGridTile {
+            id: "tray-entry-full".to_owned(),
+            label: "完整搜索".to_owned(),
+            icon_key: Some("layers".to_owned()),
+            hotkey_hint: None,
+            action: TrayGridAction::Search(SearchMode::Full),
+        });
+        for (idx, resolved) in self.official_entries.iter().enumerate() {
+            tiles.push(TrayGridTile {
+                id: format!("tray-entry-official-{idx}"),
+                label: resolved.entry.label.clone(),
+                icon_key: resolved.icon_key.clone(),
+                hotkey_hint: resolved.hotkey_hint.clone(),
+                action: TrayGridAction::Command(resolved.entry.command_id.clone()),
+            });
+        }
+        tiles
+    }
+
+    fn render_grid_tile(&self, tile: TrayGridTile, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let tokens = design_tokens(cx);
+        let surface = theme.secondary;
+        let surface_hover = theme.secondary_hover;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+
+        let card_id = SharedString::from(tile.id.clone());
+        let label_id = SharedString::from(format!("{}-label", tile.id));
+        let key_id = SharedString::from(format!("{}-key", tile.id));
+        let action = tile.action;
+
+        div()
+            .id(card_id)
+            .flex_1()
+            .min_w_0()
+            .px_3()
+            .py_2p5()
+            .rounded(px(tokens.card_radius))
+            .bg(surface)
+            .hover(move |style| style.bg(surface_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let ctrl = this.controller.clone();
+                this.close_without_blur(window);
+                match &action {
+                    TrayGridAction::Search(mode) => {
+                        ctrl.open_or_toggle_search(false, Some(*mode), cx);
+                    }
+                    TrayGridAction::Command(cmd) => {
+                        if let Err(err) = ctrl.execute_command(cmd, None, cx) {
+                            tracing::warn!(
+                                cmd_id = %cmd,
+                                error = %err,
+                                "tray entry command failed"
+                            );
+                        }
+                    }
+                }
+            }))
+            .child(div().flex_shrink_0().child(plugin_icon(
+                tile.icon_key.as_deref(),
+                18.0,
+                primary,
+            )))
+            .child(
+                Label::new(tile.label)
+                    .id(label_id)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg),
+            )
+            .when_some(tile.hotkey_hint, |el, hint| {
+                el.child(
+                    Label::new(hint)
+                        .id(key_id)
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for TrayPopoverView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let tokens = design_tokens(cx);
         let bg = theme.background;
         let border = theme.border;
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
         let danger = theme.danger;
+        let primary = theme.primary;
 
         let stats = self.controller.services().index_engine.stats();
-        let (index_status_label, count_text) = if stats.is_paused {
-            ("已暂停", format!("共 {} 个文件", stats.file_count))
+        let formatted_count = format_thousands(stats.file_count);
+        let (dot_color, status_text) = if stats.is_paused {
+            (muted, format!("索引已暂停 · 共 {formatted_count} 个文件"))
         } else if stats.is_scanning {
-            ("扫描中…", format!("当前 {} 个文件", stats.file_count))
+            (
+                primary,
+                format!("索引扫描中… · 当前 {formatted_count} 个文件"),
+            )
         } else {
-            ("已更新", format!("共 {} 个文件", stats.file_count))
+            (
+                rgb(0x57ab5a).into(),
+                format!("索引已更新 · 共 {formatted_count} 个文件"),
+            )
         };
 
         let (auto_launch, index_paused) = {
@@ -197,9 +345,28 @@ impl Render for TrayPopoverView {
             (s.auto_launch, s.index_paused)
         };
         let autolaunch_available = self.controller.services().autolaunch.is_some();
-        let quick_hotkey_hint = self.quick_hotkey_hint.clone();
         self.official_entries = read_official_tray_entries(&self.controller);
-        let official_entries = self.official_entries.clone();
+        let tiles = self.build_grid_tiles();
+
+        let mut grid_rows = Vec::new();
+        let mut iter = tiles.into_iter();
+        let mut row_idx = 0usize;
+        while let Some(first) = iter.next() {
+            let second = iter.next();
+            let first_el = self.render_grid_tile(first, cx);
+            let row = div()
+                .id(("tray-grid-row", row_idx))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(first_el)
+                .when_some(second, |el, right| {
+                    el.child(self.render_grid_tile(right, cx))
+                });
+            grid_rows.push(row);
+            row_idx += 1;
+        }
 
         div()
             .id("tray-popover-root")
@@ -211,153 +378,123 @@ impl Render for TrayPopoverView {
             .bg(bg)
             .border_1()
             .border_color(border)
-            .p_3()
-            .gap_2p5()
+            .p_4()
+            .gap_3()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     this.close_without_blur(window);
                 }
             }))
+            // Header: mascot + title + live dot status
             .child(
-                surface_card(cx)
-                    .id("tray-header-card")
-                    .content_style(
-                        StyleRefinement::default()
-                            .rounded(px(tokens.card_radius))
-                            .shadow_none()
-                            .p_2p5()
-                            .gap_0(),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img(nianlai_mascot_source())
+                            .id("tray-brand-mascot")
+                            .with_fallback(|| div().w(px(56.0)).h(px(45.0)).into_any_element())
+                            .flex_shrink_0()
+                            .w(px(56.0))
+                            .h(px(45.0))
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap_2p5()
+                            .flex_col()
+                            .gap_0p5()
                             .child(
-                                img(nianlai_mascot_source())
-                                    .id("tray-brand-mascot")
-                                    .with_fallback(|| div().size(px(40.0)).into_any_element())
-                                    .w(px(40.0))
-                                    .h(px(40.0))
-                                    .object_fit(ObjectFit::Contain),
+                                Label::new("拈来 Nianlai")
+                                    .id("tray-brand-title")
+                                    .truncate()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg),
                             )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_1p5()
-                                            .child(
-                                                Label::new("拈来 Nianlai")
-                                                    .id("tray-brand-title")
-                                                    .text_sm()
-                                                    .text_color(fg),
-                                            )
-                                            .child(status_badge(index_status_label, cx)),
+                                            .flex_shrink_0()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
                                     )
                                     .child(
-                                        Label::new(count_text)
-                                            .id("tray-index-count")
+                                        Label::new(status_text)
+                                            .id("tray-index-status")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(muted),
                                     ),
                             ),
                     ),
             )
+            // 2-column quick action grid
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                primary_button("tray-quick-search", "快搜", cx)
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let ctrl = this.controller.clone();
-                                        this.close_without_blur(window);
-                                        ctrl.open_or_toggle_search(
-                                            false,
-                                            Some(SearchMode::Quick),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .when_some(quick_hotkey_hint, |el, hint| el.child(kbd(hint))),
-                    )
-                    .child(
-                        tonal_button("tray-full-search", "完整搜索", cx)
-                            .w_full()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let ctrl = this.controller.clone();
-                                this.close_without_blur(window);
-                                ctrl.open_or_toggle_search(false, Some(SearchMode::Full), cx);
-                            })),
-                    )
-                    .children(official_entries.into_iter().enumerate().map(
-                        |(idx, (entry, hotkey_hint))| {
-                            let cmd_id = entry.command_id;
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    tonal_button(("tray-official-entry", idx), entry.label, cx)
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let ctrl = this.controller.clone();
-                                            let cmd = cmd_id.clone();
-                                            this.close_without_blur(window);
-                                            if let Err(err) = ctrl.execute_command(&cmd, None, cx) {
-                                                tracing::warn!(
-                                                    cmd_id = %cmd,
-                                                    error = %err,
-                                                    "tray entry command failed"
-                                                );
-                                            }
-                                        })),
-                                )
-                                .when_some(hotkey_hint, |el, hint| el.child(kbd(hint)))
-                        },
-                    )),
+                    .gap_2p5()
+                    .children(grid_rows),
             )
             .when_some(self.status_error.clone(), |el, msg| {
                 el.child(
                     Label::new(msg)
                         .id("tray-status-error")
                         .text_xs()
-                        .text_color(danger),
+                        .text_color(danger)
+                        .whitespace_normal(),
                 )
             })
-            .child(separator())
+            // Switch rows with top dividers and subtitles (matching 软件说明 图 9)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
                     .child(
                         div()
+                            .w_full()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(border)
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
-                                Label::new("开机自启")
-                                    .id("tray-autolaunch-label")
-                                    .text_xs()
-                                    .text_color(fg),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Label::new("开机自启")
+                                            .id("tray-autolaunch-label")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        Label::new("登录系统后自动在托盘待命")
+                                            .id("tray-autolaunch-desc")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    ),
                             )
                             .child(
                                 Switch::new("tray-autolaunch-switch")
@@ -377,14 +514,34 @@ impl Render for TrayPopoverView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .py_2p5()
+                            .border_t_1()
+                            .border_color(border)
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
-                                Label::new("暂停索引")
-                                    .id("tray-pause-label")
-                                    .text_xs()
-                                    .text_color(fg),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Label::new("暂停索引")
+                                            .id("tray-pause-label")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        Label::new("暂停期间不再更新文件索引")
+                                            .id("tray-pause-desc")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    ),
                             )
                             .child(
                                 Switch::new("tray-pause-switch")
@@ -402,16 +559,18 @@ impl Render for TrayPopoverView {
                             ),
                     ),
             )
-            .child(separator())
+            // Equal-width footer buttons: Settings (primary) + Quit (danger)
             .child(
                 div()
+                    .w_full()
+                    .mt_auto()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap_2()
                     .child(
-                        ghost_button("tray-settings-btn", "设置", cx)
+                        primary_button("tray-settings-btn", "设置", cx)
                             .small()
+                            .flex_1()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let ctrl = this.controller.clone();
                                 this.close_without_blur(window);
@@ -419,8 +578,9 @@ impl Render for TrayPopoverView {
                             })),
                     )
                     .child(
-                        ghost_button("tray-quit-btn", "退出拈来", cx)
+                        danger_button("tray-quit-btn", "退出拈来", cx)
                             .small()
+                            .flex_1()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.closing_by_action = true;
                                 this.controller.quit(cx);

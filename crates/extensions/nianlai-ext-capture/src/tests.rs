@@ -321,6 +321,32 @@ fn pin_file_converts_embedded_adobe_rgb_profile_to_srgb() {
     assert_eq!(pixel[3], adobe_rgb[3]);
 }
 
+#[test]
+fn pin_file_falls_back_gracefully_on_corrupted_icc_profile() {
+    let mut png = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = png::ColorType::Rgba;
+    info.icc_profile = Some(vec![0xDE, 0xAD, 0xBE, 0xEF].into());
+    let srgb = [64, 128, 192, 255];
+    {
+        let mut encoder = png::Encoder::with_info(&mut png, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        encoder.write_image_data(&srgb).unwrap();
+        encoder.finish().unwrap();
+    }
+    let normalized = load_image_png(
+        &MemoryImage {
+            bytes: png,
+            truncated: false,
+        },
+        Path::new("broken-icc.png"),
+    )
+    .unwrap();
+    assert_eq!(decode(&normalized.png_bytes).get_pixel(0, 0).0, srgb);
+}
+
 struct ContextGate(ExtensionManifest);
 
 impl NianlaiExtension for ContextGate {

@@ -239,7 +239,10 @@ impl SettingsView {
             let slots = mgr.all_hotkey_slots();
             let hk_total = slots.len();
             let hk_enabled = slots.iter().filter(|s| s.extension_enabled).count();
-            let hk_conflicts = slots.iter().filter(|s| s.conflict_with.is_some()).count();
+            let hk_conflicts = slots
+                .iter()
+                .filter(|s| s.extension_enabled && s.conflict_with.is_some())
+                .count();
 
             let ctx_active = mgr.has_capability(HostCapability::AdvancedContextMenu);
             let ctx_actions = mgr.all_registered_advanced_actions();
@@ -507,32 +510,38 @@ impl SettingsView {
             )
             .when(os_error_count > 0, |el| {
                 el.child(
-                    surface_card(cx).id("feat-hotkeys-os-warning").child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                Label::new(format!(
-                                    "有 {os_error_count} 项全局快捷键可能被系统或其他程序占用，注册失败。释放占用或更换键位后可点击重试。"
-                                ))
-                                .id("feat-hotkeys-os-warning-text")
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(danger)
-                                .whitespace_normal(),
-                            )
-                            .child(
-                                tonal_button("feat-hotkeys-retry-all", "重新注册失败项", cx)
+                    div()
+                        .id("feat-hotkeys-os-warning")
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded(px(12.0))
+                        .bg(danger.opacity(0.08))
+                        .border_1()
+                        .border_color(danger.opacity(0.28))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            Label::new(format!(
+                                "有 {os_error_count} 项快捷键已被其他程序占用，可释放后重试或点击“修改”更换键位"
+                            ))
+                            .id("feat-hotkeys-os-warning-text")
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(danger)
+                            .whitespace_normal(),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                tonal_button("feat-hotkeys-retry-all", "全部重试", cx)
                                     .small()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.retry_all_failed_hotkeys(cx);
                                     })),
                             ),
-                    ),
+                        ),
                 )
             })
             .child(

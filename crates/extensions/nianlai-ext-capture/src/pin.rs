@@ -1,27 +1,33 @@
 //! Independent, movable desktop pins rendered from the same sRGB data as exports.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{
+    ActiveTheme as _,
+    menu::{ContextMenuExt as _, PopupMenuItem},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, Role, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div,
-    img, open_window, point, px, size,
+    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    Role, ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowKind, WindowOptions, div, img, open_window, point, px, size,
 };
 use nianlai_ext_sdk::{ClipboardPayload, NianlaiError, Result, ScreenMonitor, ScreenRect};
-use nianlai_ui_sdk::WindowSlotContext;
-use nianlai_ui_sdk::design::{design_tokens, ghost_button};
+use nianlai_ui_sdk::design::design_tokens;
+use nianlai_ui_sdk::{WindowSlotContext, prompt_save_png};
 
 use crate::overlay::{PlacedImage, display_images};
 use crate::ui::{CaptureWindows, dpi_scale};
 use crate::{CaptureImage, CaptureRuntime};
 
-const PIN_INITIAL_EDGE: f32 = 560.0;
+const PIN_MAX_WORK_AREA_RATIO: f32 = 0.85;
 const PIN_MIN_EDGE: f32 = 24.0;
 const PIN_OFFSET: f32 = 12.0;
+const PIN_WHEEL_ZOOM_FACTOR: f32 = 1.12;
+const PIN_TOAST_DURATION: Duration = Duration::from_millis(1600);
 
 pub(crate) struct PinAnchor {
     pub selection: ScreenRect,
@@ -79,18 +85,28 @@ pub(crate) fn open_pin(
         return Task::ready(Err(NianlaiError::Platform("找不到贴图所在的显示器".into())));
     };
     let work_area = display.visible_bounds();
+    let display_origin = display.bounds().origin;
+    let initial_scale = anchor
+        .as_ref()
+        .map_or(1.0, |anchor| dpi_scale(anchor.monitor).max(0.5));
     let origin = anchor.and_then(|anchor| {
         (ctx.window_actions.capture_display_id(anchor.monitor, cx) == Some(display.id())).then(
             || {
                 let scale = dpi_scale(anchor.monitor);
+                let rel_x = (i64::from(anchor.selection.x) - i64::from(anchor.monitor.bounds.x))
+                    as f32
+                    / scale;
+                let rel_y = (i64::from(anchor.selection.y) - i64::from(anchor.monitor.bounds.y))
+                    as f32
+                    / scale;
                 point(
-                    px(anchor.selection.x as f32 / scale + PIN_OFFSET),
-                    px(anchor.selection.y as f32 / scale + PIN_OFFSET),
+                    display_origin.x + px(rel_x + PIN_OFFSET),
+                    display_origin.y + px(rel_y + PIN_OFFSET),
                 )
             },
         )
     });
-    let bounds = pin_bounds(&pin.image, work_area, origin);
+    let bounds = pin_bounds(&pin.image, work_area, origin, initial_scale);
     let opened = open_window(
         WindowOptions {
             kind: WindowKind::PopUp,
@@ -106,7 +122,9 @@ pub(crate) fn open_pin(
             ..Default::default()
         },
         cx,
-        move |window, cx| cx.new(|cx| PinView::new(pin, owner, runtime, request, window, cx)),
+        move |window, cx| {
+            cx.new(|cx| PinView::new(pin, initial_scale, owner, runtime, request, window, cx))
+        },
     );
     cx.spawn(async move |_| {
         opened
@@ -120,20 +138,25 @@ fn pin_bounds(
     image: &CaptureImage,
     work_area: Bounds<Pixels>,
     origin: Option<Point<Pixels>>,
+    initial_scale: f32,
 ) -> Bounds<Pixels> {
     let aspect = image.width as f32 / image.height as f32;
-    let width = (image.width as f32).min(PIN_INITIAL_EDGE.min(PIN_INITIAL_EDGE * aspect));
-    let extent = fitted_size(aspect, width, work_area.size);
+    let natural_width = (image.width as f32 / initial_scale.max(0.5)).max(PIN_MIN_EDGE);
+    let max_limit = size(
+        px((work_area.size.width.as_f32() * PIN_MAX_WORK_AREA_RATIO).max(PIN_MIN_EDGE)),
+        px((work_area.size.height.as_f32() * PIN_MAX_WORK_AREA_RATIO).max(PIN_MIN_EDGE)),
+    );
+    let extent = fitted_size(aspect, natural_width, max_limit);
     let origin = origin
         .unwrap_or_else(|| work_area.center() - point(extent.width / 2.0, extent.height / 2.0));
     let x = origin
         .x
         .max(work_area.left())
-        .min(work_area.right() - extent.width);
+        .min((work_area.right() - extent.width).max(work_area.left()));
     let y = origin
         .y
         .max(work_area.top())
-        .min(work_area.bottom() - extent.height);
+        .min((work_area.bottom() - extent.height).max(work_area.top()));
     Bounds::new(point(x, y), extent)
 }
 
@@ -148,16 +171,19 @@ fn fitted_size(aspect: f32, width: f32, limit: Size<Pixels>) -> Size<Pixels> {
 struct PinView {
     id: u64,
     pin: PreparedPin,
+    initial_scale: f32,
     runtime: Arc<CaptureRuntime>,
     focus: FocusHandle,
-    hovered: bool,
     copying: bool,
+    saving: bool,
     feedback: Option<&'static str>,
+    feedback_seq: u64,
 }
 
 impl PinView {
     fn new(
         pin: PreparedPin,
+        initial_scale: f32,
         owner: Arc<CaptureWindows>,
         runtime: Arc<CaptureRuntime>,
         request: u64,
@@ -167,8 +193,6 @@ impl PinView {
         window.set_window_title("拈来贴图");
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
         cx.on_release(move |view, cx| {
             owner.forget_pin(request);
             for tile in &view.pin.tiles {
@@ -179,12 +203,31 @@ impl PinView {
         Self {
             id: request,
             pin,
+            initial_scale: initial_scale.max(0.5),
             runtime,
             focus,
-            hovered: false,
             copying: false,
+            saving: false,
             feedback: None,
+            feedback_seq: 0,
         }
+    }
+
+    fn show_feedback(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.feedback_seq += 1;
+        let seq = self.feedback_seq;
+        self.feedback = Some(message);
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(PIN_TOAST_DURATION).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.feedback_seq == seq {
+                    this.feedback = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -192,7 +235,6 @@ impl PinView {
             return;
         }
         self.copying = true;
-        self.feedback = None;
         let runtime = Arc::clone(&self.runtime);
         let image = self.pin.image.clone();
         let task = cx.background_executor().spawn(async move {
@@ -208,16 +250,39 @@ impl PinView {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.copying = false;
-                this.feedback = Some(if result.is_ok() {
-                    "已复制"
-                } else {
-                    "复制失败"
-                });
-                cx.notify();
+                this.show_feedback(
+                    if result.is_ok() {
+                        "已复制"
+                    } else {
+                        "复制失败"
+                    },
+                    cx,
+                );
             });
         })
         .detach();
-        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        let exporter = Arc::clone(&self.runtime.file_exporter);
+        let png = Arc::clone(&self.pin.image.png_bytes);
+        let task = prompt_save_png(exporter, png, cx);
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(true) => this.show_feedback("已保存", cx),
+                    Ok(false) => {}
+                    Err(_) => this.show_feedback("保存失败", cx),
+                }
+            });
+        })
+        .detach();
     }
 
     fn resize(&self, factor: f32, window: &mut Window, cx: &Context<Self>) {
@@ -232,12 +297,39 @@ impl PinView {
         window.resize(fitted_size(aspect, width, limit));
     }
 
+    fn reset_size(&self, window: &mut Window, cx: &Context<Self>) {
+        let aspect = self.pin.image.width as f32 / self.pin.image.height as f32;
+        let width = (self.pin.image.width as f32 / self.initial_scale)
+            .max(PIN_MIN_EDGE.max(PIN_MIN_EDGE * aspect));
+        let limit = window
+            .display(cx)
+            .map_or(size(px(1920.0), px(1080.0)), |display| {
+                display.visible_bounds().size
+            });
+        window.resize(fitted_size(aspect, width, limit));
+    }
+
+    fn scroll_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dy = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+        };
+        if dy > 0.0 {
+            self.resize(PIN_WHEEL_ZOOM_FACTOR, window, cx);
+        } else if dy < 0.0 {
+            self.resize(1.0 / PIN_WHEEL_ZOOM_FACTOR, window, cx);
+        }
+        cx.stop_propagation();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "escape" => window.remove_window(),
             "c" if event.keystroke.modifiers.control => self.copy(cx),
+            "s" if event.keystroke.modifiers.control => self.save(cx),
             "+" | "=" => self.resize(1.25, window, cx),
             "-" => self.resize(0.8, window, cx),
+            "0" => self.reset_size(window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -249,13 +341,14 @@ impl Render for PinView {
         let id = self.id;
         let viewport = window.viewport_size();
         let image = &self.pin.image;
-        let controls = self.hovered || window.is_window_active();
         let (sx, sy) = (
             viewport.width.as_f32() / image.width as f32,
             viewport.height.as_f32() / image.height as f32,
         );
         let fill = cx.theme().background;
-        let radius = design_tokens(cx).button_radius;
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let radius = design_tokens(cx).chip_radius;
         let tiles = self.pin.tiles.iter().enumerate().map(|(i, tile)| {
             let rect = tile.bounds;
             img(Arc::clone(&tile.image))
@@ -268,6 +361,10 @@ impl Render for PinView {
                 .object_fit(ObjectFit::Fill)
                 .with_fallback(|| div().child("贴图无法显示").into_any_element())
         });
+        let weak = cx.entity().downgrade();
+        let copying = self.copying;
+        let saving = self.saving;
+
         div()
             .id(("desktop-pin", id))
             .role(Role::Group)
@@ -277,10 +374,12 @@ impl Render for PinView {
             .bg(fill)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
-            .on_hover(cx.listener(|this, hovered, _, cx| {
-                this.hovered = *hovered;
-                cx.notify();
-            }))
+            .on_scroll(cx.listener(Self::scroll_wheel))
+            // Consume right mouse-up over the caption drag region so Windows never opens its
+            // native system titlebar menu on top of our GPUI context menu.
+            .on_mouse_up(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .id("pin-drag")
@@ -289,56 +388,62 @@ impl Render for PinView {
                     .window_control_area(WindowControlArea::Drag)
                     .children(tiles),
             )
-            .when(controls, |view| {
+            .when_some(self.feedback, |view, message| {
                 view.child(
                     div()
-                        .id("pin-controls")
-                        .role(Role::Toolbar)
+                        .id("pin-feedback")
                         .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .gap_1()
-                        .max_w_full()
-                        .block_mouse_except_scroll()
+                        .left(px(8.0))
+                        .bottom(px(8.0))
+                        .px_2p5()
+                        .py_1()
                         .rounded(px(radius))
-                        .bg(fill)
-                        .children(
-                            self.feedback
-                                .map(|message| div().text_xs().p_1().child(message)),
-                        )
-                        .child(
-                            ghost_button("pin-copy", "复制", cx)
-                                .small()
-                                .disabled(self.copying)
-                                .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
-                        )
-                        .child(
-                            ghost_button("pin-decrease", "−", cx)
-                                .small()
-                                .accessibility_label("缩小")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.resize(0.8, window, cx)),
-                                ),
-                        )
-                        .child(
-                            ghost_button("pin-increase", "+", cx)
-                                .small()
-                                .accessibility_label("放大")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.resize(1.25, window, cx)
-                                    }),
-                                ),
-                        )
-                        .child(
-                            ghost_button("pin-close", "关闭", cx)
-                                .small()
-                                .on_click(cx.listener(|_, _, window, _| window.remove_window())),
-                        ),
+                        .bg(fill.opacity(0.92))
+                        .border_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(fg)
+                        .child(message),
                 )
             })
+            .context_menu(move |menu, _, _| {
+                let weak_copy = weak.clone();
+                let weak_save = weak.clone();
+                let weak_in = weak.clone();
+                let weak_out = weak.clone();
+                let weak_reset = weak.clone();
+                menu.min_w(px(150.0))
+                    .item(PopupMenuItem::new("复制图片").disabled(copying).on_click(
+                        move |_, _, cx| {
+                            let _ = weak_copy.update(cx, |this, cx| this.copy(cx));
+                        },
+                    ))
+                    .item(PopupMenuItem::new("另存为 PNG…").disabled(saving).on_click(
+                        move |_, _, cx| {
+                            let _ = weak_save.update(cx, |this, cx| this.save(cx));
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new("放大").on_click(move |_, window, cx| {
+                        let _ = weak_in.update(cx, |this, cx| this.resize(1.25, window, cx));
+                    }))
+                    .item(PopupMenuItem::new("缩小").on_click(move |_, window, cx| {
+                        let _ = weak_out.update(cx, |this, cx| this.resize(0.8, window, cx));
+                    }))
+                    .item(
+                        PopupMenuItem::new("实际大小 (100%)").on_click(move |_, window, cx| {
+                            let _ = weak_reset.update(cx, |this, cx| this.reset_size(window, cx));
+                        }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("关闭贴图")
+                            .danger()
+                            .on_click(move |_, window, _| {
+                                window.remove_window();
+                            }),
+                    )
+            })
+            .occlude(true)
     }
 }

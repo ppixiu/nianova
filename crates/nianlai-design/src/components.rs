@@ -332,6 +332,11 @@ pub fn resolve_plugin_icon(icon_key: Option<&str>) -> LucideIconName {
     }
 }
 
+/// Renders a bundled monochrome Lucide icon for `icon_key` without a tile container.
+pub fn plugin_icon(icon_key: Option<&str>, icon_px: f32, icon_color: Hsla) -> Icon {
+    plugin_icon_element(resolve_plugin_icon(icon_key), icon_px, icon_color)
+}
+
 fn plugin_icon_element(icon_name: LucideIconName, icon_px: f32, icon_color: Hsla) -> Icon {
     // Load from the embedded subset so plugin icons still render when the host registers
     // `gpui_kit::assets::Assets` instead of `AllAssets`.

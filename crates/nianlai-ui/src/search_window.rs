@@ -330,6 +330,8 @@ pub struct SearchView {
 impl SearchView {
     pub fn new(
         controller: UiController,
+        initial_mode: SearchMode,
+        initial_target_phys: PhysRect,
         window: &mut Window,
         cx: &mut Context<Self>,
         allow_blur_hide: bool,
@@ -363,13 +365,22 @@ impl SearchView {
                 ?actual,
                 "SearchWindow created"
             );
-            // Defer Win32 ShowWindow/SetForegroundWindow/SetFocus outside GPUI's App borrow.
+            // Defer Win32 exact positioning and focus outside GPUI's App borrow so mixed-DPI
+            // WM_DPICHANGED scaling cannot shrink or distort the initial Quick Search window.
             cx.spawn(async move |_, cx| {
+                let should_place = weak
+                    .read_with(cx, |this, _| this.visible && this.anim.is_none())
+                    .unwrap_or(false);
+                if !should_place {
+                    return;
+                }
+                let _ = PlatformWindow::set_window_bounds_phys_exact(h, initial_target_phys, true);
                 let fg_ok = PlatformWindow::force_foreground(h);
                 tracing::debug!(
                     hwnd = format_args!("0x{h:x}"),
                     fg_ok,
-                    "SearchWindow deferred force_foreground"
+                    ?initial_target_phys,
+                    "SearchWindow deferred positioning and force_foreground"
                 );
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
@@ -438,7 +449,7 @@ impl SearchView {
         let mut view = Self {
             controller,
             hwnd,
-            mode: SearchMode::Quick,
+            mode: initial_mode,
             input_state,
             rename_input_state,
             rename_target: None,
@@ -498,10 +509,20 @@ impl SearchView {
         self.visible
     }
 
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(
+        &mut self,
+        force_mode: Option<SearchMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let t0 = Instant::now();
         self.visible = true;
         self.shown_at = t0;
+        self.anim = None;
+        self.anim_gen = self.anim_gen.wrapping_add(1);
+        if let Some(mode) = force_mode {
+            self.mode = mode;
+        }
         self.status_message = (!self.controller.os_hotkey_errors().is_empty())
             .then(|| HOTKEY_OCCUPIED_STATUS_MSG.to_owned());
         self.preview_active = read_preview_active(self.controller.services());
@@ -513,19 +534,30 @@ impl SearchView {
             input_for_frame.update(cx, |state, cx| state.focus(window, cx));
         });
         if let Some(h) = self.hwnd {
+            let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_cursor();
+            let (quick, full) = compute_search_rects(work, dpi);
+            let target_phys = match self.mode {
+                SearchMode::Quick => quick,
+                SearchMode::Full => full,
+            };
             let win_handle = window.window_handle();
             let weak = cx.entity().downgrade();
-            // Defer Win32 ShowWindow/SetForegroundWindow/SetFocus outside GPUI's App borrow.
+            // Defer Win32 move/resize + ShowWindow/SetForegroundWindow outside GPUI's App borrow
+            // so warm re-show follows the mouse's current monitor with exact physical dimensions.
             cx.spawn(async move |_, cx| {
-                let should_show = weak.read_with(cx, |this, _| this.visible).unwrap_or(false);
+                let should_show = weak
+                    .read_with(cx, |this, _| this.visible && this.anim.is_none())
+                    .unwrap_or(false);
                 if !should_show {
                     return;
                 }
+                let _ = PlatformWindow::set_window_bounds_phys_exact(h, target_phys, true);
                 let fg_ok = PlatformWindow::force_foreground(h);
                 tracing::debug!(
                     hwnd = format_args!("0x{h:x}"),
                     fg_ok,
-                    "SearchWindow warm show deferred force_foreground"
+                    ?target_phys,
+                    "SearchWindow warm show deferred positioning and force_foreground"
                 );
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
@@ -708,8 +740,12 @@ impl SearchView {
                 if !still_valid {
                     return;
                 }
-                PlatformWindow::set_window_bounds_phys(step.hwnd, step.rect, step.ensure_topmost);
                 if step.done {
+                    let _ = PlatformWindow::set_window_bounds_phys_exact(
+                        step.hwnd,
+                        step.rect,
+                        step.ensure_topmost,
+                    );
                     let actual = PlatformWindow::get_window_rect_phys(step.hwnd);
                     tracing::info!(
                         target = ?step.target_mode,
@@ -718,6 +754,12 @@ impl SearchView {
                         max_gap_ms = format_args!("{:.1}", step.max_gap_ms),
                         final_rect = ?actual,
                         "SearchWindow bounds animation done"
+                    );
+                } else {
+                    PlatformWindow::set_window_bounds_phys(
+                        step.hwnd,
+                        step.rect,
+                        step.ensure_topmost,
                     );
                 }
                 let _ = win_handle.update(cx, |_, window, cx| {

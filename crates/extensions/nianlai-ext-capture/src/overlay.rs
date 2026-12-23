@@ -28,8 +28,8 @@ use crate::ui::{CaptureWindows, ExportDestination, ExportResult, dpi_scale, poin
 use crate::{Annotation, CaptureRuntime, Editor, selection_from_drag};
 
 const TILE_EDGE: usize = 2048;
-const TOOLBAR_WIDTH: f32 = 474.0;
-const TOOLBAR_HEIGHT: f32 = 42.0;
+const TOOLBAR_BASE_WIDTH: f32 = 620.0;
+const TOOLBAR_ROW_HEIGHT: f32 = 34.0;
 const MAX_EDIT_ANNOTATIONS: usize = 256;
 const MAX_BRUSH_POINTS: usize = 8192;
 
@@ -81,6 +81,7 @@ impl OverlaySession {
                     }
                     (edit.revision, edit.editor.clone())
                 };
+                let selection = editor.as_ref().map(Editor::selection);
                 let desktop = Arc::clone(&session.desktop);
                 let rendered = cx
                     .background_executor()
@@ -110,6 +111,7 @@ impl OverlaySession {
                     }
                     edit.preview_running = false;
                     edit.preview_revision = revision;
+                    edit.preview_selection = selection;
                     let replacement = match rendered {
                         Ok(images) => images,
                         Err(error) => {
@@ -251,6 +253,7 @@ pub(crate) struct OverlayEdit {
     redo_depth: usize,
     revision: u64,
     preview_revision: u64,
+    preview_selection: Option<ScreenRect>,
     preview: Vec<PlacedImage>,
     preview_running: bool,
     closed: bool,
@@ -411,6 +414,12 @@ impl OverlayView {
             close_owner.close_overlay(Some(id), cx);
             false
         });
+        cx.on_release(|view: &mut Self, cx| {
+            for tile in &view.images {
+                cx.drop_image(Arc::clone(&tile.image), None);
+            }
+        })
+        .detach();
         Self {
             owner,
             session,
@@ -599,11 +608,19 @@ impl Render for OverlayView {
             drag.annotation(selection)
                 .map(|annotation| (selection, annotation))
         });
-        let preview = if edit.preview_revision == edit.revision {
+        // Retain the latest rendered preview for the same selection while background rasterization
+        // catches up, avoiding a blank flash of existing annotations after every stroke or edit.
+        let preview = if editor.is_some_and(|e| !e.annotations().is_empty())
+            && edit.preview_selection == editor.map(Editor::selection)
+        {
             edit.preview.clone()
         } else {
             Vec::new()
         };
+        let text_marker = edit
+            .text_at
+            .filter(|(mon, _)| *mon == monitor.id)
+            .and_then(|(_, origin)| editor.map(|e| (e.selection(), origin)));
         let tool = edit.tool;
         let busy = edit.busy.is_some();
         let typing = edit.text_at.is_some();
@@ -629,6 +646,9 @@ impl Render for OverlayView {
                 }
                 if let Some((selection, ref annotation)) = draft {
                     paint_draft(selection, annotation, monitor, bounds, window);
+                }
+                if let Some((selection, origin)) = text_marker {
+                    paint_text_marker(selection, origin, monitor, bounds, window);
                 }
                 paint_shade(visible_selection, monitor, bounds, accent, window);
                 let motion = view.clone();
@@ -695,14 +715,19 @@ impl OverlayView {
         let border = cx.theme().border;
         let fg = cx.theme().foreground;
         let toolbar_size = window.viewport_size();
+        let font_scale = (f32::from(cx.theme().font_size) / 14.0).clamp(0.85, 1.85);
         let max_width = (toolbar_size.width.as_f32() - 16.0).max(1.0);
-        let width = TOOLBAR_WIDTH.min(max_width);
+        let ideal_width = TOOLBAR_BASE_WIDTH * font_scale;
+        let width = ideal_width.min(max_width);
+        let wrapped_rows = (ideal_width / width).ceil().max(1.0);
         let coords = logical_bounds(selection, monitor, point(px(0.0), px(0.0)));
         let x = (coords.center().x.as_f32() - width / 2.0)
             .clamp(8.0, (max_width - width + 8.0).max(8.0));
-        let height = TOOLBAR_HEIGHT
-            + if typing || feedback.is_some() {
-                37.0
+        let height = wrapped_rows * (TOOLBAR_ROW_HEIGHT * font_scale)
+            + 12.0
+            + if typing { 42.0 * font_scale } else { 0.0 }
+            + if feedback.is_some() {
+                28.0 * font_scale
             } else {
                 0.0
             };
@@ -927,11 +952,25 @@ fn paint_draft(
                 window.paint_quad(outline(Bounds::new(top, area), color, BorderStyle::Solid));
             }
             Annotation::Arrow { start, end } => {
-                let mut path = PathBuilder::stroke(px(3.0 / scale));
-                path.move_to(to_pixel(*start));
-                path.line_to(to_pixel(*end));
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, color);
+                let (a, b) = (start.x as f32, start.y as f32);
+                let (x, y) = (end.x as f32, end.y as f32);
+                let dx = x - a;
+                let dy = y - b;
+                let length = dx.hypot(dy);
+                if length > 0.0 {
+                    let head = (length * 0.42).min(12.0);
+                    let (ux, uy) = (dx / length * head, dy / length * head);
+                    let to_f32 =
+                        |px_x: f32, px_y: f32| origin + point(px(px_x / scale), px(px_y / scale));
+                    let mut path = PathBuilder::stroke(px(3.0 / scale));
+                    path.move_to(to_f32(a, b));
+                    path.line_to(to_f32(x, y));
+                    path.move_to(to_f32(x - ux - uy * 0.55, y - uy + ux * 0.55));
+                    path.line_to(to_f32(x, y));
+                    path.line_to(to_f32(x - ux + uy * 0.55, y - uy - ux * 0.55));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
                 }
             }
             Annotation::Brush { points } => {
@@ -949,6 +988,27 @@ fn paint_draft(
             Annotation::Text { .. } => {}
         },
     );
+}
+
+fn paint_text_marker(
+    selection: ScreenRect,
+    text_origin: ScreenPoint,
+    monitor: ScreenMonitor,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let origin = logical_bounds(selection, monitor, bounds.origin).origin;
+    let scale = dpi_scale(monitor);
+    let caret_origin = origin
+        + point(
+            px(text_origin.x as f32 / scale),
+            px(text_origin.y as f32 / scale),
+        );
+    let clip = logical_bounds(selection, monitor, bounds.origin);
+    let caret = Bounds::new(caret_origin, size(px(2.0), px((22.0 / scale).max(14.0))));
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        window.paint_quad(fill(caret, rgb(0xe0655f)));
+    });
 }
 
 #[cfg(test)]

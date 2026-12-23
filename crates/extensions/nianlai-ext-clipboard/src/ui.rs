@@ -151,9 +151,17 @@ impl WindowSlotFactory for ClipboardWindowFactory {
             .clipboard
             .as_ref()
             .and_then(|c| c.capture_foreground_window());
-        let work_rect = ctx.window_actions.active_monitor_bounds();
-        let bounds = compute_popup_bounds(work_rect);
-        let display_id = work_rect.and_then(|r| ctx.window_actions.display_id_for_rect(&r, cx));
+        let placement =
+            ctx.window_actions
+                .cursor_popup_placement(POPUP_WIDTH_DP, POPUP_HEIGHT_DP, cx);
+        let (bounds, display_id, physical_bounds) = if let Some(p) = placement {
+            (p.logical_bounds, p.display_id, Some(p.physical_bounds))
+        } else {
+            let work_rect = ctx.window_actions.active_monitor_bounds();
+            let bounds = compute_popup_bounds(work_rect);
+            let display_id = work_rect.and_then(|r| ctx.window_actions.display_id_for_rect(&r, cx));
+            (bounds, display_id, None)
+        };
 
         let options = WindowOptions {
             kind: WindowKind::PopUp,
@@ -183,7 +191,11 @@ impl WindowSlotFactory for ClipboardWindowFactory {
                 let actions_view = Arc::clone(&window_actions);
                 let hint_view = hotkey_hint.clone();
                 open_window(options, cx, move |window, cx| {
-                    actions_view.force_foreground_window(window, cx);
+                    if let Some(phys) = physical_bounds {
+                        actions_view.place_and_focus_window(window, phys, true, cx);
+                    } else {
+                        actions_view.force_foreground_window(window, cx);
+                    }
                     cx.new(|cx| {
                         ClipboardView::new(
                             svc_view,
@@ -1020,6 +1032,7 @@ impl Render for ClipboardView {
             }))
             .child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .px_4()
                     .py_3()
@@ -1059,6 +1072,9 @@ impl Render for ClipboardView {
             )
             .child(
                 div()
+                    .relative()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -1067,6 +1083,7 @@ impl Render for ClipboardView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .px_4()
                     .py_2()

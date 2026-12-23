@@ -423,7 +423,7 @@ fn describe_contributions_and_all_hotkey_slots_with_disabled_plugin() {
 
     assert!(active_slot.extension_enabled);
     assert_eq!(active_slot.extension_name, "启用插件");
-    assert_eq!(active_slot.conflict_with.as_deref(), Some("禁用插件热键"));
+    assert_eq!(active_slot.conflict_with, None);
 
     assert!(!disabled_slot.extension_enabled);
     assert_eq!(disabled_slot.extension_name, "已禁用插件");

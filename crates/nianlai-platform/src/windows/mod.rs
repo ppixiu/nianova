@@ -52,12 +52,12 @@ use windows_sys::Win32::UI::Shell::{
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW,
-    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    DestroyIcon, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetIconInfo,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR,
+    LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
+    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     SystemParametersInfoW, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::{GUID, HRESULT};
@@ -377,6 +377,34 @@ impl PlatformWindowShim for WindowsWindowShim {
         ok != 0
     }
 
+    fn set_window_bounds_phys_exact(hwnd: isize, rect: PhysRect, ensure_topmost: bool) -> bool {
+        if rect.w <= 0 || rect.h <= 0 {
+            return false;
+        }
+        // Moving across monitors with different DPIs synchronously delivers WM_DPICHANGED,
+        // during which GPUI applies Windows' scaled suggested_rect. Re-apply after the monitor
+        // DPI settles so the window always reaches exact physical dimensions.
+        for _ in 0..4 {
+            if !Self::set_window_bounds_phys(hwnd, rect, ensure_topmost) {
+                return false;
+            }
+            if let Some(actual) = Self::get_window_rect_phys(hwnd)
+                && actual.x.abs_diff(rect.x) <= 1
+                && actual.y.abs_diff(rect.y) <= 1
+                && actual.w.abs_diff(rect.w) <= 1
+                && actual.h.abs_diff(rect.h) <= 1
+            {
+                return true;
+            }
+        }
+        Self::get_window_rect_phys(hwnd).is_some_and(|actual| {
+            actual.x.abs_diff(rect.x) <= 1
+                && actual.y.abs_diff(rect.y) <= 1
+                && actual.w.abs_diff(rect.w) <= 1
+                && actual.h.abs_diff(rect.h) <= 1
+        })
+    }
+
     fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect> {
         let mut r = RECT {
             left: 0,
@@ -401,7 +429,7 @@ impl PlatformWindowShim for WindowsWindowShim {
         }
         // A move to another monitor may synchronously deliver WM_DPICHANGED.
         // Measure again after GPUI applies the suggested size and new margins.
-        for _ in 0..3 {
+        for _ in 0..4 {
             let Some(client) = window_client_rect_phys(hwnd) else {
                 return false;
             };
@@ -417,7 +445,12 @@ impl PlatformWindowShim for WindowsWindowShim {
                 return false;
             }
         }
-        window_client_rect_phys(hwnd) == Some(desired) && Self::dpi_for_window(hwnd) == dpi
+        window_client_rect_phys(hwnd).is_some_and(|client| {
+            client.x.abs_diff(desired.x) <= 1
+                && client.y.abs_diff(desired.y) <= 1
+                && client.w.abs_diff(desired.w) <= 1
+                && client.h.abs_diff(desired.h) <= 1
+        })
     }
 
     /// Shows and focuses a utility window without injecting a synthetic `VK_MENU` keystroke.
@@ -493,6 +526,27 @@ impl PlatformWindowShim for WindowsWindowShim {
     fn monitor_work_area_and_dpi_for_point(x: i32, y: i32) -> (PhysRect, u32) {
         let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
         monitor_work_and_dpi(monitor)
+    }
+
+    fn monitor_work_area_and_dpi_for_cursor() -> (PhysRect, u32) {
+        if let Some((x, y)) = Self::cursor_position_phys() {
+            return Self::monitor_work_area_and_dpi_for_point(x, y);
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            return Self::monitor_work_area_and_dpi_for_hwnd(fg as isize);
+        }
+        Self::monitor_work_area_and_dpi_for_point(0, 0)
+    }
+
+    fn cursor_position_phys() -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
+    }
+
+    fn monitor_id_for_point(x: i32, y: i32) -> Option<u64> {
+        let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        (!monitor.is_null()).then_some(monitor as usize as u64)
     }
 
     fn primary_work_area() -> PhysRect {

@@ -55,9 +55,7 @@ pub(crate) fn render_hotkey_slot_card(
     let card_id = SharedString::from(format!("{id_prefix}-card-{idx}"));
     let label_id = SharedString::from(format!("{id_prefix}-label-{idx}"));
     let meta_id = SharedString::from(format!("{id_prefix}-meta-{idx}"));
-    let conflict_id = SharedString::from(format!("{id_prefix}-conflict-{idx}"));
-    let os_err_badge_id = SharedString::from(format!("{id_prefix}-oserr-badge-{idx}"));
-    let os_err_detail_id = SharedString::from(format!("{id_prefix}-oserr-detail-{idx}"));
+    let status_badge_id = SharedString::from(format!("{id_prefix}-status-{idx}"));
     let retry_id = SharedString::from(format!("{id_prefix}-retry-{idx}"));
     let edit_id = SharedString::from(format!("{id_prefix}-edit-{idx}"));
     let reset_id = SharedString::from(format!("{id_prefix}-reset-{idx}"));
@@ -81,14 +79,73 @@ pub(crate) fn render_hotkey_slot_card(
     let id_for_reset = slot.id.clone();
     let id_for_retry = slot.id.clone();
     let default_display = slot.default.display();
-    let active_os_error = if enabled && !is_capturing {
-        os_error
+    let has_os_error = enabled && !is_capturing && os_error.is_some();
+
+    // Render at most one concise status badge per slot to keep the row clean and scannable.
+    let status_pill: Option<AnyElement> = if !enabled {
+        let text = match slot.conflict_with {
+            Some(owner) => format!("已停用 · 启用后与「{owner}」冲突"),
+            None => "已停用".to_owned(),
+        };
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(tokens.chip_radius))
+                .bg(theme.muted.opacity(0.65))
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    Label::new(text)
+                        .id(status_badge_id)
+                        .text_xs()
+                        .text_color(muted),
+                )
+                .into_any_element(),
+        )
+    } else if let Some(owner) = slot.conflict_with {
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(tokens.chip_radius))
+                .bg(danger.opacity(0.12))
+                .border_1()
+                .border_color(danger.opacity(0.32))
+                .child(
+                    Label::new(format!("与「{owner}」冲突"))
+                        .id(status_badge_id)
+                        .text_xs()
+                        .text_color(danger),
+                )
+                .into_any_element(),
+        )
+    } else if has_os_error {
+        Some(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded(px(tokens.chip_radius))
+                .bg(danger.opacity(0.12))
+                .border_1()
+                .border_color(danger.opacity(0.32))
+                .child(
+                    Label::new("已被占用")
+                        .id(status_badge_id)
+                        .text_xs()
+                        .text_color(danger),
+                )
+                .into_any_element(),
+        )
     } else {
         None
     };
 
     let key_badge = if is_capturing {
-        status_badge("请按下新快捷键（Esc 取消）", cx).into_any_element()
+        status_badge("按下新键（Esc 取消）", cx).into_any_element()
     } else {
         div()
             .when(!enabled, |el| el.opacity(0.6))
@@ -115,11 +172,9 @@ pub(crate) fn render_hotkey_slot_card(
             .into_any_element()
     };
 
-    let os_err_detail = active_os_error.clone();
     card.child(
         div()
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_3()
@@ -142,82 +197,39 @@ pub(crate) fn render_hotkey_slot_card(
                                     .text_sm()
                                     .text_color(if enabled { fg } else { muted }),
                             )
-                            .when(!enabled, |el| {
-                                el.child(status_badge("已停用 · 未占用按键", cx))
-                            })
-                            .when_some(slot.conflict_with, |el, owner| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(tokens.chip_radius))
-                                        .bg(danger.opacity(0.14))
-                                        .border_1()
-                                        .border_color(danger.opacity(0.35))
-                                        .child(
-                                            Label::new(format!("冲突：{owner}"))
-                                                .id(conflict_id)
-                                                .text_xs()
-                                                .text_color(danger),
-                                        ),
-                                )
-                            })
-                            .when(active_os_error.is_some(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded(px(tokens.chip_radius))
-                                        .bg(danger.opacity(0.14))
-                                        .border_1()
-                                        .border_color(danger.opacity(0.35))
-                                        .child(
-                                            Label::new("占用/注册失败")
-                                                .id(os_err_badge_id)
-                                                .text_xs()
-                                                .text_color(danger),
-                                        ),
-                                )
-                            }),
+                            .when_some(status_pill, |el, pill| el.child(pill)),
                     )
                     .child(
-                        Label::new(format!(
-                            "插件：{} · 默认：{}",
-                            slot.extension_name, default_display
-                        ))
-                        .id(meta_id)
-                        .text_xs()
-                        .text_color(muted),
-                    )
-                    .when_some(os_err_detail, |el, err| {
-                        el.child(
-                            Label::new(format!("可能被系统或其他程序占用：{err}"))
-                                .id(os_err_detail_id)
-                                .text_xs()
-                                .text_color(danger)
-                                .whitespace_normal(),
-                        )
-                    }),
+                        Label::new(format!("默认：{default_display}"))
+                            .id(meta_id)
+                            .text_xs()
+                            .text_color(muted),
+                    ),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(key_badge)
-                    .when(active_os_error.is_some(), |el| {
-                        el.child(tonal_button(retry_id, "重新注册", cx).small().on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.retry_hotkey(&id_for_retry, cx);
-                            }),
-                        ))
+                    .when(has_os_error, |el| {
+                        el.child(
+                            tonal_button(retry_id, "重试", cx)
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_hotkey(&id_for_retry, cx);
+                                })),
+                        )
                     })
                     .when(!is_capturing && is_modified, |el| {
-                        el.child(ghost_button(reset_id, "恢复默认", cx).small().on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.reset_hotkey(&id_for_reset, cx);
-                            }),
-                        ))
+                        el.child(
+                            ghost_button(reset_id, "默认", cx)
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reset_hotkey(&id_for_reset, cx);
+                                })),
+                        )
                     })
                     .child(action_btn),
             ),

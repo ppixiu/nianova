@@ -396,9 +396,37 @@ fn window_slot_context_and_platform_actions_smoke() {
 fn compute_tray_popover_height_scales_and_caps_at_four_entries() {
     use tray_popover::{POPOVER_HEIGHT_DP, compute_tray_popover_height};
 
+    // 2-column grid: 2 built-in entries + official entries (1 row = 322, 2 rows = 378, 3 rows = 434).
     assert_eq!(compute_tray_popover_height(0), POPOVER_HEIGHT_DP);
-    assert_eq!(compute_tray_popover_height(1), 360.0);
-    assert_eq!(compute_tray_popover_height(2), 400.0);
-    assert_eq!(compute_tray_popover_height(4), 480.0);
-    assert_eq!(compute_tray_popover_height(10), 480.0);
+    assert_eq!(compute_tray_popover_height(1), 378.0);
+    assert_eq!(compute_tray_popover_height(2), 378.0);
+    assert_eq!(compute_tray_popover_height(3), 434.0);
+    assert_eq!(compute_tray_popover_height(4), 434.0);
+    assert_eq!(compute_tray_popover_height(10), 434.0);
+}
+
+#[test]
+fn format_hotkey_error_zh_strips_english_platform_codes() {
+    use nianlai_ext_sdk::NianlaiError;
+    use runtime::format_hotkey_error_zh;
+
+    for err in [
+        NianlaiError::Platform(
+            "failed to register hotkey Alt+A: HotKey already registered (os error 1409)".into(),
+        ),
+        NianlaiError::InvalidInput("unsupported hotkey key \"Comma\": parse error".into()),
+        NianlaiError::Conflict("hotkey Alt+A conflicts with 截图".into()),
+        NianlaiError::NotFound("hotkey binding not found".into()),
+    ] {
+        let msg = format_hotkey_error_zh(&err);
+        assert!(!msg.is_empty());
+        assert!(
+            !msg.contains("failed")
+                && !msg.contains("HotKey")
+                && !msg.contains("os error")
+                && !msg.contains("unsupported")
+                && !msg.contains("platform"),
+            "unexpected English error text in user message: {msg}"
+        );
+    }
 }

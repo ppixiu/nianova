@@ -1,14 +1,16 @@
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
-use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{GenericImageView as _, ImageDecoder, ImageFormat, ImageReader, Limits};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use nianlai_ext_sdk::{
     HostFileReader, MAX_CAPTURE_PIXELS, NianlaiError, Result, ScreenPoint, ScreenRect,
     ScreenSnapshot,
 };
+use parking_lot::Mutex;
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8,
     Stroke, Transform,
@@ -105,16 +107,24 @@ pub fn load_image_png(reader: &dyn HostFileReader, path: &Path) -> Result<Captur
         height,
     }
     .checked_capture_pixels()?;
-    let profile = decoder.icc_profile().map_err(image_error)?;
-    let decoded = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+    let (width, height) = decoded.dimensions();
     let rgba = match profile {
         None => decoded.into_rgba8().into_raw(),
-        Some(profile) => convert_profile(decoded, &profile)?,
+        // Fall back to standard sRGB RGBA8 if an embedded ICC profile is CMYK or unsupported.
+        Some(profile) => {
+            convert_profile(&decoded, &profile).unwrap_or_else(|_| decoded.into_rgba8().into_raw())
+        }
     };
     encode_png(width, height, &rgba)
 }
 
-fn convert_profile(decoded: image::DynamicImage, profile: &[u8]) -> Result<Vec<u8>> {
+fn convert_profile(decoded: &image::DynamicImage, profile: &[u8]) -> Result<Vec<u8>> {
     let source = ColorProfile::new_from_slice(profile).map_err(image_error)?;
     let destination = ColorProfile::new_srgb();
     if source.color_space == DataColorSpace::Gray {
@@ -127,7 +137,7 @@ fn convert_profile(decoded: image::DynamicImage, profile: &[u8]) -> Result<Vec<u
                 TransformOptions::default(),
             )
             .map_err(image_error)?;
-        let gray = decoded.into_luma_alpha8().into_raw();
+        let gray = decoded.to_luma_alpha8().into_raw();
         let mut rgba = vec![0; width as usize * height as usize * 4];
         transform.transform(&gray, &mut rgba).map_err(image_error)?;
         return Ok(rgba);
@@ -138,7 +148,7 @@ fn convert_profile(decoded: image::DynamicImage, profile: &[u8]) -> Result<Vec<u
     let transform = source
         .create_in_place_transform_8bit(Layout::Rgba, &destination, TransformOptions::default())
         .map_err(image_error)?;
-    let mut rgba = decoded.into_rgba8().into_raw();
+    let mut rgba = decoded.to_rgba8().into_raw();
     transform.transform(&mut rgba).map_err(image_error)?;
     Ok(rgba)
 }
@@ -445,71 +455,70 @@ fn text_layer(clip: ScreenRect, origin: ScreenPoint, value: &str) -> Result<Opti
     {
         return Ok(None);
     }
-    // Keep system font and glyph lookup caches on the worker that renders text.
-    thread_local! {
-        static FONTS: std::cell::RefCell<(FontSystem, SwashCache)> =
-            std::cell::RefCell::new((FontSystem::new(), SwashCache::new()));
-    }
-    FONTS.with(|pair| {
-        let (fonts, cache) = &mut *pair.borrow_mut();
-        let mut buffer = Buffer::new(fonts, Metrics::new(TEXT_SIZE, TEXT_LINE_HEIGHT));
-        buffer.set_size(
-            Some((right_edge(clip) - i64::from(origin.x)) as f32),
-            Some((bottom_edge(clip) - i64::from(origin.y)) as f32),
-        );
-        buffer.set_text(value, &Attrs::new(), Shaping::Advanced, None);
+    // Share one process-wide font database and glyph cache across background worker threads
+    // so system fonts are scanned once instead of once per executor thread.
+    static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
+    let mut guard = FONTS
+        .get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
+        .lock();
+    let (fonts, cache) = &mut *guard;
+    let mut buffer = Buffer::new(fonts, Metrics::new(TEXT_SIZE, TEXT_LINE_HEIGHT));
+    buffer.set_size(
+        Some((right_edge(clip) - i64::from(origin.x)) as f32),
+        Some((bottom_edge(clip) - i64::from(origin.y)) as f32),
+    );
+    buffer.set_text(value, &Attrs::new(), Shaping::Advanced, None);
 
-        let [r, g, b] = ANNOTATION_COLOR;
-        let color = Color::rgb(r, g, b);
-        // Measure actual glyph coverage before allocating a clipped annotation texture.
-        let mut measured: Option<(i64, i64, i64, i64)> = None;
-        let glyph_rect = |x: i32, y: i32, width: u32, height: u32| {
-            let x = i64::from(origin.x) + i64::from(x);
-            let y = i64::from(origin.y) + i64::from(y);
-            from_edges(
-                x.max(i64::from(clip.x)),
-                y.max(i64::from(clip.y)),
-                (x + i64::from(width)).min(right_edge(clip)),
-                (y + i64::from(height)).min(bottom_edge(clip)),
-            )
+    let [r, g, b] = ANNOTATION_COLOR;
+    let color = Color::rgb(r, g, b);
+    // Measure actual glyph coverage before allocating a clipped annotation texture.
+    let mut measured: Option<(i64, i64, i64, i64)> = None;
+    let glyph_rect = |x: i32, y: i32, width: u32, height: u32| {
+        let x = i64::from(origin.x) + i64::from(x);
+        let y = i64::from(origin.y) + i64::from(y);
+        from_edges(
+            x.max(i64::from(clip.x)),
+            y.max(i64::from(clip.y)),
+            (x + i64::from(width)).min(right_edge(clip)),
+            (y + i64::from(height)).min(bottom_edge(clip)),
+        )
+    };
+    buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
+        let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
+            return;
         };
-        buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
-            let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
-                return;
-            };
-            let (x, y, end_x, end_y) = (
-                i64::from(glyph.x),
-                i64::from(glyph.y),
-                right_edge(glyph),
-                bottom_edge(glyph),
-            );
-            measured = Some(measured.map_or((x, y, end_x, end_y), |(l, t, r, b)| {
-                (l.min(x), t.min(y), r.max(end_x), b.max(end_y))
-            }));
-        });
-        let Some(bounds) = measured.and_then(|(l, t, r, b)| from_edges(l, t, r, b)) else {
-            return Ok(None);
+        let (x, y, end_x, end_y) = (
+            i64::from(glyph.x),
+            i64::from(glyph.y),
+            right_edge(glyph),
+            bottom_edge(glyph),
+        );
+        measured = Some(measured.map_or((x, y, end_x, end_y), |(l, t, r, b)| {
+            (l.min(x), t.min(y), r.max(end_x), b.max(end_y))
+        }));
+    });
+    let Some(bounds) = measured.and_then(|(l, t, r, b)| from_edges(l, t, r, b)) else {
+        return Ok(None);
+    };
+    let mut bitmap = pixmap(bounds.width, bounds.height)?;
+    buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
+        let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
+            return;
         };
-        let mut bitmap = pixmap(bounds.width, bounds.height)?;
-        buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
-            let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
-                return;
-            };
-            let [r, g, b, a] = pixel.as_rgba();
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(r, g, b, a);
-            if let Some(rect) = tiny_skia::Rect::from_xywh(
-                (glyph.x - bounds.x) as f32,
-                (glyph.y - bounds.y) as f32,
-                glyph.width as f32,
-                glyph.height as f32,
-            ) {
-                bitmap.fill_rect(rect, &paint, Transform::identity(), None);
-            }
-        });
-        Ok(Some(Layer {
-            bounds,
-            pixmap: bitmap,
-        }))
-    })
+        let [r, g, b, a] = pixel.as_rgba();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, a);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(
+            (glyph.x - bounds.x) as f32,
+            (glyph.y - bounds.y) as f32,
+            glyph.width as f32,
+            glyph.height as f32,
+        ) {
+            bitmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    });
+    Ok(Some(Layer {
+        bounds,
+        pixmap: bitmap,
+    }))
 }

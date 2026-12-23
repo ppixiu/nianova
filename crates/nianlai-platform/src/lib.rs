@@ -36,8 +36,8 @@ pub use traits::{
 };
 pub use tray::TrayBackend;
 pub use types::{
-    HotkeyEvent, LogicalRect, PhysRect, TrayEvent, TrayMouseButton, compute_search_rects,
-    compute_tray_popover_rect, dp_to_px, phys_to_logical,
+    HotkeyEvent, LogicalRect, PhysRect, TrayEvent, TrayMouseButton, compute_cursor_popup_rect,
+    compute_search_rects, compute_tray_popover_rect, dp_to_px, phys_to_logical,
 };
 pub use usn::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
@@ -205,6 +205,45 @@ mod tests {
         let fallback = compute_tray_popover_rect(None, work, 96, 300.0, 360.0);
         assert_eq!(fallback.x, 1920 - 300 - 8);
         assert_eq!(fallback.y, 1040 - 360 - 8);
+    }
+
+    #[test]
+    fn compute_cursor_popup_rect_anchors_near_cursor_and_retreats_from_edges() {
+        let work = PhysRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+
+        // Mid-screen: opens 8dp below-right of the cursor.
+        let mid = compute_cursor_popup_rect(Some((400, 200)), work, 96, 540.0, 620.0);
+        assert_eq!(mid.w, 540);
+        assert_eq!(mid.h, 620);
+        assert_eq!(mid.x, 408);
+        assert_eq!(mid.y, 208);
+
+        // Near bottom-right edge: flips left/above cursor and stays strictly inside work area.
+        let edge = compute_cursor_popup_rect(Some((1880, 1000)), work, 96, 540.0, 620.0);
+        assert_eq!(edge.w, 540);
+        assert_eq!(edge.h, 620);
+        assert!(edge.x >= work.x + 12 && edge.x + edge.w <= work.x + work.w - 12);
+        assert!(edge.y >= work.y + 12 && edge.y + edge.h <= work.y + work.h - 12);
+        assert_eq!(edge.x, 1880 - 540 - 8);
+        assert_eq!(edge.y, 1000 - 620 - 8);
+
+        // External 150% DPI monitor with negative virtual coordinates: exact physical scaling.
+        let ext_work = PhysRect {
+            x: -2560,
+            y: 0,
+            w: 2560,
+            h: 1400,
+        };
+        let ext = compute_cursor_popup_rect(Some((-100, 1300)), ext_work, 144, 540.0, 620.0);
+        assert_eq!(ext.w, 810);
+        assert_eq!(ext.h, 930);
+        assert!(ext.x >= ext_work.x + 18 && ext.x + ext.w <= ext_work.x + ext_work.w - 18);
+        assert!(ext.y >= ext_work.y + 18 && ext.y + ext.h <= ext_work.y + ext_work.h - 18);
     }
 
     #[test]

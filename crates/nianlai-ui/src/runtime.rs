@@ -20,7 +20,8 @@ use nianlai_core::{
     ThemeId,
 };
 use nianlai_ext_sdk::{
-    ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, ScreenMonitor, StorageBucket,
+    ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, ScreenMonitor, ScreenRect,
+    StorageBucket,
 };
 use nianlai_index::{
     BoundRoot, ExclusionConfig, ExclusionMatcher, ExclusionRule, HybridIndexEngine, RuleDiff,
@@ -29,13 +30,13 @@ use nianlai_index::{
 use nianlai_platform::{
     AppDiscoveryBatch, AppDiscoverySource, AutoLaunchBackend, DiscoveredApp, FileOpsBackend,
     GlobalHotkeyBackend, PhysRect, PlatformVolumes, PlatformWindow, PlatformWindowShim as _,
-    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, compute_search_rects,
-    compute_tray_popover_rect, dp_to_px, merge_app_discovery,
+    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, compute_cursor_popup_rect,
+    compute_search_rects, compute_tray_popover_rect, dp_to_px, merge_app_discovery,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
-    ExtensionUiContext, HostWindowActions, RestoreCaptureWindows, UiContributionRegistry,
-    WindowAnchorRect, WindowSlotContext, set_desktop_capture_window_hiding,
+    ExtensionUiContext, HostWindowActions, PopupWindowPlacement, RestoreCaptureWindows,
+    UiContributionRegistry, WindowAnchorRect, WindowSlotContext, set_desktop_capture_window_hiding,
 };
 use parking_lot::RwLock;
 
@@ -557,6 +558,35 @@ fn find_display_for_rect(target_phys: PhysRect, target_dpi: u32, cx: &App) -> Op
     select_display_id(&displays, target_logical).or_else(|| cx.primary_display().map(|d| d.id()))
 }
 
+fn find_display_for_phys_rect(
+    target_phys: PhysRect,
+    target_dpi: u32,
+    cx: &App,
+) -> Option<DisplayId> {
+    let center_x = target_phys.x + target_phys.w / 2;
+    let center_y = target_phys.y + target_phys.h / 2;
+    if let Some(monitor_id) = PlatformWindow::monitor_id_for_point(center_x, center_y)
+        && let Some(display) = cx
+            .displays()
+            .into_iter()
+            .find(|d| u64::from(d.id()) == monitor_id)
+    {
+        return Some(display.id());
+    }
+    find_display_for_rect(target_phys, target_dpi, cx)
+}
+
+/// Formats a hotkey registration error into concise user-facing Chinese without English codes.
+pub(crate) fn format_hotkey_error_zh(err: &NianlaiError) -> String {
+    match err {
+        NianlaiError::InvalidInput(_) => "不支持该按键组合".to_owned(),
+        NianlaiError::Conflict(_) => "与其他快捷键冲突".to_owned(),
+        NianlaiError::NotFound(_) => "未找到对应的快捷键配置".to_owned(),
+        NianlaiError::Platform(_) => "已被其他程序占用".to_owned(),
+        _ => "注册失败，请更换组合键".to_owned(),
+    }
+}
+
 pub(crate) struct PlatformHostWindowActions;
 
 pub(crate) fn hide_visible_windows<T: Copy>(
@@ -598,7 +628,7 @@ fn capture_hwnd(handle: AnyWindowHandle, cx: &mut App) -> Option<isize> {
 
 impl HostWindowActions for PlatformHostWindowActions {
     fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
-        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_cursor();
         if work.w <= 0 || work.h <= 0 {
             return None;
         }
@@ -630,7 +660,61 @@ impl HostWindowActions for PlatformHostWindowActions {
             w: dp_to_px(rect.w, effective_dpi).max(1),
             h: dp_to_px(rect.h, effective_dpi).max(1),
         };
-        find_display_for_rect(phys, effective_dpi, cx)
+        find_display_for_phys_rect(phys, effective_dpi, cx)
+    }
+
+    fn cursor_popup_placement(
+        &self,
+        width_dp: f32,
+        height_dp: f32,
+        cx: &App,
+    ) -> Option<PopupWindowPlacement> {
+        let cursor = PlatformWindow::cursor_position_phys();
+        let (work, dpi) = if let Some((cx_pos, cy_pos)) = cursor {
+            PlatformWindow::monitor_work_area_and_dpi_for_point(cx_pos, cy_pos)
+        } else {
+            PlatformWindow::monitor_work_area_and_dpi_for_cursor()
+        };
+        if work.w <= 0 || work.h <= 0 {
+            return None;
+        }
+        let effective_dpi = if dpi == 0 { 96 } else { dpi };
+        let target_phys =
+            compute_cursor_popup_rect(cursor, work, effective_dpi, width_dp, height_dp);
+        let logical_bounds = physical_to_logical_bounds(target_phys, effective_dpi);
+        let display_id = find_display_for_phys_rect(target_phys, effective_dpi, cx);
+        Some(PopupWindowPlacement {
+            logical_bounds,
+            display_id,
+            physical_bounds: ScreenRect {
+                x: target_phys.x,
+                y: target_phys.y,
+                width: target_phys.w.max(1) as u32,
+                height: target_phys.h.max(1) as u32,
+            },
+        })
+    }
+
+    fn place_and_focus_window(
+        &self,
+        window: &Window,
+        physical_bounds: ScreenRect,
+        ensure_topmost: bool,
+        cx: &mut App,
+    ) {
+        if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
+            let rect = PhysRect {
+                x: physical_bounds.x,
+                y: physical_bounds.y,
+                w: physical_bounds.width.clamp(1, i32::MAX as u32) as i32,
+                h: physical_bounds.height.clamp(1, i32::MAX as u32) as i32,
+            };
+            cx.spawn(async move |_| {
+                let _ = PlatformWindow::set_window_bounds_phys_exact(hwnd, rect, ensure_topmost);
+                let _ = PlatformWindow::force_foreground(hwnd);
+            })
+            .detach();
+        }
     }
 
     fn hide_for_desktop_capture(
@@ -915,10 +999,7 @@ impl UiController {
             let updated = win_handle.update(cx, |_, window, cx| {
                 view.update(cx, |this, cx| {
                     if !this.is_visible() {
-                        this.show(window, cx);
-                        if let Some(mode) = force_mode {
-                            this.animate_to_mode(mode, window, cx);
-                        }
+                        this.show(force_mode, window, cx);
                     } else if let Some(mode) = force_mode {
                         this.animate_to_mode(mode, window, cx);
                     } else if toggle_if_visible {
@@ -941,21 +1022,26 @@ impl UiController {
                 return;
             }
             inner.search_opening = true;
-            inner.pending_force_mode = force_mode;
+            inner.pending_force_mode = None;
         }
 
         let t0 = Instant::now();
         let allow_blur_hide = !self.smoke_mode();
-        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
-        let (quick, _) = compute_search_rects(work, dpi);
-        let logical_bounds = physical_to_logical_bounds(quick, dpi);
+        let initial_mode = force_mode.unwrap_or(SearchMode::Quick);
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_cursor();
+        let (quick, full) = compute_search_rects(work, dpi);
+        let initial_target = match initial_mode {
+            SearchMode::Quick => quick,
+            SearchMode::Full => full,
+        };
+        let logical_bounds = physical_to_logical_bounds(initial_target, dpi);
 
         let options = WindowOptions {
             kind: WindowKind::PopUp,
             titlebar: None,
             focus: true,
             show: true,
-            display_id: find_display_for_rect(quick, dpi, cx),
+            display_id: find_display_for_phys_rect(initial_target, dpi, cx),
             window_background: WindowBackgroundAppearance::Opaque,
             is_movable: false,
             is_resizable: false,
@@ -969,7 +1055,16 @@ impl UiController {
             let task = cx.update(|cx| {
                 let ctrl_for_view = controller.clone();
                 open_window(options, cx, move |window, cx| {
-                    cx.new(|cx| SearchView::new(ctrl_for_view, window, cx, allow_blur_hide))
+                    cx.new(|cx| {
+                        SearchView::new(
+                            ctrl_for_view,
+                            initial_mode,
+                            initial_target,
+                            window,
+                            cx,
+                            allow_blur_hide,
+                        )
+                    })
                 })
             });
             let opened = task.await;
@@ -990,10 +1085,13 @@ impl UiController {
             tracing::info!(
                 cold_ms = format_args!("{cold_ms:.2}"),
                 dpi,
-                target = ?quick,
+                ?initial_mode,
+                target = ?initial_target,
                 "SearchWindow cold open completed"
             );
-            if let Some(mode) = final_mode {
+            if let Some(mode) = final_mode
+                && mode != initial_mode
+            {
                 cx.update(|cx| {
                     let _ = win_handle.update(cx, |_, window, cx| {
                         view.update(cx, |this, cx| this.animate_to_mode(mode, window, cx));
@@ -1048,7 +1146,7 @@ impl UiController {
             inner.settings_opening = true;
         }
 
-        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
+        let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_cursor();
         let w =
             ((SETTINGS_WIDTH_DP * dpi as f32 / 96.0).round() as i32).min((work.w - 48).max(320));
         let h =
@@ -1071,7 +1169,7 @@ impl UiController {
             }),
             focus: true,
             show: true,
-            display_id: find_display_for_rect(target, dpi, cx),
+            display_id: find_display_for_phys_rect(target, dpi, cx),
             window_background: WindowBackgroundAppearance::Opaque,
             is_movable: true,
             is_resizable: true,
@@ -1092,7 +1190,7 @@ impl UiController {
                         true
                     });
                     cx.new(|cx| {
-                        let view = SettingsView::new(ctrl_for_view, tab, window, cx);
+                        let view = SettingsView::new(ctrl_for_view, tab, target, window, cx);
                         for source in view.plugin_icon_cache.values().flatten() {
                             crate::assets::claim_image(source, cx);
                         }
@@ -1197,7 +1295,7 @@ impl UiController {
             titlebar: None,
             focus: true,
             show: true,
-            display_id: find_display_for_rect(target_phys, dpi, cx),
+            display_id: find_display_for_phys_rect(target_phys, dpi, cx),
             window_background: WindowBackgroundAppearance::Opaque,
             is_movable: false,
             is_resizable: false,
@@ -1212,7 +1310,14 @@ impl UiController {
                 let ctrl_for_view = controller.clone();
                 open_window(options, cx, move |window, cx| {
                     cx.new(|cx| {
-                        TrayPopoverView::new(ctrl_for_view, icon_rect, allow_blur_close, window, cx)
+                        TrayPopoverView::new(
+                            ctrl_for_view,
+                            icon_rect,
+                            target_phys,
+                            allow_blur_close,
+                            window,
+                            cx,
+                        )
                     })
                 })
             });
@@ -1628,14 +1733,29 @@ impl UiController {
             )
         };
         if let Err(err) = rebind_res {
-            if !matches!(err, NianlaiError::Conflict(_) | NianlaiError::NotFound(_)) {
+            tracing::warn!(
+                binding_id,
+                hotkey = %new_spec.display(),
+                error = %err,
+                "failed to rebind OS hotkey"
+            );
+            let msg = format_hotkey_error_zh(&err);
+            let capturing = self.inner.borrow().hotkey_capture_active;
+            if !capturing
+                && !matches!(
+                    err,
+                    NianlaiError::Conflict(_)
+                        | NianlaiError::NotFound(_)
+                        | NianlaiError::InvalidInput(_)
+                )
+            {
                 self.inner
                     .borrow_mut()
                     .os_hotkey_errors
-                    .insert(binding_id.to_owned(), err.to_string());
+                    .insert(binding_id.to_owned(), msg.clone());
                 cx.refresh_windows();
             }
-            return Err(anyhow!("{err}"));
+            return Err(anyhow!("{msg}"));
         }
         self.inner.borrow_mut().os_hotkey_errors.remove(binding_id);
 
@@ -1819,12 +1939,18 @@ impl UiController {
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(
+                    binding_id,
+                    error = %err,
+                    "failed to retry OS hotkey registration"
+                );
+                let msg = format_hotkey_error_zh(&err);
                 self.inner
                     .borrow_mut()
                     .os_hotkey_errors
-                    .insert(binding_id.to_owned(), err.to_string());
+                    .insert(binding_id.to_owned(), msg.clone());
                 cx.refresh_windows();
-                Err(anyhow!("{err}"))
+                Err(anyhow!("{msg}"))
             }
         }
     }
@@ -1878,7 +2004,7 @@ impl UiController {
         };
         let formatted: Vec<(String, String)> = failures
             .into_iter()
-            .map(|(id, err)| (id, err.to_string()))
+            .map(|(id, err)| (id, format_hotkey_error_zh(&err)))
             .collect();
         {
             let mut inner_mut = self.inner.borrow_mut();

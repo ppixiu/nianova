@@ -21,7 +21,7 @@ use nianlai_index::{
     ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
     preset_rule_packs,
 };
-use nianlai_platform::{PlatformWindow, PlatformWindowShim as _};
+use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 
 use crate::assets::{
     image_source_from_png_bytes, nianlai_icon_source, nianlai_mascot_source, theme_preview_colors,
@@ -140,11 +140,17 @@ impl SettingsView {
     pub fn new(
         controller: UiController,
         initial_tab: SettingsTab,
+        initial_target_phys: PhysRect,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
             PlatformWindow::set_window_icon_from_exe(hwnd);
+            cx.spawn(async move |_, _| {
+                let _ =
+                    PlatformWindow::set_window_bounds_phys_exact(hwnd, initial_target_phys, false);
+            })
+            .detach();
         }
         let draft_roots = controller.services().settings.read().index_roots.clone();
         let draft_exclusions = {
@@ -288,10 +294,7 @@ impl SettingsView {
             true
         } else {
             self.set_feedback(
-                format!(
-                    "有 {} 项快捷键恢复注册失败，可能被系统或其他程序占用",
-                    failures.len()
-                ),
+                format!("有 {} 项快捷键被占用，未能恢复", failures.len()),
                 true,
             );
             self.controller
@@ -312,8 +315,8 @@ impl SettingsView {
     pub(crate) fn retry_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
         self.cancel_hotkey_capture(cx);
         match self.controller.retry_register_hotkey(binding_id, cx) {
-            Ok(()) => self.set_feedback("快捷键已重新注册成功", false),
-            Err(err) => self.set_feedback(format!("重新注册失败（可能仍被占用）：{err}"), true),
+            Ok(()) => self.set_feedback("快捷键已重新注册", false),
+            Err(err) => self.set_feedback(format!("重试失败：{err}"), true),
         }
         cx.notify();
     }
@@ -322,15 +325,9 @@ impl SettingsView {
         self.cancel_hotkey_capture(cx);
         let failures = self.controller.retry_all_failed_hotkeys(cx);
         if failures.is_empty() {
-            self.set_feedback("所有失败的全局快捷键已重新注册成功", false);
+            self.set_feedback("全部快捷键已重新注册", false);
         } else {
-            self.set_feedback(
-                format!(
-                    "仍有 {} 项快捷键注册失败，请检查是否被其他程序占用",
-                    failures.len()
-                ),
-                true,
-            );
+            self.set_feedback(format!("仍有 {} 项快捷键被占用", failures.len()), true);
         }
         cx.notify();
     }
@@ -747,14 +744,18 @@ impl Render for SettingsView {
                     return;
                 };
                 if !is_valid_global_hotkey(&spec) {
-                    this.set_feedback("请包含 Ctrl / Alt / Shift / Win 修饰键，或使用 F1–F24", true);
+                    this.set_feedback(
+                        "请包含 Ctrl / Alt / Shift / Win 修饰键，或使用 F1–F24",
+                        true,
+                    );
                     cx.notify();
                     return;
                 }
                 let check_result = {
                     let mgr = this.controller.services().ext_manager.read();
                     let hotkeys = mgr.hotkeys();
-                    let unchanged = mgr.all_hotkey_slots()
+                    let unchanged = mgr
+                        .all_hotkey_slots()
                         .into_iter()
                         .any(|b| b.id == binding_id && b.current == spec);
                     if unchanged {
@@ -775,10 +776,7 @@ impl Render for SettingsView {
                     }
                     Err(owner) => {
                         this.set_feedback(
-                            format!(
-                                "快捷键 {} 与「{owner}」冲突，请换一个组合键（Esc 取消）",
-                                spec.display()
-                            ),
+                            format!("{} 与「{owner}」冲突，请更换组合键", spec.display()),
                             true,
                         );
                         cx.notify();
@@ -795,7 +793,7 @@ impl Render for SettingsView {
                         } else {
                             this.set_feedback(
                                 format!(
-                                    "快捷键已更新为 {}，但有 {} 项快捷键恢复注册失败",
+                                    "已更新为 {}，但有 {} 项快捷键被占用",
                                     spec.display(),
                                     restore_failures.len()
                                 ),
@@ -806,13 +804,7 @@ impl Render for SettingsView {
                         }
                     }
                     Err(err) => {
-                        this.set_feedback(
-                            format!(
-                                "无法绑定 {}（可能被系统或其他软件占用）：{err}（请换一个组合键或按 Esc 取消）",
-                                spec.display()
-                            ),
-                            true,
-                        );
+                        this.set_feedback(format!("{} {err}，请更换组合键", spec.display()), true);
                     }
                 }
                 cx.notify();
@@ -879,29 +871,43 @@ impl Render for SettingsView {
                             .child(
                                 Label::new(header_title)
                                     .id("settings-header-title")
+                                    .flex_shrink_0()
                                     .text_lg()
                                     .text_color(fg),
                             )
                             .when_some(feedback, |el, (msg, is_error)| {
                                 el.child(if is_error {
                                     div()
+                                        .min_w_0()
+                                        .max_w(px(520.0))
                                         .px_3()
                                         .py_1()
-                                        .rounded_full()
+                                        .rounded(px(10.0))
                                         .bg(danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(danger.opacity(0.30))
                                         .child(
                                             Label::new(msg)
                                                 .id("settings-feedback-error")
                                                 .text_xs()
-                                                .text_color(danger),
+                                                .text_color(danger)
+                                                .whitespace_normal(),
                                         )
                                         .into_any_element()
                                 } else {
-                                    status_badge(msg, cx).into_any_element()
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(460.0))
+                                        .child(status_badge(msg, cx))
+                                        .into_any_element()
                                 })
                             }),
                     )
-                    .child(scroll_area("settings-scroll-body").p_6().child(page_content)),
+                    .child(
+                        scroll_area("settings-scroll-body")
+                            .p_6()
+                            .child(page_content),
+                    ),
             )
     }
 }

@@ -722,6 +722,8 @@ impl PendingCapture {
         {
             return Err(win_error("无法切换截图指针选项", err));
         }
+        // Best-effort hide Windows 11's yellow WGC capture border; ignored on older Windows builds.
+        let _ = session.SetIsBorderRequired(false);
         session
             .StartCapture()
             .map_err(|err| win_error("无法开始 Windows 截图", err))?;
@@ -755,6 +757,18 @@ impl Drop for PendingCapture {
 }
 
 pub(crate) fn capture_desktop() -> Result<ScreenSnapshot> {
+    // Run on a dedicated short-lived OS thread so RoInitialize(RO_INIT_MULTITHREADED)
+    // and SetThreadDpiAwarenessContext never collide with STA pool threads (RPC_E_CHANGED_MODE).
+    let handle = std::thread::Builder::new()
+        .name("nianlai-wgc-capture".into())
+        .spawn(capture_desktop_on_mta_thread)
+        .map_err(|err| NianlaiError::Platform(format!("无法启动截图采集线程：{err}")))?;
+    handle
+        .join()
+        .map_err(|_| NianlaiError::Platform("截图采集线程异常中止，请重试".into()))?
+}
+
+fn capture_desktop_on_mta_thread() -> Result<ScreenSnapshot> {
     let _dpi = ThreadDpi::enter()?;
     let _apartment = WinRtApartment::enter()?;
     if !GraphicsCaptureSession::IsSupported()
@@ -769,8 +783,10 @@ pub(crate) fn capture_desktop() -> Result<ScreenSnapshot> {
     let targets = capture_targets(&monitors)?;
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()
         .map_err(|err| win_error("无法初始化 Windows 显示器截图接口", err))?;
-    // SAFETY: DwmFlush takes no pointers and runs here on the capture worker after windows are hidden.
+    // Flush two compositor frames after hiding Nianlai windows so closing/fading popups vanish cleanly.
+    // SAFETY: DwmFlush takes no pointers and runs on the capture worker after windows are hidden.
     unsafe { DwmFlush() }.map_err(|err| win_error("等待桌面完成重绘失败", err))?;
+    let _ = unsafe { DwmFlush() };
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let mut pending = Vec::with_capacity(targets.len());
     for (target, adapter) in &targets {

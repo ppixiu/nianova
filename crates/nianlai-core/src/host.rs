@@ -1939,6 +1939,14 @@ impl ExtensionManager {
         entries
     }
 
+    /// Returns the declared `icon_key` for the extension owning `command_id`, if any.
+    pub fn icon_key_for_command(&self, command_id: &str) -> Option<String> {
+        let (owner, _) = self.registries.commands.get(command_id)?;
+        self.extensions
+            .get(owner)
+            .and_then(|rec| rec.ext.manifest().icon_key.clone())
+    }
+
     /// Returns active tray entries owned by `Core` or `OfficialFeature` extensions,
     /// sorted deterministically by `(order, id)`.
     pub fn official_tray_entries(&self) -> Vec<TrayEntryContribution> {
@@ -2057,9 +2065,18 @@ impl ExtensionManager {
 
         for i in 0..slots.len() {
             let key_i = &canonical_keys[i];
-            let conflict_idx = (0..slots.len())
-                .filter(|&j| j != i && &canonical_keys[j] == key_i)
-                .min_by_key(|&j| !enabled_flags[j]);
+            let conflict_idx = if enabled_flags[i] {
+                // Active slots only conflict with other active slots; disabled plugins do not
+                // occupy OS hotkeys and must not flag false conflicts on active plugins.
+                (0..slots.len())
+                    .find(|&j| j != i && enabled_flags[j] && &canonical_keys[j] == key_i)
+            } else {
+                // Disabled slots still report collisions with active slots so the user knows
+                // re-enabling the plugin will collide.
+                (0..slots.len())
+                    .filter(|&j| j != i && &canonical_keys[j] == key_i)
+                    .min_by_key(|&j| !enabled_flags[j])
+            };
             if let Some(j) = conflict_idx {
                 slots[i].conflict_with = Some(conflict_labels[j].clone());
             }

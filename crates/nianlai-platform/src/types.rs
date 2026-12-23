@@ -122,6 +122,55 @@ pub fn compute_tray_popover_rect(
     }
 }
 
+/// Computes a popup rectangle anchored near `cursor` (like a context menu) inside `work`,
+/// flipping to the opposite side or clamping against work-area edges so it stays fully visible.
+///
+/// Falls back to centering inside `work` when `cursor` is unavailable.
+pub fn compute_cursor_popup_rect(
+    cursor: Option<(i32, i32)>,
+    work: PhysRect,
+    dpi: u32,
+    width_dp: f32,
+    height_dp: f32,
+) -> PhysRect {
+    let margin = dp_to_px(12.0, dpi);
+    let offset = dp_to_px(8.0, dpi);
+    let max_w = (work.w - margin * 2).max(1);
+    let max_h = (work.h - margin * 2).max(1);
+    let w = dp_to_px(width_dp, dpi).min(max_w);
+    let h = dp_to_px(height_dp, dpi).min(max_h);
+
+    let min_x = work.x + margin;
+    let max_x = (work.x + work.w - w - margin).max(min_x);
+    let min_y = work.y + margin;
+    let max_y = (work.y + work.h - h - margin).max(min_y);
+
+    let (raw_x, raw_y) = if let Some((cx, cy)) = cursor {
+        let right_x = cx.saturating_add(offset);
+        let x = if right_x <= max_x {
+            right_x
+        } else {
+            cx.saturating_sub(w).saturating_sub(offset)
+        };
+        let below_y = cy.saturating_add(offset);
+        let y = if below_y <= max_y {
+            below_y
+        } else {
+            cy.saturating_sub(h).saturating_sub(offset)
+        };
+        (x, y)
+    } else {
+        (work.x + (work.w - w) / 2, work.y + (work.h - h) / 2)
+    };
+
+    PhysRect {
+        x: raw_x.clamp(min_x, max_x),
+        y: raw_y.clamp(min_y, max_y),
+        w,
+        h,
+    }
+}
+
 /// Mouse button associated with a tray icon click event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayMouseButton {
