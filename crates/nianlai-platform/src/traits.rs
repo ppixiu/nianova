@@ -234,6 +234,11 @@ pub trait PlatformWindowShim {
     /// Returns the outer window rectangle in physical pixels.
     fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect>;
 
+    /// Places a window so its drawable client rectangle matches physical pixels.
+    fn set_client_bounds_phys(_hwnd: isize, _rect: PhysRect, _dpi: u32) -> bool {
+        false
+    }
+
     /// Shows and focuses the window without injecting synthetic modifier keystrokes.
     fn force_foreground(hwnd: isize) -> bool;
 

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{AnyElement, App, DisplayId, Global, Task, Window};
+use gpui_kit::{AnyElement, AnyWindowHandle, App, DisplayId, Global, Task, Window};
 pub use nianlai_design as design;
 use nianlai_ext_sdk::{
     ExtensionStorage, FileEntry, HostClipboard, HostFileExporter, HostNotifier, NianlaiError,
@@ -238,6 +238,17 @@ pub trait HostWindowActions: Send + Sync {
     /// Resolves the exact GPUI display for a platform snapshot monitor, without nearest-display fallback.
     fn capture_display_id(&self, _monitor: ScreenMonitor, _cx: &App) -> Option<DisplayId> {
         None
+    }
+
+    /// Positions a hidden capture surface at the snapshot's exact client bounds before showing it.
+    fn show_capture_surface(
+        &self,
+        _window: AnyWindowHandle,
+        _monitor: ScreenMonitor,
+        _focus: bool,
+        _cx: &mut App,
+    ) -> Task<Result<()>> {
+        Task::ready(Err(NianlaiError::Platform("宿主不支持捕获遮罩定位".into())))
     }
 }
 

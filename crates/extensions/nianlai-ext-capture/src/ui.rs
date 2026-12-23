@@ -297,28 +297,23 @@ impl CaptureWindows {
             let focus = Some(monitor.id) == focused;
             let opened = cx
                 .update(|cx| {
-                    open_window(
-                        window_options(monitor, display, focus),
-                        cx,
-                        move |window, cx| {
-                            cx.new(|cx| {
-                                OverlayView::new(
-                                    view_owner,
-                                    view_session,
-                                    monitor,
-                                    images,
-                                    window,
-                                    cx,
-                                )
-                            })
-                        },
-                    )
+                    open_window(window_options(monitor, display), cx, move |window, cx| {
+                        cx.new(|cx| {
+                            OverlayView::new(view_owner, view_session, monitor, images, window, cx)
+                        })
+                    })
                 })
                 .await;
             let (handle, _) =
                 opened.map_err(|err| NianlaiError::Platform(format!("无法打开截图遮罩：{err}")))?;
             if self.is_opening(id, runtime) {
                 self.state.lock().windows.push(handle);
+                cx.update(|cx| {
+                    context
+                        .window_actions
+                        .show_capture_surface(handle, monitor, focus, cx)
+                })
+                .await?;
             } else {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 self.remove_session(id, cx);
@@ -663,14 +658,14 @@ pub(crate) fn point_in_desktop(monitor: ScreenMonitor, x: f32, y: f32) -> Screen
     }
 }
 
-fn window_options(monitor: ScreenMonitor, display: DisplayId, focus: bool) -> WindowOptions {
+fn window_options(monitor: ScreenMonitor, display: DisplayId) -> WindowOptions {
     let scale = dpi_scale(monitor);
     let bounds = monitor.bounds;
     WindowOptions {
         kind: WindowKind::PopUp,
         titlebar: None,
-        show: true,
-        focus,
+        show: false,
+        focus: false,
         display_id: Some(display),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(bounds.x as f32 / scale), px(bounds.y as f32 / scale)),

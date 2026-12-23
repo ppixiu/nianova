@@ -25,9 +25,9 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGBQUAD,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, RGBQUAD,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, MoveFileExW};
 use windows_sys::Win32::System::Com::{
@@ -52,7 +52,7 @@ use windows_sys::Win32::UI::Shell::{
     SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
+    DestroyIcon, GWL_EXSTYLE, GetClientRect, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
     ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW,
     SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
@@ -309,6 +309,36 @@ fn monitor_work_and_dpi(monitor: *mut c_void) -> (PhysRect, u32) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowsWindowShim;
 
+fn window_client_rect_phys(hwnd: isize) -> Option<PhysRect> {
+    let mut size = RECT::default();
+    let mut origin = POINT::default();
+    let handle = as_hwnd(hwnd);
+    // Both outputs are initialized by Win32 only while the native handle is valid.
+    if unsafe { GetClientRect(handle, &mut size) == 0 || ClientToScreen(handle, &mut origin) == 0 }
+    {
+        return None;
+    }
+    Some(PhysRect {
+        x: origin.x,
+        y: origin.y,
+        w: size.right,
+        h: size.bottom,
+    })
+}
+
+fn outer_for_client(desired: PhysRect, outer: PhysRect, client: PhysRect) -> Option<PhysRect> {
+    let adjust = |target: i32, exterior: i32, interior: i32| {
+        i32::try_from(i64::from(target) + i64::from(exterior) - i64::from(interior)).ok()
+    };
+    let result = PhysRect {
+        x: adjust(desired.x, outer.x, client.x)?,
+        y: adjust(desired.y, outer.y, client.y)?,
+        w: adjust(desired.w, outer.w, client.w)?,
+        h: adjust(desired.h, outer.h, client.h)?,
+    };
+    (result.w > 0 && result.h > 0).then_some(result)
+}
+
 impl PlatformWindowShim for WindowsWindowShim {
     fn extract_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
         let handle = window.window_handle().ok()?;
@@ -363,6 +393,31 @@ impl PlatformWindowShim for WindowsWindowShim {
             w: r.right - r.left,
             h: r.bottom - r.top,
         })
+    }
+
+    fn set_client_bounds_phys(hwnd: isize, desired: PhysRect, dpi: u32) -> bool {
+        if desired.w <= 0 || desired.h <= 0 || dpi == 0 {
+            return false;
+        }
+        // A move to another monitor may synchronously deliver WM_DPICHANGED.
+        // Measure again after GPUI applies the suggested size and new margins.
+        for _ in 0..3 {
+            let Some(client) = window_client_rect_phys(hwnd) else {
+                return false;
+            };
+            if client == desired && Self::dpi_for_window(hwnd) == dpi {
+                return true;
+            }
+            let Some(outer) = Self::get_window_rect_phys(hwnd)
+                .and_then(|outer| outer_for_client(desired, outer, client))
+            else {
+                return false;
+            };
+            if !Self::set_window_bounds_phys(hwnd, outer, false) {
+                return false;
+            }
+        }
+        window_client_rect_phys(hwnd) == Some(desired) && Self::dpi_for_window(hwnd) == dpi
     }
 
     /// Shows and focuses a utility window without injecting a synthetic `VK_MENU` keystroke.
@@ -1327,6 +1382,36 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn client_bounds_correction_accounts_for_negative_origin_and_frame_margins() {
+        let outer = PhysRect {
+            x: -2560,
+            y: -8,
+            w: 4107,
+            h: 1617,
+        };
+        let client = PhysRect {
+            x: -2556,
+            y: -4,
+            w: 4099,
+            h: 1609,
+        };
+        let target = PhysRect {
+            x: -2560,
+            y: 0,
+            w: 2560,
+            h: 1600,
+        };
+        assert_eq!(
+            outer_for_client(target, outer, client),
+            Some(PhysRect {
+                x: -2564,
+                y: -4,
+                w: 2568,
+                h: 1608,
+            })
+        );
+    }
     #[test]
     fn scan_start_menu_filters_and_finds_deep_shortcuts() {
         let dir = tempfile::TempDir::new().unwrap();

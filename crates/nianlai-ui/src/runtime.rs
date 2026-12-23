@@ -692,6 +692,45 @@ impl HostWindowActions for PlatformHostWindowActions {
             .map(|display| display.id())
             .find(|id| u64::from(*id) == monitor.id)
     }
+
+    fn show_capture_surface(
+        &self,
+        window: AnyWindowHandle,
+        monitor: ScreenMonitor,
+        focus: bool,
+        cx: &mut App,
+    ) -> gpui_kit::Task<nianlai_ext_sdk::Result<()>> {
+        cx.spawn(async move |cx| {
+            let hwnd = cx
+                .update(|cx| capture_hwnd(window, cx))
+                .ok_or_else(|| NianlaiError::Platform("截图遮罩已关闭".into()))?;
+            let (Ok(w), Ok(h)) = (
+                i32::try_from(monitor.bounds.width),
+                i32::try_from(monitor.bounds.height),
+            ) else {
+                return Err(NianlaiError::InvalidInput("截图遮罩大小无效".into()));
+            };
+            let rect = PhysRect {
+                x: monitor.bounds.x,
+                y: monitor.bounds.y,
+                w,
+                h,
+            };
+            // Native sizing and visibility changes can synchronously call GPUI.
+            if !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi)
+                || !PlatformWindow::show_window_without_activation(hwnd)
+                || !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi)
+            {
+                return Err(NianlaiError::Platform(
+                    "无法在原显示器上放置截图遮罩".into(),
+                ));
+            }
+            if focus {
+                PlatformWindow::force_foreground(hwnd);
+            }
+            Ok(())
+        })
+    }
 }
 
 struct UiControllerInner {
