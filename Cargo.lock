@@ -4786,7 +4786,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nianlai-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4810,7 +4810,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "nianlai-ext-sdk",
@@ -4825,14 +4825,14 @@ dependencies = [
 
 [[package]]
 name = "nianlai-design"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
 ]
 
 [[package]]
 name = "nianlai-ext-calc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "nianlai-core",
@@ -4845,7 +4845,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ext-clipboard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -4864,7 +4864,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ext-context-menu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nianlai-core",
  "nianlai-ext-sdk",
@@ -4875,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ext-preview"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "nianlai-core",
@@ -4888,7 +4888,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ext-sdk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-index"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "globset",
  "ib-pinyin",
@@ -4918,7 +4918,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-indexd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "nianlai-ext-sdk",
@@ -4935,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-installer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4956,7 +4956,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nianlai-ext-sdk",
  "postcard",
@@ -4966,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-platform"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-channel",
  "auto-launch",
@@ -4983,7 +4983,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "nianlai-ext-sdk",
@@ -4998,7 +4998,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5019,7 +5019,7 @@ dependencies = [
 
 [[package]]
 name = "nianlai-ui-sdk"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "nianlai-design",
