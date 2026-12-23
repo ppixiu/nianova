@@ -28,7 +28,7 @@ use nianlai_core::{
 };
 use nianlai_ext_sdk::{
     ChunkedTextSource, FileCategory, FileEntry, HostCapability, PreviewContent,
-    PreviewProviderInfo, ResolvedContextAction, SearchQuery, SearchResultItem, TextChunk,
+    PreviewProviderInfo, ResolvedContextAction, SearchQuery, TextChunk,
 };
 use nianlai_index::browse::{BrowseError, BrowseRequest};
 use nianlai_index::client::{HybridIndexEngine, RankedQuery};

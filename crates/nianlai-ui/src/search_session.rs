@@ -245,7 +245,10 @@ fn highlighted_search_row_preserves_title_and_actions() {
         is_top_row: true,
         source_name: "test".into(),
     };
-    let row = SearchRow::with_highlights(item.clone(), vec![6..12]);
+    let row = SearchRow::with_highlights(item.clone(), std::iter::once(6..12).collect::<Vec<_>>());
     assert_eq!(row.item, item);
-    assert_eq!(row.title_highlights, vec![6..12]);
+    assert_eq!(
+        row.title_highlights,
+        std::iter::once(6..12).collect::<Vec<_>>()
+    );
 }

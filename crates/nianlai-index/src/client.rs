@@ -633,7 +633,7 @@ impl HybridIndexEngine {
     ) -> std::result::Result<crate::ranked_page::RankedPage, BrowseError> {
         use crate::ranked_page::*;
         let client = self.search_revision();
-        let connected = client.session % 2 != 0;
+        let connected = !client.session.is_multiple_of(2);
         let service = request
             .cursor
             .as_ref()

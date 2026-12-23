@@ -335,8 +335,7 @@ fn bench_pinyin_search() {
     }
 }
 
-fn benchmark_size(size: usize) {
-    let build_start = Instant::now();
+fn benchmark_store(size: usize) -> IndexStore {
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, r"D:\Archive", false, false);
     let dirs: Vec<u32> = (0..200)
@@ -376,6 +375,12 @@ fn benchmark_size(size: usize) {
             false,
         );
     }
+    store
+}
+
+fn benchmark_size(size: usize) {
+    let build_start = Instant::now();
+    let store = benchmark_store(size);
     let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
     let bytes = store.estimated_bytes();
 
@@ -621,12 +626,12 @@ fn ranked_title_highlights_cover_unicode_and_match_kinds() {
         .item(1)
     }
     let cases: &[(&str, &str, &[Range<usize>])] = &[
-        ("预算", "Budget预算.xlsx", &[6..12]),
-        ("yinhang", "银行账单.txt", &[0..6]),
-        ("yh", "银行账单.txt", &[0..6]),
-        ("chongqing", "重庆.txt", &[0..6]),
+        ("预算", "Budget预算.xlsx", std::slice::from_ref(&(6..12))),
+        ("yinhang", "银行账单.txt", std::slice::from_ref(&(0..6))),
+        ("yh", "银行账单.txt", std::slice::from_ref(&(0..6))),
+        ("chongqing", "重庆.txt", std::slice::from_ref(&(0..6))),
         ("abc", "a_b_c.txt", &[0..1, 2..3, 4..5]),
-        ("预算", "🙂预算.xlsx", &[4..10]),
+        ("预算", "🙂预算.xlsx", std::slice::from_ref(&(4..10))),
     ];
     for &(query, title, expected) in cases {
         assert_eq!(
@@ -640,5 +645,64 @@ fn ranked_title_highlights_cover_unicode_and_match_kinds() {
     assert_eq!(
         ranked_title_highlights("D:/预算/rep", &[hit("Report.txt", "D:/预算")])[0],
         vec![0..3]
+    );
+}
+
+#[test]
+#[ignore = "synthetic 2M item ranked-page benchmark"]
+fn bench_ranked_pages() {
+    use crate::ranked_page::*;
+    let store = benchmark_store(2_000_000);
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+    let catalog = Default::default();
+    let revision = RankedPageRevision::default();
+    for query in ["jidubaogao", "jdbg", "yinhang", "designspec", "2026"] {
+        let mut req = RankedPageRequest {
+            query: query.into(),
+            category: FileCategory::All,
+            page_size: 100,
+            context: Default::default(),
+            session_id: 1,
+            cursor: None,
+        };
+        let run = |request: &RankedPageRequest| {
+            let page = engine
+                .search_ranked_page_in_store(&store, request, &catalog, &generation, 1)
+                .unwrap();
+            assert_eq!(page.items.len(), 100);
+            finish_ranked_page(page, request, revision)
+        };
+        if query != "2026" {
+            let mut samples = (0..21)
+                .map(|_| {
+                    let started = Instant::now();
+                    let _ = run(&req);
+                    started.elapsed()
+                })
+                .collect::<Vec<_>>();
+            samples.remove(0);
+            samples.sort_unstable();
+            println!(
+                "first {query} p95={:.2}ms, page bound=101 records per worker",
+                samples[18].as_secs_f64() * 1000.0
+            );
+        } else {
+            for page_number in 1..=10 {
+                let started = Instant::now();
+                let page = run(&req);
+                if matches!(page_number, 1 | 2 | 10) {
+                    println!(
+                        "broad page {page_number}: {:.2}ms",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                req.cursor = page.next_cursor;
+            }
+        }
+    }
+    println!(
+        "arena size: {:.2} MiB",
+        store.estimated_bytes() as f64 / 1048576.0
     );
 }

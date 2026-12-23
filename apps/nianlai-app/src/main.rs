@@ -1331,6 +1331,74 @@ mod tests {
     }
 
     #[test]
+    fn ranked_search_release_contract() {
+        use nianlai_index::{ExclusionConfig, ExclusionRule, LauncherApp, ranked_page::*};
+        let tmp = TempDir::new().unwrap();
+        let images = tmp.path().join("ignored");
+        fs::create_dir(&images).unwrap();
+        for n in 0..1205 {
+            fs::write(tmp.path().join(format!("Report-{n:04}.txt")), []).unwrap();
+        }
+        fs::write(images.join("Report-ignored.txt"), []).unwrap();
+        let config = ExclusionConfig {
+            rules: vec![ExclusionRule {
+                id: "hidden-report".into(),
+                kind: ExclusionRuleKind::Directory,
+                pattern: images.to_string_lossy().into_owned(),
+                enabled: true,
+                source_pack: None,
+            }],
+            ..Default::default()
+        };
+        let engine = HybridIndexEngine::new(config, None).unwrap();
+        engine.set_launcher_apps(vec![LauncherApp::Shell {
+            aumid: "Reports.Test!App".into(),
+            display_name: "Report".into(),
+        }]);
+        engine.apply_roots(vec![tmp.path().to_owned()]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.stats().is_scanning && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(engine.stats().file_count, 1205);
+        let mut req = RankedPageRequest {
+            query: "report".into(),
+            category: FileCategory::All,
+            page_size: 100,
+            context: Default::default(),
+            session_id: 1,
+            cursor: None,
+        };
+        let first = engine
+            .search_ranked_page(&req, engine.next_query_gen())
+            .unwrap();
+        assert_eq!(first.counts.all, 1206);
+        let quick = engine
+            .search_ranked(
+                &nianlai_index::client::RankedQuery {
+                    query: req.query.clone(),
+                    category: req.category,
+                    limit: 50,
+                    context: req.context.clone(),
+                },
+                engine.next_query_gen(),
+            )
+            .unwrap();
+        assert_eq!(&first.items[..50], quick.0.as_slice());
+        assert!(
+            nianlai_index::ranked_title_highlights("report", &first.items)
+                .iter()
+                .all(|r| r.as_slice() == std::slice::from_ref(&(0..6)))
+        );
+        req.cursor = first.next_cursor;
+        engine.apply_roots(vec![]);
+        assert!(matches!(
+            engine.search_ranked_page(&req, engine.next_query_gen()),
+            Err(nianlai_index::browse::BrowseError::CursorInvalid)
+        ));
+    }
+
+    #[test]
     fn preset_exclusions_seed_once_and_respect_cleared_state() {
         use nianlai_index::preset_rule_packs;
 
