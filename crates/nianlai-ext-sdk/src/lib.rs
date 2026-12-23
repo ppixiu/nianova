@@ -1,5 +1,6 @@
 //! Pure value-type contracts and extension traits for Nianlai.
 
+pub mod capture;
 pub mod contributions;
 pub mod error;
 pub mod extension;
@@ -9,6 +10,10 @@ pub mod manifest;
 pub mod storage;
 pub mod validation;
 
+pub use capture::{
+    HostScreenCapture, MAX_CAPTURE_PIXELS, ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect,
+    ScreenSnapshot,
+};
 pub use contributions::{
     ActionGroup, ChunkedTextSource, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
     CommandContribution, CommandHandler, ContextActionContribution, ContextActionSort,

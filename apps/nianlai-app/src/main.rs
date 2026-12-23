@@ -23,16 +23,16 @@ use nianlai_core::{
 };
 use nianlai_ext_sdk::{
     BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
-    HostClipboard, HostClipboardMonitor, HostNotifier, HostThumbnailProvider, NianlaiError,
-    StorageBucket,
+    HostClipboard, HostClipboardMonitor, HostNotifier, HostScreenCapture, HostThumbnailProvider,
+    NianlaiError, ScreenFrame, ScreenSnapshot, StorageBucket,
 };
 use nianlai_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
 use nianlai_platform::{
     AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
     ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
     GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
-    PlatformThumbnails, ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton,
-    try_acquire_single_instance,
+    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, ThumbnailProvider,
+    TrayBackend, TrayEvent, TrayMouseButton, desktop_monitor_layout, try_acquire_single_instance,
 };
 use nianlai_store::{
     AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths,
@@ -68,6 +68,30 @@ enum CoreCommandMsg {
     NotifyStatus {
         message: String,
     },
+}
+
+struct NativeScreenCapture(PlatformScreenCapture);
+
+impl HostScreenCapture for NativeScreenCapture {
+    fn capture_desktop(&self) -> nianlai_ext_sdk::Result<ScreenSnapshot> {
+        self.0.capture_desktop()
+    }
+}
+
+struct SmokeScreenCapture;
+
+impl HostScreenCapture for SmokeScreenCapture {
+    fn capture_desktop(&self) -> nianlai_ext_sdk::Result<ScreenSnapshot> {
+        let (monitors, cursor) = desktop_monitor_layout()?;
+        let frames = monitors
+            .into_iter()
+            .map(|monitor| {
+                let pixels = monitor.bounds.checked_capture_pixels()?;
+                ScreenFrame::new(monitor, [42, 162, 142, 255].repeat(pixels))
+            })
+            .collect::<nianlai_ext_sdk::Result<Vec<_>>>()?;
+        ScreenSnapshot::new(frames, cursor)
+    }
 }
 
 struct NativeHostClipboard(Arc<PlatformClipboard>);
@@ -689,6 +713,12 @@ fn run(cli: CliArgs) -> Result<()> {
         host_notifier,
         host_thumbnails,
     );
+    let host_capture: Arc<dyn HostScreenCapture> = if cli.smoke_test {
+        Arc::new(SmokeScreenCapture)
+    } else {
+        Arc::new(NativeScreenCapture(PlatformScreenCapture))
+    };
+    manager.set_screen_capture_backend(host_capture);
     manager.set_clipboard_monitor(host_clipboard_monitor);
     manager.set_context_menu_policy(settings.context_menu_policy.clone());
     manager.set_preview_routes(settings.preview_routes.clone());

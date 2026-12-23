@@ -1,6 +1,7 @@
 //! Cross-platform trait abstractions and OS-specific implementations.
 
 pub mod autolaunch;
+pub mod capture;
 pub mod hotkey;
 pub mod ipc;
 pub mod thumbnail;
@@ -20,6 +21,7 @@ pub mod macos;
 pub mod linux;
 
 pub use autolaunch::AutoLaunchBackend;
+pub use capture::{PlatformScreenCapture, ScreenCaptureBackend, desktop_monitor_layout};
 pub use hotkey::{GlobalHotkeyBackend, hotkey_spec_to_native};
 pub use ipc::{
     PlatformIpcListener, PlatformIpcStream, build_pipe_sddl, current_user_sid_string,

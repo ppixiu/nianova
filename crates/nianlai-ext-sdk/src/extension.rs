@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::capture::HostScreenCapture;
 use crate::contributions::{
     ClipboardSubscription, CommandContribution, ContextActionContribution, HostCapability,
     HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
@@ -53,6 +54,12 @@ pub trait ExtensionHost {
     fn file_reader(&self) -> Result<Arc<dyn HostFileReader>>;
     /// Returns a permission-checked thumbnail handle if the extension declares `FileRead`.
     fn thumbnail_provider(&self) -> Result<Arc<dyn HostThumbnailProvider>>;
+    /// Returns a generation-scoped capture service when ScreenCapture is granted.
+    fn screen_capture(&self) -> Result<Arc<dyn HostScreenCapture>> {
+        Err(NianlaiError::PermissionDenied(
+            "screen capture service unavailable".into(),
+        ))
+    }
     /// Returns a feedback handle scoped to this extension's active generation.
     fn notifier(&self) -> Arc<dyn HostNotifier>;
     fn emit_command(&self, command_id: &str, payload: Option<&str>) -> Result<()>;

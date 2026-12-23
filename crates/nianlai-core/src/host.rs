@@ -13,10 +13,11 @@ use nianlai_ext_sdk::{
     CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
     ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
     FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
-    HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo,
-    HotkeySpec, NianlaiError, NianlaiExtension, Permission, PluginContributionSummary,
-    PreviewContent, PreviewProvider, PreviewProviderInfo, ResolvedContextAction, Result,
-    SearchProvider, SettingField, TrayEntryContribution, validate_namespaced_id,
+    HostFileReader, HostNotifier, HostScreenCapture, HostThumbnailProvider, HotkeyContribution,
+    HotkeySlotInfo, HotkeySpec, NianlaiError, NianlaiExtension, Permission,
+    PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
+    ResolvedContextAction, Result, ScreenSnapshot, SearchProvider, SettingField,
+    TrayEntryContribution, validate_namespaced_id,
 };
 use nianlai_store::AppStorage;
 use parking_lot::Mutex;
@@ -66,6 +67,58 @@ impl HostThumbnailProvider for UnavailableThumbnailProvider {
     fn thumbnail_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+}
+
+struct PermissionCheckedScreenCapture {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+    inner: Arc<dyn HostScreenCapture>,
+}
+
+impl PermissionCheckedScreenCapture {
+    fn ensure_active(&self) -> Result<()> {
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(NianlaiError::PermissionDenied(format!(
+            "extension {} is not active",
+            self.ext_id
+        )))
+    }
+}
+
+impl HostScreenCapture for PermissionCheckedScreenCapture {
+    fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+        self.ensure_active()?;
+        let result = self.inner.capture_desktop();
+        self.ensure_active()?;
+        result
+    }
+}
+
+fn checked_screen_capture_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+    backend: Option<&Arc<dyn HostScreenCapture>>,
+) -> Result<Arc<dyn HostScreenCapture>> {
+    if !permissions.contains(&Permission::ScreenCapture) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::ScreenCapture"
+        )));
+    }
+    if !active.load(Ordering::Acquire) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} is not active"
+        )));
+    }
+    let inner = backend
+        .ok_or_else(|| NianlaiError::Platform("screen capture service unavailable".into()))?;
+    Ok(Arc::new(PermissionCheckedScreenCapture {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
+        inner: Arc::clone(inner),
+    }))
 }
 
 struct EventBusNotifier(EventBus);
@@ -513,6 +566,7 @@ struct ScopedExtensionHost<'a> {
     clipboard_monitor: Option<&'a Arc<dyn HostClipboardMonitor>>,
     file_reader: &'a Arc<dyn HostFileReader>,
     thumbnail_provider: &'a Arc<dyn HostThumbnailProvider>,
+    screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
     notifier: &'a Arc<dyn HostNotifier>,
     registries: &'a mut ContributionRegistries,
     hotkeys: &'a mut HotkeyManager,
@@ -757,6 +811,15 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
         )
     }
 
+    fn screen_capture(&self) -> Result<Arc<dyn HostScreenCapture>> {
+        checked_screen_capture_for(
+            self.ext_id,
+            self.permissions,
+            self.active_flag,
+            self.screen_capture,
+        )
+    }
+
     fn notifier(&self) -> Arc<dyn HostNotifier> {
         Arc::new(ScopedNotifier {
             active: Arc::clone(self.active_flag),
@@ -776,6 +839,7 @@ struct ReadOnlyExtensionHost<'a> {
     clipboard: Option<&'a Arc<dyn HostClipboard>>,
     file_reader: Option<&'a Arc<dyn HostFileReader>>,
     thumbnail_provider: Option<&'a Arc<dyn HostThumbnailProvider>>,
+    screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
     notifier: &'a Arc<dyn HostNotifier>,
     commands: &'a BTreeMap<String, (String, CommandContribution)>,
     storage: Arc<PermissionCheckedStorage>,
@@ -893,6 +957,15 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
         checked_thumbnail_provider_for(self.ext_id, self.permissions, self.active_flag, inner)
     }
 
+    fn screen_capture(&self) -> Result<Arc<dyn HostScreenCapture>> {
+        checked_screen_capture_for(
+            self.ext_id,
+            self.permissions,
+            self.active_flag,
+            self.screen_capture,
+        )
+    }
+
     fn notifier(&self) -> Arc<dyn HostNotifier> {
         Arc::new(ScopedNotifier {
             active: Arc::clone(self.active_flag),
@@ -938,6 +1011,7 @@ pub struct ExtensionManager {
     clipboard_monitor: Option<Arc<dyn HostClipboardMonitor>>,
     file_reader: Arc<dyn HostFileReader>,
     thumbnail_provider: Arc<dyn HostThumbnailProvider>,
+    screen_capture: Option<Arc<dyn HostScreenCapture>>,
     notifier: Arc<dyn HostNotifier>,
     hotkeys: HotkeyManager,
     hotkey_overrides: BTreeMap<String, HotkeySpec>,
@@ -1004,6 +1078,7 @@ impl ExtensionManager {
             clipboard_monitor: None,
             file_reader: Arc::new(LocalHostFileReader),
             thumbnail_provider,
+            screen_capture: None,
             notifier,
             hotkeys: HotkeyManager::new(),
             hotkey_overrides: BTreeMap::new(),
@@ -1013,6 +1088,11 @@ impl ExtensionManager {
             extensions: BTreeMap::new(),
             order: Vec::new(),
         }
+    }
+
+    /// Configures the desktop capture service used by ScreenCapture extensions.
+    pub fn set_screen_capture_backend(&mut self, backend: Arc<dyn HostScreenCapture>) {
+        self.screen_capture = Some(backend);
     }
 
     /// Configures the clipboard change monitor used by `ExtensionHost::subscribe_clipboard`.
@@ -1168,6 +1248,7 @@ impl ExtensionManager {
                 clipboard_monitor: self.clipboard_monitor.as_ref(),
                 file_reader: &self.file_reader,
                 thumbnail_provider: &self.thumbnail_provider,
+                screen_capture: self.screen_capture.as_ref(),
                 notifier: &self.notifier,
                 registries: &mut self.registries,
                 hotkeys: &mut self.hotkeys,
@@ -1226,6 +1307,7 @@ impl ExtensionManager {
                 clipboard: None,
                 file_reader: None,
                 thumbnail_provider: None,
+                screen_capture: None,
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),
@@ -1255,6 +1337,7 @@ impl ExtensionManager {
                 clipboard: Some(&self.clipboard),
                 file_reader: Some(&self.file_reader),
                 thumbnail_provider: Some(&self.thumbnail_provider),
+                screen_capture: self.screen_capture.as_ref(),
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),

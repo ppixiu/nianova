@@ -759,3 +759,192 @@ fn undeclared_global_hotkey_rolls_back_the_staged_command() {
     assert!(mgr.hotkeys().list().is_empty());
     assert!(mgr.execute_command("official.denied.run", None).is_err());
 }
+
+struct ScreenProbe {
+    manifest: ExtensionManifest,
+    handle: Arc<Mutex<Option<Arc<dyn nianlai_ext_sdk::HostScreenCapture>>>>,
+    fail_activation: bool,
+}
+
+impl NianlaiExtension for ScreenProbe {
+    fn manifest(&self) -> &ExtensionManifest {
+        &self.manifest
+    }
+
+    fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+        *self.handle.lock() = Some(host.screen_capture()?);
+        if self.fail_activation {
+            return Err(NianlaiError::Platform(
+                "capture probe activation failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+}
+
+fn screen_probe(
+    manager: &mut ExtensionManager,
+    id: &str,
+    permitted: bool,
+    fail_activation: bool,
+) -> Arc<Mutex<Option<Arc<dyn nianlai_ext_sdk::HostScreenCapture>>>> {
+    let mut manifest = make_manifest(id, ExtensionKind::OfficialExtension);
+    if permitted {
+        manifest.permissions.push(Permission::ScreenCapture);
+    }
+    let handle = Arc::new(Mutex::new(None));
+    manager
+        .register(Box::new(ScreenProbe {
+            manifest,
+            handle: Arc::clone(&handle),
+            fail_activation,
+        }))
+        .unwrap();
+    handle
+}
+
+fn screen_capture_sample() -> nianlai_ext_sdk::ScreenSnapshot {
+    use nianlai_ext_sdk::{ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot};
+
+    let monitor = ScreenMonitor {
+        id: 1,
+        bounds: ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+        dpi: 96,
+    };
+    let frame = ScreenFrame::new(monitor, vec![10, 20, 30, 255]).unwrap();
+    ScreenSnapshot::new(vec![frame], ScreenPoint { x: 0, y: 0 }).unwrap()
+}
+
+#[test]
+fn screen_capture_is_permission_and_generation_scoped() {
+    struct CountingCapture(Arc<AtomicUsize>);
+    impl nianlai_ext_sdk::HostScreenCapture for CountingCapture {
+        fn capture_desktop(&self) -> Result<nianlai_ext_sdk::ScreenSnapshot> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(screen_capture_sample())
+        }
+    }
+
+    let (_dir, storage) = open_test_storage();
+    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let count = Arc::new(AtomicUsize::new(0));
+    manager.set_screen_capture_backend(Arc::new(CountingCapture(Arc::clone(&count))));
+    let denied = screen_probe(&mut manager, "capture.denied", false, false);
+    let permitted = screen_probe(&mut manager, "capture.permitted", true, false);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(denied.lock().is_none());
+    assert!(manager.list_statuses().iter().any(|status| {
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("ScreenCapture"))
+    }));
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let old = permitted.lock().clone().unwrap();
+    assert_eq!(
+        old.capture_desktop().unwrap().frames()[0].rgba(),
+        [10, 20, 30, 255]
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    manager.set_enabled("capture.permitted", false).unwrap();
+    assert!(matches!(
+        old.capture_desktop(),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+    manager.set_enabled("capture.permitted", true).unwrap();
+    assert!(matches!(
+        old.capture_desktop(),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+    permitted
+        .lock()
+        .as_ref()
+        .unwrap()
+        .capture_desktop()
+        .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn failed_activation_revokes_screen_capture() {
+    struct NeverCapture;
+    impl nianlai_ext_sdk::HostScreenCapture for NeverCapture {
+        fn capture_desktop(&self) -> Result<nianlai_ext_sdk::ScreenSnapshot> {
+            panic!("failed activation must never reach the backend");
+        }
+    }
+
+    let (_dir, storage) = open_test_storage();
+    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    manager.set_screen_capture_backend(Arc::new(NeverCapture));
+    let handle = screen_probe(&mut manager, "capture.rollback", true, true);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    let handle = handle.lock().clone().unwrap();
+    assert!(matches!(
+        handle.capture_desktop(),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+}
+
+#[test]
+fn screen_capture_discards_frame_after_revocation() {
+    struct BlockingCapture {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: AtomicUsize,
+    }
+    impl nianlai_ext_sdk::HostScreenCapture for BlockingCapture {
+        fn capture_desktop(&self) -> Result<nianlai_ext_sdk::ScreenSnapshot> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            Ok(screen_capture_sample())
+        }
+    }
+
+    let (_dir, storage) = open_test_storage();
+    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    manager.set_screen_capture_backend(Arc::new(BlockingCapture {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+        calls: AtomicUsize::new(0),
+    }));
+    let handle = screen_probe(&mut manager, "capture.inflight", true, false);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    let old = handle.lock().clone().unwrap();
+    let worker = std::thread::spawn(move || old.capture_desktop());
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    manager.set_enabled("capture.inflight", false).unwrap();
+    manager.set_enabled("capture.inflight", true).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        worker.join().unwrap(),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+    assert_eq!(
+        handle
+            .lock()
+            .as_ref()
+            .unwrap()
+            .capture_desktop()
+            .unwrap()
+            .frames()[0]
+            .rgba(),
+        [10, 20, 30, 255]
+    );
+}

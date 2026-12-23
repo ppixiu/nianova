@@ -70,6 +70,8 @@ use crate::types::PhysRect;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 mod app_discovery;
+pub(crate) mod capture;
+mod capture_color;
 mod shell_apps;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {

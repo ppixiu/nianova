@@ -4972,6 +4972,7 @@ dependencies = [
  "auto-launch",
  "dirs 7.0.0",
  "global-hotkey",
+ "half",
  "image",
  "nianlai-ext-sdk",
  "raw-window-handle",
