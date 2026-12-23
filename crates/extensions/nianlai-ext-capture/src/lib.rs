@@ -14,6 +14,11 @@ use parking_lot::RwLock;
 mod compose;
 mod editor;
 
+#[cfg(feature = "ui-gpui")]
+mod overlay;
+#[cfg(feature = "ui-gpui")]
+pub mod ui;
+
 pub use compose::{
     AnnotationLayer, CaptureImage, compose_png, load_image_png, render_annotation_layer,
 };

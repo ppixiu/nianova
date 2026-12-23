@@ -180,6 +180,16 @@ pub fn compose_png(desktop: &ScreenSnapshot, editor: &Editor) -> Result<CaptureI
     let selection = editor.selection();
     selection.checked_capture_pixels()?;
     let mut output = crop(desktop, selection)?;
+    paint_annotations(desktop, editor, &mut output)?;
+    encode_png(
+        selection.width,
+        selection.height,
+        &output.take_demultiplied(),
+    )
+}
+
+fn paint_annotations(desktop: &ScreenSnapshot, editor: &Editor, output: &mut Pixmap) -> Result<()> {
+    let selection = editor.selection();
     for annotation in editor.annotations() {
         let Some(layer) = render_layer(desktop, selection, annotation)? else {
             continue;
@@ -193,11 +203,25 @@ pub fn compose_png(desktop: &ScreenSnapshot, editor: &Editor) -> Result<CaptureI
             None,
         );
     }
-    encode_png(
-        selection.width,
-        selection.height,
-        &output.take_demultiplied(),
-    )
+    Ok(())
+}
+
+#[cfg(feature = "ui-gpui")]
+pub(crate) fn render_annotations(
+    desktop: &ScreenSnapshot,
+    editor: &Editor,
+) -> Result<Option<AnnotationLayer>> {
+    if editor.annotations().is_empty() {
+        return Ok(None);
+    }
+    let selection = editor.selection();
+    selection.checked_capture_pixels()?;
+    let mut image = pixmap(selection.width, selection.height)?;
+    paint_annotations(desktop, editor, &mut image)?;
+    Ok(Some(AnnotationLayer {
+        bounds: local_selection(selection),
+        rgba: image.take_demultiplied(),
+    }))
 }
 
 /// Rasterizes one preview layer with the same geometry, colors and clipping as PNG export.
