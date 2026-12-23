@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::search_session::{BrowseSession, result_key, selected_index};
+use crate::search_session::{FullPageCursor, FullSearchSession, result_key, selected_index};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
     input::{Input, InputEvent, InputState},
@@ -29,6 +29,7 @@ use nianlai_ext_sdk::{
 };
 use nianlai_index::browse::{BrowseError, BrowseRequest};
 use nianlai_index::client::{HybridIndexEngine, RankedQuery};
+use nianlai_index::ranked_page::RankedPageRequest;
 use nianlai_index::ranking::{RankingContext, UsageStats};
 use nianlai_index::{CategoryCounts, IndexStats};
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
@@ -86,7 +87,6 @@ fn ranking_context(
 }
 
 const QUICK_RESULT_LIMIT: usize = 50;
-const FULL_RESULT_LIMIT: usize = 200;
 const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
 pub(crate) const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_RESIDENT_CHUNKS: usize = 4;
@@ -308,7 +308,7 @@ pub struct SearchView {
     text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
     query_gen: ResultGeneration,
-    browse: BrowseSession,
+    browse: FullSearchSession,
     latest_query_gen: Arc<AtomicU64>,
     preview_gen: u64,
     latest_preview_gen: Arc<AtomicU64>,
@@ -456,7 +456,7 @@ impl SearchView {
             text_stream: None,
             preview_error: None,
             query_gen: ResultGeneration::default(),
-            browse: BrowseSession::default(),
+            browse: FullSearchSession::default(),
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
             latest_preview_gen: Arc::new(AtomicU64::new(0)),
@@ -539,6 +539,8 @@ impl SearchView {
 
     pub fn hide(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.visible = false;
+        self.browse = FullSearchSession::default();
+        self.controller.services().index_engine.next_query_gen();
         self.invalidate_preview(cx);
         self.query_gen.published = None;
         self.latest_query_gen.fetch_add(1, Ordering::Relaxed);
@@ -606,7 +608,6 @@ impl SearchView {
                 self.ensure_scan_poll(cx);
             }
             if !(self.mode == SearchMode::Full
-                && self.query_text.trim().is_empty()
                 && self.browse.loading()
                 && previous.offline_roots == self.index_stats.offline_roots
                 && previous.file_count <= self.index_stats.file_count)
@@ -762,11 +763,11 @@ impl SearchView {
     }
 
     fn schedule_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
-        if self.mode == SearchMode::Full && self.query_text.trim().is_empty() {
-            self.schedule_browse(true, cx);
+        if self.mode == SearchMode::Full {
+            self.schedule_full_page(true, debounce, cx);
             return;
         }
-        self.browse = BrowseSession::default();
+        self.browse = FullSearchSession::default();
         let services = self.controller.services().clone();
         let my_gen = services.index_engine.next_query_gen();
         self.query_gen.request(my_gen);
@@ -779,11 +780,7 @@ impl SearchView {
 
         let query = self.query_text.clone();
         let category = self.selected_category;
-        let limit = if self.mode == SearchMode::Full {
-            FULL_RESULT_LIMIT
-        } else {
-            QUICK_RESULT_LIMIT
-        };
+        let limit = QUICK_RESULT_LIMIT;
         let providers = services.ext_manager.read().search_providers();
         self.preview_active = read_preview_active(&services);
 
@@ -889,8 +886,8 @@ impl SearchView {
         .detach();
     }
 
-    fn schedule_browse(&mut self, reset: bool, cx: &mut Context<Self>) {
-        if !self.visible || self.mode != SearchMode::Full || !self.query_text.trim().is_empty() {
+    fn schedule_full_page(&mut self, reset: bool, debounce: bool, cx: &mut Context<Self>) {
+        if !self.visible || self.mode != SearchMode::Full {
             return;
         }
         let cursor = if reset {
@@ -901,7 +898,8 @@ impl SearchView {
         if !reset && (cursor.is_none() || self.browse.loading()) {
             return;
         }
-        let engine = self.controller.services().index_engine.clone();
+        let services = self.controller.services().clone();
+        let engine = services.index_engine.clone();
         let generation = engine.next_query_gen();
         if !self.browse.begin(generation, reset) {
             return;
@@ -910,50 +908,152 @@ impl SearchView {
             self.query_gen.request(generation);
             self.latest_query_gen.store(generation, Ordering::Relaxed);
             self.invalidate_preview(cx);
+            self.hovered_idx = None;
+            self.preview_active = read_preview_active(&services);
         }
-        let request = BrowseRequest {
-            category: self.selected_category,
-            page_size: 100,
-            cursor,
+        let session_id = self.browse.session_id;
+        let category = self.selected_category;
+        let query = self.query_text.trim().to_owned();
+        let context = self.browse.context.clone();
+        let storage = services.storage.clone();
+        let latest = self.latest_query_gen.clone();
+        let providers = if reset && !query.is_empty() {
+            services.ext_manager.read().search_providers()
+        } else {
+            Vec::new()
         };
         cx.spawn(async move |weak, cx| {
-            let result = cx
+            if debounce {
+                cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            }
+            if latest.load(Ordering::Relaxed) != session_id {
+                return;
+            }
+            let (result, stats, context) = cx
                 .background_executor()
                 .spawn(async move {
-                    let page = engine.browse(&request, generation);
-                    (page, engine.stats())
+                    let context = if query.is_empty() {
+                        None
+                    } else {
+                        Some(context.unwrap_or_else(|| {
+                            Arc::new(ranking_context(storage.as_ref(), &engine))
+                        }))
+                    };
+                    let result = if let Some(context) = &context {
+                        engine
+                            .search_ranked_page(
+                                &RankedPageRequest {
+                                    category,
+                                    query: query.clone(),
+                                    session_id,
+                                    page_size: 100,
+                                    context: context.clone(),
+                                    cursor: cursor.and_then(|cursor| match cursor {
+                                        FullPageCursor::Ranked(cursor) => Some(cursor),
+                                        _ => None,
+                                    }),
+                                },
+                                generation,
+                            )
+                            .map(|page| {
+                                (
+                                    page.items,
+                                    page.counts,
+                                    page.next_cursor.map(FullPageCursor::Ranked),
+                                )
+                            })
+                    } else {
+                        engine
+                            .browse(
+                                &BrowseRequest {
+                                    category,
+                                    page_size: 100,
+                                    cursor: cursor.and_then(|cursor| match cursor {
+                                        FullPageCursor::Browse(cursor) => Some(cursor),
+                                        _ => None,
+                                    }),
+                                },
+                                generation,
+                            )
+                            .map(|page| {
+                                (
+                                    page.items,
+                                    page.counts,
+                                    page.next_cursor.map(FullPageCursor::Browse),
+                                )
+                            })
+                    };
+                    let result = result.map(|(items, counts, cursor)| {
+                        if providers.is_empty() {
+                            return (items, counts, cursor);
+                        }
+                        let args = SearchQuery {
+                            text: query,
+                            category,
+                            limit: 10,
+                        };
+                        let mut top = Vec::new();
+                        let mut regular = Vec::new();
+                        for provider in providers {
+                            for mut item in provider.query(&args) {
+                                if item.id.starts_with("shell-app:") {
+                                    item.id = format!("provider:{}:{}", provider.id(), item.id);
+                                }
+                                if item.is_top_row {
+                                    top.push(item);
+                                } else {
+                                    regular.push(item);
+                                }
+                            }
+                        }
+                        top.extend(regular);
+                        top.extend(items);
+                        (top, counts, cursor)
+                    });
+                    (result, engine.stats(), context)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 if !this.visible
                     || this.mode != SearchMode::Full
-                    || !this.query_text.trim().is_empty()
+                    || this.browse.session_id != session_id
                 {
                     return;
                 }
-                match result.0 {
-                    Ok(page) => {
-                        if !this.browse.accept(generation, page.next_cursor) {
+                match result {
+                    Ok((items, counts, cursor)) => {
+                        if !this.browse.accept(generation, cursor) {
                             return;
                         }
-                        let previous = this.results.get(this.selected_idx).map(result_key);
+                        this.browse.context = context;
                         if reset {
-                            this.results = page.items;
-                            this.category_counts = page.counts;
+                            let previous = this.results.get(this.selected_idx).map(result_key);
+                            this.selected_idx =
+                                selected_index(&items, previous.as_deref(), this.selected_idx);
+                            this.results = items;
+                            this.category_counts = counts;
+                            this.result_item_sizes =
+                                Rc::new(vec![
+                                    size(px(0.), px(this.result_row_height));
+                                    this.results.len()
+                                ]);
+                            if this.query_gen.publish(generation) && this.show_preview {
+                                this.schedule_preview(false, cx);
+                            }
                         } else {
-                            this.results.extend(page.items);
+                            this.results.extend(items);
+                            Rc::make_mut(&mut this.result_item_sizes).resize(
+                                this.results.len(),
+                                size(px(0.), px(this.result_row_height)),
+                            );
+                            if let Some(next) = this
+                                .browse
+                                .take_advance(this.selected_idx, this.results.len())
+                            {
+                                this.select_index(next, cx);
+                            }
                         }
-                        this.selected_idx =
-                            selected_index(&this.results, previous.as_deref(), this.selected_idx);
-                        this.result_item_sizes =
-                            Rc::new(vec![
-                                size(px(0.), px(this.result_row_height));
-                                this.results.len()
-                            ]);
-                        if reset && this.query_gen.publish(generation) && this.show_preview {
-                            this.schedule_preview(false, cx);
-                        }
-                        this.index_stats = result.1;
+                        this.index_stats = stats;
                         this.status_message = None;
                         if this.index_stats.is_scanning {
                             this.ensure_scan_poll(cx);
@@ -965,9 +1065,10 @@ impl SearchView {
                             return;
                         }
                         if matches!(error, BrowseError::CursorInvalid) && !reset {
-                            this.schedule_browse(true, cx);
-                        } else if !matches!(error, BrowseError::Cancelled) {
-                            this.status_message = Some("索引页正在更新，可重新加载".into());
+                            this.schedule_full_page(true, false, cx);
+                        } else {
+                            this.browse.failed = true;
+                            this.status_message = Some("索引页暂未就绪".into());
                         }
                     }
                 }
@@ -1431,7 +1532,8 @@ impl Render for SearchView {
                         this.select_index(this.selected_idx + 1, cx);
                     }
                     "down" if this.rename_target.is_none() && this.browse.cursor().is_some() => {
-                        this.schedule_browse(false, cx);
+                        this.browse.advance_from(this.selected_idx);
+                        this.schedule_full_page(false, false, cx);
                     }
                     _ => {}
                 }
@@ -1664,49 +1766,56 @@ impl Render for SearchView {
                                         "试试更短的关键词、拼音全拼或首字母",
                                     ))
                                 })
-                                .when(
-                                    (!pending || is_full && is_empty_query) && !is_results_empty,
-                                    |el| {
-                                        el.child(
-                                            v_virtual_list(
-                                                view_entity,
-                                                "search-results-vlist",
-                                                item_sizes,
-                                                move |this, range, _window, cx| {
-                                                    if this.mode == SearchMode::Full
-                                                        && this.query_text.trim().is_empty()
-                                                        && this.browse.cursor().is_some()
-                                                        && !this.browse.loading()
-                                                        && range.end.saturating_add(20)
-                                                            >= this.results.len()
-                                                    {
-                                                        let weak = cx.entity().downgrade();
-                                                        cx.defer(move |cx| {
-                                                            let _ = weak.update(cx, |this, cx| {
-                                                                this.schedule_browse(false, cx)
-                                                            });
+                                .when((!pending || is_full) && !is_results_empty, |el| {
+                                    el.child(
+                                        v_virtual_list(
+                                            view_entity,
+                                            "search-results-vlist",
+                                            item_sizes,
+                                            move |this, range, _window, cx| {
+                                                if this.mode == SearchMode::Full
+                                                    && this.browse.should_prefetch(
+                                                        range.end,
+                                                        this.results.len(),
+                                                    )
+                                                {
+                                                    let weak = cx.entity().downgrade();
+                                                    let session_id = this.browse.session_id;
+                                                    let end = range.end;
+                                                    cx.defer(move |cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            if this.browse.session_id == session_id
+                                                                && this.browse.should_prefetch(
+                                                                    end,
+                                                                    this.results.len(),
+                                                                )
+                                                            {
+                                                                this.schedule_full_page(
+                                                                    false, false, cx,
+                                                                );
+                                                            }
                                                         });
+                                                    });
+                                                }
+                                                let mut rows = Vec::with_capacity(range.len());
+                                                for idx in range {
+                                                    if let Some(item) =
+                                                        this.results.get(idx).cloned()
+                                                    {
+                                                        rows.push(this.render_result_row(
+                                                            idx,
+                                                            item,
+                                                            path_max_chars,
+                                                            cx,
+                                                        ));
                                                     }
-                                                    let mut rows = Vec::with_capacity(range.len());
-                                                    for idx in range {
-                                                        if let Some(item) =
-                                                            this.results.get(idx).cloned()
-                                                        {
-                                                            rows.push(this.render_result_row(
-                                                                idx,
-                                                                item,
-                                                                path_max_chars,
-                                                                cx,
-                                                            ));
-                                                        }
-                                                    }
-                                                    rows
-                                                },
-                                            )
-                                            .track_scroll(&self.result_scroll),
+                                                }
+                                                rows
+                                            },
                                         )
-                                    },
-                                ),
+                                        .track_scroll(&self.result_scroll),
+                                    )
+                                }),
                         ),
                     )
                     // Right preview panel (Full mode, auto-hidden when preview module is inactive)
@@ -1714,19 +1823,15 @@ impl Render for SearchView {
                         el.child(self.render_preview_panel(selected_entry, window, cx))
                     }),
             )
-            .when(
-                is_full
-                    && is_empty_query
-                    && self.browse.cursor().is_some()
-                    && !self.browse.loading(),
-                |el| {
-                    el.child(div().px_3().py_1().child(
-                        ghost_button("browse-next", "载入更多文件", cx).on_click(
-                            cx.listener(|this, _, _, cx| this.schedule_browse(false, cx)),
-                        ),
-                    ))
-                },
-            )
+            .when(is_full && self.browse.failed, |el| {
+                el.child(div().px_3().py_1().child(
+                    ghost_button("search-page-retry", "重试加载", cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.schedule_full_page(this.browse.cursor().is_none(), false, cx);
+                        },
+                    )),
+                ))
+            })
             // Bottom status bar
             .child(StatusBar::new().left(status_left).when(is_full, |bar| {
                 bar.right("↑↓ 选择 · Enter 打开 · 右键 菜单 · Esc 收起")
