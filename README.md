@@ -5,7 +5,7 @@
   <p>基于 Rust 与 <code>gpui-kit 1.0</code> 构建的轻量级 Windows 桌面启动器与效率工具，支持中文拼音模糊搜索、可选 NTFS/USN 极速索引、插件化架构与安装/便携双模式交付。</p>
 
   <p>
-    <a href="https://github.com/ppixiu/nianlai/releases"><img src="https://img.shields.io/badge/release-v0.1.1-0f766e?style=flat-square" alt="Release v0.1.1" /></a>
+    <a href="https://github.com/ppixiu/nianlai/releases"><img src="https://img.shields.io/badge/release-v0.2.0-0f766e?style=flat-square" alt="Release v0.2.0" /></a>
     <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
     <img src="https://img.shields.io/badge/Rust-Edition%202024-b7410e?style=flat-square" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/UI-gpui--kit%201.0-175e60?style=flat-square" alt="UI gpui-kit 1.0" />
@@ -35,6 +35,9 @@
   - 无服务或服务断连时自动无感回退至目录扫描 + `notify` 实时监听，回退模式支持本地紧凑快照预水合与增量排除规则。
 - **精准计算器（`nianlai-ext-calc`）**
   - 基于 `i128` 精确十进制引擎（如 `0.1+0.2=0.3`，无浮点误差），支持全角 / Unicode 算符、千分位输入、百分比与整数幂，回车一键复制纯数字结果。
+- **截图编辑与贴图（`nianlai-ext-capture`）**
+  - 按 `Alt+A` 或从系统托盘快捷入口呼出跨屏截图遮罩，支持矩形/箭头/画笔/马赛克/文字标注、撤销重做、复制到剪切板、保存为 PNG 以及贴图到桌面。
+  - 贴图窗口支持自由拖动、滚轮缩放与右键菜单（复制/保存/关闭），也可直接通过 `Alt+P` 或搜索结果右键将本地图片贴图到桌面；插件设置页支持开关「截图时隐藏拈来窗口」（默认关闭，直接所见即所得冻结画面）。
 - **剪切板管理（`nianlai-ext-clipboard`）**
   - 按 `Alt+V` 或从系统托盘快捷入口呼出独立弹窗，支持文本、图片与文件列表历史、`SHA-256` 去重、固定保护、隐私格式自动过滤及沙箱隔离存储。
   - 与右键菜单联动，提供跨插件动作「复制文件到剪切板」，底部快捷键角标实时同步当前绑定。
@@ -64,10 +67,10 @@
 
 ```powershell
 # 核对 SHA-256
-Get-FileHash .\nianlai-0.1.0-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\nianlai-0.2.0-x64-setup.exe -Algorithm SHA256
 
 # 验证 GitHub Actions 构建来源证明（需安装 GitHub CLI）
-gh attestation verify nianlai-0.1.0-x64-setup.exe --repo ppixiu/nianlai
+gh attestation verify nianlai-0.2.0-x64-setup.exe --repo ppixiu/nianlai
 ```
 
 ## 默认快捷键
@@ -75,6 +78,8 @@ gh attestation verify nianlai-0.1.0-x64-setup.exe --repo ppixiu/nianlai
 | 快捷键      | 功能                      | 说明                               |
 | :---------- | :------------------------ | :--------------------------------- |
 | `Alt+Space` | 呼出 / 切换搜索窗口       | 可在「设置 → 功能 → 快捷键」自定义 |
+| `Alt+A`     | 开始截图 / 标注编辑       | 支持跨屏截图、标注、保存与贴图     |
+| `Alt+P`     | 贴图到桌面                | 将当前截图选区快速贴在桌面上       |
 | `Alt+V`     | 打开 / 隐藏剪切板历史面板 | 实时同步当前绑定至面板底部角标     |
 
 > 如快捷键被系统或其他软件占用，主程序状态栏会给出提示，可在「设置 → 功能 → 快捷键」查看占用状态、更换组合键或点击「重新注册」。

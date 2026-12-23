@@ -589,33 +589,60 @@ pub(crate) fn format_hotkey_error_zh(err: &NianlaiError) -> String {
 
 pub(crate) struct PlatformHostWindowActions;
 
-pub(crate) fn hide_visible_windows<T: Copy>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureWindowSuppression<T> {
+    ExcludedFromCapture(T),
+    Hidden(T),
+}
+
+pub(crate) fn suppress_visible_windows_for_capture<T: Copy>(
     windows: impl IntoIterator<Item = T>,
     visible: impl Fn(T) -> bool,
+    exclude_from_capture: impl Fn(T) -> bool,
+    include_in_capture: impl Fn(T),
     hide: impl Fn(T),
     show: impl Fn(T),
-) -> nianlai_ext_sdk::Result<Vec<T>> {
-    let mut hidden = Vec::new();
+) -> nianlai_ext_sdk::Result<Vec<CaptureWindowSuppression<T>>> {
+    let mut suppressed = Vec::new();
     for window in windows.into_iter().filter(|&window| visible(window)) {
+        if exclude_from_capture(window) {
+            suppressed.push(CaptureWindowSuppression::ExcludedFromCapture(window));
+            continue;
+        }
         hide(window);
         if visible(window) {
-            for restored in hidden {
-                show(restored);
+            for item in suppressed {
+                match item {
+                    CaptureWindowSuppression::ExcludedFromCapture(w) => include_in_capture(w),
+                    CaptureWindowSuppression::Hidden(w) => show(w),
+                }
             }
             return Err(NianlaiError::Platform("无法隐藏拈来窗口以进行截图".into()));
         }
-        hidden.push(window);
+        suppressed.push(CaptureWindowSuppression::Hidden(window));
     }
-    Ok(hidden)
+    Ok(suppressed)
 }
 
-pub(crate) fn restore_visible_windows<T>(
-    windows: impl IntoIterator<Item = T>,
+pub(crate) fn restore_suppressed_capture_windows<T>(
+    suppressed: impl IntoIterator<Item = CaptureWindowSuppression<T>>,
     still_open: impl Fn(&T) -> bool,
+    include_in_capture: impl Fn(T),
+    should_show: impl Fn(&T) -> bool,
     show: impl Fn(T),
 ) {
-    for window in windows.into_iter().filter(still_open) {
-        show(window);
+    for item in suppressed {
+        match item {
+            CaptureWindowSuppression::ExcludedFromCapture(window) if still_open(&window) => {
+                include_in_capture(window);
+            }
+            CaptureWindowSuppression::Hidden(window)
+                if still_open(&window) && should_show(&window) =>
+            {
+                show(window);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -731,10 +758,15 @@ impl HostWindowActions for PlatformHostWindowActions {
                 set_desktop_capture_window_hiding(cx, true);
                 windows
             });
-            // ShowWindow can synchronously call back into GPUI. Neither App nor a window may be borrowed here.
-            let hidden = hide_visible_windows(
+            // Prefer WDA_EXCLUDEFROMCAPTURE so visible Nianlai windows stay steady on screen
+            // without flashing, falling back to ShowWindow(SW_HIDE) on older OS builds.
+            let suppressed = suppress_visible_windows_for_capture(
                 windows,
                 |(_, hwnd)| PlatformWindow::is_window_visible(hwnd),
+                |(_, hwnd)| PlatformWindow::set_window_excluded_from_capture(hwnd, true),
+                |(_, hwnd)| {
+                    let _ = PlatformWindow::set_window_excluded_from_capture(hwnd, false);
+                },
                 |(_, hwnd)| PlatformWindow::hide_window(hwnd),
                 |(_, hwnd)| {
                     PlatformWindow::show_window_without_activation(hwnd);
@@ -746,19 +778,31 @@ impl HostWindowActions for PlatformHostWindowActions {
             cx.update(|cx| {
                 set_desktop_capture_window_hiding(cx, false);
             });
-            let hidden = hidden?;
+            let suppressed = suppressed?;
             let restore: RestoreCaptureWindows = Box::new(move |cx| {
                 cx.spawn(async move |cx| {
                     let still_open: Vec<_> = cx.update(|cx| {
-                        hidden
+                        suppressed
                             .into_iter()
-                            .filter_map(|(handle, hwnd)| {
-                                (capture_hwnd(handle, cx) == Some(hwnd)).then_some(hwnd)
+                            .filter_map(|item| match item {
+                                CaptureWindowSuppression::ExcludedFromCapture((handle, hwnd)) => {
+                                    (capture_hwnd(handle, cx) == Some(hwnd)).then_some(
+                                        CaptureWindowSuppression::ExcludedFromCapture(hwnd),
+                                    )
+                                }
+                                CaptureWindowSuppression::Hidden((handle, hwnd)) => {
+                                    (capture_hwnd(handle, cx) == Some(hwnd))
+                                        .then_some(CaptureWindowSuppression::Hidden(hwnd))
+                                }
                             })
                             .collect()
                     });
-                    restore_visible_windows(
+                    restore_suppressed_capture_windows(
                         still_open,
+                        |_| true,
+                        |hwnd| {
+                            let _ = PlatformWindow::set_window_excluded_from_capture(hwnd, false);
+                        },
                         |hwnd| !PlatformWindow::is_window_visible(*hwnd),
                         |hwnd| {
                             PlatformWindow::show_window_without_activation(hwnd);

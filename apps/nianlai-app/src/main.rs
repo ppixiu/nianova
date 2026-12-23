@@ -1057,6 +1057,7 @@ mod tests {
                 Permission::FileRead,
                 Permission::FileOps,
                 Permission::GlobalHotkey,
+                Permission::Storage,
             ]
         );
         assert!(manager.official_tray_entries().iter().any(|entry| {
@@ -1116,6 +1117,7 @@ mod tests {
                 .unwrap()
                 .requires_payload()
         );
+        assert!(ui.settings_panel_for("official.capture").is_some());
     }
 
     #[test]

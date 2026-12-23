@@ -11,6 +11,7 @@ ui-gpui = ["dep:gpui-kit", "dep:nianlai-ui-sdk"]
 [dependencies]
 nianlai-ext-sdk.workspace = true
 parking_lot.workspace = true
+serde_json.workspace = true
 image.workspace = true
 png.workspace = true
 moxcms.workspace = true

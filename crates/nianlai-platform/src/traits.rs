@@ -260,6 +260,12 @@ pub trait PlatformWindowShim {
         false
     }
 
+    /// Excludes or re-includes a top-level window from OS desktop capture without hiding it on
+    /// screen (e.g. `WDA_EXCLUDEFROMCAPTURE` on Windows 10 2004+). Returns `false` when unsupported.
+    fn set_window_excluded_from_capture(_hwnd: isize, _excluded: bool) -> bool {
+        false
+    }
+
     /// Returns the effective DPI for `hwnd`, defaulting to `96`.
     fn dpi_for_window(hwnd: isize) -> u32;
 

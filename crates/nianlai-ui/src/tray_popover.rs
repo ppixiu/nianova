@@ -7,7 +7,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use nianlai_core::CMD_SEARCH_TOGGLE;
 use nianlai_ext_sdk::TrayEntryContribution;
 use nianlai_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 use nianlai_ui_sdk::is_hiding_windows_for_desktop_capture;
@@ -18,7 +17,7 @@ use crate::runtime::{SearchMode, SettingsTab, UiController};
 
 /// Matches `.tray-panel { width: 368px; }` in `docs/拈来 软件说明.html`.
 pub const POPOVER_WIDTH_DP: f32 = 368.0;
-pub const POPOVER_HEIGHT_DP: f32 = 322.0;
+pub const POPOVER_HEIGHT_DP: f32 = 336.0;
 const GRID_ROW_HEIGHT_DP: f32 = 56.0;
 const MAX_GRID_ROWS: usize = 3;
 const BLUR_GRACE_PERIOD: Duration = Duration::from_millis(150);
@@ -49,7 +48,6 @@ fn format_thousands(n: usize) -> String {
 struct ResolvedTrayEntry {
     entry: TrayEntryContribution,
     icon_key: Option<String>,
-    hotkey_hint: Option<String>,
 }
 
 enum TrayGridAction {
@@ -61,7 +59,6 @@ struct TrayGridTile {
     id: String,
     label: String,
     icon_key: Option<String>,
-    hotkey_hint: Option<String>,
     action: TrayGridAction,
 }
 
@@ -70,43 +67,19 @@ struct TrayGridTile {
 pub struct TrayPopoverView {
     controller: UiController,
     focus_handle: FocusHandle,
-    quick_hotkey_hint: Option<String>,
     official_entries: Vec<ResolvedTrayEntry>,
     closing_by_action: bool,
     status_error: Option<String>,
     _activation_sub: Subscription,
 }
 
-fn read_quick_hotkey_hint(controller: &UiController) -> Option<String> {
-    controller
-        .services()
-        .ext_manager
-        .read()
-        .hotkeys()
-        .list()
-        .into_iter()
-        .find(|b| b.id == CMD_SEARCH_TOGGLE)
-        .map(|b| b.current.display())
-}
-
 fn read_official_tray_entries(controller: &UiController) -> Vec<ResolvedTrayEntry> {
     let mgr = controller.services().ext_manager.read();
-    let entries = mgr.official_tray_entries();
-    let bindings = mgr.hotkeys().list();
-    entries
+    mgr.official_tray_entries()
         .into_iter()
         .map(|entry| {
             let icon_key = mgr.icon_key_for_command(&entry.command_id);
-            let hotkey_hint = bindings
-                .iter()
-                .find(|b| b.command_id == entry.command_id)
-                .map(|b| b.current.display())
-                .or_else(|| entry.hotkey_hint.clone());
-            ResolvedTrayEntry {
-                entry,
-                icon_key,
-                hotkey_hint,
-            }
+            ResolvedTrayEntry { entry, icon_key }
         })
         .collect()
 }
@@ -183,13 +156,11 @@ impl TrayPopoverView {
             }
         });
 
-        let quick_hotkey_hint = read_quick_hotkey_hint(&controller);
         let official_entries = read_official_tray_entries(&controller);
 
         Self {
             controller,
             focus_handle,
-            quick_hotkey_hint,
             official_entries,
             closing_by_action: false,
             status_error: None,
@@ -198,7 +169,6 @@ impl TrayPopoverView {
     }
 
     pub fn refresh_hotkeys(&mut self, cx: &mut Context<Self>) {
-        self.quick_hotkey_hint = read_quick_hotkey_hint(&self.controller);
         self.official_entries = read_official_tray_entries(&self.controller);
         cx.notify();
     }
@@ -219,14 +189,12 @@ impl TrayPopoverView {
             id: "tray-entry-quick".to_owned(),
             label: "快搜".to_owned(),
             icon_key: Some("search".to_owned()),
-            hotkey_hint: self.quick_hotkey_hint.clone(),
             action: TrayGridAction::Search(SearchMode::Quick),
         });
         tiles.push(TrayGridTile {
             id: "tray-entry-full".to_owned(),
             label: "完整搜索".to_owned(),
             icon_key: Some("layers".to_owned()),
-            hotkey_hint: None,
             action: TrayGridAction::Search(SearchMode::Full),
         });
         for (idx, resolved) in self.official_entries.iter().enumerate() {
@@ -234,7 +202,6 @@ impl TrayPopoverView {
                 id: format!("tray-entry-official-{idx}"),
                 label: resolved.entry.label.clone(),
                 icon_key: resolved.icon_key.clone(),
-                hotkey_hint: resolved.hotkey_hint.clone(),
                 action: TrayGridAction::Command(resolved.entry.command_id.clone()),
             });
         }
@@ -247,20 +214,18 @@ impl TrayPopoverView {
         let surface = theme.secondary;
         let surface_hover = theme.secondary_hover;
         let fg = theme.foreground;
-        let muted = theme.muted_foreground;
         let primary = theme.primary;
 
         let card_id = SharedString::from(tile.id.clone());
         let label_id = SharedString::from(format!("{}-label", tile.id));
-        let key_id = SharedString::from(format!("{}-key", tile.id));
         let action = tile.action;
 
         div()
             .id(card_id)
             .flex_1()
             .min_w_0()
-            .px_3()
-            .py_2p5()
+            .px_3p5()
+            .py_3()
             .rounded(px(tokens.card_radius))
             .bg(surface)
             .hover(move |style| style.bg(surface_hover))
@@ -301,15 +266,6 @@ impl TrayPopoverView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg),
             )
-            .when_some(tile.hotkey_hint, |el, hint| {
-                el.child(
-                    Label::new(hint)
-                        .id(key_id)
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(muted),
-                )
-            })
             .into_any_element()
     }
 }
@@ -468,7 +424,7 @@ impl Render for TrayPopoverView {
                     .child(
                         div()
                             .w_full()
-                            .py_2p5()
+                            .py_3()
                             .border_t_1()
                             .border_color(border)
                             .flex()
@@ -498,7 +454,8 @@ impl Render for TrayPopoverView {
                             )
                             .child(
                                 Switch::new("tray-autolaunch-switch")
-                                    .small()
+                                    .large()
+                                    .accessibility_label("开机自启")
                                     .checked(auto_launch)
                                     .disabled(!autolaunch_available)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
@@ -515,7 +472,7 @@ impl Render for TrayPopoverView {
                     .child(
                         div()
                             .w_full()
-                            .py_2p5()
+                            .py_3()
                             .border_t_1()
                             .border_color(border)
                             .flex()
@@ -545,7 +502,8 @@ impl Render for TrayPopoverView {
                             )
                             .child(
                                 Switch::new("tray-pause-switch")
-                                    .small()
+                                    .large()
+                                    .accessibility_label("暂停索引")
                                     .checked(index_paused)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                         match this.controller.set_index_paused(*checked, cx) {
@@ -566,10 +524,12 @@ impl Render for TrayPopoverView {
                     .mt_auto()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         primary_button("tray-settings-btn", "设置", cx)
-                            .small()
+                            .large()
+                            .h(px(38.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let ctrl = this.controller.clone();
@@ -579,7 +539,9 @@ impl Render for TrayPopoverView {
                     )
                     .child(
                         danger_button("tray-quit-btn", "退出拈来", cx)
-                            .small()
+                            .large()
+                            .h(px(38.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .flex_1()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.closing_by_action = true;

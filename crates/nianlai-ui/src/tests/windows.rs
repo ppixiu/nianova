@@ -2,15 +2,27 @@ use crate::*;
 use serde_json::Value;
 
 #[test]
-fn capture_visibility_restores_only_hidden_windows() {
+fn capture_visibility_prefers_non_flashing_exclusion_and_falls_back_cleanly() {
     use std::collections::BTreeSet;
 
-    use runtime::{hide_visible_windows, restore_visible_windows};
+    use runtime::{
+        CaptureWindowSuppression, restore_suppressed_capture_windows,
+        suppress_visible_windows_for_capture,
+    };
 
+    // Case 1: OS supports WDA_EXCLUDEFROMCAPTURE -> windows remain visible on screen, no hide/show flash.
     let visible = std::cell::RefCell::new(BTreeSet::from([1, 3]));
-    let hidden = hide_visible_windows(
+    let excluded = std::cell::RefCell::new(BTreeSet::new());
+    let suppressed = suppress_visible_windows_for_capture(
         [1, 2, 3],
         |id| visible.borrow().contains(&id),
+        |id| {
+            excluded.borrow_mut().insert(id);
+            true
+        },
+        |id| {
+            excluded.borrow_mut().remove(&id);
+        },
         |id| {
             visible.borrow_mut().remove(&id);
         },
@@ -19,31 +31,88 @@ fn capture_visibility_restores_only_hidden_windows() {
         },
     )
     .unwrap();
-    assert_eq!(hidden, [1, 3]);
+    assert_eq!(
+        suppressed,
+        [
+            CaptureWindowSuppression::ExcludedFromCapture(1),
+            CaptureWindowSuppression::ExcludedFromCapture(3),
+        ]
+    );
+    assert_eq!(*visible.borrow(), BTreeSet::from([1, 3]));
+    assert_eq!(*excluded.borrow(), BTreeSet::from([1, 3]));
     let still_open = BTreeSet::from([1, 2]);
-    restore_visible_windows(
-        hidden,
+    restore_suppressed_capture_windows(
+        suppressed,
         |id| still_open.contains(id),
+        |id| {
+            excluded.borrow_mut().remove(&id);
+        },
+        |id| !visible.borrow().contains(id),
+        |id| {
+            visible.borrow_mut().insert(id);
+        },
+    );
+    assert_eq!(*excluded.borrow(), BTreeSet::from([3]));
+    assert_eq!(*visible.borrow(), BTreeSet::from([1, 3]));
+
+    // Case 2: Fallback hide path restores only windows that were hidden and still open.
+    let visible = std::cell::RefCell::new(BTreeSet::from([1, 3]));
+    let suppressed = suppress_visible_windows_for_capture(
+        [1, 2, 3],
+        |id| visible.borrow().contains(&id),
+        |_| false,
+        |_| {},
+        |id| {
+            visible.borrow_mut().remove(&id);
+        },
+        |id| {
+            visible.borrow_mut().insert(id);
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        suppressed,
+        [
+            CaptureWindowSuppression::Hidden(1),
+            CaptureWindowSuppression::Hidden(3),
+        ]
+    );
+    let still_open = BTreeSet::from([1, 2]);
+    restore_suppressed_capture_windows(
+        suppressed,
+        |id| still_open.contains(id),
+        |_| {},
+        |id| !visible.borrow().contains(id),
         |id| {
             visible.borrow_mut().insert(id);
         },
     );
     assert_eq!(*visible.borrow(), BTreeSet::from([1]));
 
+    // Case 3: Partial failure rolls back both excluded and hidden windows.
     let visible = std::cell::RefCell::new(BTreeSet::from([1, 3]));
-    let result = hide_visible_windows(
+    let excluded = std::cell::RefCell::new(BTreeSet::new());
+    let result = suppress_visible_windows_for_capture(
         [1, 2, 3],
         |id| visible.borrow().contains(&id),
         |id| {
             if id == 1 {
-                visible.borrow_mut().remove(&id);
+                excluded.borrow_mut().insert(id);
+                true
+            } else {
+                false
             }
         },
+        |id| {
+            excluded.borrow_mut().remove(&id);
+        },
+        |_| {},
         |id| {
             visible.borrow_mut().insert(id);
         },
     );
     assert!(result.is_err());
+    assert!(excluded.borrow().is_empty());
     assert_eq!(*visible.borrow(), BTreeSet::from([1, 3]));
 }
 
@@ -396,13 +465,13 @@ fn window_slot_context_and_platform_actions_smoke() {
 fn compute_tray_popover_height_scales_and_caps_at_four_entries() {
     use tray_popover::{POPOVER_HEIGHT_DP, compute_tray_popover_height};
 
-    // 2-column grid: 2 built-in entries + official entries (1 row = 322, 2 rows = 378, 3 rows = 434).
+    // 2-column grid: 2 built-in entries + official entries (1 row = 336, 2 rows = 392, 3 rows = 448).
     assert_eq!(compute_tray_popover_height(0), POPOVER_HEIGHT_DP);
-    assert_eq!(compute_tray_popover_height(1), 378.0);
-    assert_eq!(compute_tray_popover_height(2), 378.0);
-    assert_eq!(compute_tray_popover_height(3), 434.0);
-    assert_eq!(compute_tray_popover_height(4), 434.0);
-    assert_eq!(compute_tray_popover_height(10), 434.0);
+    assert_eq!(compute_tray_popover_height(1), 392.0);
+    assert_eq!(compute_tray_popover_height(2), 392.0);
+    assert_eq!(compute_tray_popover_height(3), 448.0);
+    assert_eq!(compute_tray_popover_height(4), 448.0);
+    assert_eq!(compute_tray_popover_height(10), 448.0);
 }
 
 #[test]

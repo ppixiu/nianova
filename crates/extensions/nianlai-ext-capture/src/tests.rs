@@ -434,7 +434,8 @@ fn capture_contributions_follow_lifecycle() {
             Permission::ClipboardWrite,
             Permission::FileRead,
             Permission::FileOps,
-            Permission::GlobalHotkey
+            Permission::GlobalHotkey,
+            Permission::Storage,
         ]
     );
     manager.register(Box::new(extension)).unwrap();
@@ -499,6 +500,14 @@ fn capture_contributions_follow_lifecycle() {
     manager.set_enabled(EXT_CAPTURE_ID, true).unwrap();
     assert!(!initial_runtime.is_active());
     assert!(service.runtime().unwrap().is_active());
+    assert!(!service.hide_own_windows());
+    manager
+        .ui_storage_for(EXT_CAPTURE_ID)
+        .unwrap()
+        .set_setting_json(SETTING_HIDE_OWN_WINDOWS_KEY, serde_json::json!(true))
+        .unwrap();
+    manager.notify_settings_changed(EXT_CAPTURE_ID);
+    assert!(service.hide_own_windows());
     assert_eq!(entries(&manager), 1);
     assert_eq!(key_list(&manager).len(), 2);
     assert_eq!(actions(&manager, &image_file), 1);

@@ -57,8 +57,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR,
     LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
     SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_SETICON,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::{GUID, HRESULT};
 
@@ -511,6 +512,17 @@ impl PlatformWindowShim for WindowsWindowShim {
             ) != 0
         };
         shown && Self::is_window_visible(hwnd)
+    }
+
+    fn set_window_excluded_from_capture(hwnd: isize, excluded: bool) -> bool {
+        let affinity = if excluded {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        // SAFETY: SetWindowDisplayAffinity validates hwnd and only succeeds for top-level windows
+        // belonging to the current process; returns 0 on unsupported OS builds (< Win10 2004).
+        unsafe { SetWindowDisplayAffinity(as_hwnd(hwnd), affinity) != 0 }
     }
 
     fn dpi_for_window(hwnd: isize) -> u32 {

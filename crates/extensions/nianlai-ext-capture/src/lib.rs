@@ -34,11 +34,34 @@ pub const HOTKEY_CAPTURE_START: &str = "official.capture.start_hotkey";
 pub const HOTKEY_CAPTURE_PIN: &str = "official.capture.pin_hotkey";
 pub const TRAY_CAPTURE_ENTRY: &str = "official.capture.tray";
 pub const ACTION_CAPTURE_PIN_IMAGE: &str = "official.capture.pin_image_action";
+pub const SETTING_HIDE_OWN_WINDOWS_KEY: &str = "hide_own_windows";
 
 const DISPLAY_NAME: &str = "截图编辑贴图";
 const DEFAULT_START_HOTKEY: &str = "Alt+A";
 const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
+
+/// Persisted user configuration for the capture extension.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureConfig {
+    /// When `true`, exclude/hide Nianlai's own windows from desktop capture frames.
+    /// Defaults to `false` so pressing the screenshot hotkey freezes the screen as-is without
+    /// Nianlai windows disappearing from the frozen view.
+    pub hide_own_windows: bool,
+}
+
+impl CaptureConfig {
+    fn load(host: &dyn ExtensionHost) -> Self {
+        let hide_own_windows = host
+            .storage()
+            .get_setting_json(SETTING_HIDE_OWN_WINDOWS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Self { hide_own_windows }
+    }
+}
 
 /// A capture extension's host capabilities for one activation.
 pub struct CaptureRuntime {
@@ -60,11 +83,20 @@ impl CaptureRuntime {
 #[derive(Default)]
 pub struct CaptureService {
     runtime: RwLock<Option<Arc<CaptureRuntime>>>,
+    config: RwLock<CaptureConfig>,
 }
 
 impl CaptureService {
     pub fn runtime(&self) -> Option<Arc<CaptureRuntime>> {
         self.runtime.read().clone()
+    }
+
+    pub fn config(&self) -> CaptureConfig {
+        *self.config.read()
+    }
+
+    pub fn hide_own_windows(&self) -> bool {
+        self.config.read().hide_own_windows
     }
 }
 
@@ -97,6 +129,7 @@ impl CaptureExtension {
                     Permission::FileRead,
                     Permission::FileOps,
                     Permission::GlobalHotkey,
+                    Permission::Storage,
                 ],
                 can_disable: true,
                 default_enabled: true,
@@ -150,6 +183,7 @@ impl NianlaiExtension for CaptureExtension {
     }
 
     fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+        *self.service.config.write() = CaptureConfig::load(host);
         let screen_capture = host.screen_capture()?;
         let clipboard = host.clipboard()?;
         let file_reader = host.file_reader()?;
@@ -210,6 +244,10 @@ impl NianlaiExtension for CaptureExtension {
             active.active.store(false, Ordering::Release);
         }
         *runtime = None;
+    }
+
+    fn on_settings_changed(&self, host: &dyn ExtensionHost) {
+        *self.service.config.write() = CaptureConfig::load(host);
     }
 }
 

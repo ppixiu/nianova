@@ -16,7 +16,7 @@ use std::sync::Arc;
 use nianlai_core::{CoreCommandCallback, CoreExtension, ExtensionManager};
 use nianlai_ext_capture::{
     CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureExtension,
-    ui::{CaptureWindowFactory, CaptureWindows},
+    ui::{CaptureSettingsPanel, CaptureWindowFactory, CaptureWindows},
 };
 use nianlai_ext_sdk::Result;
 use nianlai_ui_sdk::UiContributionRegistry;
@@ -52,6 +52,7 @@ pub fn register_builtin_extensions(
     let capture = CaptureExtension::new();
     let capture_windows = CaptureWindows::new(capture.service());
     manager.register(Box::new(capture))?;
+    ui_registry.register_settings_panel(Arc::new(CaptureSettingsPanel::new()))?;
     for command in [CMD_CAPTURE_START, CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE] {
         ui_registry.register_window_factory(Arc::new(CaptureWindowFactory::new(
             command,

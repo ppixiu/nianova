@@ -4,22 +4,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, open_window, point, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId,
+    IntoElement as _, ParentElement as _, SharedString, Styled as _, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, open_window, point,
+    px, size,
 };
 use nianlai_ext_sdk::{
     ClipboardPayload, HostFileExporter, NianlaiError, Result, ScreenMonitor, ScreenPoint,
     ScreenSnapshot,
 };
-use nianlai_ui_sdk::{WindowSlotContext, WindowSlotFactory, prompt_save_png};
+use nianlai_ui_sdk::design::setting_row;
+use nianlai_ui_sdk::{
+    ExtensionUiContext, SettingsPanelFactory, WindowSlotContext, WindowSlotFactory, prompt_save_png,
+};
 use parking_lot::Mutex;
 
 use crate::overlay::{OverlaySession, OverlayView, display_images};
 use crate::pin::{PinAnchor, PreparedPin, open_pin};
 use crate::{
     CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureRuntime, CaptureService,
-    EXT_CAPTURE_ID, Editor, compose_png, load_image_png,
+    EXT_CAPTURE_ID, Editor, SETTING_HIDE_OWN_WINDOWS_KEY, compose_png, load_image_png,
 };
 
 /// Shared coordinator for the plugin's capture windows and active selection.
@@ -221,9 +227,18 @@ impl CaptureWindows {
         if !self.is_opening(id, runtime) {
             return Ok(());
         }
-        let restore = cx
-            .update(|cx| context.window_actions.hide_for_desktop_capture(cx))
-            .await?;
+        let hide_own_windows = self.service.hide_own_windows();
+        let restore = if hide_own_windows {
+            Some(
+                cx.update(|cx| context.window_actions.hide_for_desktop_capture(cx))
+                    .await?,
+            )
+        } else {
+            // Drain any pending window removal (such as a closing TrayPopover) without hiding
+            // visible Nianlai windows, so the desktop freezes exactly as seen on screen.
+            cx.foreground_executor().spawn(async {}).await;
+            None
+        };
         let captured = if self.is_opening(id, runtime) {
             let backend = Arc::clone(&runtime.screen_capture);
             cx.background_executor()
@@ -233,8 +248,10 @@ impl CaptureWindows {
         } else {
             Ok(None)
         };
-        // Restore application windows before presenting a new topmost overlay.
-        cx.update(restore).await;
+        // Restore capture exclusion / visibility before presenting a new topmost overlay.
+        if let Some(restore) = restore {
+            cx.update(restore).await;
+        }
         let Some(desktop) = captured? else {
             return Ok(());
         };
@@ -643,6 +660,71 @@ impl WindowSlotFactory for CaptureWindowFactory {
             CMD_CAPTURE_PIN | CMD_CAPTURE_PIN_IMAGE => self.windows.close_pins(cx),
             _ => {}
         }
+    }
+}
+
+/// Plugin-owned settings panel for `official.capture`.
+#[derive(Default)]
+pub struct CaptureSettingsPanel;
+
+impl CaptureSettingsPanel {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl SettingsPanelFactory for CaptureSettingsPanel {
+    fn extension_id(&self) -> &str {
+        EXT_CAPTURE_ID
+    }
+
+    fn render_panel(
+        &self,
+        ctx: &ExtensionUiContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let hide_own_windows = ctx
+            .storage
+            .get_setting_json(SETTING_HIDE_OWN_WINDOWS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+
+        let ctx_toggle = ctx.clone();
+        let control = Switch::new("capture-hide-own-windows-switch")
+            .accessibility_label("截图时隐藏拈来窗口")
+            .checked(hide_own_windows)
+            .on_change(move |checked: &bool, _, cx| {
+                if let Err(err) = ctx_toggle
+                    .storage
+                    .set_setting_json(SETTING_HIDE_OWN_WINDOWS_KEY, serde_json::json!(*checked))
+                {
+                    if let Some(notifier) = &ctx_toggle.notifier {
+                        notifier.notify(&format!("保存截图设置失败：{err}"));
+                    }
+                    return;
+                }
+                ctx_toggle.notify_settings_changed(cx);
+                cx.refresh_windows();
+            });
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(setting_row(
+                "capture-setting-hide-own-windows",
+                "截图时隐藏拈来窗口",
+                Some(SharedString::from(
+                    "开启后开始截图时将拈来窗口从截取画面中排除；关闭则直接冻结当前所见画面（可截取拈来界面与贴图）",
+                )),
+                control,
+                cx,
+            ))
+            .into_any_element()
     }
 }
 
