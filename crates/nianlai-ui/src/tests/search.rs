@@ -283,6 +283,7 @@ fn shell_launcher_honors_package_directory_exclusion() {
         scope: BuiltinAppScope::InstalledApps,
         root: root.into(),
         launch_target: None,
+        activity_ts: 0,
     };
     assert!(crate::runtime::launcher_is_allowed(
         &candidate("D:/Packages/Allowed"),

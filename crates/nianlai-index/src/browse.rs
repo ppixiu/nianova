@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::arena::{CategoryCounts, FLAG_IS_DIR, IndexStore};
 use crate::exclusion::normalize_dir_key;
+use crate::ranked_page::{RankedPageCandidates, RankedPageRequest};
 use crate::ranking::{DAY_MS, RankingContext, frequency_bonus, opened_bonus};
+use crate::search::{indexed_app_files, indexed_boosts};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRevision {
@@ -211,6 +213,132 @@ pub fn browse_stores_filtered(
         counts,
         next_cursor,
         revision,
+    })
+}
+
+/// Match the ranked-page cursor and merge order for empty queries.
+pub(crate) fn empty_ranked_page(
+    store: &IndexStore,
+    request: &RankedPageRequest,
+    catalog_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<RankedPageCandidates> {
+    // Use the existing 30-day window for both recently used apps and recent file activity.
+    const RECENT_MS: i64 = 30 * DAY_MS;
+    // Reserve a separate score range above all possible file timestamps.
+    const USED_APP_BASE: i64 = 1 << 60;
+    let now = request.context.now_ms.max(0);
+    let opened_since = now.saturating_sub(RECENT_MS);
+    let recent_since = opened_since / 1000;
+    let latest_timestamp = if now > 0 {
+        now / 1000
+    } else {
+        USED_APP_BASE - 1
+    };
+    let usage: HashMap<_, _> = request
+        .context
+        .usage
+        .iter()
+        .filter_map(|(path, stats)| {
+            let opened = stats.last_opened_at_ms?.min(now);
+            if stats.open_count == 0 || opened <= 0 || opened < opened_since {
+                return None;
+            }
+            let bonus = frequency_bonus(stats.open_count) + opened_bonus(Some(opened), now);
+            let score = USED_APP_BASE + bonus * (RECENT_MS + 1) + (opened - opened_since);
+            Some((path.clone(), score))
+        })
+        .collect();
+    let file_usage = indexed_boosts(store, &usage);
+    let duplicate_files = indexed_app_files(store, catalog_paths);
+    let limit = usize::from(request.page_size);
+    let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
+    let mut counts = CategoryCounts::default();
+    let after = request
+        .cursor
+        .as_ref()
+        .map(|cursor| (Reverse(cursor.last_score), cursor.last_key.as_str()));
+    let recent_score = |modified: i64, activity: i64| {
+        let recent = activity.clamp(0, latest_timestamp);
+        let modified = modified.clamp(0, latest_timestamp);
+        if now > 0 && recent > 0 && recent >= recent_since {
+            modified.max(recent)
+        } else {
+            modified
+        }
+    };
+    let mut consider = |score: i64, row: Candidate, key: &dyn Fn() -> String| {
+        if heap.len() > limit && heap.peek().is_some_and(|last| score < last.score) {
+            return;
+        }
+        if after.is_some_and(|(Reverse(previous), _)| score > previous) {
+            return;
+        }
+        let key = key();
+        if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
+            keep(&mut heap, limit + 1, Ranked { score, key, row });
+        }
+    };
+    for (idx, file) in store.files().iter().enumerate() {
+        if idx % 1024 == 0 && cancelled() {
+            return None;
+        }
+        if !file.alive || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
+            continue;
+        }
+        counts.inc(file.category);
+        if file.category != request.category
+            && (request.category != FileCategory::All || file.flags & FLAG_IS_DIR != 0)
+        {
+            continue;
+        }
+        let activity = store
+            .created_ts(idx)
+            .and_then(|ts| i64::try_from(ts).ok())
+            .unwrap_or_default();
+        let score = if file.category == FileCategory::App {
+            file_usage
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| recent_score(file.modified_ts, activity))
+        } else {
+            recent_score(file.modified_ts, activity)
+        };
+        consider(score, Candidate::File(0, idx), &|| {
+            normalize_dir_key(
+                &store.materialize_path(file.parent, store.pool_str(file.name_off, file.name_len)),
+            )
+        });
+    }
+    for (idx, app) in store.apps_slice().iter().enumerate() {
+        if idx % 1024 == 0 && cancelled() {
+            return None;
+        }
+        counts.inc(app.category());
+        if request.category != FileCategory::All && request.category != app.category() {
+            continue;
+        }
+        let key = app.key();
+        let score = usage
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| recent_score(app.modified_ts(), app.activity_ts()));
+        consider(score, Candidate::App(0, idx), &|| key.clone());
+    }
+    if cancelled() {
+        return None;
+    }
+    let has_more = heap.len() > limit;
+    let items = heap
+        .into_sorted_vec()
+        .into_iter()
+        .take(limit)
+        .map(|row| materialize(&[store], row))
+        .collect();
+    Some(RankedPageCandidates {
+        items,
+        counts,
+        has_more,
     })
 }
 

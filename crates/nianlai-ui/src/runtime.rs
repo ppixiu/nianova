@@ -329,15 +329,17 @@ impl LauncherCatalog {
             self.apps
                 .iter()
                 .map(|app| match &app.target {
-                    DiscoveredAppTarget::File(entry) => {
-                        nianlai_index::LauncherApp::File(entry.clone())
-                    }
+                    DiscoveredAppTarget::File(entry) => nianlai_index::LauncherApp::File {
+                        entry: entry.clone(),
+                        activity_ts: app.activity_ts,
+                    },
                     DiscoveredAppTarget::Shell {
                         aumid,
                         display_name,
                     } => nianlai_index::LauncherApp::Shell {
                         aumid: aumid.clone(),
                         display_name: display_name.clone(),
+                        activity_ts: app.activity_ts,
                     },
                 })
                 .collect(),
@@ -2356,6 +2358,7 @@ mod launcher_tests {
                     root: PathBuf::from("C:/Apps").join(name),
                     scope: BuiltinAppScope::InstalledApps,
                     launch_target: None,
+                    activity_ts: 0,
                 })
                 .collect(),
         };
@@ -2398,10 +2401,12 @@ mod launcher_tests {
                         display_name: "Editor".into()
                     },
                     root: "C:/Apps".into(),
+                    activity_ts: 0,
                     scope: BuiltinAppScope::InstalledApps,
                     launch_target: Some(AppLaunchTarget {
                         path: "C:/Apps/current/editor.exe".into(),
                         resolved_path: Some("C:/Apps/v1/editor.exe".into()),
+                        activity_ts: 0,
                         arguments: None,
                         size_bytes: 1,
                         is_hidden: false,

@@ -39,6 +39,7 @@ pub enum DiscoveredAppTarget {
 pub struct AppLaunchTarget {
     pub path: PathBuf,
     pub resolved_path: Option<PathBuf>,
+    pub activity_ts: i64,
     /// Arguments known to use the executable's default working directory.
     pub arguments: Option<String>,
     pub size_bytes: u64,
@@ -68,6 +69,7 @@ pub struct DiscoveredApp {
     pub scope: BuiltinAppScope,
     pub root: PathBuf,
     pub launch_target: Option<AppLaunchTarget>,
+    pub activity_ts: i64,
 }
 impl AppLaunchTarget {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {

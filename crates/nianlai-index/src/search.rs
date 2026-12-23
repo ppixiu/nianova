@@ -281,11 +281,13 @@ impl SearchEngine {
         my_gen: u64,
     ) -> Option<crate::ranked_page::RankedPageCandidates> {
         let limit = usize::from(request.page_size);
-        if limit == 0
-            || request.page_size > crate::ranked_page::MAX_RANKED_PAGE_SIZE
-            || request.query.trim().is_empty()
-        {
+        if limit == 0 || request.page_size > crate::ranked_page::MAX_RANKED_PAGE_SIZE {
             return None;
+        }
+        if request.query.trim().is_empty() {
+            return crate::browse::empty_ranked_page(store, request, catalog_paths, &|| {
+                latest_gen.load(AtomicOrdering::Relaxed) != my_gen
+            });
         }
         let (items, counts) = self.search_ranked_inner(
             store,
@@ -991,7 +993,10 @@ fn indexed_path(store: &IndexStore, path: &str, include_folders: bool) -> Option
     })
 }
 
-fn indexed_app_files(store: &IndexStore, catalog_paths: &HashSet<String>) -> HashSet<usize> {
+pub(crate) fn indexed_app_files(
+    store: &IndexStore,
+    catalog_paths: &HashSet<String>,
+) -> HashSet<usize> {
     catalog_paths
         .iter()
         .map(String::as_str)

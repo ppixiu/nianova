@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::search_session::{
-    FullPageCursor, FullSearchSession, SearchRow, indexed_rows, provider_row, result_key,
-    selected_row_index, source_changed,
+    FullSearchSession, SearchRow, indexed_rows, provider_row, result_key, selected_row_index,
+    source_changed,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
@@ -30,7 +30,7 @@ use nianlai_ext_sdk::{
     ChunkedTextSource, FileCategory, FileEntry, HostCapability, PreviewContent,
     PreviewProviderInfo, ResolvedContextAction, SearchQuery, TextChunk,
 };
-use nianlai_index::browse::{BrowseError, BrowseRequest, SearchRevision};
+use nianlai_index::browse::{BrowseError, SearchRevision};
 use nianlai_index::client::{HybridIndexEngine, RankedQuery};
 use nianlai_index::ranked_page::RankedPageRequest;
 use nianlai_index::ranking::{RankingContext, UsageStats};
@@ -812,14 +812,20 @@ impl SearchView {
                 }
                 let context = Arc::new(ranking_context(storage.as_ref(), &index_engine));
                 let (index_items, counts) = if query.trim().is_empty() {
-                    let items = index_engine.quick_recommendations(category, &context, my_gen)?;
-                    let mut counts = CategoryCounts::default();
-                    for item in &items {
-                        if let Some(entry) = &item.file_entry {
-                            counts.inc(entry.category);
-                        }
-                    }
-                    (items, counts)
+                    let page = index_engine
+                        .search_ranked_page(
+                            &RankedPageRequest {
+                                category,
+                                query: String::new(),
+                                page_size: limit as u16,
+                                context,
+                                session_id: my_gen,
+                                cursor: None,
+                            },
+                            my_gen,
+                        )
+                        .ok()?;
+                    (page.items, page.counts)
                 } else {
                     index_engine.search_ranked(
                         &RankedQuery {
@@ -948,57 +954,21 @@ impl SearchView {
             let (result, stats, context) = cx
                 .background_executor()
                 .spawn(async move {
-                    let context = if query.is_empty() {
-                        None
-                    } else {
-                        Some(context.unwrap_or_else(|| {
-                            Arc::new(ranking_context(storage.as_ref(), &engine))
-                        }))
-                    };
-                    let result = if let Some(context) = &context {
-                        engine
-                            .search_ranked_page(
-                                &RankedPageRequest {
-                                    category,
-                                    query: query.clone(),
-                                    session_id,
-                                    page_size: 100,
-                                    context: context.clone(),
-                                    cursor: cursor.and_then(|cursor| match cursor {
-                                        FullPageCursor::Ranked(cursor) => Some(cursor),
-                                        _ => None,
-                                    }),
-                                },
-                                generation,
-                            )
-                            .map(|page| {
-                                (
-                                    page.items,
-                                    page.counts,
-                                    page.next_cursor.map(FullPageCursor::Ranked),
-                                )
-                            })
-                    } else {
-                        engine
-                            .browse(
-                                &BrowseRequest {
-                                    category,
-                                    page_size: 100,
-                                    cursor: cursor.and_then(|cursor| match cursor {
-                                        FullPageCursor::Browse(cursor) => Some(cursor),
-                                        _ => None,
-                                    }),
-                                },
-                                generation,
-                            )
-                            .map(|page| {
-                                (
-                                    page.items,
-                                    page.counts,
-                                    page.next_cursor.map(FullPageCursor::Browse),
-                                )
-                            })
-                    };
+                    let context = context
+                        .unwrap_or_else(|| Arc::new(ranking_context(storage.as_ref(), &engine)));
+                    let result = engine
+                        .search_ranked_page(
+                            &RankedPageRequest {
+                                category,
+                                query: query.clone(),
+                                session_id,
+                                page_size: 100,
+                                context: context.clone(),
+                                cursor,
+                            },
+                            generation,
+                        )
+                        .map(|page| (page.items, page.counts, page.next_cursor));
                     let result = result.map(|(items, counts, cursor)| {
                         let items = indexed_rows(&query, items);
                         if providers.is_empty() {
@@ -1048,7 +1018,7 @@ impl SearchView {
                         if !this.browse.accept(generation, cursor) {
                             return;
                         }
-                        this.browse.context = context;
+                        this.browse.context = Some(context);
                         if reset {
                             let previous = this
                                 .results

@@ -4,7 +4,7 @@ use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
 /// Default platform pipe identifier for the Nianlai index daemon.
-pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v4";
+pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v5";
 
 /// High-level operating mode reported by the index subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

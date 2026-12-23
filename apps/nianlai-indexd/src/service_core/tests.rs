@@ -979,8 +979,9 @@ fn ranked_ipc_pages_merge_sources_without_duplicates() {
     let launcher = nianlai_index::LauncherApp::Shell {
         aumid: "Test.Package!App".into(),
         display_name: "report".into(),
+        activity_ts: 0,
     };
-    let overlapping = nianlai_index::LauncherApp::File(nianlai_ext_sdk::FileEntry {
+    let overlapping = nianlai_index::LauncherApp::from(nianlai_ext_sdk::FileEntry {
         id: 1,
         name: "report-0000.txt".into(),
         path: tmp
@@ -1000,34 +1001,73 @@ fn ranked_ipc_pages_merge_sources_without_duplicates() {
     for engine in [&local, &remote] {
         engine.set_launcher_apps(vec![launcher.clone(), overlapping.clone()]);
     }
-    let mut pages = Vec::new();
-    for engine in [&local, &remote] {
-        let mut request = RankedPageRequest {
-            query: "report".to_owned(),
-            category: FileCategory::All,
-            page_size: 100,
-            context: Default::default(),
-            session_id: 1,
-            cursor: None,
-        };
-        let mut found = Vec::new();
-        loop {
-            let page = engine
-                .search_ranked_page(&request, engine.next_query_gen())
-                .unwrap();
-            assert_eq!(page.counts.all, 1206);
-            found.extend(page.items.into_iter().map(|item| result_key(&item)));
-            request.cursor = page.next_cursor;
-            if request.cursor.is_none() {
-                break;
+    use nianlai_index::ranking::{RankingContext, UsageStats};
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let frequent = nianlai_index::LauncherApp::shell_key("Test.Package!App");
+    let context = Arc::new(RankingContext {
+        now_ms,
+        usage: [(
+            frequent.clone(),
+            UsageStats {
+                open_count: 20,
+                last_opened_at_ms: Some(now_ms),
+            },
+        )]
+        .into(),
+    });
+    for query in ["report", ""] {
+        let pages = [&local, &remote].map(|engine| {
+            let mut request = RankedPageRequest {
+                query: query.to_owned(),
+                category: FileCategory::All,
+                page_size: 100,
+                context: context.clone(),
+                session_id: 1,
+                cursor: None,
+            };
+            let mut found = Vec::new();
+            loop {
+                let page = engine
+                    .search_ranked_page(&request, engine.next_query_gen())
+                    .unwrap();
+                // The All filter counts folders, while its default list shows launchers and files.
+                assert_eq!(page.counts.all - page.counts.folder, 1206);
+                found.extend(page.items.into_iter().map(|item| result_key(&item)));
+                request.cursor = page.next_cursor;
+                if request.cursor.is_none() {
+                    break;
+                }
+                assert!(found.len() <= 1206);
             }
-            assert!(found.len() <= 1206);
-        }
-        assert_eq!(found.len(), 1206);
-        assert_eq!(found.iter().collect::<HashSet<_>>().len(), 1206);
-        pages.push(found);
+            assert_eq!(found.len(), 1206);
+            assert_eq!(found.iter().collect::<HashSet<_>>().len(), 1206);
+            if query.is_empty() {
+                assert_eq!(found.first(), Some(&frequent));
+                let quick = engine
+                    .search_ranked_page(
+                        &RankedPageRequest {
+                            page_size: 50,
+                            cursor: None,
+                            ..request
+                        },
+                        engine.next_query_gen(),
+                    )
+                    .unwrap();
+                assert!(
+                    quick
+                        .items
+                        .iter()
+                        .map(result_key)
+                        .eq(found[..50].iter().cloned())
+                );
+            }
+            found
+        });
+        assert_eq!(pages[0], pages[1]);
     }
-    assert_eq!(pages[0], pages[1]);
     drop(server);
 }
 

@@ -55,7 +55,6 @@ pub fn validate_ranked_page(
     revision: RankedPageRevision,
 ) -> Result<(), BrowseError> {
     if !(1..=MAX_RANKED_PAGE_SIZE).contains(&request.page_size)
-        || request.query.trim().is_empty()
         || request.query.len() > 4096
         || request.query.contains('\0')
     {

@@ -248,6 +248,12 @@ fn add_file(
         is_root: false,
     }
     .attributes();
+    let modified_ts = file_timestamp(meta.modified());
+    let activity_ts = modified_ts.max(file_timestamp(meta.created())).max(
+        launch_target
+            .as_ref()
+            .map_or(0, |target| target.activity_ts),
+    );
     apps.push(DiscoveredApp {
         scope: if kind == AppDirectory::System {
             BuiltinAppScope::SystemTools
@@ -256,6 +262,7 @@ fn add_file(
         },
         root: root.to_owned(),
         launch_target,
+        activity_ts,
         target: DiscoveredAppTarget::File(FileEntry {
             id: 0,
             name: name.into_owned(),
@@ -264,16 +271,23 @@ fn add_file(
             extension: ext,
             category: FileCategory::App,
             size_bytes: meta.len(),
-            modified_ts: meta
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64),
+            modified_ts,
             is_dir: false,
             is_hidden,
             is_system,
         }),
     });
+}
+
+fn file_timestamp(time: std::io::Result<std::time::SystemTime>) -> i64 {
+    time.ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn activity_timestamp(meta: &Metadata) -> i64 {
+    file_timestamp(meta.modified()).max(file_timestamp(meta.created()))
 }
 
 pub(super) fn launchable_name(name: &str) -> bool {
@@ -334,6 +348,7 @@ pub(super) fn checked_launch_target(
     Some(AppLaunchTarget {
         path,
         resolved_path,
+        activity_ts: activity_timestamp(&metadata),
         arguments,
         size_bytes: metadata.len(),
         is_hidden,

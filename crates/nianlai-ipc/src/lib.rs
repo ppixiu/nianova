@@ -34,7 +34,7 @@ mod tests {
         let request = IndexRequest::RankedPage {
             request_id: 4,
             session_id: 3,
-            query: "report".to_owned(),
+            query: String::new(),
             category: FileCategory::All,
             page_size: 100,
             cursor: None,
@@ -50,12 +50,12 @@ mod tests {
             read_frame::<_, IndexRequest>(&mut Cursor::new(&buf)).unwrap(),
             request
         );
-        buf[4..6].copy_from_slice(&3u16.to_le_bytes());
+        buf[4..6].copy_from_slice(&4u16.to_le_bytes());
         assert!(matches!(
             read_frame::<_, IndexRequest>(&mut Cursor::new(&buf)),
-            Err(IpcFrameError::UnsupportedVersion { actual: 3, .. })
+            Err(IpcFrameError::UnsupportedVersion { actual: 4, .. })
         ));
-        assert!(DEFAULT_PIPE_NAME.ends_with(".v4"));
+        assert!(DEFAULT_PIPE_NAME.ends_with(".v5"));
     }
 
     use super::*;

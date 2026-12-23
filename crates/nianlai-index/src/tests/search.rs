@@ -470,12 +470,13 @@ fn launcher_identity_preserves_distinct_shortcut_arguments() {
     let mut second = first.clone();
     second.path = "D:/Two/Editor.lnk".into();
     store.replace_launcher_apps(vec![
-        crate::LauncherApp::File(first.clone()),
-        crate::LauncherApp::File(first),
-        crate::LauncherApp::File(second),
+        first.clone().into(),
+        first.into(),
+        second.into(),
         crate::LauncherApp::Shell {
             aumid: "Editor.Package!App".into(),
             display_name: "Editor".into(),
+            activity_ts: 0,
         },
     ]);
     let (items, _) = SearchEngine::new()
@@ -561,6 +562,102 @@ fn ranked_pages_cover_1205_equal_score_hits() {
 }
 
 #[test]
+fn empty_ranked_pages_prioritize_recently_used_apps_then_new_or_modified_items() {
+    use crate::ranked_page::*;
+    use crate::ranking::{DAY_MS, RankingContext, UsageStats};
+    let now = 1_750_000_000_000;
+    let recent = now / 1000;
+    let old = (now - 45 * DAY_MS) / 1000;
+    let mut store = IndexStore::new();
+    for (name, modified, created) in [
+        ("edited.txt", recent - 30, old),
+        ("copied.txt", old, recent - 10),
+        ("used-file.txt", old + 10, old + 25),
+        ("old.txt", old + 20, old),
+    ] {
+        let mut file = make_entry(&format!("D:/test/{name}"), name, "D:/test", "txt", false);
+        file.modified_ts = modified;
+        store.upsert_entry_with_created(&file, Some(created as u64));
+    }
+    let mut apps = Vec::new();
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    for (name, age, count, modified) in [
+        ("frequent.exe", 2, 20, old),
+        ("last-open.exe", 1, 1, old),
+        ("old-history.exe", 40, 500, old + 50),
+        ("updated.exe", 0, 0, old),
+    ] {
+        let path = format!("D:/test/{name}");
+        let mut file = make_entry(&path, name, "D:/test", "exe", false);
+        file.modified_ts = modified;
+        let activity_ts = if name == "updated.exe" {
+            recent - 20
+        } else {
+            0
+        };
+        apps.push(crate::LauncherApp::File {
+            entry: file,
+            activity_ts,
+        });
+        context.usage.insert(
+            crate::exclusion::normalize_dir_key(&path),
+            UsageStats {
+                last_opened_at_ms: Some(now - age * DAY_MS),
+                open_count: count,
+            },
+        );
+    }
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("D:/test/used-file.txt"),
+        UsageStats {
+            last_opened_at_ms: Some(now),
+            open_count: 100,
+        },
+    );
+    store.replace_launcher_apps(apps);
+    let mut req = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 2,
+        context: context.into(),
+        session_id: 1,
+        cursor: None,
+    };
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+    let mut titles = Vec::new();
+    for _ in 0..5 {
+        let page = engine
+            .search_ranked_page_in_store(&store, &req, &Default::default(), &generation, 1)
+            .unwrap();
+        assert_eq!(page.counts.all, 8);
+        let page = finish_ranked_page(page, &req, Default::default());
+        titles.extend(page.items.into_iter().map(|item| item.title));
+        req.cursor = page.next_cursor;
+        if req.cursor.is_none() {
+            break;
+        }
+    }
+    assert!(req.cursor.is_none());
+    assert_eq!(
+        titles,
+        [
+            "frequent.exe",
+            "last-open.exe",
+            "copied.txt",
+            "updated.exe",
+            "edited.txt",
+            "old-history.exe",
+            "old.txt",
+            "used-file.txt"
+        ]
+    );
+}
+
+#[test]
 fn ranked_page_rejects_stale_revision_and_query() {
     use crate::browse::BrowseError;
     use crate::ranked_page::*;
@@ -616,7 +713,7 @@ fn ranked_title_highlights_cover_unicode_and_match_kinds() {
     use crate::{literal_title_highlights, ranked_title_highlights};
     use std::ops::Range;
     fn hit(title: &str, parent: &str) -> nianlai_ext_sdk::SearchResultItem {
-        crate::LauncherApp::File(make_entry(
+        crate::LauncherApp::from(make_entry(
             &format!("{parent}/{title}"),
             title,
             parent,

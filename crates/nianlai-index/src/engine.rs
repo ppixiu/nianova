@@ -596,7 +596,7 @@ impl FallbackIndexEngine {
 
     /// Replaces the launcher app entries exposed in empty-query and `App`-category searches.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
-        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
+        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::from).collect());
     }
 
     pub fn set_launcher_apps(&self, apps: Vec<crate::LauncherApp>) {

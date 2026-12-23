@@ -273,7 +273,7 @@ impl IndexStore {
 
     /// Replaces the launcher app entries, deduplicating by normalized path.
     pub fn replace_apps(&mut self, apps: Vec<FileEntry>) {
-        self.replace_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
+        self.replace_launcher_apps(apps.into_iter().map(crate::LauncherApp::from).collect());
     }
 
     pub fn replace_launcher_apps(&mut self, apps: Vec<crate::LauncherApp>) {
@@ -285,7 +285,7 @@ impl IndexStore {
                 if key.is_empty() || !seen.insert(key) {
                     return None;
                 }
-                if let crate::LauncherApp::File(entry) = &mut app
+                if let crate::LauncherApp::File { entry, .. } = &mut app
                     && entry.id == 0
                 {
                     entry.id = self.alloc_id();

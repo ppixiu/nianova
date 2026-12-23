@@ -4,21 +4,37 @@ use crate::exclusion::normalize_dir_key;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherApp {
-    File(FileEntry),
-    Shell { aumid: String, display_name: String },
+    File {
+        entry: FileEntry,
+        activity_ts: i64,
+    },
+    Shell {
+        aumid: String,
+        display_name: String,
+        activity_ts: i64,
+    },
+}
+
+impl From<FileEntry> for LauncherApp {
+    fn from(entry: FileEntry) -> Self {
+        Self::File {
+            entry,
+            activity_ts: 0,
+        }
+    }
 }
 
 impl LauncherApp {
     pub fn file(&self) -> Option<&FileEntry> {
         match self {
-            Self::File(entry) => Some(entry),
+            Self::File { entry, .. } => Some(entry),
             Self::Shell { .. } => None,
         }
     }
 
     pub(crate) fn name(&self) -> &str {
         match self {
-            Self::File(entry) => &entry.name,
+            Self::File { entry, .. } => &entry.name,
             Self::Shell { display_name, .. } => display_name,
         }
     }
@@ -32,9 +48,15 @@ impl LauncherApp {
         self.file().map_or(0, |entry| entry.modified_ts)
     }
 
+    pub(crate) fn activity_ts(&self) -> i64 {
+        match self {
+            Self::File { activity_ts, .. } | Self::Shell { activity_ts, .. } => *activity_ts,
+        }
+    }
+
     pub(crate) fn key(&self) -> String {
         match self {
-            Self::File(entry) => normalize_dir_key(&entry.path),
+            Self::File { entry, .. } => normalize_dir_key(&entry.path),
             Self::Shell { aumid, .. } => Self::shell_key(aumid),
         }
     }

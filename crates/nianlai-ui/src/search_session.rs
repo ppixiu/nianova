@@ -1,5 +1,5 @@
 use nianlai_ext_sdk::SearchResultItem;
-use nianlai_index::browse::{BrowseCursor, SearchRevision};
+use nianlai_index::browse::SearchRevision;
 use nianlai_index::ranked_page::RankedPageCursor;
 use nianlai_index::ranking::RankingContext;
 use std::sync::Arc;
@@ -11,12 +11,6 @@ pub(crate) fn source_changed(previous: SearchRevision, current: SearchRevision) 
     } != current
 }
 
-#[derive(Clone)]
-pub(crate) enum FullPageCursor {
-    Browse(BrowseCursor),
-    Ranked(RankedPageCursor),
-}
-
 #[derive(Default)]
 pub(crate) struct FullSearchSession {
     pending: Option<u64>,
@@ -24,7 +18,7 @@ pub(crate) struct FullSearchSession {
     pub(crate) session_id: u64,
     pub(crate) failed: bool,
     advance_from: Option<usize>,
-    cursor: Option<FullPageCursor>,
+    cursor: Option<RankedPageCursor>,
 }
 
 impl FullSearchSession {
@@ -43,7 +37,7 @@ impl FullSearchSession {
         true
     }
 
-    pub(crate) fn accept(&mut self, generation: u64, cursor: Option<FullPageCursor>) -> bool {
+    pub(crate) fn accept(&mut self, generation: u64, cursor: Option<RankedPageCursor>) -> bool {
         if self.pending != Some(generation) {
             return false;
         }
@@ -71,7 +65,7 @@ impl FullSearchSession {
     pub(crate) fn loading(&self) -> bool {
         self.pending.is_some()
     }
-    pub(crate) fn cursor(&self) -> Option<&FullPageCursor> {
+    pub(crate) fn cursor(&self) -> Option<&RankedPageCursor> {
         self.cursor.as_ref()
     }
 }
@@ -220,15 +214,16 @@ mod tests {
 mod full_results_tests {
     use super::*;
     use nianlai_ext_sdk::FileCategory;
-    use nianlai_index::browse::SearchRevision;
 
-    fn cursor() -> FullPageCursor {
-        FullPageCursor::Browse(BrowseCursor {
-            revision: SearchRevision::default(),
+    fn cursor() -> RankedPageCursor {
+        RankedPageCursor {
+            revision: Default::default(),
             category: FileCategory::All,
-            last_modified_ts: 1,
-            last_path_key: "d:/a.txt".into(),
-        })
+            query: String::new(),
+            session_id: 1,
+            last_score: 1,
+            last_key: "d:/a.txt".into(),
+        }
     }
 
     #[test]

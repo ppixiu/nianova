@@ -502,7 +502,7 @@ impl HybridIndexEngine {
 
     /// Updates per-user Start Menu launcher apps retained independently of service connection state.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
-        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
+        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::from).collect());
     }
 
     pub fn set_launcher_apps(&self, apps: Vec<crate::LauncherApp>) {

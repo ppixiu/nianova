@@ -1454,6 +1454,7 @@ mod tests {
                 entry.launch_target = Some(AppLaunchTarget {
                     path: target.clone(),
                     resolved_path: None,
+                    activity_ts: 0,
                     arguments: Some(
                         match file.name.as_str() {
                             "Profile A" => "--profile=a",

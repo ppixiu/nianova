@@ -1354,6 +1354,7 @@ mod tests {
         engine.set_launcher_apps(vec![LauncherApp::Shell {
             aumid: "Reports.Test!App".into(),
             display_name: "Report".into(),
+            activity_ts: 0,
         }]);
         engine.apply_roots(vec![tmp.path().to_owned()]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
