@@ -502,9 +502,16 @@ impl HybridIndexEngine {
 
     /// Updates per-user Start Menu launcher apps retained independently of service connection state.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
-        self.shared.apps_store.write().replace_apps(apps.clone());
+        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
+    }
+
+    pub fn set_launcher_apps(&self, apps: Vec<crate::LauncherApp>) {
+        self.shared
+            .apps_store
+            .write()
+            .replace_launcher_apps(apps.clone());
         self.shared.apps_revision.fetch_add(1, Ordering::AcqRel);
-        self.shared.local_fallback.set_apps(apps);
+        self.shared.local_fallback.set_launcher_apps(apps);
         if self.shared.connected.load(Ordering::Acquire) {
             notify_status(&self.shared.status_callback);
         }
@@ -565,7 +572,7 @@ impl HybridIndexEngine {
             .read()
             .apps_slice()
             .iter()
-            .map(|app| normalize_dir_key(&app.path))
+            .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
             .collect()
     }
 

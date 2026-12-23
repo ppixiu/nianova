@@ -28,7 +28,8 @@ pub use ipc::{
 pub use traits::{
     AppDirsBackend, AppDiscoveryOptions, AppDiscoveryPath, BuiltinAppScope, ClipboardBackend,
     ClipboardListenerGuard, ClipboardPayload, ClipboardReadOutcome, DefaultSearchLocations,
-    DiscoveredApp, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
+    DiscoveredApp, DiscoveredAppTarget, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard,
+    ThumbnailProvider,
 };
 pub use tray::TrayBackend;
 pub use types::{

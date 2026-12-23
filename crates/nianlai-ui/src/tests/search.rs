@@ -259,3 +259,41 @@ fn app_discovery_directory_exclusion_applies_to_builtin_and_manual_roots() {
         .unwrap();
     assert!(results.is_empty());
 }
+
+#[test]
+fn shell_launcher_honors_package_directory_exclusion() {
+    use nianlai_index::{ExclusionConfig, ExclusionMatcher, ExclusionRule, ExclusionRuleKind};
+    use nianlai_platform::{BuiltinAppScope, DiscoveredApp, DiscoveredAppTarget};
+    let matcher = ExclusionMatcher::compile(&ExclusionConfig {
+        rules: vec![ExclusionRule {
+            id: "test-package".into(),
+            kind: ExclusionRuleKind::Directory,
+            pattern: "D:/Packages/Excluded".into(),
+            enabled: true,
+            source_pack: None,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let candidate = |root: &str| DiscoveredApp {
+        target: DiscoveredAppTarget::Shell {
+            aumid: "Editor.Package!App".into(),
+            display_name: "Editor".into(),
+        },
+        scope: BuiltinAppScope::InstalledApps,
+        root: root.into(),
+        launch_path: None,
+    };
+    assert!(crate::runtime::launcher_is_allowed(
+        &candidate("D:/Packages/Allowed"),
+        &matcher
+    ));
+    assert!(!crate::runtime::launcher_is_allowed(
+        &candidate("D:/Packages/Excluded/Version"),
+        &matcher
+    ));
+    assert!(!crate::runtime::launcher_is_allowed(
+        &candidate(""),
+        &matcher
+    ));
+}

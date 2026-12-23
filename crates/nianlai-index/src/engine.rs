@@ -596,7 +596,11 @@ impl FallbackIndexEngine {
 
     /// Replaces the launcher app entries exposed in empty-query and `App`-category searches.
     pub fn set_apps(&self, apps: Vec<FileEntry>) {
-        self.store.write().replace_apps(apps);
+        self.set_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
+    }
+
+    pub fn set_launcher_apps(&self, apps: Vec<crate::LauncherApp>) {
+        self.store.write().replace_launcher_apps(apps);
         notify_status(&self.status_callback);
     }
 
@@ -710,9 +714,9 @@ impl FallbackIndexEngine {
         let _life = self.lifecycle.lock();
         self.stop_locked();
         let mut store = self.store.write();
-        let apps = store.apps();
+        let apps = store.apps_slice().to_vec();
         *store = IndexStore::new();
-        store.replace_apps(apps);
+        store.replace_launcher_apps(apps);
         self.roots.write().clear();
         self.complete_roots.write().clear();
         self.pending_rescan.store(false, Ordering::Release);
@@ -1004,7 +1008,7 @@ impl ScanWorker {
             if self.cancelled() {
                 return;
             }
-            fresh.replace_apps(target.apps());
+            fresh.replace_launcher_apps(target.apps_slice().to_vec());
             *target = fresh;
             target
         };

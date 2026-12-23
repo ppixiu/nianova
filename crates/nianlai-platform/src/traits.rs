@@ -30,10 +30,25 @@ pub enum BuiltinAppScope {
 }
 
 #[derive(Clone, Debug)]
+pub enum DiscoveredAppTarget {
+    File(FileEntry),
+    Shell { aumid: String, display_name: String },
+}
+
+#[derive(Clone, Debug)]
 pub struct DiscoveredApp {
-    pub entry: FileEntry,
+    pub target: DiscoveredAppTarget,
     pub scope: BuiltinAppScope,
     pub root: PathBuf,
+    pub launch_path: Option<PathBuf>,
+}
+impl DiscoveredApp {
+    pub fn file(&self) -> Option<&FileEntry> {
+        match &self.target {
+            DiscoveredAppTarget::File(entry) => Some(entry),
+            DiscoveredAppTarget::Shell { .. } => None,
+        }
+    }
 }
 
 pub struct AppDiscoveryPath<'a> {
@@ -149,6 +164,10 @@ pub trait FileOpsBackend: Send + Sync {
         _permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
     ) -> Vec<DiscoveredApp> {
         self.discover_apps(options)
+    }
+
+    fn launch_shell_app(&self, _aumid: &str) -> Result<()> {
+        Err(NianlaiError::Platform("当前平台不支持启动此应用".into()))
     }
 
     fn discover_apps(&self, _options: &AppDiscoveryOptions) -> Vec<DiscoveredApp> {

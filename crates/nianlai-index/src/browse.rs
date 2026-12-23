@@ -119,7 +119,7 @@ pub fn browse_stores_filtered(
     let app_keys: HashSet<_> = stores
         .iter()
         .flat_map(|store| store.apps_slice())
-        .map(|app| normalize_dir_key(&app.path))
+        .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
         .collect();
     let after = req.cursor.as_ref().map(|cursor| {
         (
@@ -177,11 +177,11 @@ pub fn browse_stores_filtered(
             }
         }
         for (idx, app) in store.apps_slice().iter().enumerate() {
-            counts.inc(app.category);
+            counts.inc(app.category());
             if req.category == FileCategory::App {
                 consider(
-                    app.modified_ts.max(0),
-                    &|| normalize_dir_key(&app.path),
+                    app.modified_ts().max(0),
+                    &|| app.key(),
                     Candidate::App(source, idx),
                 );
             }
@@ -215,16 +215,17 @@ pub fn browse_stores_filtered(
 }
 
 fn materialize(stores: &[&IndexStore], row: Ranked) -> SearchResultItem {
-    let (entry, app) = match row.row {
-        Candidate::App(source, idx) => (stores[source].apps_slice()[idx].clone(), true),
-        Candidate::File(source, idx) => (stores[source].materialize_entry(idx), false),
-    };
-    result_item(entry, app, row.score)
+    match row.row {
+        Candidate::App(source, idx) => stores[source].apps_slice()[idx].item(row.score),
+        Candidate::File(source, idx) => {
+            result_item(stores[source].materialize_entry(idx), row.score)
+        }
+    }
 }
 
-fn result_item(entry: FileEntry, app: bool, score: i64) -> SearchResultItem {
+fn result_item(entry: FileEntry, score: i64) -> SearchResultItem {
     SearchResultItem {
-        id: format!("{}:{}", if app { "app" } else { "file" }, entry.path),
+        id: format!("file:{}", entry.path),
         title: entry.name.clone(),
         subtitle: entry.parent_dir.clone(),
         kind_label: entry.category.label().into(),
@@ -234,7 +235,7 @@ fn result_item(entry: FileEntry, app: bool, score: i64) -> SearchResultItem {
         payload: None,
         score,
         is_top_row: false,
-        source_name: if app { "应用程序" } else { "文件索引" }.into(),
+        source_name: "文件索引".into(),
     }
 }
 
@@ -261,7 +262,7 @@ pub fn recommendation_candidates(
     let own: HashSet<_> = stores
         .iter()
         .flat_map(|s| s.apps_slice())
-        .map(|app| normalize_dir_key(&app.path))
+        .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
         .collect();
     let epoch = u64::try_from(context.now_ms.max(0) / 1000).unwrap_or(0);
     let cutoff = epoch.saturating_sub((30 * DAY_MS / 1000) as u64);
@@ -347,13 +348,13 @@ pub fn recommendation_candidates(
             );
         }
         for (idx, app) in store.apps_slice().iter().enumerate() {
-            let key = normalize_dir_key(&app.path);
+            let key = app.key();
             select(
                 Candidate::App(source, idx),
                 &|| key.clone(),
-                app.category,
+                app.category(),
                 None,
-                app.modified_ts,
+                app.modified_ts(),
                 boosts.get(&key).copied().unwrap_or(0),
             );
         }

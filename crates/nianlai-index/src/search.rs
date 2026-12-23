@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use ib_pinyin::matcher::PinyinMatcher;
 use ib_pinyin::pinyin::{PinyinData, PinyinNotation};
-use nianlai_ext_sdk::{FileCategory, FileEntry, SearchResultItem};
+use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
@@ -500,9 +500,9 @@ impl SearchEngine {
                 return None;
             }
             let mut score = score_name(
-                &app.name,
-                app.is_dir,
-                has_cjk(&app.name),
+                app.name(),
+                app.file().is_some_and(|entry| entry.is_dir),
+                has_cjk(app.name()),
                 &query_lower,
                 query_is_ascii,
                 query_has_cjk,
@@ -513,30 +513,32 @@ impl SearchEngine {
             );
             if score.is_none()
                 && let Some(norm_q) = query_sep_norm.as_deref()
-                && normalize_dir_key(&app.path).contains(norm_q)
+                && app
+                    .file()
+                    .is_some_and(|entry| normalize_dir_key(&entry.path).contains(norm_q))
             {
                 score = Some(SCORE_PATH_MATCH);
             }
             let Some(mut final_score) = score else {
                 continue;
             };
-            let boost = lookup_boost(mru_boost, &boost_norm, &app.path);
+            let boost = lookup_boost(mru_boost, &boost_norm, &app.key());
             final_score = if now_ms.is_some() {
                 rank_score(final_score, boost + 100)
             } else {
                 final_score.saturating_add(APP_BONUS).saturating_add(boost)
             };
 
-            acc.counts.inc(app.category);
-            if (category == FileCategory::All || app.category == category)
+            acc.counts.inc(app.category());
+            if (category == FileCategory::All || app.category() == category)
                 && acc.top.would_accept(final_score)
             {
                 acc.top.push(Ranked {
                     score: final_score,
-                    name_len: app.name.chars().count(),
-                    name: &app.name,
+                    name_len: app.name().chars().count(),
+                    name: app.name(),
                     source: CandidateRef::App(app_idx),
-                    path_key: now_ms.map(|_| normalize_dir_key(&app.path)),
+                    path_key: now_ms.map(|_| app.key()),
                 });
             }
         }
@@ -566,15 +568,15 @@ impl SearchEngine {
             {
                 return None;
             }
-            let score = APP_BONUS.saturating_add(lookup_boost(mru_boost, &boost_norm, &app.path));
-            counts.inc(app.category);
-            if (category == FileCategory::All || app.category == category)
+            let score = APP_BONUS.saturating_add(lookup_boost(mru_boost, &boost_norm, &app.key()));
+            counts.inc(app.category());
+            if (category == FileCategory::All || app.category() == category)
                 && top.would_accept(score)
             {
                 top.push(Ranked {
                     score,
-                    name_len: app.name.chars().count(),
-                    name: &app.name,
+                    name_len: app.name().chars().count(),
+                    name: app.name(),
                     source: CandidateRef::App(app_idx),
                     path_key: None,
                 });
@@ -651,26 +653,7 @@ fn materialize_ranked_with_scores(
                         source_name: "文件索引".to_owned(),
                     }
                 }
-                CandidateRef::App(idx) => {
-                    let entry: FileEntry = apps[idx].clone();
-                    let kind_label = entry.category.label().to_owned();
-                    let subtitle = entry.parent_dir.clone();
-                    let title = entry.name.clone();
-                    let id = format!("app:{}", entry.path);
-                    SearchResultItem {
-                        id,
-                        title,
-                        subtitle,
-                        kind_label,
-                        icon_key: None,
-                        file_entry: Some(entry),
-                        command_id: None,
-                        payload: None,
-                        score,
-                        is_top_row: false,
-                        source_name: "应用".to_owned(),
-                    }
-                }
+                CandidateRef::App(idx) => apps[idx].item(score),
             };
             (result, score)
         })
@@ -870,8 +853,10 @@ fn name_stem(name: &str) -> &str {
     }
 }
 
-fn build_app_key_set(apps: &[FileEntry]) -> HashSet<String> {
-    apps.iter().map(|a| normalize_dir_key(&a.path)).collect()
+fn build_app_key_set(apps: &[crate::LauncherApp]) -> HashSet<String> {
+    apps.iter()
+        .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
+        .collect()
 }
 
 fn build_normalized_boost_map(mru_boost: &HashMap<String, i64>) -> HashMap<String, i64> {

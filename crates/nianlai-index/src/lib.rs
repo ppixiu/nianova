@@ -38,3 +38,6 @@ pub use volume_registry::{BoundRoot, VolumeDelta, VolumeRegistry, relative_volum
 
 #[cfg(test)]
 mod tests;
+
+mod launcher;
+pub use launcher::LauncherApp;

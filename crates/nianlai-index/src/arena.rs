@@ -207,7 +207,7 @@ pub struct IndexStore {
     dir_map: HashMap<String, u32>,
     explicit_root_keys: HashSet<String>,
     ext_intern: HashMap<String, (u32, u16)>,
-    apps: Vec<FileEntry>,
+    apps: Vec<crate::LauncherApp>,
     next_id: u64,
     alive_dirs: usize,
     alive_files: usize,
@@ -273,24 +273,33 @@ impl IndexStore {
 
     /// Replaces the launcher app entries, deduplicating by normalized path.
     pub fn replace_apps(&mut self, apps: Vec<FileEntry>) {
-        let mut seen = HashSet::with_capacity(apps.len());
-        let mut deduped = Vec::with_capacity(apps.len());
-        for mut app in apps {
-            let key = normalize_dir_key(&app.path);
-            if key.is_empty() || !seen.insert(key) {
-                continue;
-            }
-            if app.id == 0 {
-                app.id = self.alloc_id();
-            }
-            deduped.push(app);
-        }
-        self.apps = deduped;
+        self.replace_launcher_apps(apps.into_iter().map(crate::LauncherApp::File).collect());
     }
 
-    /// Returns a cloned list of registered launcher app entries.
+    pub fn replace_launcher_apps(&mut self, apps: Vec<crate::LauncherApp>) {
+        let mut seen = HashSet::with_capacity(apps.len());
+        self.apps = apps
+            .into_iter()
+            .filter_map(|mut app| {
+                let key = app.key();
+                if key.is_empty() || !seen.insert(key) {
+                    return None;
+                }
+                if let crate::LauncherApp::File(entry) = &mut app
+                    && entry.id == 0
+                {
+                    entry.id = self.alloc_id();
+                }
+                Some(app)
+            })
+            .collect();
+    }
+
     pub fn apps(&self) -> Vec<FileEntry> {
-        self.apps.clone()
+        self.apps
+            .iter()
+            .filter_map(|app| app.file().cloned())
+            .collect()
     }
 
     /// Inserts (or revives) a directory node and returns its arena ID.
@@ -1036,7 +1045,12 @@ impl IndexStore {
         }
 
         let explicit_root_keys: HashSet<String> = snap.explicit_root_keys.into_iter().collect();
-        let max_app_id = self.apps.iter().map(|a| a.id).max().unwrap_or(0);
+        let max_app_id = self
+            .apps
+            .iter()
+            .filter_map(|a| a.file().map(|entry| entry.id))
+            .max()
+            .unwrap_or(0);
         let next_id = snap
             .next_id
             .max(max_file_id.saturating_add(1))
@@ -1072,7 +1086,7 @@ impl IndexStore {
         &self.dirs
     }
 
-    pub(crate) fn apps_slice(&self) -> &[FileEntry] {
+    pub(crate) fn apps_slice(&self) -> &[crate::LauncherApp] {
         &self.apps
     }
 

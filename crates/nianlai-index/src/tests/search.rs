@@ -456,3 +456,41 @@ fn prefilter_preserves_polyphones_fuzzy_unicode_parent_hits_and_reload() {
         }
     }
 }
+
+#[test]
+fn launcher_identity_preserves_distinct_shortcut_arguments() {
+    let mut store = IndexStore::new();
+    let mut first = make_entry("D:/One/Editor.lnk", "Editor", "D:/One", "lnk", false);
+    first.category = FileCategory::App;
+    let mut second = first.clone();
+    second.path = "D:/Two/Editor.lnk".into();
+    store.replace_launcher_apps(vec![
+        crate::LauncherApp::File(first.clone()),
+        crate::LauncherApp::File(first),
+        crate::LauncherApp::File(second),
+        crate::LauncherApp::Shell {
+            aumid: "Editor.Package!App".into(),
+            display_name: "Editor".into(),
+        },
+    ]);
+    let (items, _) = SearchEngine::new()
+        .search_ranked_with_scores(
+            &store,
+            "Editor",
+            FileCategory::App,
+            10,
+            &crate::ranking::RankingContext::default(),
+            &Default::default(),
+            &AtomicU64::new(1),
+            1,
+        )
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|(row, _)| row.file_entry.is_none() && row.command_id.is_none())
+            .count(),
+        1
+    );
+}

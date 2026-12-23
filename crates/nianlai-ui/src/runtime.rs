@@ -180,14 +180,11 @@ pub fn resolve_search_scope(
     }
 }
 
-pub fn discover_scope_apps(
+fn discover_catalog(
     file_ops: &dyn FileOpsBackend,
     opts: &nianlai_platform::AppDiscoveryOptions,
-    config: &ExclusionConfig,
-) -> Vec<FileEntry> {
-    let Ok(matcher) = ExclusionMatcher::compile(config) else {
-        return Vec::new();
-    };
+    matcher: &ExclusionMatcher,
+) -> Vec<nianlai_platform::DiscoveredApp> {
     file_ops
         .discover_apps_filtered(opts, &|candidate| {
             let name = candidate
@@ -218,8 +215,90 @@ pub fn discover_scope_apps(
             }
         })
         .into_iter()
-        .filter(|app| !matcher.should_exclude_entry(&app.entry))
-        .map(|app| app.entry)
+        .filter(|app| launcher_is_allowed(app, matcher))
+        .collect()
+}
+
+pub(crate) fn launcher_is_allowed(
+    app: &nianlai_platform::DiscoveredApp,
+    matcher: &ExclusionMatcher,
+) -> bool {
+    fn dir_allowed(path: &Path, matcher: &ExclusionMatcher) -> bool {
+        path.file_name()
+            .is_some_and(|name| !matcher.should_exclude_root_dir(path, &name.to_string_lossy()))
+    }
+    if !dir_allowed(&app.root, matcher) {
+        return false;
+    }
+    if let Some(target) = &app.launch_path
+        && !target.parent().is_some_and(|dir| dir_allowed(dir, matcher))
+    {
+        return false;
+    }
+    app.file()
+        .is_none_or(|entry| !matcher.should_exclude_entry(entry))
+}
+
+pub(crate) fn launch_and_record(
+    launch: impl FnOnce() -> nianlai_ext_sdk::Result<()>,
+    record: impl FnOnce(),
+) -> nianlai_ext_sdk::Result<()> {
+    launch()?;
+    record();
+    Ok(())
+}
+
+#[derive(Default)]
+struct LauncherCatalog {
+    generation: u64,
+    running: bool,
+    last_refresh: Option<Instant>,
+    apps: Vec<nianlai_platform::DiscoveredApp>,
+}
+
+impl LauncherCatalog {
+    fn replace(&mut self, generation: u64, apps: Vec<nianlai_platform::DiscoveredApp>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.apps = apps;
+        self.running = false;
+        self.last_refresh = Some(Instant::now());
+        true
+    }
+
+    fn publish(&self, engine: &HybridIndexEngine) {
+        use nianlai_platform::DiscoveredAppTarget;
+        engine.set_launcher_apps(
+            self.apps
+                .iter()
+                .map(|app| match &app.target {
+                    DiscoveredAppTarget::File(entry) => {
+                        nianlai_index::LauncherApp::File(entry.clone())
+                    }
+                    DiscoveredAppTarget::Shell {
+                        aumid,
+                        display_name,
+                    } => nianlai_index::LauncherApp::Shell {
+                        aumid: aumid.clone(),
+                        display_name: display_name.clone(),
+                    },
+                })
+                .collect(),
+        );
+    }
+}
+
+#[cfg(test)]
+pub fn discover_scope_apps(
+    file_ops: &dyn FileOpsBackend,
+    opts: &nianlai_platform::AppDiscoveryOptions,
+    config: &ExclusionConfig,
+) -> Vec<FileEntry> {
+    let matcher = ExclusionMatcher::compile(config).unwrap();
+    discover_catalog(file_ops, opts, &matcher)
+        .into_iter()
+        .filter_map(|app| app.file().cloned())
         .collect()
 }
 
@@ -461,6 +540,7 @@ impl HostWindowActions for PlatformHostWindowActions {
 struct UiControllerInner {
     // Each task awaits its predecessor, preserving the order of user edits across windows.
     index_update: Option<gpui_kit::Task<()>>,
+    launcher: LauncherCatalog,
     file_action: Option<gpui_kit::Task<()>>,
     search_window: Option<(AnyWindowHandle, Entity<SearchView>)>,
     search_opening: bool,
@@ -490,6 +570,7 @@ impl UiController {
             services,
             inner: Rc::new(RefCell::new(UiControllerInner {
                 index_update: None,
+                launcher: LauncherCatalog::default(),
                 file_action: None,
                 search_window: None,
                 search_opening: false,
@@ -517,6 +598,108 @@ impl UiController {
         self.inner.borrow().smoke_mode
     }
 
+    pub fn refresh_launcher_apps(&self, cx: &mut App) {
+        if self.smoke_mode() {
+            return;
+        }
+        let generation = {
+            let mut inner = self.inner.borrow_mut();
+            let catalog = &mut inner.launcher;
+            if catalog.running
+                || catalog
+                    .last_refresh
+                    .is_some_and(|when| when.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            catalog.running = true;
+            catalog.generation
+        };
+        let controller = self.clone();
+        let services = self.services.clone();
+        let scope = resolve_search_scope(&services.settings.read(), &services.search_locations);
+        let ops = services.file_ops.clone();
+        let storage = services.storage.clone();
+        let settings = services.settings.read().clone();
+        cx.spawn(async move |cx| {
+            let apps = cx
+                .background_executor()
+                .spawn(async move {
+                    let config = effective_exclusions(
+                        storage.as_ref(),
+                        load_exclusion_config(storage.as_ref(), &settings),
+                    );
+                    let Ok(matcher) = ExclusionMatcher::compile(&config) else {
+                        return Vec::new();
+                    };
+                    discover_catalog(ops.as_ref(), &scope.apps, &matcher)
+                })
+                .await;
+            let changed = {
+                let mut inner = controller.inner.borrow_mut();
+                if inner.launcher.replace(generation, apps) {
+                    inner.launcher.publish(&services.index_engine);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                services.events.publish(&CoreEvent::IndexStatusChanged);
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn launch_search_app(&self, key: &str, cx: &mut App) -> Result<()> {
+        let (aumid, name) = {
+            let inner = self.inner.borrow();
+            inner
+                .launcher
+                .apps
+                .iter()
+                .find_map(|app| match &app.target {
+                    nianlai_platform::DiscoveredAppTarget::Shell {
+                        aumid,
+                        display_name,
+                    } if nianlai_index::LauncherApp::shell_key(aumid) == key => {
+                        Some((aumid.clone(), display_name.clone()))
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow!("该应用已不可用"))?
+        };
+        let file_ops = self.services.file_ops.clone();
+        let storage = self.services.storage.clone();
+        let controller = self.clone();
+        let key = key.to_owned();
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    launch_and_record(
+                        || file_ops.launch_shell_app(&aumid),
+                        || {
+                            let _ = storage.db().record_mru_with_volume(
+                                &key,
+                                &name,
+                                nianlai_ext_sdk::FileCategory::App.label(),
+                                None,
+                                &key,
+                            );
+                        },
+                    )
+                })
+                .await;
+            cx.update(|cx| match result {
+                Ok(()) => controller.hide_search("open_item", cx),
+                Err(err) => tracing::warn!(%err, "failed to launch Windows app"),
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
     /// Opens the search window if absent, shows it if hidden, or toggles/switches its mode.
     pub fn open_or_toggle_search(
         &self,
@@ -524,6 +707,7 @@ impl UiController {
         force_mode: Option<SearchMode>,
         cx: &mut App,
     ) {
+        self.refresh_launcher_apps(cx);
         let existing = self.inner.borrow().search_window.clone();
         if let Some((win_handle, view)) = existing {
             let updated = win_handle.update(cx, |_, window, cx| {
@@ -985,6 +1169,7 @@ impl UiController {
     ) -> Result<async_channel::Receiver<nianlai_ext_sdk::Result<RuleDiff>>> {
         ExclusionMatcher::compile(&config)?;
         let services = self.services.clone();
+        let controller = self.clone();
         let previous_task = self.inner.borrow_mut().index_update.take();
         let (tx, rx) = async_channel::bounded(1);
         let task = cx.spawn(async move |cx| {
@@ -1027,23 +1212,30 @@ impl UiController {
                 Ok(bound) => {
                     let effective = effective_exclusions(services.storage.as_ref(), config);
                     let engine = services.index_engine.clone();
-                    let scope =
-                        resolve_search_scope(&services.settings.read(), &services.search_locations);
-                    let ops = services.file_ops.clone();
-                    cx.background_executor()
+                    let matcher =
+                        ExclusionMatcher::compile(&effective).expect("validated exclusion rules");
+                    {
+                        let mut inner = controller.inner.borrow_mut();
+                        let catalog = &mut inner.launcher;
+                        catalog.generation = catalog.generation.wrapping_add(1);
+                        catalog.running = false;
+                        catalog.last_refresh = None;
+                        catalog
+                            .apps
+                            .retain(|app| launcher_is_allowed(app, &matcher));
+                        catalog.publish(&engine);
+                    }
+                    let result = cx
+                        .background_executor()
                         .spawn(async move {
                             engine.set_bound_exclusions(bound);
-                            let result = engine.apply_exclusion_config(effective.clone());
-                            if result.is_ok() {
-                                engine.set_apps(discover_scope_apps(
-                                    ops.as_ref(),
-                                    &scope.apps,
-                                    &effective,
-                                ));
-                            }
-                            result
+                            engine.apply_exclusion_config(effective)
                         })
-                        .await
+                        .await;
+                    if result.is_ok() {
+                        cx.update(|cx| controller.refresh_launcher_apps(cx));
+                    }
+                    result
                 }
                 Err(err) => Err(err),
             };
@@ -2076,4 +2268,29 @@ pub fn run_smoke_sequence(controller: UiController, cx: &mut App) {
         cx.update(|cx| controller.quit(cx));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_refresh_rejects_stale_catalog() {
+        let mut catalog = LauncherCatalog::default();
+        catalog.generation += 1;
+        assert!(!catalog.replace(0, Vec::new()));
+        assert!(catalog.replace(1, Vec::new()));
+    }
+
+    #[test]
+    fn shell_launcher_records_usage_only_after_success() {
+        let recorded = std::cell::Cell::new(0);
+        let record = || recorded.set(recorded.get() + 1);
+        assert!(
+            launch_and_record(|| Err(NianlaiError::Platform("not found".into())), record).is_err()
+        );
+        assert_eq!(recorded.get(), 0);
+        launch_and_record(|| Ok(()), record).unwrap();
+        assert_eq!(recorded.get(), 1);
+    }
 }

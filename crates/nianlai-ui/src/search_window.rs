@@ -839,7 +839,10 @@ impl SearchView {
                         if latest_query_gen.load(Ordering::Relaxed) != my_gen {
                             return None;
                         }
-                        for item in provider.query(&sq) {
+                        for mut item in provider.query(&sq) {
+                            if item.id.starts_with("shell-app:") {
+                                item.id = format!("provider:{}:{}", provider.id(), item.id);
+                            }
                             if item.is_top_row {
                                 top_rows.push(item);
                             } else {
@@ -1202,6 +1205,26 @@ impl SearchView {
         let Some(item) = self.results.get(self.selected_idx).cloned() else {
             return;
         };
+        if item.id.starts_with("shell-app:")
+            && item.file_entry.is_none()
+            && item.command_id.is_none()
+        {
+            let controller = self.controller.clone();
+            let key = item.id;
+            let weak = cx.weak_entity();
+            let generation = self.query_gen.requested;
+            cx.defer(move |cx| {
+                if matches!(
+                    weak.read_with(cx, |this, _| this.query_gen.accepts(generation)),
+                    Ok(true)
+                ) && let Err(err) = controller.launch_search_app(&key, cx)
+                {
+                    let _ =
+                        weak.update(cx, |this, cx| this.set_status_message(err.to_string(), cx));
+                }
+            });
+            return;
+        }
         if let Some(cmd_id) = item.command_id {
             // Core commands may toggle this same window. Leave its update first,
             // then check that the originating query still owns the action.

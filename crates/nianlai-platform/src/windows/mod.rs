@@ -70,6 +70,7 @@ use crate::types::PhysRect;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 mod app_discovery;
+mod shell_apps;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
     hwnd as *mut c_void
@@ -620,8 +621,12 @@ impl FileOpsBackend for WindowsFileOps {
             ..Default::default()
         })
         .into_iter()
-        .map(|app| app.entry)
+        .filter_map(|app| app.file().cloned())
         .collect()
+    }
+
+    fn launch_shell_app(&self, aumid: &str) -> Result<()> {
+        shell_apps::launch(aumid)
     }
 
     fn discover_apps(&self, options: &crate::AppDiscoveryOptions) -> Vec<crate::DiscoveredApp> {
@@ -638,7 +643,11 @@ impl FileOpsBackend for WindowsFileOps {
         } else {
             Default::default()
         };
-        app_discovery::discover_files(options, registered, permit)
+        let mut files = app_discovery::discover_files(options, registered, permit);
+        if options.include_registered {
+            files.extend(shell_apps::discover(permit));
+        }
+        files
     }
 }
 
@@ -1311,14 +1320,14 @@ mod tests {
 
         let mut names: Vec<String> = entries
             .iter()
-            .map(|e| e.entry.name.to_lowercase())
+            .map(|e| e.file().unwrap().name.to_lowercase())
             .collect();
         names.sort_unstable();
         assert_eq!(names, vec!["alpha", "alpha", "atlimit", "beta", "toodeep"]);
         assert!(
             entries
                 .iter()
-                .all(|e| e.entry.category == FileCategory::App)
+                .all(|e| e.file().unwrap().category == FileCategory::App)
         );
     }
 
@@ -1357,7 +1366,7 @@ mod tests {
         );
         assert_eq!(
             apps.iter()
-                .map(|app| app.entry.name.as_str())
+                .map(|app| app.file().unwrap().name.as_str())
                 .collect::<Vec<_>>(),
             ["outside", "personal", "public"]
         );
@@ -1418,13 +1427,18 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            apps.iter().filter(|app| app.entry.name == "Editor").count(),
+            apps.iter()
+                .filter(|app| app.file().unwrap().name == "Editor")
+                .count(),
             2
         );
-        assert!(!apps.iter().any(|app| app.entry.name == "uninstall"));
-        assert!(apps.iter().any(
-            |app| app.entry.name == "tool" && app.scope == crate::BuiltinAppScope::SystemTools
-        ));
+        assert!(
+            !apps
+                .iter()
+                .any(|app| app.file().unwrap().name == "uninstall")
+        );
+        assert!(apps.iter().any(|app| app.file().unwrap().name == "tool"
+            && app.scope == crate::BuiltinAppScope::SystemTools));
     }
 
     #[test]

@@ -19,7 +19,9 @@ use windows_sys::Win32::{
 };
 
 use super::{FILE_ATTRIBUTE_REPARSE_POINT, normalize_data_root, path_to_wide_null};
-use crate::{AppDiscoveryOptions, AppDiscoveryPath, BuiltinAppScope, DiscoveredApp};
+use crate::{
+    AppDiscoveryOptions, AppDiscoveryPath, BuiltinAppScope, DiscoveredApp, DiscoveredAppTarget,
+};
 
 #[derive(Default)]
 pub(super) struct RegisteredApps {
@@ -66,17 +68,25 @@ pub(super) fn discover_files(
                 AppDirectory::Install,
                 &mut seen,
                 &mut apps,
+                permit,
             );
         }
     }
-    apps.sort_by_cached_key(|app| (app.entry.name.to_lowercase(), app.entry.path.to_lowercase()));
+    apps.sort_by_cached_key(|app| {
+        (
+            app.file().expect("filesystem entry").name.to_lowercase(),
+            app.file().expect("filesystem entry").path.to_lowercase(),
+        )
+    });
     for (idx, app) in apps.iter_mut().enumerate() {
-        app.entry.id = idx as u64 + 1;
+        if let DiscoveredAppTarget::File(entry) = &mut app.target {
+            entry.id = idx as u64 + 1;
+        }
     }
     apps
 }
 
-fn file_metadata(path: &Path) -> Option<Metadata> {
+pub(super) fn file_metadata(path: &Path) -> Option<Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some(meta)
 }
@@ -94,7 +104,7 @@ fn allowed(
     })
 }
 
-fn path_allowed(
+pub(super) fn path_allowed(
     path: &Path,
     meta: &Metadata,
     permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
@@ -143,7 +153,7 @@ fn scan_directory(
                     pending.push((path, depth + 1));
                 }
             } else if meta.is_file() {
-                add_file(root, &path, &meta, kind, seen, apps);
+                add_file(root, &path, &meta, kind, seen, apps, permit);
             }
         }
     }
@@ -156,6 +166,7 @@ fn add_file(
     kind: AppDirectory,
     seen: &mut HashSet<String>,
     apps: &mut Vec<DiscoveredApp>,
+    permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
 ) {
     let ext = path
         .extension()
@@ -170,6 +181,16 @@ fn add_file(
     if key.contains("uninstall")
         || key.contains("卸载")
         || matches!(key.as_str(), "update" | "updater" | "unins000" | "setup")
+    {
+        return;
+    }
+    let launch_path = if ext == "lnk" {
+        super::shell_apps::shortcut_target(path)
+    } else {
+        None
+    };
+    if let Some(target) = &launch_path
+        && !file_metadata(target).is_some_and(|meta| path_allowed(target, &meta, permit))
     {
         return;
     }
@@ -189,7 +210,8 @@ fn add_file(
             BuiltinAppScope::InstalledApps
         },
         root: root.to_owned(),
-        entry: FileEntry {
+        launch_path,
+        target: DiscoveredAppTarget::File(FileEntry {
             id: 0,
             name: name.into_owned(),
             path: path.to_string_lossy().into_owned(),
@@ -205,11 +227,11 @@ fn add_file(
             is_dir: false,
             is_hidden,
             is_system,
-        },
+        }),
     });
 }
 
-fn local_drive_path(path: &Path) -> bool {
+pub(super) fn local_drive_path(path: &Path) -> bool {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return false;

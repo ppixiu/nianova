@@ -4976,6 +4976,7 @@ dependencies = [
  "raw-window-handle",
  "tempfile",
  "tray-icon",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
 

@@ -704,24 +704,6 @@ fn run(cli: CliArgs) -> Result<()> {
     let ui_contributions = Arc::new(RwLock::new(ui_contributions));
 
     let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
-    let index_for_apps = Arc::clone(&index_engine);
-    let ops_for_apps = Arc::clone(&file_ops);
-    let options = nianlai_ui::runtime::resolve_search_scope(&settings, &search_locations).apps;
-    if let Err(err) = std::thread::Builder::new()
-        .name("nianlai-app-discovery".into())
-        .spawn(move || {
-            let apps = nianlai_ui::runtime::discover_scope_apps(
-                ops_for_apps.as_ref(),
-                &options,
-                &exclusion_config,
-            );
-            tracing::info!(count = apps.len(), "installed applications discovered");
-            index_for_apps.set_apps(apps);
-        })
-    {
-        tracing::warn!(error = %err, "failed to spawn app discovery thread");
-    }
-
     if !cli.smoke_test {
         #[cfg(windows)]
         let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
@@ -858,6 +840,7 @@ fn run(cli: CliArgs) -> Result<()> {
             });
 
             let controller = UiController::new(services, smoke_mode);
+            controller.refresh_launcher_apps(cx);
             let failures = controller.sync_os_hotkeys();
             if !failures.is_empty() {
                 tracing::warn!(?failures, "some global hotkeys failed to register");
