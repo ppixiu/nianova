@@ -664,7 +664,7 @@ fn window_options(monitor: ScreenMonitor, display: DisplayId) -> WindowOptions {
     WindowOptions {
         kind: WindowKind::PopUp,
         titlebar: None,
-        show: false,
+        show: true,
         focus: false,
         display_id: Some(display),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(

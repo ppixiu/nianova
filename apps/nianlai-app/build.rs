@@ -8,6 +8,12 @@ fn main() {
         return;
     }
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Capture's GPUI toolbar and native accessibility callbacks share the UI stack.
+        // Reserve more virtual address space for nested callbacks in unoptimized builds.
+        println!("cargo:rustc-link-arg-bin=nianlai-app=/STACK:8388608");
+    }
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/icons/nianlai.ico");
 
