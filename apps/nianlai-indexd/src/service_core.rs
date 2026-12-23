@@ -396,6 +396,86 @@ impl IndexdState {
                     }
                 })
             }
+            IndexRequest::RankedPage {
+                request_id,
+                session_id,
+                query,
+                category,
+                page_size,
+                cursor,
+                context,
+            } => {
+                use nianlai_index::ranked_page::*;
+                if !valid_search_context(&context) {
+                    return query_error("invalid_ranked_page");
+                }
+                let paths = context
+                    .app_paths
+                    .iter()
+                    .map(|p| normalize_match_key(p))
+                    .collect::<HashSet<_>>();
+                self.with_query_stores(|stores, generation, view| {
+                    let revision = RankedPageRevision {
+                        client: view,
+                        service: None,
+                    };
+                    let request = RankedPageRequest {
+                        query,
+                        category,
+                        page_size,
+                        session_id,
+                        context: Arc::new(ranking_context_from_dto(context)),
+                        cursor: cursor.map(|cursor| RankedPageCursor {
+                            query: cursor.query,
+                            category: cursor.category,
+                            session_id: cursor.session_id,
+                            revision: RankedPageRevision {
+                                client: nianlai_index::ipc_conv::search_revision_from_dto(
+                                    cursor.revision,
+                                ),
+                                service: None,
+                            },
+                            last_score: cursor.last_score,
+                            last_key: cursor.last_key,
+                        }),
+                    };
+                    if let Err(error) = validate_ranked_page(&request, revision) {
+                        return query_error(if matches!(error, BrowseError::CursorInvalid) {
+                            "cursor_invalid"
+                        } else {
+                            "invalid_ranked_page"
+                        });
+                    }
+                    let mut candidates = Vec::with_capacity(stores.len());
+                    for store in stores {
+                        let Some(page) = self.search_engine.search_ranked_page_in_store(
+                            store,
+                            &request,
+                            &paths,
+                            &self.query_gen,
+                            generation,
+                        ) else {
+                            return query_error("cancelled");
+                        };
+                        candidates.push(page);
+                    }
+                    let page = merge_ranked_candidates(candidates, page_size);
+                    IndexResponse::RankedPage {
+                        request_id,
+                        hits: page
+                            .items
+                            .into_iter()
+                            .map(|item| SearchHitDto {
+                                score: item.score,
+                                item,
+                            })
+                            .collect(),
+                        counts: category_counts_to_dto(page.counts),
+                        has_more: page.has_more,
+                        revision: search_revision_to_dto(view),
+                    }
+                })
+            }
             IndexRequest::QuickRecommendations { category, context } => {
                 if !valid_search_context(&context) {
                     return query_error("invalid_recommendations");

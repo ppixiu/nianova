@@ -4,7 +4,7 @@ use nianlai_ext_sdk::{FileCategory, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
 /// Default platform pipe identifier for the Nianlai index daemon.
-pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v3";
+pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianlai.indexd.v4";
 
 /// High-level operating mode reported by the index subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,6 +146,16 @@ pub struct RecommendationDto {
     pub item: SearchResultItem,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RankedPageCursorDto {
+    pub query: String,
+    pub category: FileCategory,
+    pub session_id: u64,
+    pub revision: BrowseRevisionDto,
+    pub last_score: i64,
+    pub last_key: String,
+}
+
 /// Client-to-daemon IPC requests.
 ///
 /// Per ADR-004, this protocol is strictly limited to indexing, status, and read-only querying;
@@ -191,6 +201,15 @@ pub enum IndexRequest {
         cursor: Option<BrowseCursorDto>,
         app_paths: Vec<String>,
     },
+    RankedPage {
+        request_id: u64,
+        session_id: u64,
+        query: String,
+        category: FileCategory,
+        page_size: u16,
+        cursor: Option<RankedPageCursorDto>,
+        context: SearchContextDto,
+    },
 }
 
 /// Daemon-to-client IPC responses.
@@ -218,5 +237,12 @@ pub enum IndexResponse {
     Error {
         code: String,
         message: String,
+    },
+    RankedPage {
+        request_id: u64,
+        hits: Vec<SearchHitDto>,
+        counts: CategoryCountsDto,
+        has_more: bool,
+        revision: BrowseRevisionDto,
     },
 }

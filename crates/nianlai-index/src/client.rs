@@ -632,30 +632,105 @@ impl HybridIndexEngine {
         generation: u64,
     ) -> std::result::Result<crate::ranked_page::RankedPage, BrowseError> {
         use crate::ranked_page::*;
-        let revision = RankedPageRevision {
-            client: self.search_revision(),
-            service: None,
-        };
+        let client = self.search_revision();
+        let connected = client.session % 2 != 0;
+        let service = request
+            .cursor
+            .as_ref()
+            .and_then(|cursor| cursor.revision.service);
+        let revision = RankedPageRevision { client, service };
         validate_ranked_page(request, revision)?;
-        let items = self
-            .shared
-            .local_fallback
-            .with_store(|store| {
-                self.shared
-                    .local_fallback
-                    .search_engine()
-                    .search_ranked_page_in_store(
-                        store,
-                        request,
-                        &HashSet::new(),
-                        &self.shared.query_gen,
-                        generation,
-                    )
-            })
-            .ok_or(BrowseError::Cancelled)?;
-        if revision.client != self.search_revision() {
+        if !self.current_query(generation) {
+            return Err(BrowseError::Cancelled);
+        }
+        let rank = |store: &IndexStore| {
+            self.shared
+                .local_fallback
+                .search_engine()
+                .search_ranked_page_in_store(
+                    store,
+                    request,
+                    &HashSet::new(),
+                    &self.shared.query_gen,
+                    generation,
+                )
+        };
+        if !connected {
+            let items = self
+                .shared
+                .local_fallback
+                .with_store(rank)
+                .ok_or(BrowseError::Cancelled)?;
+            if client != self.search_revision() {
+                return Err(BrowseError::CursorInvalid);
+            }
+            return Ok(finish_ranked_page(items, request, revision));
+        }
+        let app_paths = self.catalog_paths();
+        if app_paths.len() > 50_000 {
+            handle_disconnect(
+                &self.shared,
+                self.shared.connection_epoch.load(Ordering::Acquire),
+            );
             return Err(BrowseError::CursorInvalid);
         }
+        let apps = rank(&self.shared.apps_store.read()).ok_or(BrowseError::Cancelled)?;
+        let cursor =
+            request
+                .cursor
+                .as_ref()
+                .map(|cursor| nianlai_ipc::protocol::RankedPageCursorDto {
+                    query: cursor.query.clone(),
+                    category: cursor.category,
+                    session_id: cursor.session_id,
+                    revision: crate::ipc_conv::search_revision_to_dto(
+                        cursor.revision.service.unwrap_or_default(),
+                    ),
+                    last_score: cursor.last_score,
+                    last_key: cursor.last_key.clone(),
+                });
+        let wire = IndexRequest::RankedPage {
+            request_id: generation,
+            session_id: request.session_id,
+            query: request.query.clone(),
+            category: request.category,
+            page_size: request.page_size,
+            cursor,
+            context: ranking_context_to_dto(&request.context, app_paths),
+        };
+        let IndexResponse::RankedPage {
+            request_id,
+            hits,
+            counts,
+            has_more,
+            revision: remote,
+        } = self.request_search(wire, generation)?
+        else {
+            return Err(BrowseError::Unavailable("索引页暂不可用".into()));
+        };
+        let remote = search_revision_from_dto(remote);
+        if client != self.search_revision()
+            || request_id != generation
+            || service.is_some_and(|expected| expected != remote)
+        {
+            return Err(BrowseError::CursorInvalid);
+        }
+        let files = RankedPageCandidates {
+            items: hits
+                .into_iter()
+                .map(|mut hit| {
+                    hit.item.score = hit.score;
+                    hit.item
+                })
+                .collect(),
+            counts: category_counts_from_dto(counts),
+            has_more,
+        };
+        let items = merge_ranked_candidates(vec![files, apps], request.page_size);
+        let revision = RankedPageRevision {
+            client,
+            service: Some(remote),
+        };
         Ok(finish_ranked_page(items, request, revision))
     }
 

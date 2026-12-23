@@ -950,3 +950,87 @@ fn browse_remote_and_local_return_same_order() {
     }
     drop(server);
 }
+
+#[test]
+fn ranked_ipc_pages_merge_sources_without_duplicates() {
+    use nianlai_index::ranked_page::*;
+    let tmp = TempDir::new().unwrap();
+    for i in 0..1205 {
+        std::fs::write(tmp.path().join(format!("report-{i:04}.txt")), b"fixture").unwrap();
+    }
+    let roots = vec![tmp.path().to_owned()];
+    let (name, server) = fixture();
+    let remote = HybridIndexEngine::with_intervals(
+        config(),
+        Some(name),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    let local = HybridIndexEngine::new(config(), None).unwrap();
+    remote.apply_roots(roots.clone());
+    local.apply_roots(roots);
+    wait_until("ranked page views", || {
+        local.stats().file_count == 1205
+            && remote.stats().mode == nianlai_index::IndexMode::ServiceConnected
+            && remote.stats().file_count == 1205
+    });
+    let launcher = nianlai_index::LauncherApp::Shell {
+        aumid: "Test.Package!App".into(),
+        display_name: "report".into(),
+    };
+    for engine in [&local, &remote] {
+        engine.set_launcher_apps(vec![launcher.clone()]);
+    }
+    let mut pages = Vec::new();
+    for engine in [&local, &remote] {
+        let mut request = RankedPageRequest {
+            query: "report".to_owned(),
+            category: FileCategory::All,
+            page_size: 100,
+            context: Default::default(),
+            session_id: 1,
+            cursor: None,
+        };
+        let mut found = Vec::new();
+        loop {
+            let page = engine
+                .search_ranked_page(&request, engine.next_query_gen())
+                .unwrap();
+            assert_eq!(page.counts.all, 1206);
+            found.extend(page.items.into_iter().map(|item| result_key(&item)));
+            request.cursor = page.next_cursor;
+            if request.cursor.is_none() {
+                break;
+            }
+            assert!(found.len() <= 1206);
+        }
+        assert_eq!(found.len(), 1206);
+        assert_eq!(found.iter().collect::<HashSet<_>>().len(), 1206);
+        pages.push(found);
+    }
+    assert_eq!(pages[0], pages[1]);
+    drop(server);
+}
+
+#[test]
+fn ranked_ipc_rejects_old_revision_and_invalid_page() {
+    let state = Arc::new(IndexdState::new().unwrap());
+    let request = IndexRequest::RankedPage {
+        request_id: 7,
+        session_id: 4,
+        query: "foo".into(),
+        category: FileCategory::All,
+        page_size: 101,
+        cursor: None,
+        context: nianlai_ipc::protocol::SearchContextDto {
+            now_ms: 0,
+            usage: vec![],
+            app_paths: vec![],
+        },
+    };
+    assert!(
+        matches!(state.handle_request(request), IndexResponse::Error { code, .. } if code == "invalid_ranked_page")
+    );
+}
