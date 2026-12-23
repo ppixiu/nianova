@@ -97,44 +97,6 @@ pub struct RootVolumeBinding {
     pub relative_path: String,
 }
 
-/// Persisted application-wide configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BuiltinScopeSettings {
-    pub user_locations: bool,
-    pub installed_apps: bool,
-    pub system_tools: bool,
-    #[serde(default)]
-    pub start_menu_only: bool,
-}
-
-impl BuiltinScopeSettings {
-    pub const fn enabled() -> Self {
-        Self {
-            user_locations: true,
-            installed_apps: true,
-            system_tools: true,
-            start_menu_only: false,
-        }
-    }
-}
-
-pub fn migrate_builtin_scopes(settings: &mut AppSettings, settings_existed: bool) -> bool {
-    if settings.builtin_scopes.is_some() {
-        return false;
-    }
-    settings.builtin_scopes = Some(if settings_existed {
-        BuiltinScopeSettings {
-            user_locations: false,
-            installed_apps: true,
-            system_tools: !settings.index_roots.is_empty(),
-            start_menu_only: settings.index_roots.is_empty(),
-        }
-    } else {
-        BuiltinScopeSettings::enabled()
-    });
-    true
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -142,7 +104,6 @@ pub struct AppSettings {
     pub auto_launch: bool,
     pub index_paused: bool,
     pub index_roots: Vec<String>,
-    pub builtin_scopes: Option<BuiltinScopeSettings>,
     pub index_root_bindings: BTreeMap<String, Option<RootVolumeBinding>>,
     pub exclusion_volume_bindings: BTreeMap<String, RootVolumeBinding>,
     pub hotkey_overrides: BTreeMap<String, HotkeySpec>,
@@ -166,7 +127,6 @@ impl Default for AppSettings {
             auto_launch: false,
             index_paused: false,
             index_roots: Vec::new(),
-            builtin_scopes: None,
             index_root_bindings: BTreeMap::new(),
             exclusion_volume_bindings: BTreeMap::new(),
             hotkey_overrides: BTreeMap::new(),

@@ -521,16 +521,6 @@ fn dispatch_core_command(
     }
 }
 
-fn load_initial_settings(storage: &dyn AppStorage, persist: bool) -> Result<AppSettings> {
-    let previous = AppSettings::load_optional(storage).map_err(|err| anyhow!("{err}"))?;
-    let existed = previous.is_some();
-    let mut settings = previous.unwrap_or_default();
-    if nianlai_core::settings::migrate_builtin_scopes(&mut settings, existed) && persist {
-        settings.save(storage).map_err(|err| anyhow!("{err}"))?;
-    }
-    Ok(settings)
-}
-
 fn run(cli: CliArgs) -> Result<()> {
     let exe_path = std::env::current_exe().context("failed to determine executable path")?;
     let exe_dir = exe_path
@@ -569,7 +559,7 @@ fn run(cli: CliArgs) -> Result<()> {
         tracing::warn!(error = %err, "failed to clear stale temp bucket on startup");
     }
 
-    let mut settings = load_initial_settings(storage.as_ref(), !cli.smoke_test)?;
+    let mut settings = AppSettings::load(storage.as_ref()).map_err(|err| anyhow!("{err}"))?;
 
     if let Err(err) = seed_preset_exclusions_if_needed(storage.as_ref()) {
         tracing::warn!(error = %err, "failed to seed preset exclusion rules");
@@ -1244,7 +1234,21 @@ mod tests {
     }
 
     #[test]
-    fn empty_roots_are_only_seeded_when_settings_are_absent() {
+    fn discovery_default_scope_preserves_explicit_roots() {
+        let settings = AppSettings::default();
+        let locations = nianlai_platform::DefaultSearchLocations {
+            user_roots: vec![PathBuf::from("D:/Personal")],
+            install_roots: vec![PathBuf::from("D:/Installed")],
+            ..Default::default()
+        };
+        let scope = nianlai_ui::runtime::resolve_search_scope(&settings, &locations);
+        assert!(settings.index_roots.is_empty());
+        assert_eq!(scope.file_roots, locations.user_roots);
+        assert_eq!(scope.apps.install_roots, locations.install_roots);
+    }
+
+    #[test]
+    fn saved_empty_custom_roots_stay_empty() {
         let dir = TempDir::new().unwrap();
         let storage = SqliteAppStorage::open(AppDataPaths {
             mode: RunMode::Custom,
@@ -1252,12 +1256,11 @@ mod tests {
             root: dir.path().to_owned(),
         })
         .unwrap();
-        let mut settings = load_initial_settings(&storage, true).unwrap();
+        let mut settings = AppSettings::load(&storage).unwrap();
         assert!(settings.index_roots.is_empty());
-        assert!(settings.builtin_scopes.unwrap().user_locations);
         settings.index_roots.clear();
         settings.save(&storage).unwrap();
-        let next = load_initial_settings(&storage, true).unwrap();
+        let next = AppSettings::load(&storage).unwrap();
         assert!(next.index_roots.is_empty());
     }
 
@@ -1270,8 +1273,7 @@ mod tests {
         for i in 0..1205 {
             std::fs::write(tmp.path().join(format!("fixture-{i:04}.txt")), b"content").unwrap();
         }
-        let mut settings = AppSettings::default();
-        nianlai_core::settings::migrate_builtin_scopes(&mut settings, false);
+        let settings = AppSettings::default();
         let locations = nianlai_platform::DefaultSearchLocations {
             user_roots: vec![tmp.path().to_owned()],
             ..Default::default()

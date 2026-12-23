@@ -5011,6 +5011,7 @@ dependencies = [
  "nianlai-ui-sdk",
  "parking_lot",
  "serde_json",
+ "tempfile",
  "tracing",
 ]
 

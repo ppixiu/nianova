@@ -26,9 +26,9 @@ pub use ipc::{
     validate_pipe_name, validate_sid_string,
 };
 pub use traits::{
-    AppDirsBackend, AppDiscoveryOptions, BuiltinAppScope, ClipboardBackend, ClipboardListenerGuard,
-    ClipboardPayload, ClipboardReadOutcome, DefaultSearchLocations, DiscoveredApp, FileOpsBackend,
-    PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
+    AppDirsBackend, AppDiscoveryOptions, AppDiscoveryPath, BuiltinAppScope, ClipboardBackend,
+    ClipboardListenerGuard, ClipboardPayload, ClipboardReadOutcome, DefaultSearchLocations,
+    DiscoveredApp, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
 };
 pub use tray::TrayBackend;
 pub use types::{

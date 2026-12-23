@@ -167,31 +167,15 @@ pub fn resolve_search_scope(
     settings: &AppSettings,
     locations: &nianlai_platform::DefaultSearchLocations,
 ) -> ResolvedSearchScope {
-    let scope = settings
-        .builtin_scopes
-        .unwrap_or_else(nianlai_core::settings::BuiltinScopeSettings::enabled);
     let mut roots: Vec<_> = settings.index_roots.iter().map(PathBuf::from).collect();
-    if scope.user_locations {
-        roots.extend(locations.user_roots.iter().cloned());
-    }
+    roots.extend(locations.user_roots.iter().cloned());
     ResolvedSearchScope {
         file_roots: nianlai_index::plan_root_change(&[], &roots).roots,
         apps: nianlai_platform::AppDiscoveryOptions {
-            start_menu: if scope.installed_apps {
-                locations.start_menu.clone()
-            } else {
-                Vec::new()
-            },
-            install_roots: if scope.installed_apps && !scope.start_menu_only {
-                locations.install_roots.clone()
-            } else {
-                Vec::new()
-            },
-            system_dir: if scope.system_tools {
-                locations.system_dir.clone()
-            } else {
-                None
-            },
+            include_registered: true,
+            start_menu: locations.start_menu.clone(),
+            install_roots: locations.install_roots.clone(),
+            system_dir: locations.system_dir.clone(),
         },
     }
 }
@@ -205,13 +189,36 @@ pub fn discover_scope_apps(
         return Vec::new();
     };
     file_ops
-        .discover_apps(opts)
-        .into_iter()
-        .filter(|app| {
-            let root_name = app.root.file_name().unwrap_or_default().to_string_lossy();
-            !matcher.should_exclude_root_dir(&app.root, &root_name)
-                && !matcher.should_exclude_entry(&app.entry)
+        .discover_apps_filtered(opts, &|candidate| {
+            let name = candidate
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            if candidate.is_root {
+                return !matcher.should_exclude_root_dir(candidate.path, &name);
+            }
+            let (hidden, system) = candidate.attributes();
+            if candidate.metadata.is_dir() {
+                !matcher.should_exclude_dir(candidate.path, &name, hidden, system)
+            } else {
+                let ext = candidate
+                    .path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                !matcher.should_exclude_file(
+                    candidate.path,
+                    &name,
+                    &ext,
+                    candidate.metadata.len(),
+                    hidden,
+                    system,
+                )
+            }
         })
+        .into_iter()
+        .filter(|app| !matcher.should_exclude_entry(&app.entry))
         .map(|app| app.entry)
         .collect()
 }
@@ -222,18 +229,13 @@ pub fn effective_bound_roots(
     observed: &[VolumeDescriptor],
 ) -> Vec<BoundRoot> {
     let mut bound = configured_bound_roots(settings, observed);
-    if settings
-        .builtin_scopes
-        .is_some_and(|scope| scope.user_locations)
-    {
-        bound.extend(
-            locations
-                .user_roots
-                .iter()
-                .cloned()
-                .map(|path| BoundRoot::bind(path, observed)),
-        );
-    }
+    bound.extend(
+        locations
+            .user_roots
+            .iter()
+            .cloned()
+            .map(|path| BoundRoot::bind(path, observed)),
+    );
     let mut unique = std::collections::HashSet::new();
     bound.retain(|root| unique.insert(normalize_path_key(&root.configured_path)));
     bound
@@ -943,58 +945,6 @@ impl UiController {
         });
         self.inner.borrow_mut().index_update = Some(task);
         rx
-    }
-
-    pub fn set_builtin_search_scope(
-        &self,
-        cx: &mut App,
-        edit: impl FnOnce(&mut nianlai_core::settings::BuiltinScopeSettings),
-    ) -> Result<()> {
-        self.persist_settings(|settings| {
-            let scope = settings
-                .builtin_scopes
-                .get_or_insert_with(nianlai_core::settings::BuiltinScopeSettings::enabled);
-            edit(scope);
-        })?;
-        self.refresh_search_scope(cx);
-        Ok(())
-    }
-
-    pub fn refresh_search_scope(&self, cx: &mut App) {
-        let previous = self.inner.borrow_mut().index_update.take();
-        let services = self.services.clone();
-        let task = cx.spawn(async move |cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            let observed = cx
-                .background_executor()
-                .spawn(async move { PlatformVolumes.volumes() })
-                .await
-                .unwrap_or_default();
-            let mut settings = services.settings.read().clone();
-            let scope = resolve_search_scope(&settings, &services.search_locations);
-            let roots = effective_bound_roots(&mut settings, &services.search_locations, &observed);
-            let config = effective_exclusions(
-                services.storage.as_ref(),
-                load_exclusion_config(services.storage.as_ref(), &settings),
-            );
-            let engine = services.index_engine.clone();
-            let file_ops = services.file_ops.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    #[cfg(windows)]
-                    engine.apply_bound_roots(roots);
-                    #[cfg(not(windows))]
-                    engine
-                        .apply_roots(roots.into_iter().map(|root| root.configured_path).collect());
-                    engine.set_apps(discover_scope_apps(file_ops.as_ref(), &scope.apps, &config));
-                })
-                .await;
-            services.events.publish(&CoreEvent::IndexStatusChanged);
-            cx.update(|cx| cx.refresh_windows());
-        });
-        self.inner.borrow_mut().index_update = Some(task);
     }
 
     /// Updates index pause state and persists it to [`AppSettings`].

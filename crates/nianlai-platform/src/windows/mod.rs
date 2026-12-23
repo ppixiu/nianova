@@ -12,13 +12,13 @@ use std::ffi::{OsString, c_void};
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 use std::slice;
-use std::time::UNIX_EPOCH;
 
-use nianlai_ext_sdk::{FileCategory, FileEntry, NianlaiError, Result};
+#[cfg(test)]
+use nianlai_ext_sdk::FileCategory;
+use nianlai_ext_sdk::{FileEntry, NianlaiError, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE,
@@ -68,10 +68,8 @@ use crate::traits::{
 };
 use crate::types::PhysRect;
 
-const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const MAX_APP_SCAN_DEPTH: usize = 4;
+mod app_discovery;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
     hwnd as *mut c_void
@@ -627,115 +625,20 @@ impl FileOpsBackend for WindowsFileOps {
     }
 
     fn discover_apps(&self, options: &crate::AppDiscoveryOptions) -> Vec<crate::DiscoveredApp> {
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        for (roots, kind) in [
-            (&options.start_menu[..], AppDirectory::StartMenu),
-            (&options.install_roots[..], AppDirectory::Install),
-            (options.system_dir.as_slice(), AppDirectory::System),
-        ] {
-            for root in roots {
-                let mut found = Vec::new();
-                scan_app_directory(root, 0, kind, &mut seen, &mut found);
-                entries.extend(found.into_iter().map(|entry| crate::DiscoveredApp {
-                    entry,
-                    scope: if matches!(kind, AppDirectory::System) {
-                        crate::BuiltinAppScope::SystemTools
-                    } else {
-                        crate::BuiltinAppScope::InstalledApps
-                    },
-                    root: root.clone(),
-                }));
-            }
-        }
-        entries.sort_by_key(|a| (a.entry.name.to_lowercase(), a.entry.path.to_lowercase()));
-        for (idx, app) in entries.iter_mut().enumerate() {
-            app.entry.id = idx as u64 + 1;
-        }
-        entries
+        app_discovery::discover_files(options, Default::default(), &|_| true)
     }
-}
 
-#[derive(Clone, Copy)]
-enum AppDirectory {
-    StartMenu,
-    Install,
-    System,
-}
-
-fn scan_app_directory(
-    dir: &Path,
-    depth: usize,
-    kind: AppDirectory,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<FileEntry>,
-) {
-    let Ok(read_dir) = fs::read_dir(dir) else {
-        return;
-    };
-    for item in read_dir.flatten() {
-        let path = item.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
+    fn discover_apps_filtered(
+        &self,
+        options: &crate::AppDiscoveryOptions,
+        permit: &dyn Fn(&crate::AppDiscoveryPath<'_>) -> bool,
+    ) -> Vec<crate::DiscoveredApp> {
+        let registered = if options.include_registered {
+            app_discovery::registered_apps()
+        } else {
+            Default::default()
         };
-        let attrs = meta.file_attributes();
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            continue;
-        }
-        if meta.is_dir() {
-            let leaf = item.file_name().to_string_lossy().to_lowercase();
-            if !matches!(kind, AppDirectory::System)
-                && depth < MAX_APP_SCAN_DEPTH
-                && !matches!(
-                    leaf.as_str(),
-                    "cache" | "caches" | "updater" | "updates" | "temp"
-                )
-            {
-                scan_app_directory(&path, depth + 1, kind, seen, out);
-            }
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase();
-        if ext != "exe"
-            && !(matches!(kind, AppDirectory::StartMenu) && matches!(ext.as_str(), "lnk" | "url"))
-        {
-            continue;
-        }
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        let lower = stem.to_lowercase();
-        if lower.contains("uninstall")
-            || lower.contains("卸载")
-            || matches!(lower.as_str(), "update" | "updater" | "unins000" | "setup")
-        {
-            continue;
-        }
-        if !seen.insert(normalize_data_root(&path)) {
-            continue;
-        }
-        out.push(FileEntry {
-            id: 0,
-            name: stem.into_owned(),
-            path: path.to_string_lossy().into_owned(),
-            parent_dir: dir.to_string_lossy().into_owned(),
-            extension: ext,
-            category: FileCategory::App,
-            size_bytes: meta.len(),
-            modified_ts: meta
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs() as i64),
-            is_dir: false,
-            is_hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
-            is_system: attrs & FILE_ATTRIBUTE_SYSTEM != 0,
-        });
+        app_discovery::discover_files(options, registered, permit)
     }
 }
 
@@ -1382,7 +1285,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_start_menu_filters_dedups_and_bounds_depth() {
+    fn scan_start_menu_filters_and_finds_deep_shortcuts() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
         fs::write(root.join("Alpha.lnk"), b"").unwrap();
@@ -1401,14 +1304,22 @@ mod tests {
         fs::write(d4.join("AtLimit.exe"), b"").unwrap();
         fs::write(d5.join("TooDeep.exe"), b"").unwrap();
 
-        let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        scan_app_directory(root, 0, AppDirectory::StartMenu, &mut seen, &mut entries);
+        let entries = WindowsFileOps.discover_apps(&crate::AppDiscoveryOptions {
+            start_menu: vec![root.to_owned()],
+            ..Default::default()
+        });
 
-        let mut names: Vec<String> = entries.iter().map(|e| e.name.to_lowercase()).collect();
+        let mut names: Vec<String> = entries
+            .iter()
+            .map(|e| e.entry.name.to_lowercase())
+            .collect();
         names.sort_unstable();
-        assert_eq!(names, vec!["alpha", "alpha", "atlimit", "beta"]);
-        assert!(entries.iter().all(|e| e.category == FileCategory::App));
+        assert_eq!(names, vec!["alpha", "alpha", "atlimit", "beta", "toodeep"]);
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.entry.category == FileCategory::App)
+        );
     }
 
     #[test]
@@ -1419,6 +1330,69 @@ mod tests {
         assert_eq!(a, r"c:\users\test\data");
         assert_eq!(a, b);
         assert_eq!(a, c);
+    }
+
+    #[test]
+    fn app_discovery_deep_registered_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let personal = tmp.path().join("personal");
+        let public = tmp.path().join("public");
+        for (root, name) in [(&personal, "personal.exe"), (&public, "public.exe")] {
+            let nested = root.join("a/b/c/d/e/f");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join(name), []).unwrap();
+        }
+        let outside = tmp.path().join("outside.exe");
+        fs::write(&outside, []).unwrap();
+        let apps = app_discovery::discover_files(
+            &crate::AppDiscoveryOptions {
+                start_menu: vec![personal, public],
+                ..Default::default()
+            },
+            app_discovery::RegisteredApps {
+                executables: vec![outside],
+                install_dirs: vec![],
+            },
+            &|_| true,
+        );
+        assert_eq!(
+            apps.iter()
+                .map(|app| app.entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["outside", "personal", "public"]
+        );
+    }
+
+    #[test]
+    fn app_discovery_rejects_broad_or_excluded_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let excluded = tmp.path().join("excluded");
+        fs::create_dir(&excluded).unwrap();
+        let program = excluded.join("hidden.exe");
+        fs::write(&program, []).unwrap();
+        let apps = app_discovery::discover_files(
+            &Default::default(),
+            app_discovery::RegisteredApps {
+                executables: vec![program],
+                install_dirs: vec![tmp.path().to_owned()],
+            },
+            &|candidate| candidate.path != excluded,
+        );
+        assert!(apps.is_empty());
+        for path in [
+            r"C:\",
+            r"\\server\share\Install",
+            r"\\.\C:\Install",
+            r"C:\Windows",
+        ] {
+            assert!(
+                !app_discovery::is_install_directory(
+                    Path::new(path),
+                    &[PathBuf::from(r"C:\Windows")]
+                ),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -1441,16 +1415,13 @@ mod tests {
             start_menu: vec![one.clone(), one, two],
             install_roots: vec![install],
             system_dir: Some(system),
+            ..Default::default()
         });
         assert_eq!(
             apps.iter().filter(|app| app.entry.name == "Editor").count(),
             2
         );
-        assert!(
-            !apps
-                .iter()
-                .any(|app| app.entry.name == "uninstall" || app.entry.name == "deep")
-        );
+        assert!(!apps.iter().any(|app| app.entry.name == "uninstall"));
         assert!(apps.iter().any(
             |app| app.entry.name == "tool" && app.scope == crate::BuiltinAppScope::SystemTools
         ));

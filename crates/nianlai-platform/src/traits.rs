@@ -17,6 +17,7 @@ pub struct DefaultSearchLocations {
 
 #[derive(Clone, Debug, Default)]
 pub struct AppDiscoveryOptions {
+    pub include_registered: bool,
     pub start_menu: Vec<PathBuf>,
     pub install_roots: Vec<PathBuf>,
     pub system_dir: Option<PathBuf>,
@@ -33,6 +34,36 @@ pub struct DiscoveredApp {
     pub entry: FileEntry,
     pub scope: BuiltinAppScope,
     pub root: PathBuf,
+}
+
+pub struct AppDiscoveryPath<'a> {
+    pub path: &'a Path,
+    pub metadata: &'a std::fs::Metadata,
+    pub is_root: bool,
+}
+
+impl AppDiscoveryPath<'_> {
+    pub fn attributes(&self) -> (bool, bool) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+            };
+            let attributes = self.metadata.file_attributes();
+            (
+                attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+                attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+            )
+        }
+        #[cfg(not(windows))]
+        (
+            self.path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.')),
+            false,
+        )
+    }
 }
 
 /// Resolves OS-standard base directories without appending product names.
@@ -111,6 +142,14 @@ pub trait FileOpsBackend: Send + Sync {
 
     /// Discovers user-launchable installed applications.
     fn discover_installed_apps(&self) -> Vec<FileEntry>;
+
+    fn discover_apps_filtered(
+        &self,
+        options: &AppDiscoveryOptions,
+        _permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+    ) -> Vec<DiscoveredApp> {
+        self.discover_apps(options)
+    }
 
     fn discover_apps(&self, _options: &AppDiscoveryOptions) -> Vec<DiscoveredApp> {
         Vec::new()

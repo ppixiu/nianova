@@ -217,3 +217,45 @@ fn should_extract_shell_icon_matches_apps_and_executables_only() {
         false
     )));
 }
+
+#[cfg(windows)]
+#[test]
+fn app_discovery_directory_exclusion_applies_to_builtin_and_manual_roots() {
+    use nianlai_index::{ExclusionConfig, ExclusionRule, ExclusionRuleKind, FallbackIndexEngine};
+    use nianlai_platform::{AppDiscoveryOptions, windows::WindowsFileOps};
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("install");
+    let excluded = install.join("private");
+    std::fs::create_dir_all(&excluded).unwrap();
+    std::fs::write(excluded.join("secret.exe"), []).unwrap();
+    std::fs::write(install.join("visible.exe"), []).unwrap();
+    let config = ExclusionConfig {
+        rules: vec![ExclusionRule {
+            id: "test-private".into(),
+            kind: ExclusionRuleKind::Directory,
+            pattern: excluded.to_string_lossy().into_owned(),
+            enabled: true,
+            source_pack: None,
+        }],
+        ..Default::default()
+    };
+    let options = AppDiscoveryOptions {
+        install_roots: vec![install.clone()],
+        ..Default::default()
+    };
+    let apps = crate::runtime::discover_scope_apps(&WindowsFileOps, &options, &config);
+    assert!(apps.iter().any(|entry| entry.name == "visible"));
+    assert!(!apps.iter().any(|entry| entry.name == "secret"));
+    let store = FallbackIndexEngine::new(config).unwrap();
+    store.start_full_scan(vec![excluded]);
+    let (results, _) = store
+        .search(
+            "secret",
+            FileCategory::All,
+            10,
+            &Default::default(),
+            store.next_query_gen(),
+        )
+        .unwrap();
+    assert!(results.is_empty());
+}
