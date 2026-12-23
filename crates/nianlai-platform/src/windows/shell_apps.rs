@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use nianlai_ext_sdk::{NianlaiError, Result};
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
@@ -19,13 +22,18 @@ use windows::Win32::UI::Shell::{
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows_sys::Win32::Storage::Packaging::Appx::{
-    GetPackagePathByFullName, GetPackagesByPackageFamily,
+    FindPackagesByPackageFamily, GetPackagePathByFullName, PACKAGE_FILTER_HEAD,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 
-use super::app_discovery::{file_metadata, local_drive_path, path_allowed};
+use super::app_discovery::{
+    file_metadata, launch_target_metadata, launchable_name, local_drive_path, path_allowed,
+};
 use super::{ComInitGuard, PidlGuard, path_to_wide_null};
-use crate::{AppDiscoveryPath, BuiltinAppScope, DiscoveredApp, DiscoveredAppTarget};
+use crate::{
+    AppDiscoveryBatch, AppDiscoveryPath, AppDiscoverySource, BuiltinAppScope, DiscoveredApp,
+    DiscoveredAppTarget,
+};
 
 fn shell_string(value: PWSTR) -> Option<OsString> {
     if value.0.is_null() {
@@ -48,9 +56,13 @@ fn apps_folder() -> windows::core::Result<IEnumShellItems> {
     }
 }
 
+fn item_string(item: &IShellItem2, key: &PROPERTYKEY) -> Option<OsString> {
+    shell_string(unsafe { item.GetString(key) }.ok()?)
+}
+
 fn app_id(item: &IShellItem) -> Option<String> {
     let item: IShellItem2 = item.cast().ok()?;
-    shell_string(unsafe { item.GetString(&PKEY_AppUserModel_ID) }.ok()?)?
+    item_string(&item, &PKEY_AppUserModel_ID)?
         .into_string()
         .ok()
 }
@@ -61,11 +73,13 @@ fn package_directory(aumid: &str) -> Option<PathBuf> {
     let mut count = 0;
     let mut len = 0;
     let status = unsafe {
-        GetPackagesByPackageFamily(
+        FindPackagesByPackageFamily(
             family.as_ptr(),
+            PACKAGE_FILTER_HEAD,
             &mut count,
             ptr::null_mut(),
             &mut len,
+            ptr::null_mut(),
             ptr::null_mut(),
         )
     };
@@ -75,12 +89,14 @@ fn package_directory(aumid: &str) -> Option<PathBuf> {
     let mut names = [ptr::null_mut()];
     let mut buf = vec![0u16; len as usize];
     if unsafe {
-        GetPackagesByPackageFamily(
+        FindPackagesByPackageFamily(
             family.as_ptr(),
+            PACKAGE_FILTER_HEAD,
             &mut count,
             names.as_mut_ptr(),
             &mut len,
             buf.as_mut_ptr(),
+            ptr::null_mut(),
         )
     } != ERROR_SUCCESS
         || count != 1
@@ -124,50 +140,81 @@ fn each_item(mut visit: impl FnMut(IShellItem) -> bool) -> windows::core::Result
     }
 }
 
-pub(super) fn discover(permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool) -> Vec<DiscoveredApp> {
-    let Ok(_com) = ComInitGuard::init_sta() else {
-        return Vec::new();
+pub(super) fn discover(permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool) -> AppDiscoveryBatch {
+    let mut batch = AppDiscoveryBatch {
+        source: AppDiscoverySource::AppsFolder,
+        entries: Vec::new(),
+        complete: false,
     };
-    let mut apps = Vec::new();
-    let _ = each_item(|item| {
-        let Some(aumid) = app_id(&item) else {
-            return true;
-        };
-        let display_name = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }
-            .ok()
-            .and_then(shell_string);
-        let Some(display_name) = display_name else {
-            return true;
-        };
-        let launch_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
-            .ok()
-            .and_then(shell_string)
-            .map(PathBuf::from)
-            .filter(|p| local_drive_path(p));
-        let root = if let Some(path) = &launch_path {
-            if !file_metadata(path).is_some_and(|meta| path_allowed(path, &meta, permit)) {
-                return true;
-            }
-            path.parent().map(Path::to_owned)
-        } else {
-            package_directory(&aumid)
-        };
-        let Some(root) = root else { return true };
-        apps.push(DiscoveredApp {
-            target: DiscoveredAppTarget::Shell {
-                aumid,
-                display_name: display_name.to_string_lossy().into_owned(),
-            },
-            root,
-            launch_path,
-            scope: BuiltinAppScope::InstalledApps,
-        });
+    let Ok(_com) = ComInitGuard::init_sta() else {
+        return batch;
+    };
+    batch.complete = each_item(|item| {
+        if let Some(app) = discover_item(&item, permit) {
+            batch.entries.push(app);
+        }
         true
-    });
-    apps
+    })
+    .is_ok();
+    batch
 }
 
-pub(super) fn shortcut_target(path: &Path) -> Option<PathBuf> {
+fn discover_item(
+    item: &IShellItem,
+    permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+) -> Option<DiscoveredApp> {
+    let properties: IShellItem2 = item.cast().ok()?;
+    let aumid = item_string(&properties, &PKEY_AppUserModel_ID)?
+        .into_string()
+        .ok()?;
+    let name = shell_string(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?)?;
+    let name = name.to_string_lossy();
+    if !launchable_name(&name) {
+        return None;
+    }
+    let (root, launch_target) = if let Some(root) = package_directory(&aumid) {
+        (root, None)
+    } else {
+        let file_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            .ok()
+            .and_then(shell_string)
+            .map(PathBuf::from);
+        let link_target = item_string(&properties, &PKEY_Link_TargetParsingPath).map(PathBuf::from);
+        let arguments = item_string(&properties, &PKEY_Link_Arguments)
+            .and_then(|value| value.into_string().ok());
+        let path = link_target
+            .or_else(|| file_path.clone())
+            .filter(|path| local_drive_path(path))?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || !path
+                .file_stem()
+                .is_some_and(|stem| launchable_name(&stem.to_string_lossy()))
+        {
+            return None;
+        }
+        let metadata = file_metadata(&path)
+            .filter(|meta| meta.is_file() && path_allowed(&path, meta, permit))?;
+        let root = path.parent()?.to_owned();
+        let arguments = arguments.or_else(|| (file_path.as_ref() == Some(&path)).then(String::new));
+        (
+            root,
+            Some(launch_target_metadata(path, arguments, &metadata)),
+        )
+    };
+    Some(DiscoveredApp {
+        target: DiscoveredAppTarget::Shell {
+            aumid,
+            display_name: name.into_owned(),
+        },
+        root,
+        launch_target,
+        scope: BuiltinAppScope::InstalledApps,
+    })
+}
+
+pub(super) fn shortcut_target(path: &Path) -> Option<(PathBuf, Option<String>)> {
     let _guard = ComInitGuard::init_sta().ok()?;
     let wide = path_to_wide_null(path).ok()?;
     // Load link metadata without resolving remote targets or invoking its verb.
@@ -175,13 +222,35 @@ pub(super) fn shortcut_target(path: &Path) -> Option<PathBuf> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let persist: IPersistFile = link.cast().ok()?;
         persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-        let mut target = vec![0u16; 32_768];
-        link.GetPath(&mut target, ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+        let mut buf = vec![0u16; 32_768];
+        link.GetPath(&mut buf, ptr::null_mut(), SLGP_RAWPATH.0 as u32)
             .ok()?;
-        let len = target.iter().position(|u| *u == 0)?;
-        let target = PathBuf::from(OsString::from_wide(&target[..len]));
-        local_drive_path(&target).then_some(target)
+        let target = PathBuf::from(read_link_value(&buf)?);
+        if !local_drive_path(&target) {
+            return None;
+        }
+        let args = (|| {
+            buf.fill(0);
+            link.GetWorkingDirectory(&mut buf).ok()?;
+            let working = PathBuf::from(read_link_value(&buf)?);
+            if !working.as_os_str().is_empty()
+                && !target.parent().is_some_and(|parent| {
+                    super::normalize_data_root(parent) == super::normalize_data_root(&working)
+                })
+            {
+                return None;
+            }
+            buf.fill(0);
+            link.GetArguments(&mut buf).ok()?;
+            read_link_value(&buf)?.into_string().ok()
+        })();
+        Some((target, args))
     }
+}
+
+fn read_link_value(buf: &[u16]) -> Option<OsString> {
+    let len = buf.iter().position(|u| *u == 0)?;
+    Some(OsString::from_wide(&buf[..len]))
 }
 
 pub(super) fn launch(aumid: &str) -> Result<()> {

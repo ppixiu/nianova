@@ -980,8 +980,25 @@ fn ranked_ipc_pages_merge_sources_without_duplicates() {
         aumid: "Test.Package!App".into(),
         display_name: "report".into(),
     };
+    let overlapping = nianlai_index::LauncherApp::File(nianlai_ext_sdk::FileEntry {
+        id: 1,
+        name: "report-0000.txt".into(),
+        path: tmp
+            .path()
+            .join("report-0000.txt")
+            .to_string_lossy()
+            .into_owned(),
+        parent_dir: tmp.path().to_string_lossy().into_owned(),
+        extension: "txt".into(),
+        category: FileCategory::App,
+        size_bytes: 7,
+        modified_ts: 0,
+        is_dir: false,
+        is_hidden: false,
+        is_system: false,
+    });
     for engine in [&local, &remote] {
-        engine.set_launcher_apps(vec![launcher.clone()]);
+        engine.set_launcher_apps(vec![launcher.clone(), overlapping.clone()]);
     }
     let mut pages = Vec::new();
     for engine in [&local, &remote] {

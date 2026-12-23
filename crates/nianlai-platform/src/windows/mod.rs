@@ -638,16 +638,22 @@ impl FileOpsBackend for WindowsFileOps {
         options: &crate::AppDiscoveryOptions,
         permit: &dyn Fn(&crate::AppDiscoveryPath<'_>) -> bool,
     ) -> Vec<crate::DiscoveredApp> {
-        let registered = if options.include_registered {
-            app_discovery::registered_apps()
-        } else {
-            Default::default()
-        };
-        let mut files = app_discovery::discover_files(options, registered, permit);
+        crate::merge_app_discovery(&self.discover_app_batches(options, permit))
+    }
+
+    fn discover_app_batches(
+        &self,
+        options: &crate::AppDiscoveryOptions,
+        permit: &dyn Fn(&crate::AppDiscoveryPath<'_>) -> bool,
+    ) -> Vec<crate::AppDiscoveryBatch> {
+        let registered = options
+            .include_registered
+            .then(app_discovery::registered_apps);
+        let mut batches = app_discovery::discover_batches(options, registered, permit);
         if options.include_registered {
-            files.extend(shell_apps::discover(permit));
+            batches.push(shell_apps::discover(permit));
         }
-        files
+        batches
     }
 }
 
@@ -1342,6 +1348,73 @@ mod tests {
     }
 
     #[test]
+    fn launcher_merges_only_equivalent_targets() {
+        use crate::{AppDiscoveryBatch, AppDiscoverySource, AppLaunchTarget, DiscoveredAppTarget};
+        let tmp = tempfile::tempdir().unwrap();
+        let start = tmp.path().join("Programs");
+        fs::create_dir(&start).unwrap();
+        let target = tmp.path().join("editor.exe");
+        fs::write(&target, b"fixture").unwrap();
+        for name in ["Editor", "Profile A", "Profile B"] {
+            fs::write(start.join(format!("{name}.lnk")), b"fixture").unwrap();
+        }
+        let mut entries = app_discovery::discover_files(
+            &crate::AppDiscoveryOptions {
+                start_menu: vec![start.clone()],
+                install_roots: vec![tmp.path().to_owned()],
+                ..Default::default()
+            },
+            Default::default(),
+            &|_| true,
+        );
+        for entry in &mut entries {
+            let file = entry.file().unwrap();
+            if file.extension == "lnk" {
+                entry.launch_target = Some(AppLaunchTarget {
+                    path: target.clone(),
+                    arguments: Some(
+                        match file.name.as_str() {
+                            "Profile A" => "--profile=a",
+                            "Profile B" => "--profile=b",
+                            _ => "",
+                        }
+                        .into(),
+                    ),
+                    size_bytes: 7,
+                    is_hidden: false,
+                    is_system: false,
+                });
+            }
+        }
+        let launcher = entries
+            .iter()
+            .find(|entry| entry.file().unwrap().name == "Editor")
+            .unwrap();
+        let mut shell = launcher.clone();
+        shell.target = DiscoveredAppTarget::Shell {
+            aumid: "Desktop.Editor".into(),
+            display_name: "Editor App".into(),
+        };
+        let all = crate::merge_app_discovery(&[
+            AppDiscoveryBatch {
+                source: AppDiscoverySource::AppsFolder,
+                entries: vec![shell],
+                complete: true,
+            },
+            AppDiscoveryBatch {
+                source: AppDiscoverySource::StartMenu(start),
+                entries,
+                complete: true,
+            },
+        ]);
+        let names: Vec<_> = all
+            .iter()
+            .map(|app| app.file().unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["Editor", "Profile A", "Profile B"]);
+    }
+
+    #[test]
     fn app_discovery_deep_registered_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let personal = tmp.path().join("personal");
@@ -1359,6 +1432,7 @@ mod tests {
                 ..Default::default()
             },
             app_discovery::RegisteredApps {
+                incomplete: false,
                 executables: vec![outside],
                 install_dirs: vec![],
             },
@@ -1382,6 +1456,7 @@ mod tests {
         let apps = app_discovery::discover_files(
             &Default::default(),
             app_discovery::RegisteredApps {
+                incomplete: false,
                 executables: vec![program],
                 install_dirs: vec![tmp.path().to_owned()],
             },

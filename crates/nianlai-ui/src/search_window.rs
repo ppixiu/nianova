@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::search_session::{
     FullPageCursor, FullSearchSession, SearchRow, indexed_rows, provider_row, result_key,
-    selected_row_index,
+    selected_row_index, source_changed,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
@@ -30,7 +30,7 @@ use nianlai_ext_sdk::{
     ChunkedTextSource, FileCategory, FileEntry, HostCapability, PreviewContent,
     PreviewProviderInfo, ResolvedContextAction, SearchQuery, TextChunk,
 };
-use nianlai_index::browse::{BrowseError, BrowseRequest};
+use nianlai_index::browse::{BrowseError, BrowseRequest, SearchRevision};
 use nianlai_index::client::{HybridIndexEngine, RankedQuery};
 use nianlai_index::ranked_page::RankedPageRequest;
 use nianlai_index::ranking::{RankingContext, UsageStats};
@@ -295,6 +295,7 @@ pub struct SearchView {
     result_item_sizes: Rc<Vec<Size<Pixels>>>,
     category_counts: CategoryCounts,
     index_stats: IndexStats,
+    source_revision: SearchRevision,
     selected_idx: usize,
     hovered_idx: Option<usize>,
     result_scroll: VirtualListScrollHandle,
@@ -423,6 +424,7 @@ impl SearchView {
 
         let services = controller.services();
         let index_stats = services.index_engine.stats();
+        let source_revision = services.index_engine.search_revision();
         let preview_active = read_preview_active(services);
         let hotkey_hint = read_search_hotkey_hint(services);
         let initial_status = (!controller.os_hotkey_errors().is_empty())
@@ -443,6 +445,7 @@ impl SearchView {
             result_item_sizes: Rc::new(Vec::new()),
             category_counts: CategoryCounts::default(),
             index_stats,
+            source_revision,
             selected_idx: 0,
             hovered_idx: None,
             result_scroll: VirtualListScrollHandle::new(),
@@ -605,13 +608,17 @@ impl SearchView {
     /// Updates cached index stats and re-runs the active search/empty view while visible.
     pub fn refresh_index_status(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let previous = self.index_stats.clone();
-        self.index_stats = self.controller.services().index_engine.stats();
+        let engine = &self.controller.services().index_engine;
+        let current = engine.search_revision();
+        self.index_stats = engine.stats();
         if self.visible {
             if self.index_stats.is_scanning {
                 self.ensure_scan_poll(cx);
             }
             if !(self.mode == SearchMode::Full
                 && self.browse.loading()
+                && !source_changed(self.source_revision, current)
+                && previous.mode == self.index_stats.mode
                 && previous.offline_roots == self.index_stats.offline_roots
                 && previous.file_count <= self.index_stats.file_count)
             {
@@ -907,6 +914,8 @@ impl SearchView {
         }
         let services = self.controller.services().clone();
         let engine = services.index_engine.clone();
+        let requested_revision = engine.search_revision();
+        self.source_revision = requested_revision;
         let generation = engine.next_query_gen();
         if !self.browse.begin(generation, reset) {
             return;
@@ -1026,6 +1035,12 @@ impl SearchView {
                     || this.mode != SearchMode::Full
                     || this.browse.session_id != session_id
                 {
+                    return;
+                }
+                let current = this.controller.services().index_engine.search_revision();
+                if source_changed(requested_revision, current) {
+                    this.schedule_full_page(true, false, cx);
+                    cx.notify();
                     return;
                 }
                 match result {

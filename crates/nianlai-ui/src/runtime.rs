@@ -25,9 +25,10 @@ use nianlai_index::{
     preset_rule_packs,
 };
 use nianlai_platform::{
-    AutoLaunchBackend, FileOpsBackend, GlobalHotkeyBackend, PhysRect, PlatformVolumes,
-    PlatformWindow, PlatformWindowShim as _, ThumbnailProvider, VolumeBackend, VolumeDescriptor,
-    VolumeIdentity, compute_search_rects, compute_tray_popover_rect, dp_to_px,
+    AppDiscoveryBatch, AppDiscoverySource, AutoLaunchBackend, DiscoveredApp, FileOpsBackend,
+    GlobalHotkeyBackend, PhysRect, PlatformVolumes, PlatformWindow, PlatformWindowShim as _,
+    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, compute_search_rects,
+    compute_tray_popover_rect, dp_to_px, merge_app_discovery,
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
@@ -184,39 +185,41 @@ fn discover_catalog(
     file_ops: &dyn FileOpsBackend,
     opts: &nianlai_platform::AppDiscoveryOptions,
     matcher: &ExclusionMatcher,
-) -> Vec<nianlai_platform::DiscoveredApp> {
-    file_ops
-        .discover_apps_filtered(opts, &|candidate| {
-            let name = candidate
+) -> Vec<AppDiscoveryBatch> {
+    let mut batches = file_ops.discover_app_batches(opts, &|candidate| {
+        let name = candidate
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if candidate.is_root {
+            return !matcher.should_exclude_root_dir(candidate.path, &name);
+        }
+        let (hidden, system) = candidate.attributes();
+        if candidate.metadata.is_dir() {
+            !matcher.should_exclude_dir(candidate.path, &name, hidden, system)
+        } else {
+            let ext = candidate
                 .path
-                .file_name()
+                .extension()
                 .unwrap_or_default()
                 .to_string_lossy();
-            if candidate.is_root {
-                return !matcher.should_exclude_root_dir(candidate.path, &name);
-            }
-            let (hidden, system) = candidate.attributes();
-            if candidate.metadata.is_dir() {
-                !matcher.should_exclude_dir(candidate.path, &name, hidden, system)
-            } else {
-                let ext = candidate
-                    .path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                !matcher.should_exclude_file(
-                    candidate.path,
-                    &name,
-                    &ext,
-                    candidate.metadata.len(),
-                    hidden,
-                    system,
-                )
-            }
-        })
-        .into_iter()
-        .filter(|app| launcher_is_allowed(app, matcher))
-        .collect()
+            !matcher.should_exclude_file(
+                candidate.path,
+                &name,
+                &ext,
+                candidate.metadata.len(),
+                hidden,
+                system,
+            )
+        }
+    });
+    for batch in &mut batches {
+        batch
+            .entries
+            .retain(|app| launcher_is_allowed(app, matcher));
+    }
+    batches
 }
 
 pub(crate) fn launcher_is_allowed(
@@ -230,10 +233,27 @@ pub(crate) fn launcher_is_allowed(
     if !dir_allowed(&app.root, matcher) {
         return false;
     }
-    if let Some(target) = &app.launch_path
-        && !target.parent().is_some_and(|dir| dir_allowed(dir, matcher))
-    {
-        return false;
+    if let Some(target) = &app.launch_target {
+        let name = target
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let ext = target
+            .path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if matcher.should_exclude_file(
+            &target.path,
+            &name,
+            &ext,
+            target.size_bytes,
+            target.is_hidden,
+            target.is_system,
+        ) {
+            return false;
+        }
     }
     app.file()
         .is_none_or(|entry| !matcher.should_exclude_entry(entry))
@@ -253,18 +273,60 @@ struct LauncherCatalog {
     generation: u64,
     running: bool,
     last_refresh: Option<Instant>,
-    apps: Vec<nianlai_platform::DiscoveredApp>,
+    sources: Vec<AppDiscoveryBatch>,
+    apps: Vec<DiscoveredApp>,
 }
 
 impl LauncherCatalog {
-    fn replace(&mut self, generation: u64, apps: Vec<nianlai_platform::DiscoveredApp>) -> bool {
+    fn replace(&mut self, generation: u64, mut batches: Vec<AppDiscoveryBatch>) -> bool {
         if self.generation != generation {
             return false;
         }
-        self.apps = apps;
+        let registry_incomplete = batches
+            .iter()
+            .any(|batch| batch.source == AppDiscoverySource::Registry && !batch.complete);
+        for mut previous in self.sources.drain(..) {
+            if let Some(batch) = batches
+                .iter_mut()
+                .find(|batch| batch.source == previous.source)
+            {
+                if !batch.complete {
+                    // Prefer newly observed metadata, preserving unobserved entries when a source fails.
+                    let mut seen = batch
+                        .entries
+                        .iter()
+                        .map(DiscoveredApp::identity)
+                        .collect::<std::collections::HashSet<_>>();
+                    batch.entries.extend(
+                        previous
+                            .entries
+                            .drain(..)
+                            .filter(|app| seen.insert(app.identity())),
+                    );
+                }
+            } else if registry_incomplete
+                && matches!(previous.source, AppDiscoverySource::Install(_))
+            {
+                batches.push(previous);
+            }
+        }
+        self.apps = merge_app_discovery(&batches);
+        self.sources = batches;
         self.running = false;
         self.last_refresh = Some(Instant::now());
         true
+    }
+
+    fn invalidate_and_prune(&mut self, matcher: &ExclusionMatcher) {
+        self.generation = self.generation.wrapping_add(1);
+        self.running = false;
+        self.last_refresh = None;
+        for source in &mut self.sources {
+            source
+                .entries
+                .retain(|app| launcher_is_allowed(app, matcher));
+        }
+        self.apps = merge_app_discovery(&self.sources);
     }
 
     fn publish(&self, engine: &HybridIndexEngine) {
@@ -296,7 +358,7 @@ pub fn discover_scope_apps(
     config: &ExclusionConfig,
 ) -> Vec<FileEntry> {
     let matcher = ExclusionMatcher::compile(config).unwrap();
-    discover_catalog(file_ops, opts, &matcher)
+    merge_app_discovery(&discover_catalog(file_ops, opts, &matcher))
         .into_iter()
         .filter_map(|app| app.file().cloned())
         .collect()
@@ -630,13 +692,19 @@ impl UiController {
                         load_exclusion_config(storage.as_ref(), &settings),
                     );
                     let Ok(matcher) = ExclusionMatcher::compile(&config) else {
-                        return Vec::new();
+                        return None;
                     };
-                    discover_catalog(ops.as_ref(), &scope.apps, &matcher)
+                    Some(discover_catalog(ops.as_ref(), &scope.apps, &matcher))
                 })
                 .await;
             let changed = {
                 let mut inner = controller.inner.borrow_mut();
+                let Some(apps) = apps else {
+                    if generation == inner.launcher.generation {
+                        inner.launcher.running = false;
+                    }
+                    return;
+                };
                 if inner.launcher.replace(generation, apps) {
                     inner.launcher.publish(&services.index_engine);
                     true
@@ -1217,12 +1285,7 @@ impl UiController {
                     {
                         let mut inner = controller.inner.borrow_mut();
                         let catalog = &mut inner.launcher;
-                        catalog.generation = catalog.generation.wrapping_add(1);
-                        catalog.running = false;
-                        catalog.last_refresh = None;
-                        catalog
-                            .apps
-                            .retain(|app| launcher_is_allowed(app, &matcher));
+                        catalog.invalidate_and_prune(&matcher);
                         catalog.publish(&engine);
                     }
                     let result = cx
@@ -2280,6 +2343,93 @@ mod launcher_tests {
         catalog.generation += 1;
         assert!(!catalog.replace(0, Vec::new()));
         assert!(catalog.replace(1, Vec::new()));
+    }
+
+    #[test]
+    fn launcher_refresh_retains_failed_sources_and_removes_successful_empty_sources() {
+        use nianlai_platform::BuiltinAppScope;
+        let mut catalog = LauncherCatalog::default();
+        let batch = |source, complete, names: &[&str]| AppDiscoveryBatch {
+            source,
+            complete,
+            entries: names
+                .iter()
+                .map(|name| nianlai_platform::DiscoveredApp {
+                    target: nianlai_platform::DiscoveredAppTarget::Shell {
+                        aumid: name.to_string(),
+                        display_name: name.to_string(),
+                    },
+                    root: PathBuf::from("C:/Apps").join(name),
+                    scope: BuiltinAppScope::InstalledApps,
+                    launch_target: None,
+                })
+                .collect(),
+        };
+        assert!(catalog.replace(
+            0,
+            vec![
+                batch(
+                    AppDiscoverySource::AppsFolder,
+                    true,
+                    &["package-a", "package-b"]
+                ),
+                batch(AppDiscoverySource::Registry, true, &["registered"]),
+            ]
+        ));
+        assert!(catalog.replace(
+            0,
+            vec![
+                batch(AppDiscoverySource::AppsFolder, false, &["package-a"]),
+                batch(AppDiscoverySource::Registry, true, &[]),
+            ]
+        ));
+        assert_eq!(catalog.apps.len(), 2);
+        assert!(catalog.replace(0, vec![batch(AppDiscoverySource::AppsFolder, true, &[])]));
+        assert!(catalog.apps.is_empty());
+    }
+
+    #[test]
+    fn launcher_prunes_cached_shortcuts_when_target_glob_is_excluded() {
+        use nianlai_index::ExclusionRuleKind;
+        use nianlai_platform::{AppLaunchTarget, BuiltinAppScope, DiscoveredAppTarget};
+        let mut catalog = LauncherCatalog::default();
+        assert!(catalog.replace(
+            0,
+            vec![AppDiscoveryBatch {
+                source: AppDiscoverySource::AppsFolder,
+                complete: true,
+                entries: vec![DiscoveredApp {
+                    target: DiscoveredAppTarget::Shell {
+                        aumid: "Editor".into(),
+                        display_name: "Editor".into()
+                    },
+                    root: "C:/Apps".into(),
+                    scope: BuiltinAppScope::InstalledApps,
+                    launch_target: Some(AppLaunchTarget {
+                        path: "C:/Apps/editor.exe".into(),
+                        arguments: None,
+                        size_bytes: 1,
+                        is_hidden: false,
+                        is_system: false,
+                    }),
+                }],
+            }]
+        ));
+        assert_eq!(catalog.apps.len(), 1);
+        let matcher = ExclusionMatcher::compile(&ExclusionConfig {
+            rules: vec![ExclusionRule {
+                id: "target".into(),
+                kind: ExclusionRuleKind::GlobPattern,
+                pattern: "**/editor.exe".into(),
+                enabled: true,
+                source_pack: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        catalog.invalidate_and_prune(&matcher);
+        assert!(catalog.apps.is_empty());
+        assert!(catalog.sources[0].entries.is_empty());
     }
 
     #[test]

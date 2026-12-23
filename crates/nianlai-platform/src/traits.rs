@@ -36,19 +36,123 @@ pub enum DiscoveredAppTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct AppLaunchTarget {
+    pub path: PathBuf,
+    /// Arguments known to use the executable's default working directory.
+    pub arguments: Option<String>,
+    pub size_bytes: u64,
+    pub is_hidden: bool,
+    pub is_system: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AppDiscoverySource {
+    StartMenu(PathBuf),
+    Install(PathBuf),
+    System(PathBuf),
+    Registry,
+    AppsFolder,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppDiscoveryBatch {
+    pub source: AppDiscoverySource,
+    pub entries: Vec<DiscoveredApp>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct DiscoveredApp {
     pub target: DiscoveredAppTarget,
     pub scope: BuiltinAppScope,
     pub root: PathBuf,
-    pub launch_path: Option<PathBuf>,
+    pub launch_target: Option<AppLaunchTarget>,
 }
 impl DiscoveredApp {
+    pub fn identity(&self) -> String {
+        match &self.target {
+            DiscoveredAppTarget::File(entry) => {
+                format!("file:{}", app_path_key(Path::new(&entry.path)))
+            }
+            DiscoveredAppTarget::Shell { aumid, .. } => {
+                format!("shell:{}", aumid.to_ascii_lowercase())
+            }
+        }
+    }
+
     pub fn file(&self) -> Option<&FileEntry> {
         match &self.target {
             DiscoveredAppTarget::File(entry) => Some(entry),
             DiscoveredAppTarget::Shell { .. } => None,
         }
     }
+}
+
+fn app_path_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        crate::volumes::normal_drive_path(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_lowercase()
+    }
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
+}
+
+/// Projects independently refreshed sources into a single launcher catalog.
+pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> {
+    use std::collections::HashSet;
+
+    let mut shortcuts = HashSet::new();
+    let mut bare_executables = HashSet::new();
+    for app in batches.iter().flat_map(|batch| &batch.entries) {
+        let Some(file) = app.file() else { continue };
+        if file.extension == "exe" {
+            bare_executables.insert(app_path_key(Path::new(&file.path)));
+        } else if file.extension == "lnk"
+            && let Some(target) = &app.launch_target
+            && let Some(arguments) = &target.arguments
+        {
+            shortcuts.insert((app_path_key(&target.path), arguments.as_str()));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut apps: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| &batch.entries)
+        .filter(|app| {
+            let redundant = match &app.target {
+                DiscoveredAppTarget::File(entry) if entry.extension == "exe" => {
+                    shortcuts.contains(&(app_path_key(Path::new(&entry.path)), ""))
+                }
+                DiscoveredAppTarget::Shell { .. } => {
+                    app.launch_target.as_ref().is_some_and(|target| {
+                        let path = app_path_key(&target.path);
+                        target.arguments.as_deref().is_some_and(|arguments| {
+                            (arguments.is_empty() && bare_executables.contains(&path))
+                                || shortcuts.contains(&(path, arguments))
+                        })
+                    })
+                }
+                _ => false,
+            };
+            !redundant && seen.insert(app.identity())
+        })
+        .cloned()
+        .collect();
+    apps.sort_by_cached_key(|app| match &app.target {
+        DiscoveredAppTarget::File(entry) => (entry.name.to_lowercase(), app.identity()),
+        DiscoveredAppTarget::Shell { display_name, .. } => {
+            (display_name.to_lowercase(), app.identity())
+        }
+    });
+    for (idx, app) in apps.iter_mut().enumerate() {
+        if let DiscoveredAppTarget::File(entry) = &mut app.target {
+            entry.id = idx as u64 + 1;
+        }
+    }
+    apps
 }
 
 pub struct AppDiscoveryPath<'a> {
@@ -164,6 +268,18 @@ pub trait FileOpsBackend: Send + Sync {
         _permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
     ) -> Vec<DiscoveredApp> {
         self.discover_apps(options)
+    }
+
+    fn discover_app_batches(
+        &self,
+        options: &AppDiscoveryOptions,
+        permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+    ) -> Vec<AppDiscoveryBatch> {
+        vec![AppDiscoveryBatch {
+            source: AppDiscoverySource::Registry,
+            entries: self.discover_apps_filtered(options, permit),
+            complete: true,
+        }]
     }
 
     fn launch_shell_app(&self, _aumid: &str) -> Result<()> {

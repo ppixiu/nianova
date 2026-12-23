@@ -10,7 +10,10 @@ use std::time::UNIX_EPOCH;
 
 use nianlai_ext_sdk::{FileCategory, FileEntry};
 use windows_sys::Win32::{
-    Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS},
+    Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
+        ERROR_SUCCESS,
+    },
     Storage::FileSystem::GetDriveTypeW,
     System::{
         Environment::ExpandEnvironmentStringsW, Registry::*,
@@ -20,13 +23,15 @@ use windows_sys::Win32::{
 
 use super::{FILE_ATTRIBUTE_REPARSE_POINT, normalize_data_root, path_to_wide_null};
 use crate::{
-    AppDiscoveryOptions, AppDiscoveryPath, BuiltinAppScope, DiscoveredApp, DiscoveredAppTarget,
+    AppDiscoveryBatch, AppDiscoveryOptions, AppDiscoveryPath, AppDiscoverySource, AppLaunchTarget,
+    BuiltinAppScope, DiscoveredApp, DiscoveredAppTarget, merge_app_discovery,
 };
 
 #[derive(Default)]
 pub(super) struct RegisteredApps {
     pub executables: Vec<PathBuf>,
     pub install_dirs: Vec<PathBuf>,
+    pub incomplete: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,49 +46,68 @@ pub(super) fn discover_files(
     registered: RegisteredApps,
     permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
 ) -> Vec<DiscoveredApp> {
-    let mut apps = Vec::new();
-    let mut seen = HashSet::new();
+    merge_app_discovery(&discover_batches(options, Some(registered), permit))
+}
+
+pub(super) fn discover_batches(
+    options: &AppDiscoveryOptions,
+    registered: Option<RegisteredApps>,
+    permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+) -> Vec<AppDiscoveryBatch> {
+    let mut batches = Vec::new();
+    let mut install_roots: Vec<_> = options.install_roots.iter().collect();
+    if let Some(registered) = &registered {
+        install_roots.extend(&registered.install_dirs);
+    }
     for (roots, kind) in [
-        (options.start_menu.as_slice(), AppDirectory::StartMenu),
-        (options.install_roots.as_slice(), AppDirectory::Install),
-        (options.system_dir.as_slice(), AppDirectory::System),
-        (registered.install_dirs.as_slice(), AppDirectory::Install),
+        (options.start_menu.iter().collect(), AppDirectory::StartMenu),
+        (install_roots, AppDirectory::Install),
+        (options.system_dir.iter().collect(), AppDirectory::System),
     ] {
         let mut scanned = HashSet::new();
         for root in roots {
-            if scanned.insert(normalize_data_root(root)) {
-                scan_directory(root, kind, permit, &mut seen, &mut apps);
+            let key = normalize_data_root(root);
+            if !scanned.insert(key.clone()) {
+                continue;
+            }
+            let source = match kind {
+                AppDirectory::StartMenu => AppDiscoverySource::StartMenu(key.into()),
+                AppDirectory::Install => AppDiscoverySource::Install(key.into()),
+                AppDirectory::System => AppDiscoverySource::System(key.into()),
+            };
+            let mut entries = Vec::new();
+            let complete = scan_directory(root, kind, permit, &mut entries);
+            batches.push(AppDiscoveryBatch {
+                source,
+                entries,
+                complete,
+            });
+        }
+    }
+    if let Some(registered) = registered {
+        let mut entries = Vec::new();
+        for exe in registered.executables {
+            let Some(parent) = exe.parent() else { continue };
+            if let Some(meta) = file_metadata(&exe).filter(|m| m.is_file())
+                && path_allowed(&exe, &meta, permit)
+            {
+                add_file(
+                    parent,
+                    &exe,
+                    &meta,
+                    AppDirectory::Install,
+                    &mut entries,
+                    permit,
+                );
             }
         }
+        batches.push(AppDiscoveryBatch {
+            source: AppDiscoverySource::Registry,
+            entries,
+            complete: !registered.incomplete,
+        });
     }
-    for exe in registered.executables {
-        let Some(parent) = exe.parent() else { continue };
-        if let Some(meta) = file_metadata(&exe).filter(|m| m.is_file())
-            && path_allowed(&exe, &meta, permit)
-        {
-            add_file(
-                parent,
-                &exe,
-                &meta,
-                AppDirectory::Install,
-                &mut seen,
-                &mut apps,
-                permit,
-            );
-        }
-    }
-    apps.sort_by_cached_key(|app| {
-        (
-            app.file().expect("filesystem entry").name.to_lowercase(),
-            app.file().expect("filesystem entry").path.to_lowercase(),
-        )
-    });
-    for (idx, app) in apps.iter_mut().enumerate() {
-        if let DiscoveredAppTarget::File(entry) = &mut app.target {
-            entry.id = idx as u64 + 1;
-        }
-    }
-    apps
+    batches
 }
 
 pub(super) fn file_metadata(path: &Path) -> Option<Metadata> {
@@ -121,23 +145,46 @@ fn scan_directory(
     root: &Path,
     kind: AppDirectory,
     permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
-    seen: &mut HashSet<String>,
     apps: &mut Vec<DiscoveredApp>,
-) {
-    if !file_metadata(root).is_some_and(|m| m.is_dir() && allowed(root, &m, true, permit)) {
-        return;
+) -> bool {
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(err) => return err.kind() == std::io::ErrorKind::NotFound,
+    };
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !metadata.is_dir()
+        || !allowed(root, &metadata, true, permit)
+    {
+        return true;
     }
+    let mut complete = true;
     let mut pending = vec![(root.to_owned(), 0usize)];
     while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                complete &= err.kind() == std::io::ErrorKind::NotFound;
+                continue;
+            }
         };
-        for item in entries.flatten() {
-            let path = item.path();
-            let Some(meta) = file_metadata(&path).filter(|m| allowed(&path, m, false, permit))
-            else {
+        for item in entries {
+            let Ok(item) = item else {
+                complete = false;
                 continue;
             };
+            let path = item.path();
+            let meta = match item.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    complete &= err.kind() == std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || !allowed(&path, &meta, false, permit)
+            {
+                continue;
+            }
             if meta.is_dir() {
                 let stop = kind == AppDirectory::System
                     || (kind == AppDirectory::Install
@@ -153,10 +200,11 @@ fn scan_directory(
                     pending.push((path, depth + 1));
                 }
             } else if meta.is_file() {
-                add_file(root, &path, &meta, kind, seen, apps, permit);
+                add_file(root, &path, &meta, kind, apps, permit);
             }
         }
     }
+    complete
 }
 
 fn add_file(
@@ -164,7 +212,6 @@ fn add_file(
     path: &Path,
     meta: &Metadata,
     kind: AppDirectory,
-    seen: &mut HashSet<String>,
     apps: &mut Vec<DiscoveredApp>,
     permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
 ) {
@@ -177,25 +224,20 @@ fn add_file(
         return;
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let key = name.to_ascii_lowercase();
-    if key.contains("uninstall")
-        || key.contains("卸载")
-        || matches!(key.as_str(), "update" | "updater" | "unins000" | "setup")
-    {
+    if !launchable_name(&name) {
         return;
     }
-    let launch_path = if ext == "lnk" {
-        super::shell_apps::shortcut_target(path)
-    } else {
-        None
-    };
-    if let Some(target) = &launch_path
-        && !file_metadata(target).is_some_and(|meta| path_allowed(target, &meta, permit))
+    let mut launch_target = None;
+    if ext == "lnk"
+        && let Some((target, arguments)) = super::shell_apps::shortcut_target(path)
     {
-        return;
-    }
-    if !seen.insert(normalize_data_root(path)) {
-        return;
+        let Some(metadata) = file_metadata(&target) else {
+            return;
+        };
+        if !path_allowed(&target, &metadata, permit) {
+            return;
+        }
+        launch_target = Some(launch_target_metadata(target, arguments, &metadata));
     }
     let (is_hidden, is_system) = AppDiscoveryPath {
         path,
@@ -210,7 +252,7 @@ fn add_file(
             BuiltinAppScope::InstalledApps
         },
         root: root.to_owned(),
-        launch_path,
+        launch_target,
         target: DiscoveredAppTarget::File(FileEntry {
             id: 0,
             name: name.into_owned(),
@@ -229,6 +271,33 @@ fn add_file(
             is_system,
         }),
     });
+}
+
+pub(super) fn launchable_name(name: &str) -> bool {
+    let key = name.to_ascii_lowercase();
+    !key.contains("uninstall")
+        && !key.contains("卸载")
+        && !matches!(key.as_str(), "update" | "updater" | "unins000" | "setup")
+}
+
+pub(super) fn launch_target_metadata(
+    path: PathBuf,
+    arguments: Option<String>,
+    metadata: &Metadata,
+) -> AppLaunchTarget {
+    let (is_hidden, is_system) = AppDiscoveryPath {
+        path: &path,
+        metadata,
+        is_root: false,
+    }
+    .attributes();
+    AppLaunchTarget {
+        path,
+        arguments,
+        size_bytes: metadata.len(),
+        is_hidden,
+        is_system,
+    }
 }
 
 pub(super) fn local_drive_path(path: &Path) -> bool {
@@ -277,12 +346,14 @@ impl Drop for RegistryKey {
 }
 
 impl RegistryKey {
-    fn open(parent: HKEY, path: &[u16], access: REG_SAM_FLAGS) -> Option<Self> {
+    fn open(parent: HKEY, path: &[u16], access: REG_SAM_FLAGS) -> Result<Self, u32> {
         let mut key = ptr::null_mut();
         // The Windows paths and enum names passed here are NUL-terminated.
-        (unsafe { RegOpenKeyExW(parent, path.as_ptr(), 0, access, &mut key) } == ERROR_SUCCESS)
-            .then_some(())?;
-        Some(Self(key))
+        let result = unsafe { RegOpenKeyExW(parent, path.as_ptr(), 0, access, &mut key) };
+        if result != ERROR_SUCCESS {
+            return Err(result);
+        }
+        Ok(Self(key))
     }
 
     fn read_path(&self, name: &[u16]) -> Option<PathBuf> {
@@ -375,8 +446,13 @@ pub(super) fn registered_apps() -> RegisteredApps {
                 ),
             ] {
                 let wide: Vec<_> = subkey.encode_utf16().chain([0]).collect();
-                let Some(key) = RegistryKey::open(hive, &wide, KEY_READ | view) else {
-                    continue;
+                let key = match RegistryKey::open(hive, &wide, KEY_READ | view) {
+                    Ok(key) => key,
+                    Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => continue,
+                    Err(_) => {
+                        result.incomplete = true;
+                        continue;
+                    }
                 };
                 let value: Vec<_> = if executable { "" } else { "InstallLocation" }
                     .encode_utf16()
@@ -397,14 +473,24 @@ pub(super) fn registered_apps() -> RegisteredApps {
                             ptr::null_mut(),
                         )
                     };
-                    if status == ERROR_MORE_DATA {
-                        continue;
-                    }
-                    if status != ERROR_SUCCESS {
+                    if status == ERROR_NO_MORE_ITEMS {
                         break;
                     }
-                    let Some(child) = RegistryKey::open(key.0, &name, KEY_READ | view) else {
-                        continue;
+                    if status != ERROR_SUCCESS {
+                        result.incomplete = true;
+                        if status == ERROR_MORE_DATA {
+                            continue;
+                        }
+                        break;
+                    }
+                    result.incomplete |= index == 16_383;
+                    let child = match RegistryKey::open(key.0, &name, KEY_READ | view) {
+                        Ok(child) => child,
+                        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => continue,
+                        Err(_) => {
+                            result.incomplete = true;
+                            continue;
+                        }
                     };
                     let Some(path) = child.read_path(&value) else {
                         continue;

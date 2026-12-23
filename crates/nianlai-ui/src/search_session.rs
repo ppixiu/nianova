@@ -1,8 +1,15 @@
 use nianlai_ext_sdk::SearchResultItem;
-use nianlai_index::browse::BrowseCursor;
+use nianlai_index::browse::{BrowseCursor, SearchRevision};
 use nianlai_index::ranked_page::RankedPageCursor;
 use nianlai_index::ranking::RankingContext;
 use std::sync::Arc;
+
+pub(crate) fn source_changed(previous: SearchRevision, current: SearchRevision) -> bool {
+    SearchRevision {
+        files: current.files,
+        ..previous
+    } != current
+}
 
 #[derive(Clone)]
 pub(crate) enum FullPageCursor {
@@ -144,6 +151,38 @@ pub(crate) fn selected_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_results_refresh_on_source_changes_even_with_unchanged_counts() {
+        let revision = SearchRevision::default();
+        assert!(!source_changed(
+            revision,
+            SearchRevision {
+                files: 7,
+                ..revision
+            }
+        ));
+        for changed in [
+            SearchRevision {
+                apps: 1,
+                ..revision
+            },
+            SearchRevision {
+                session: 1,
+                ..revision
+            },
+            SearchRevision {
+                config: 1,
+                ..revision
+            },
+            SearchRevision {
+                volumes: 1,
+                ..revision
+            },
+        ] {
+            assert!(source_changed(revision, changed));
+        }
+    }
 
     #[test]
     fn browse_ui_rejects_stale_page() {

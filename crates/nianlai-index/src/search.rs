@@ -396,7 +396,7 @@ impl SearchEngine {
         });
 
         let apps = store.apps_slice();
-        let app_keys = build_app_key_set(apps);
+        let app_files = indexed_app_files(store, catalog_paths);
         let boost_norm = build_normalized_boost_map(mru_boost);
         let file_boosts = indexed_boosts(store, mru_boost);
 
@@ -462,10 +462,10 @@ impl SearchEngine {
                     let base_idx = chunk_idx * CANCEL_CHECK_INTERVAL;
 
                     for (offset, node) in chunk.iter().enumerate() {
-                        if !node.alive {
+                        let idx = base_idx + offset;
+                        if !node.alive || (!app_files.is_empty() && app_files.contains(&idx)) {
                             continue;
                         }
-                        let idx = base_idx + offset;
                         let name = store.pool_str(node.name_off, node.name_len);
                         let is_dir = (node.flags & FLAG_IS_DIR) != 0;
                         let has_cjk_flag = (node.flags & FLAG_HAS_CJK) != 0;
@@ -501,16 +501,6 @@ impl SearchEngine {
                         let Some(mut final_score) = score else {
                             continue;
                         };
-
-                        if node.category == FileCategory::App
-                            && (!app_keys.is_empty() || !catalog_paths.is_empty())
-                        {
-                            let full_path = store.materialize_path(node.parent, name);
-                            let path = normalize_dir_key(&full_path);
-                            if app_keys.contains(&path) || catalog_paths.contains(&path) {
-                                continue;
-                            }
-                        }
 
                         let boost = file_boosts.get(&idx).copied().unwrap_or(0);
                         let is_app = node.category == FileCategory::App;
@@ -974,30 +964,45 @@ pub(crate) fn indexed_boosts(
         if boost == 0 {
             continue;
         }
-        let path = Path::new(path_str);
-        let Some(file_name) = path.file_name().map(|s| s.to_string_lossy()) else {
-            continue;
-        };
-        let parent_id = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                let key = normalize_dir_key(&parent.to_string_lossy());
-                match store.dir_id_by_path(&key) {
-                    Some(id) => id,
-                    None => continue,
-                }
-            }
-            _ => NO_PARENT,
-        };
-        if let Some(idx) = store
-            .find_file_index(parent_id, &file_name, false)
-            .or_else(|| store.find_file_index(parent_id, &file_name, true))
-        {
+        if let Some(idx) = indexed_path(store, path_str, true) {
             map.entry(idx)
                 .and_modify(|value| *value = (*value).max(boost))
                 .or_insert(boost);
         }
     }
     map
+}
+
+fn indexed_path(store: &IndexStore, path: &str, include_folders: bool) -> Option<usize> {
+    let path = Path::new(path);
+    let name = path.file_name()?.to_string_lossy();
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            store.dir_id_by_path(&normalize_dir_key(&parent.to_string_lossy()))?
+        }
+        _ => NO_PARENT,
+    };
+    store.find_file_index(parent, &name, false).or_else(|| {
+        if include_folders {
+            store.find_file_index(parent, &name, true)
+        } else {
+            None
+        }
+    })
+}
+
+fn indexed_app_files(store: &IndexStore, catalog_paths: &HashSet<String>) -> HashSet<usize> {
+    catalog_paths
+        .iter()
+        .map(String::as_str)
+        .chain(
+            store
+                .apps_slice()
+                .iter()
+                .filter_map(|app| app.file().map(|file| file.path.as_str())),
+        )
+        .filter_map(|path| indexed_path(store, path, false))
+        .collect()
 }
 
 fn name_starts_with_key(name: &str, key: &str) -> bool {
