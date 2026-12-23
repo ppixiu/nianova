@@ -243,6 +243,7 @@ impl SearchEngine {
             &HashSet::new(),
             latest_gen,
             my_gen,
+            None,
         )
     }
 
@@ -257,6 +258,69 @@ impl SearchEngine {
         catalog_paths: &HashSet<String>,
         latest_gen: &AtomicU64,
         my_gen: u64,
+    ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
+        self.search_ranked_inner(
+            store,
+            query,
+            category,
+            limit,
+            context,
+            catalog_paths,
+            latest_gen,
+            my_gen,
+            None,
+        )
+    }
+
+    pub fn search_ranked_page_in_store(
+        &self,
+        store: &IndexStore,
+        request: &crate::ranked_page::RankedPageRequest,
+        catalog_paths: &HashSet<String>,
+        latest_gen: &AtomicU64,
+        my_gen: u64,
+    ) -> Option<crate::ranked_page::RankedPageCandidates> {
+        let limit = usize::from(request.page_size);
+        if limit == 0
+            || request.page_size > crate::ranked_page::MAX_RANKED_PAGE_SIZE
+            || request.query.trim().is_empty()
+        {
+            return None;
+        }
+        let (items, counts) = self.search_ranked_inner(
+            store,
+            &request.query,
+            request.category,
+            limit + 1,
+            &request.context,
+            catalog_paths,
+            latest_gen,
+            my_gen,
+            request.cursor.as_ref(),
+        )?;
+        Some(crate::ranked_page::RankedPageCandidates {
+            has_more: items.len() > limit,
+            counts,
+            items: items
+                .into_iter()
+                .take(limit)
+                .map(|(item, _)| item)
+                .collect(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_ranked_inner(
+        &self,
+        store: &IndexStore,
+        query: &str,
+        category: FileCategory,
+        limit: usize,
+        context: &RankingContext,
+        catalog_paths: &HashSet<String>,
+        latest_gen: &AtomicU64,
+        my_gen: u64,
+        after: Option<&crate::ranked_page::RankedPageCursor>,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
         let usage = context
             .usage
@@ -278,6 +342,7 @@ impl SearchEngine {
             catalog_paths,
             latest_gen,
             my_gen,
+            after,
         )
     }
 
@@ -293,6 +358,7 @@ impl SearchEngine {
         catalog_paths: &HashSet<String>,
         latest_gen: &AtomicU64,
         my_gen: u64,
+        after: Option<&crate::ranked_page::RankedPageCursor>,
     ) -> Option<(Vec<(SearchResultItem, i64)>, CategoryCounts)> {
         if latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
             return None;
@@ -465,15 +531,25 @@ impl SearchEngine {
 
                         if (category == FileCategory::All || node.category == category)
                             && local.top.would_accept(final_score)
+                            && after.is_none_or(|cursor| final_score <= cursor.last_score)
                         {
+                            let path_key = now_ms.map(|_| {
+                                normalize_dir_key(&store.materialize_path(node.parent, name))
+                            });
+                            if after.is_some_and(|cursor| {
+                                final_score == cursor.last_score
+                                    && path_key
+                                        .as_deref()
+                                        .is_some_and(|key| key <= cursor.last_key.as_str())
+                            }) {
+                                continue;
+                            }
                             local.top.push(Ranked {
                                 score: final_score,
                                 name_len: name.chars().count(),
                                 name,
                                 source: CandidateRef::File(idx),
-                                path_key: now_ms.map(|_| {
-                                    normalize_dir_key(&store.materialize_path(node.parent, name))
-                                }),
+                                path_key,
                             });
                         }
                     }
@@ -532,6 +608,10 @@ impl SearchEngine {
             acc.counts.inc(app.category());
             if (category == FileCategory::All || app.category() == category)
                 && acc.top.would_accept(final_score)
+                && after.is_none_or(|cursor| {
+                    final_score < cursor.last_score
+                        || (final_score == cursor.last_score && app.key() > cursor.last_key)
+                })
             {
                 acc.top.push(Ranked {
                     score: final_score,

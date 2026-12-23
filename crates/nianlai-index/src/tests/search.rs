@@ -494,3 +494,114 @@ fn launcher_identity_preserves_distinct_shortcut_arguments() {
         1
     );
 }
+
+#[test]
+fn ranked_pages_cover_1205_equal_score_hits() {
+    use crate::ranked_page::*;
+    let mut store = IndexStore::new();
+    for i in 0..1205 {
+        let directory = format!("D:/test/{i:04}");
+        let path = format!("{directory}/report.txt");
+        store.upsert_entry(&make_entry(&path, "report.txt", &directory, "txt", false));
+    }
+    let search = SearchEngine::new();
+    let mut req = RankedPageRequest {
+        query: "report".into(),
+        category: FileCategory::All,
+        page_size: 100,
+        context: Default::default(),
+        session_id: 1,
+        cursor: None,
+    };
+    let generation = AtomicU64::new(1);
+    let revision = RankedPageRevision::default();
+    let mut recovered = Vec::new();
+    let mut sizes = Vec::new();
+    loop {
+        let candidates = search
+            .search_ranked_page_in_store(&store, &req, &Default::default(), &generation, 1)
+            .unwrap();
+        let page = finish_ranked_page(candidates, &req, revision);
+        assert_eq!(page.counts.all, 1205);
+        sizes.push(page.items.len());
+        recovered.extend(page.items.into_iter().map(|item| result_key(&item)));
+        req.cursor = page.next_cursor;
+        if req.cursor.is_none() {
+            break;
+        }
+        assert!(sizes.len() < 20);
+    }
+    assert_eq!(&sizes[..12], &[100; 12]);
+    assert_eq!(&sizes[12..], &[5]);
+    assert!(recovered.windows(2).all(|pair| pair[0] < pair[1]));
+    let (quick, _) = search
+        .search_ranked_with_scores(
+            &store,
+            "report",
+            FileCategory::All,
+            50,
+            &req.context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        recovered[..50],
+        quick
+            .iter()
+            .map(|(item, _)| result_key(item))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn ranked_page_rejects_stale_revision_and_query() {
+    use crate::browse::BrowseError;
+    use crate::ranked_page::*;
+    let mut req = RankedPageRequest {
+        query: "report".into(),
+        category: FileCategory::All,
+        page_size: 100,
+        context: Default::default(),
+        session_id: 1,
+        cursor: None,
+    };
+    let revision = RankedPageRevision::default();
+    req.cursor = Some(RankedPageCursor {
+        query: req.query.clone(),
+        category: req.category,
+        session_id: req.session_id,
+        revision,
+        last_score: 100,
+        last_key: "d:/test/report.txt".into(),
+    });
+    assert!(validate_ranked_page(&req, revision).is_ok());
+    assert_eq!(
+        validate_ranked_page(
+            &req,
+            RankedPageRevision {
+                client: crate::browse::SearchRevision {
+                    files: 1,
+                    ..Default::default()
+                },
+                service: None
+            }
+        ),
+        Err(BrowseError::CursorInvalid)
+    );
+    req.category = FileCategory::Image;
+    assert_eq!(
+        validate_ranked_page(&req, revision),
+        Err(BrowseError::CursorInvalid)
+    );
+    req.category = FileCategory::All;
+    req.query = "picture".into();
+    assert_eq!(
+        validate_ranked_page(&req, revision),
+        Err(BrowseError::CursorInvalid)
+    );
+    req.cursor = None;
+    req.page_size = 101;
+    assert!(validate_ranked_page(&req, revision).is_err());
+}

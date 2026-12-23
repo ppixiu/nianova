@@ -626,6 +626,39 @@ impl HybridIndexEngine {
         }
     }
 
+    pub fn search_ranked_page(
+        &self,
+        request: &crate::ranked_page::RankedPageRequest,
+        generation: u64,
+    ) -> std::result::Result<crate::ranked_page::RankedPage, BrowseError> {
+        use crate::ranked_page::*;
+        let revision = RankedPageRevision {
+            client: self.search_revision(),
+            service: None,
+        };
+        validate_ranked_page(request, revision)?;
+        let items = self
+            .shared
+            .local_fallback
+            .with_store(|store| {
+                self.shared
+                    .local_fallback
+                    .search_engine()
+                    .search_ranked_page_in_store(
+                        store,
+                        request,
+                        &HashSet::new(),
+                        &self.shared.query_gen,
+                        generation,
+                    )
+            })
+            .ok_or(BrowseError::Cancelled)?;
+        if revision.client != self.search_revision() {
+            return Err(BrowseError::CursorInvalid);
+        }
+        Ok(finish_ranked_page(items, request, revision))
+    }
+
     pub fn search_ranked(
         &self,
         request: &RankedQuery,
