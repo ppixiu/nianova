@@ -4850,6 +4850,7 @@ dependencies = [
  "cosmic-text",
  "gpui-kit",
  "image",
+ "moxcms",
  "nianlai-core",
  "nianlai-ext-sdk",
  "nianlai-store",

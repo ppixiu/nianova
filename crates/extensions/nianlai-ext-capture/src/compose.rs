@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use nianlai_ext_sdk::{
     HostFileReader, MAX_CAPTURE_PIXELS, NianlaiError, Result, ScreenPoint, ScreenRect,
     ScreenSnapshot,
@@ -95,7 +96,7 @@ pub fn load_image_png(reader: &dyn HostFileReader, path: &Path) -> Result<Captur
     limits.max_image_width = Some(MAX_CAPTURE_PIXELS as u32);
     limits.max_image_height = Some(MAX_CAPTURE_PIXELS as u32);
     input.limits(limits);
-    let decoder = input.into_decoder().map_err(image_error)?;
+    let mut decoder = input.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     ScreenRect {
         x: 0,
@@ -104,10 +105,42 @@ pub fn load_image_png(reader: &dyn HostFileReader, path: &Path) -> Result<Captur
         height,
     }
     .checked_capture_pixels()?;
-    let rgba = image::DynamicImage::from_decoder(decoder)
-        .map_err(image_error)?
-        .into_rgba8();
-    encode_png(width, height, rgba.as_raw())
+    let profile = decoder.icc_profile().map_err(image_error)?;
+    let decoded = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    let rgba = match profile {
+        None => decoded.into_rgba8().into_raw(),
+        Some(profile) => convert_profile(decoded, &profile)?,
+    };
+    encode_png(width, height, &rgba)
+}
+
+fn convert_profile(decoded: image::DynamicImage, profile: &[u8]) -> Result<Vec<u8>> {
+    let source = ColorProfile::new_from_slice(profile).map_err(image_error)?;
+    let destination = ColorProfile::new_srgb();
+    if source.color_space == DataColorSpace::Gray {
+        let (width, height) = (decoded.width(), decoded.height());
+        let transform = source
+            .create_transform_8bit(
+                Layout::GrayAlpha,
+                &destination,
+                Layout::Rgba,
+                TransformOptions::default(),
+            )
+            .map_err(image_error)?;
+        let gray = decoded.into_luma_alpha8().into_raw();
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        transform.transform(&gray, &mut rgba).map_err(image_error)?;
+        return Ok(rgba);
+    }
+    if source.color_space != DataColorSpace::Rgb {
+        return Err(image_error("不支持此图片内嵌色彩配置"));
+    }
+    let transform = source
+        .create_in_place_transform_8bit(Layout::Rgba, &destination, TransformOptions::default())
+        .map_err(image_error)?;
+    let mut rgba = decoded.into_rgba8().into_raw();
+    transform.transform(&mut rgba).map_err(image_error)?;
+    Ok(rgba)
 }
 
 /// The frozen desktop pixels already use the output color space.

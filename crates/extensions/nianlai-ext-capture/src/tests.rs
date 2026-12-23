@@ -286,6 +286,41 @@ fn pin_file_limits_and_formats() {
     );
 }
 
+#[test]
+fn pin_file_converts_embedded_adobe_rgb_profile_to_srgb() {
+    let profile = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
+    let mut png = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = png::ColorType::Rgba;
+    info.icc_profile = Some(profile.into());
+    let adobe_rgb = [128, 64, 80, 201];
+    {
+        let mut encoder = png::Encoder::with_info(&mut png, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        encoder.write_image_data(&adobe_rgb).unwrap();
+        encoder.finish().unwrap();
+    }
+    let normalized = load_image_png(
+        &MemoryImage {
+            bytes: png,
+            truncated: false,
+        },
+        Path::new("adobe.png"),
+    )
+    .unwrap();
+    let pixel = decode(&normalized.png_bytes).get_pixel(0, 0).0;
+    // Adobe RGB gamma 563/256 and its standard D65-to-sRGB matrix.
+    for (actual, expected) in pixel[..3].iter().zip([148_u8, 62, 80]) {
+        assert!(
+            actual.abs_diff(expected) <= 2,
+            "converted pixel was {pixel:?}"
+        );
+    }
+    assert_eq!(pixel[3], adobe_rgb[3]);
+}
+
 struct ContextGate(ExtensionManifest);
 
 impl NianlaiExtension for ContextGate {
