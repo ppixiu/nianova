@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn file_export_checks_permission_and_activation() {
+    use nianlai_ext_sdk::HostFileExporter;
+
+    type ExportSlot = Arc<Mutex<Option<Arc<dyn HostFileExporter>>>>;
+
+    struct ExportProbe {
+        manifest: ExtensionManifest,
+        slot: ExportSlot,
+    }
+
+    impl NianlaiExtension for ExportProbe {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.manifest
+        }
+
+        fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+            *self.slot.lock() = Some(host.file_exporter()?);
+            Ok(())
+        }
+
+        fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
+    }
+
+    let (dir, storage) = open_test_storage();
+    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let mut register_probe = |id, permitted| {
+        let mut manifest = make_manifest(id, ExtensionKind::OfficialExtension);
+        if permitted {
+            manifest.permissions.push(Permission::FileOps);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        manager
+            .register(Box::new(ExportProbe {
+                manifest,
+                slot: Arc::clone(&slot),
+            }))
+            .unwrap();
+        slot
+    };
+    let denied = register_probe("export.denied", false);
+    let permitted = register_probe("export.permitted", true);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(denied.lock().is_none());
+    assert!(!manager.is_active("export.denied"));
+
+    let path = dir.path().join("截图.png");
+    let original = permitted.lock().clone().unwrap();
+    original.write_export(&path, b"first").unwrap();
+    assert!(original.write_export(dir.path(), b"bad target").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    manager.set_enabled("export.permitted", false).unwrap();
+    assert!(matches!(
+        original.write_export(&path, b"revoked"),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), b"first");
+    manager.set_enabled("export.permitted", true).unwrap();
+    assert!(matches!(
+        original.write_export(&path, b"old generation"),
+        Err(NianlaiError::PermissionDenied(_))
+    ));
+    permitted
+        .lock()
+        .as_ref()
+        .unwrap()
+        .write_export(&path, b"replacement")
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+}
+
+#[test]
 fn clipboard_permission_check_and_handle_revocation() {
     let (_dir, storage) = open_test_storage();
     let writes = Arc::new(Mutex::new(Vec::new()));

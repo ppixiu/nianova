@@ -43,7 +43,10 @@ use crate::design::{
     primary_button, progress_bar, separator, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
-use crate::runtime::{AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController};
+use crate::runtime::{
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController,
+    is_hiding_windows_for_desktop_capture,
+};
 
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Ignore transient deactivation bounces immediately after showing a popup window.
@@ -413,7 +416,10 @@ impl SearchView {
                     this.input_state
                         .update(cx, |state, cx| state.focus(window, cx));
                 }
-            } else if this.visible && this.allow_blur_hide {
+            } else if this.visible
+                && this.allow_blur_hide
+                && !is_hiding_windows_for_desktop_capture(cx)
+            {
                 if this.shown_at.elapsed() < BLUR_GRACE_PERIOD {
                     return;
                 }

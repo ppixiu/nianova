@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::capture::HostScreenCapture;
+use crate::capture::{HostFileExporter, HostScreenCapture};
 use crate::contributions::{
     ClipboardSubscription, CommandContribution, ContextActionContribution, HostCapability,
     HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
@@ -58,6 +58,12 @@ pub trait ExtensionHost {
     fn screen_capture(&self) -> Result<Arc<dyn HostScreenCapture>> {
         Err(NianlaiError::PermissionDenied(
             "screen capture service unavailable".into(),
+        ))
+    }
+    /// Returns a generation-scoped file exporter when FileOps is granted.
+    fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
+        Err(NianlaiError::PermissionDenied(
+            "file export service unavailable".into(),
         ))
     }
     /// Returns a feedback handle scoped to this extension's active generation.

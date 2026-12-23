@@ -2,6 +2,227 @@ use crate::*;
 use serde_json::Value;
 
 #[test]
+fn capture_visibility_restores_only_hidden_windows() {
+    use std::collections::BTreeSet;
+
+    use runtime::{hide_visible_windows, restore_visible_windows};
+
+    let visible = std::cell::RefCell::new(BTreeSet::from([1, 3]));
+    let hidden = hide_visible_windows(
+        [1, 2, 3],
+        |id| visible.borrow().contains(&id),
+        |id| {
+            visible.borrow_mut().remove(&id);
+        },
+        |id| {
+            visible.borrow_mut().insert(id);
+        },
+    )
+    .unwrap();
+    assert_eq!(hidden, [1, 3]);
+    let still_open = BTreeSet::from([1, 2]);
+    restore_visible_windows(
+        hidden,
+        |id| still_open.contains(id),
+        |id| {
+            visible.borrow_mut().insert(id);
+        },
+    );
+    assert_eq!(*visible.borrow(), BTreeSet::from([1]));
+
+    let visible = std::cell::RefCell::new(BTreeSet::from([1, 3]));
+    let result = hide_visible_windows(
+        [1, 2, 3],
+        |id| visible.borrow().contains(&id),
+        |id| {
+            if id == 1 {
+                visible.borrow_mut().remove(&id);
+            }
+        },
+        |id| {
+            visible.borrow_mut().insert(id);
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(*visible.borrow(), BTreeSet::from([1, 3]));
+}
+
+#[test]
+fn file_action_routes_window_command_with_file_path() {
+    use gpui_kit::App;
+    use nianlai_core::{AppSettings, EventBus, ExtensionManager};
+    use nianlai_ext_sdk::{
+        CommandContribution, CommandHandler, EXT_API_VERSION, ExtensionHost, ExtensionKind,
+        ExtensionManifest, FileEntry, NianlaiExtension,
+    };
+    use nianlai_index::HybridIndexEngine;
+    use nianlai_platform::{PlatformFileOps, PlatformThumbnails};
+    use nianlai_store::{AppDataPaths, RunMode, SqliteAppStorage, StorageScope};
+    use nianlai_ui_sdk::{UiContributionRegistry, WindowSlotFactory};
+    use parking_lot::{Mutex, RwLock};
+    use std::{collections::BTreeSet, rc::Rc, sync::Arc};
+
+    const OWNER: &str = "test.window";
+    const WINDOW: &str = "test.window.pin";
+    const PLAIN: &str = "test.window.copy";
+    const FOREIGN: &str = "test.window.foreign";
+    const PATH: &str = r"C:\测试目录\海报.png";
+
+    struct Handler(Arc<Mutex<Vec<String>>>);
+    impl CommandHandler for Handler {
+        fn execute(&self, payload: Option<&str>) -> nianlai_ext_sdk::Result<()> {
+            self.0.lock().push(payload.unwrap().to_owned());
+            Ok(())
+        }
+    }
+
+    struct Extension(ExtensionManifest, Arc<Mutex<Vec<String>>>);
+    impl NianlaiExtension for Extension {
+        fn manifest(&self) -> &ExtensionManifest {
+            &self.0
+        }
+
+        fn activate(&self, host: &mut dyn ExtensionHost) -> nianlai_ext_sdk::Result<()> {
+            for command in [WINDOW, PLAIN, FOREIGN] {
+                host.register_command(CommandContribution {
+                    id: command.to_owned(),
+                    title: command.to_owned(),
+                    description: String::new(),
+                    handler: Arc::new(Handler(self.1.clone())),
+                })?;
+            }
+            Ok(())
+        }
+
+        fn deactivate(&self, _: &mut dyn ExtensionHost) {}
+    }
+
+    struct Factory(&'static str, &'static str, Arc<Mutex<Vec<String>>>);
+    impl WindowSlotFactory for Factory {
+        fn command_id(&self) -> &str {
+            self.0
+        }
+        fn extension_id(&self) -> &str {
+            self.1
+        }
+        fn open(&self, payload: Option<&str>, _: &mut App) -> nianlai_ext_sdk::Result<()> {
+            self.2.lock().push(payload.unwrap().to_owned());
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_path_buf(),
+        })
+        .unwrap(),
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let launched = Arc::new(Mutex::new(Vec::new()));
+    let events = EventBus::new();
+    let mut manager = ExtensionManager::new(storage.clone(), events.clone());
+    manager
+        .register(Box::new(Extension(
+            ExtensionManifest {
+                id: OWNER.to_owned(),
+                display_name: "window test".into(),
+                version: "1.0.0".into(),
+                api_version: EXT_API_VERSION,
+                kind: ExtensionKind::OfficialExtension,
+                description: String::new(),
+                icon_key: None,
+                permissions: Vec::new(),
+                can_disable: true,
+                default_enabled: true,
+            },
+            calls.clone(),
+        )))
+        .unwrap();
+    manager.activate_all(&BTreeSet::new(), &Default::default());
+    let mut contributions = UiContributionRegistry::default();
+    contributions
+        .register_window_factory(Arc::new(Factory(WINDOW, OWNER, launched.clone())))
+        .unwrap();
+    contributions
+        .register_window_factory(Arc::new(Factory(
+            FOREIGN,
+            "test.unrelated",
+            launched.clone(),
+        )))
+        .unwrap();
+    let controller = UiController::new(
+        Rc::new(AppServices {
+            storage,
+            events,
+            ext_manager: Arc::new(RwLock::new(manager)),
+            ui_contributions: Arc::new(RwLock::new(contributions)),
+            index_engine: Arc::new(HybridIndexEngine::new(Default::default(), None).unwrap()),
+            settings: RwLock::new(AppSettings::default()),
+            file_ops: Arc::new(PlatformFileOps),
+            search_locations: Default::default(),
+            thumbnails: Arc::new(PlatformThumbnails),
+            autolaunch: None,
+            hotkeys: None,
+        }),
+        true,
+    );
+    let entry = FileEntry {
+        id: 0,
+        name: "海报.png".into(),
+        path: PATH.into(),
+        parent_dir: String::new(),
+        extension: "png".into(),
+        category: nianlai_ext_sdk::FileCategory::Image,
+        size_bytes: 0,
+        modified_ts: 0,
+        is_dir: false,
+        is_hidden: false,
+        is_system: false,
+    };
+
+    gpui_kit::platform::headless().run(move |cx| {
+        cx.spawn(async move |cx| {
+            cx.update(|cx| {
+                controller.execute_file_action(WINDOW, &entry, cx).unwrap();
+                assert!(
+                    launched.lock().is_empty(),
+                    "window factory must be deferred"
+                );
+            });
+            assert_eq!(&*launched.lock(), &[PATH]);
+            assert!(calls.lock().is_empty());
+
+            cx.update(|cx| {
+                assert!(controller.execute_file_action(FOREIGN, &entry, cx).is_err());
+                controller.execute_file_action(PLAIN, &entry, cx).unwrap();
+                controller.execute_file_action(WINDOW, &entry, cx).unwrap();
+                controller.set_extension_enabled(OWNER, false, cx).unwrap();
+                assert!(controller.execute_file_action(WINDOW, &entry, cx).is_err());
+                controller.set_extension_enabled(OWNER, true, cx).unwrap();
+            });
+            assert_eq!(
+                &*launched.lock(),
+                &[PATH],
+                "queued work must not use a newer generation"
+            );
+            cx.update(|cx| controller.execute_file_action(PLAIN, &entry, cx).unwrap());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while calls.lock().is_empty() && std::time::Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(10))
+                    .await;
+            }
+            assert_eq!(&*calls.lock(), &[PATH]);
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[test]
 fn select_display_id_matches_target_monitor_and_handles_overlap() {
     use gpui_kit::{Bounds, point, px, size};
     use runtime::select_display_id;

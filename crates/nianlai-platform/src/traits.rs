@@ -240,6 +240,16 @@ pub trait PlatformWindowShim {
     /// Hides the window.
     fn hide_window(hwnd: isize);
 
+    /// Returns whether a live native window has its visible state set.
+    fn is_window_visible(_hwnd: isize) -> bool {
+        false
+    }
+
+    /// Restores visibility without changing the active window.
+    fn show_window_without_activation(_hwnd: isize) -> bool {
+        false
+    }
+
     /// Returns the effective DPI for `hwnd`, defaulting to `96`.
     fn dpi_for_window(hwnd: isize) -> u32;
 

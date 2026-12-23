@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nianlai_ext_sdk::{
     ActionGroup, CommandContribution, CommandHandler, ContextActionContribution, EXT_API_VERSION,
-    ExtensionHost, ExtensionKind, ExtensionManifest, FilePredicate, HostClipboard, HostFileReader,
-    HostNotifier, HostScreenCapture, HotkeyContribution, HotkeySpec, NianlaiExtension, Permission,
-    Result, TrayEntryContribution,
+    ExtensionHost, ExtensionKind, ExtensionManifest, FilePredicate, HostClipboard,
+    HostFileExporter, HostFileReader, HostNotifier, HostScreenCapture, HotkeyContribution,
+    HotkeySpec, NianlaiExtension, Permission, Result, TrayEntryContribution,
 };
 use parking_lot::RwLock;
 
@@ -39,6 +39,7 @@ pub struct CaptureRuntime {
     pub screen_capture: Arc<dyn HostScreenCapture>,
     pub clipboard: Arc<dyn HostClipboard>,
     pub file_reader: Arc<dyn HostFileReader>,
+    pub file_exporter: Arc<dyn HostFileExporter>,
     pub notifier: Arc<dyn HostNotifier>,
 }
 
@@ -145,6 +146,7 @@ impl NianlaiExtension for CaptureExtension {
         let screen_capture = host.screen_capture()?;
         let clipboard = host.clipboard()?;
         let file_reader = host.file_reader()?;
+        let file_exporter = host.file_exporter()?;
         let notifier = host.notifier();
 
         for (id, title, description) in [
@@ -189,6 +191,7 @@ impl NianlaiExtension for CaptureExtension {
             screen_capture,
             clipboard,
             file_reader,
+            file_exporter,
             notifier,
         }));
         Ok(())

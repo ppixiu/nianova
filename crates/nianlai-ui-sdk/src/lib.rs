@@ -6,17 +6,88 @@
 //! [`design`] (`nianlai-design`) so all screens stay visually unified across all 6 Material 3 themes.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{AnyElement, App, DisplayId, Window};
+use gpui_kit::{AnyElement, App, DisplayId, Task, Window};
 pub use nianlai_design as design;
 use nianlai_ext_sdk::{
-    ExtensionStorage, FileEntry, HostClipboard, HostNotifier, NianlaiError, Result,
-    validate_namespaced_id,
+    ExtensionStorage, FileEntry, HostClipboard, HostFileExporter, HostNotifier, NianlaiError,
+    Result, ScreenMonitor, validate_namespaced_id,
 };
 
 /// Callback notifying the host that a plugin updated its own persisted settings.
 pub type SettingsChangedCallback = Arc<dyn Fn(&mut App) + Send + Sync>;
+
+/// Restores still-open windows after a desktop snapshot has been taken or cancelled.
+pub type RestoreCaptureWindows = Box<dyn FnOnce(&mut App) + Send>;
+
+/// Prompts for a PNG destination and writes to the exact path the user confirms.
+/// Returns false when the dialog is cancelled.
+pub fn prompt_save_png(
+    exporter: Arc<dyn HostFileExporter>,
+    png: Arc<[u8]>,
+    cx: &mut App,
+) -> Task<Result<bool>> {
+    let picked = cx.prompt_for_new_path(Path::new(""), Some("截图.png"));
+    cx.background_executor().spawn(async move {
+        let path = picked
+            .await
+            .map_err(|err| NianlaiError::Platform(format!("无法取得保存位置：{err}")))?
+            .map_err(|err| NianlaiError::Platform(format!("无法打开保存对话框：{err}")))?;
+        save_selected_png(exporter.as_ref(), &png, path)
+    })
+}
+
+fn save_selected_png(
+    exporter: &dyn HostFileExporter,
+    png: &[u8],
+    path: Option<PathBuf>,
+) -> Result<bool> {
+    let Some(path) = path else { return Ok(false) };
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err(NianlaiError::InvalidInput(
+            "请选择以 .png 结尾的文件名".into(),
+        ));
+    }
+    exporter.write_export(&path, png)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cancelled_png_picker_writes_nothing() {
+        struct RecordingWriter(AtomicUsize);
+
+        impl HostFileExporter for RecordingWriter {
+            fn write_export(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+                assert_eq!(path, Path::new("保存.PNG"));
+                assert_eq!(bytes, b"sample PNG");
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let writer = RecordingWriter(AtomicUsize::new(0));
+        assert!(!save_selected_png(&writer, b"sample PNG", None).unwrap());
+        assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+        assert!(
+            save_selected_png(&writer, b"sample PNG", Some(PathBuf::from("保存.jpg"))).is_err()
+        );
+        assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+        assert!(
+            save_selected_png(&writer, b"sample PNG", Some(PathBuf::from("保存.PNG"))).unwrap()
+        );
+        assert_eq!(writer.0.load(Ordering::Relaxed), 1);
+    }
+}
 
 /// Scoped host context passed to a plugin's custom [`SettingsPanelFactory`].
 #[derive(Clone)]
@@ -135,6 +206,16 @@ pub trait HostWindowActions: Send + Sync {
     fn display_id_for_rect(&self, _rect: &WindowAnchorRect, _cx: &App) -> Option<DisplayId> {
         None
     }
+
+    /// Hides the application's visible windows. Await this before reading desktop pixels.
+    fn hide_for_desktop_capture(&self, _cx: &mut App) -> Task<Result<RestoreCaptureWindows>> {
+        Task::ready(Ok(Box::new(|_| {})))
+    }
+
+    /// Resolves the exact GPUI display for a platform snapshot monitor, without nearest-display fallback.
+    fn capture_display_id(&self, _monitor: ScreenMonitor, _cx: &App) -> Option<DisplayId> {
+        None
+    }
 }
 
 /// Scoped host context passed to [`WindowSlotFactory::open_with_context`].
@@ -181,6 +262,11 @@ pub trait WindowSlotFactory: Send + Sync {
     fn command_id(&self) -> &str;
     fn extension_id(&self) -> &str;
     fn open(&self, payload: Option<&str>, cx: &mut App) -> Result<()>;
+
+    /// Whether this entry point needs a payload and must be skipped by the generic UI smoke run.
+    fn requires_payload(&self) -> bool {
+        false
+    }
 
     /// Opens the standalone window with scoped host UI context and window helpers.
     ///

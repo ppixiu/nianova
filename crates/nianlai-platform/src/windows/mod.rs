@@ -54,11 +54,11 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, ICON_BIG,
-    ICON_SMALL, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, SM_CXICON,
-    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_SETICON,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::{GUID, HRESULT};
 
@@ -397,6 +397,32 @@ impl PlatformWindowShim for WindowsWindowShim {
         unsafe {
             ShowWindow(as_hwnd(hwnd), SW_HIDE);
         }
+    }
+
+    fn is_window_visible(hwnd: isize) -> bool {
+        // SAFETY: IsWindowVisible validates the supplied handle.
+        unsafe { IsWindowVisible(as_hwnd(hwnd)) != 0 }
+    }
+
+    fn show_window_without_activation(hwnd: isize) -> bool {
+        // SAFETY: SetWindowPos validates the handle and ignores the insertion handle with NOZORDER.
+        let shown = unsafe {
+            SetWindowPos(
+                as_hwnd(hwnd),
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW
+                    | SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER,
+            ) != 0
+        };
+        shown && Self::is_window_visible(hwnd)
     }
 
     fn dpi_for_window(hwnd: isize) -> u32 {

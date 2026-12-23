@@ -13,13 +13,13 @@ use nianlai_ext_sdk::{
     CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
     ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
     FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
-    HostFileReader, HostNotifier, HostScreenCapture, HostThumbnailProvider, HotkeyContribution,
-    HotkeySlotInfo, HotkeySpec, NianlaiError, NianlaiExtension, Permission,
+    HostFileExporter, HostFileReader, HostNotifier, HostScreenCapture, HostThumbnailProvider,
+    HotkeyContribution, HotkeySlotInfo, HotkeySpec, NianlaiError, NianlaiExtension, Permission,
     PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
     ResolvedContextAction, Result, ScreenSnapshot, SearchProvider, SettingField,
     TrayEntryContribution, validate_namespaced_id,
 };
-use nianlai_store::AppStorage;
+use nianlai_store::{AppStorage, write_atomic};
 use parking_lot::Mutex;
 
 use crate::events::{CoreEvent, EventBus};
@@ -118,6 +118,44 @@ fn checked_screen_capture_for(
         ext_id: ext_id.to_owned(),
         active: Arc::clone(active),
         inner: Arc::clone(inner),
+    }))
+}
+
+struct PermissionCheckedFileExporter {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+}
+
+impl HostFileExporter for PermissionCheckedFileExporter {
+    fn write_export(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if !self.active.load(Ordering::Acquire) {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {} is not active",
+                self.ext_id
+            )));
+        }
+        write_atomic(path, bytes)
+    }
+}
+
+fn checked_file_exporter_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+) -> Result<Arc<dyn HostFileExporter>> {
+    if !permissions.contains(&Permission::FileOps) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::FileOps"
+        )));
+    }
+    if !active.load(Ordering::Acquire) {
+        return Err(NianlaiError::PermissionDenied(format!(
+            "extension {ext_id} is not active"
+        )));
+    }
+    Ok(Arc::new(PermissionCheckedFileExporter {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
     }))
 }
 
@@ -820,6 +858,10 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
         )
     }
 
+    fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
+        checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
+    }
+
     fn notifier(&self) -> Arc<dyn HostNotifier> {
         Arc::new(ScopedNotifier {
             active: Arc::clone(self.active_flag),
@@ -964,6 +1006,10 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
             self.active_flag,
             self.screen_capture,
         )
+    }
+
+    fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
+        checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
     }
 
     fn notifier(&self) -> Arc<dyn HostNotifier> {
@@ -1537,6 +1583,41 @@ impl ExtensionManager {
     /// Executes a registered command and publishes [`CoreEvent::CommandExecuted`].
     pub fn execute_command(&self, command_id: &str, payload: Option<&str>) -> Result<()> {
         dispatch_command(&self.registries.commands, &self.events, command_id, payload)
+    }
+
+    /// Validates a window factory's command ownership and snapshots its current activation.
+    pub fn prepare_window_command(
+        &self,
+        command_id: &str,
+        extension_id: &str,
+    ) -> Result<impl FnOnce() -> Result<()> + use<>> {
+        let (owner, _) =
+            self.registries.commands.get(command_id).ok_or_else(|| {
+                NianlaiError::NotFound(format!("command not found: {command_id}"))
+            })?;
+        if owner != extension_id {
+            return Err(NianlaiError::PermissionDenied(format!(
+                "extension {extension_id} does not own command {command_id}"
+            )));
+        }
+        let record = self
+            .extensions
+            .get(owner)
+            .filter(|record| record.active)
+            .ok_or_else(|| {
+                NianlaiError::PermissionDenied(format!("inactive command: {command_id}"))
+            })?;
+        let active = Arc::clone(&record.active_flag);
+        let id = command_id.to_owned();
+        Ok(move || {
+            if active.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(NianlaiError::PermissionDenied(format!(
+                    "inactive command: {id}"
+                )))
+            }
+        })
     }
 
     /// Capture the current activation so queued work needs no manager lock and

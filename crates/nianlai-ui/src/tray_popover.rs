@@ -16,7 +16,9 @@ use crate::design::{
     design_tokens, ghost_button, kbd, primary_button, separator, status_badge, surface_card,
     tonal_button,
 };
-use crate::runtime::{SearchMode, SettingsTab, UiController};
+use crate::runtime::{
+    SearchMode, SettingsTab, UiController, is_hiding_windows_for_desktop_capture,
+};
 
 pub const POPOVER_WIDTH_DP: f32 = 300.0;
 pub const POPOVER_HEIGHT_DP: f32 = 320.0;
@@ -126,8 +128,8 @@ impl TrayPopoverView {
             true
         });
         let ctrl_for_sub = controller.clone();
-        let activation_sub = cx.observe_window_activation(window, move |this, window, _| {
-            if !window.is_window_active() {
+        let activation_sub = cx.observe_window_activation(window, move |this, window, cx| {
+            if !window.is_window_active() && !is_hiding_windows_for_desktop_capture(cx) {
                 if this.closing_by_action {
                     return;
                 }

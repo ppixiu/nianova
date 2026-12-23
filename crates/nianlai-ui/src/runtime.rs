@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Pixels,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    open_window, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, DisplayId, Entity, Global,
+    Pixels, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, open_window, px, size,
 };
 use nianlai_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
@@ -19,7 +19,9 @@ use nianlai_core::{
     MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding,
     ThemeId,
 };
-use nianlai_ext_sdk::{ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, StorageBucket};
+use nianlai_ext_sdk::{
+    ContextMenuPolicy, FileEntry, HotkeySpec, NianlaiError, ScreenMonitor, StorageBucket,
+};
 use nianlai_index::{
     BoundRoot, ExclusionConfig, ExclusionMatcher, ExclusionRule, HybridIndexEngine, RuleDiff,
     preset_rule_packs,
@@ -32,8 +34,8 @@ use nianlai_platform::{
 };
 use nianlai_store::{AppStorage, ExclusionRuleRecord};
 use nianlai_ui_sdk::{
-    ExtensionUiContext, HostWindowActions, UiContributionRegistry, WindowAnchorRect,
-    WindowSlotContext,
+    ExtensionUiContext, HostWindowActions, RestoreCaptureWindows, UiContributionRegistry,
+    WindowAnchorRect, WindowSlotContext,
 };
 use parking_lot::RwLock;
 
@@ -557,6 +559,50 @@ fn find_display_for_rect(target_phys: PhysRect, target_dpi: u32, cx: &App) -> Op
 
 pub(crate) struct PlatformHostWindowActions;
 
+struct DesktopCaptureWindowHiding;
+impl Global for DesktopCaptureWindowHiding {}
+
+pub(crate) fn is_hiding_windows_for_desktop_capture(cx: &App) -> bool {
+    cx.try_global::<DesktopCaptureWindowHiding>().is_some()
+}
+
+pub(crate) fn hide_visible_windows<T: Copy>(
+    windows: impl IntoIterator<Item = T>,
+    visible: impl Fn(T) -> bool,
+    hide: impl Fn(T),
+    show: impl Fn(T),
+) -> nianlai_ext_sdk::Result<Vec<T>> {
+    let mut hidden = Vec::new();
+    for window in windows.into_iter().filter(|&window| visible(window)) {
+        hide(window);
+        if visible(window) {
+            for restored in hidden {
+                show(restored);
+            }
+            return Err(NianlaiError::Platform("无法隐藏拈来窗口以进行截图".into()));
+        }
+        hidden.push(window);
+    }
+    Ok(hidden)
+}
+
+pub(crate) fn restore_visible_windows<T>(
+    windows: impl IntoIterator<Item = T>,
+    still_open: impl Fn(&T) -> bool,
+    show: impl Fn(T),
+) {
+    for window in windows.into_iter().filter(still_open) {
+        show(window);
+    }
+}
+
+fn capture_hwnd(handle: AnyWindowHandle, cx: &mut App) -> Option<isize> {
+    handle
+        .update(cx, |_, window, _| PlatformWindow::extract_hwnd(window))
+        .ok()
+        .flatten()
+}
+
 impl HostWindowActions for PlatformHostWindowActions {
     fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
         let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_point(0, 0);
@@ -592,6 +638,67 @@ impl HostWindowActions for PlatformHostWindowActions {
             h: dp_to_px(rect.h, effective_dpi).max(1),
         };
         find_display_for_rect(phys, effective_dpi, cx)
+    }
+
+    fn hide_for_desktop_capture(
+        &self,
+        cx: &mut App,
+    ) -> gpui_kit::Task<nianlai_ext_sdk::Result<RestoreCaptureWindows>> {
+        cx.spawn(async move |cx| {
+            let windows: Vec<_> = cx.update(|cx| {
+                let windows = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|handle| capture_hwnd(handle, cx).map(|hwnd| (handle, hwnd)))
+                    .collect();
+                cx.set_global(DesktopCaptureWindowHiding);
+                windows
+            });
+            // ShowWindow can synchronously call back into GPUI. Neither App nor a window may be borrowed here.
+            let hidden = hide_visible_windows(
+                windows,
+                |(_, hwnd)| PlatformWindow::is_window_visible(hwnd),
+                |(_, hwnd)| PlatformWindow::hide_window(hwnd),
+                |(_, hwnd)| {
+                    PlatformWindow::show_window_without_activation(hwnd);
+                },
+            );
+            // Windows defers its activation observers to the same foreground executor.
+            // Drain those events before restoring ordinary blur behavior.
+            cx.foreground_executor().spawn(async {}).await;
+            cx.update(|cx| {
+                cx.remove_global::<DesktopCaptureWindowHiding>();
+            });
+            let hidden = hidden?;
+            let restore: RestoreCaptureWindows = Box::new(move |cx| {
+                cx.spawn(async move |cx| {
+                    let still_open: Vec<_> = cx.update(|cx| {
+                        hidden
+                            .into_iter()
+                            .filter_map(|(handle, hwnd)| {
+                                (capture_hwnd(handle, cx) == Some(hwnd)).then_some(hwnd)
+                            })
+                            .collect()
+                    });
+                    restore_visible_windows(
+                        still_open,
+                        |hwnd| !PlatformWindow::is_window_visible(*hwnd),
+                        |hwnd| {
+                            PlatformWindow::show_window_without_activation(hwnd);
+                        },
+                    );
+                })
+                .detach();
+            });
+            Ok(restore)
+        })
+    }
+
+    fn capture_display_id(&self, monitor: ScreenMonitor, cx: &App) -> Option<DisplayId> {
+        cx.displays()
+            .iter()
+            .map(|display| display.id())
+            .find(|id| u64::from(*id) == monitor.id)
     }
 }
 
@@ -1942,6 +2049,9 @@ impl UiController {
                 Ok(())
             }
             other => {
+                if self.route_window_command(other, Some(&entry.path), cx)? {
+                    return Ok(());
+                }
                 // A plugin can persist clipboard history here. Serialize the writes
                 // in click order without holding the manager lock across I/O.
                 let run = self.services.ext_manager.read().prepare_command(other)?;
@@ -2052,6 +2162,56 @@ impl UiController {
             .map(|b| b.current.display())
     }
 
+    /// Schedules an owned window contribution after the current GPUI update cycle.
+    fn route_window_command(
+        &self,
+        cmd_id: &str,
+        payload: Option<&str>,
+        cx: &mut App,
+    ) -> Result<bool> {
+        let Some(factory) = self
+            .services
+            .ui_contributions
+            .read()
+            .window_factory_for(cmd_id)
+        else {
+            return Ok(false);
+        };
+        let verify_activation = self
+            .services
+            .ext_manager
+            .read()
+            .prepare_window_command(cmd_id, factory.extension_id())?;
+        if factory.requires_payload() && payload.is_none() {
+            return Err(anyhow!("插件命令缺少参数：{cmd_id}"));
+        }
+        let cmd_id = cmd_id.to_owned();
+        let payload = payload.map(str::to_owned);
+        let controller = self.clone();
+        cx.defer(move |cx| {
+            let result = (|| -> Result<()> {
+                verify_activation()?;
+                let ext_id = factory.extension_id();
+                let ui = controller
+                    .build_extension_ui_context(ext_id)
+                    .ok_or_else(|| anyhow!("无法为插件 {ext_id} 初始化窗口上下文"))?;
+                let slot_ctx = WindowSlotContext::new(
+                    ui,
+                    Arc::new(PlatformHostWindowActions),
+                    !controller.smoke_mode(),
+                )
+                .with_hotkey_hint(controller.hotkey_hint_for_command(&cmd_id));
+                factory.open_with_context(payload.as_deref(), &slot_ctx, cx)?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                tracing::warn!(cmd_id, %err, "plugin window command failed");
+                controller.set_search_status(format!("操作失败：{err}"), cx);
+            }
+        });
+        Ok(true)
+    }
+
     /// Dispatches a core command directly or delegates extension commands to [`ExtensionManager`].
     pub fn execute_command(&self, cmd_id: &str, payload: Option<&str>, cx: &mut App) -> Result<()> {
         match cmd_id {
@@ -2072,29 +2232,8 @@ impl UiController {
                 Ok(())
             }
             other => {
-                let window_factory = self
-                    .services
-                    .ui_contributions
-                    .read()
-                    .window_factory_for(other);
-                if let Some(factory) = window_factory {
-                    let ext_id = factory.extension_id();
-                    let is_active = self.services.ext_manager.read().is_active(ext_id);
-                    if is_active {
-                        if let Some(ui) = self.build_extension_ui_context(ext_id) {
-                            let hotkey_hint = self.hotkey_hint_for_command(other);
-                            let slot_ctx = WindowSlotContext::new(
-                                ui,
-                                Arc::new(PlatformHostWindowActions),
-                                !self.smoke_mode(),
-                            )
-                            .with_hotkey_hint(hotkey_hint);
-                            return factory
-                                .open_with_context(payload, &slot_ctx, cx)
-                                .map_err(|err| anyhow!("{err}"));
-                        }
-                        return Err(anyhow!("无法为插件 {ext_id} 初始化窗口上下文"));
-                    }
+                if self.route_window_command(other, payload, cx)? {
+                    return Ok(());
                 }
                 self.services
                     .ext_manager
@@ -2295,7 +2434,7 @@ pub fn run_smoke_sequence(controller: UiController, cx: &mut App) {
             let mgr = controller.services().ext_manager.read();
             all_factories
                 .into_iter()
-                .filter(|f| mgr.is_active(f.extension_id()))
+                .filter(|f| mgr.is_active(f.extension_id()) && !f.requires_payload())
                 .collect()
         };
         for factory in plugin_factories {

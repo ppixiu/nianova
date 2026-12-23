@@ -1,6 +1,7 @@
 //! Platform-independent frozen desktop capture contract.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::{NianlaiError, Result};
@@ -130,4 +131,9 @@ impl ScreenSnapshot {
 /// Permission-scoped desktop capture. Native capture may block and should run off the UI thread.
 pub trait HostScreenCapture: Send + Sync {
     fn capture_desktop(&self) -> Result<ScreenSnapshot>;
+}
+
+/// Permission-scoped file export to a destination selected by the user.
+pub trait HostFileExporter: Send + Sync {
+    fn write_export(&self, path: &Path, bytes: &[u8]) -> Result<()>;
 }
