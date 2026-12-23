@@ -233,27 +233,21 @@ pub(crate) fn launcher_is_allowed(
     if !dir_allowed(&app.root, matcher) {
         return false;
     }
-    if let Some(target) = &app.launch_target {
-        let name = target
-            .path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let ext = target
-            .path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy();
-        if matcher.should_exclude_file(
-            &target.path,
-            &name,
-            &ext,
-            target.size_bytes,
-            target.is_hidden,
-            target.is_system,
-        ) {
-            return false;
-        }
+    if let Some(target) = &app.launch_target
+        && target.paths().any(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let ext = path.extension().unwrap_or_default().to_string_lossy();
+            matcher.should_exclude_file(
+                path,
+                &name,
+                &ext,
+                target.size_bytes,
+                target.is_hidden,
+                target.is_system,
+            )
+        })
+    {
+        return false;
     }
     app.file()
         .is_none_or(|entry| !matcher.should_exclude_entry(entry))
@@ -2406,7 +2400,8 @@ mod launcher_tests {
                     root: "C:/Apps".into(),
                     scope: BuiltinAppScope::InstalledApps,
                     launch_target: Some(AppLaunchTarget {
-                        path: "C:/Apps/editor.exe".into(),
+                        path: "C:/Apps/current/editor.exe".into(),
+                        resolved_path: Some("C:/Apps/v1/editor.exe".into()),
                         arguments: None,
                         size_bytes: 1,
                         is_hidden: false,
@@ -2420,7 +2415,7 @@ mod launcher_tests {
             rules: vec![ExclusionRule {
                 id: "target".into(),
                 kind: ExclusionRuleKind::GlobPattern,
-                pattern: "**/editor.exe".into(),
+                pattern: "**/v1/editor.exe".into(),
                 enabled: true,
                 source_pack: None,
             }],

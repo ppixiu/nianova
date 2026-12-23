@@ -38,6 +38,7 @@ pub enum DiscoveredAppTarget {
 #[derive(Clone, Debug)]
 pub struct AppLaunchTarget {
     pub path: PathBuf,
+    pub resolved_path: Option<PathBuf>,
     /// Arguments known to use the executable's default working directory.
     pub arguments: Option<String>,
     pub size_bytes: u64,
@@ -68,6 +69,12 @@ pub struct DiscoveredApp {
     pub root: PathBuf,
     pub launch_target: Option<AppLaunchTarget>,
 }
+impl AppLaunchTarget {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.path.as_path()).chain(self.resolved_path.as_deref())
+    }
+}
+
 impl DiscoveredApp {
     pub fn identity(&self) -> String {
         match &self.target {
@@ -114,7 +121,11 @@ pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> 
             && let Some(target) = &app.launch_target
             && let Some(arguments) = &target.arguments
         {
-            shortcuts.insert((app_path_key(&target.path), arguments.as_str()));
+            shortcuts.extend(
+                target
+                    .paths()
+                    .map(|path| (app_path_key(path), arguments.as_str())),
+            );
         }
     }
     let mut seen = HashSet::new();
@@ -128,10 +139,11 @@ pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> 
                 }
                 DiscoveredAppTarget::Shell { .. } => {
                     app.launch_target.as_ref().is_some_and(|target| {
-                        let path = app_path_key(&target.path);
                         target.arguments.as_deref().is_some_and(|arguments| {
-                            (arguments.is_empty() && bare_executables.contains(&path))
-                                || shortcuts.contains(&(path, arguments))
+                            target.paths().map(app_path_key).any(|path| {
+                                (arguments.is_empty() && bare_executables.contains(&path))
+                                    || shortcuts.contains(&(path, arguments))
+                            })
                         })
                     })
                 }

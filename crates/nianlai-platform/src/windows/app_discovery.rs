@@ -231,13 +231,10 @@ fn add_file(
     if ext == "lnk"
         && let Some((target, arguments)) = super::shell_apps::shortcut_target(path)
     {
-        let Some(metadata) = file_metadata(&target) else {
-            return;
-        };
-        if !path_allowed(&target, &metadata, permit) {
+        launch_target = checked_launch_target(target, arguments, permit);
+        if launch_target.is_none() {
             return;
         }
-        launch_target = Some(launch_target_metadata(target, arguments, &metadata));
     }
     let (is_hidden, is_system) = AppDiscoveryPath {
         path,
@@ -280,24 +277,54 @@ pub(super) fn launchable_name(name: &str) -> bool {
         && !matches!(key.as_str(), "update" | "updater" | "unins000" | "setup")
 }
 
-pub(super) fn launch_target_metadata(
+pub(super) fn checked_launch_target(
     path: PathBuf,
     arguments: Option<String>,
-    metadata: &Metadata,
-) -> AppLaunchTarget {
+    permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+) -> Option<AppLaunchTarget> {
+    let (metadata, resolved_path) = if let Some(metadata) = file_metadata(&path)
+        && path_allowed(&path, &metadata, permit)
+    {
+        (metadata, None)
+    } else {
+        // A known local shortcut may cross a junction. Check the original paths
+        // and the resolved executable without ever enumerating the junction.
+        let resolved = crate::volumes::normal_drive_path(&fs::canonicalize(&path).ok()?);
+        if !local_drive_path(&resolved) {
+            return None;
+        }
+        let metadata = file_metadata(&resolved)?;
+        if !path_allowed(&resolved, &metadata, permit)
+            || !allowed(&path, &metadata, false, permit)
+            || !path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| p.file_name().is_some())
+                .all(|parent| {
+                    fs::metadata(parent).is_ok_and(|meta| allowed(parent, &meta, false, permit))
+                })
+        {
+            return None;
+        }
+        (metadata, Some(resolved))
+    };
+    if !metadata.is_file() {
+        return None;
+    }
     let (is_hidden, is_system) = AppDiscoveryPath {
         path: &path,
-        metadata,
+        metadata: &metadata,
         is_root: false,
     }
     .attributes();
-    AppLaunchTarget {
+    Some(AppLaunchTarget {
         path,
+        resolved_path,
         arguments,
         size_bytes: metadata.len(),
         is_hidden,
         is_system,
-    }
+    })
 }
 
 pub(super) fn local_drive_path(path: &Path) -> bool {

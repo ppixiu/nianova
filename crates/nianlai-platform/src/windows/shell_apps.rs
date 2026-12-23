@@ -26,9 +26,7 @@ use windows_sys::Win32::Storage::Packaging::Appx::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 
-use super::app_discovery::{
-    file_metadata, launch_target_metadata, launchable_name, local_drive_path, path_allowed,
-};
+use super::app_discovery::{checked_launch_target, launchable_name, local_drive_path};
 use super::{ComInitGuard, PidlGuard, path_to_wide_null};
 use crate::{
     AppDiscoveryBatch, AppDiscoveryPath, AppDiscoverySource, BuiltinAppScope, DiscoveredApp,
@@ -194,14 +192,9 @@ fn discover_item(
         {
             return None;
         }
-        let metadata = file_metadata(&path)
-            .filter(|meta| meta.is_file() && path_allowed(&path, meta, permit))?;
         let root = path.parent()?.to_owned();
         let arguments = arguments.or_else(|| (file_path.as_ref() == Some(&path)).then(String::new));
-        (
-            root,
-            Some(launch_target_metadata(path, arguments, &metadata)),
-        )
+        (root, Some(checked_launch_target(path, arguments, permit)?))
     };
     Some(DiscoveredApp {
         target: DiscoveredAppTarget::Shell {

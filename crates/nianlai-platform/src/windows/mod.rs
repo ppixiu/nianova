@@ -1348,6 +1348,48 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "creates a local Windows directory junction using Windows PowerShell"]
+    fn launcher_resolves_a_shortcut_target_through_a_local_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("git-version");
+        let alias = temp.path().join("current");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("git-gui.exe"), b"fixture").unwrap();
+        let result = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "New-Item -ItemType Junction -Path $env:NIANLAI_TEST_LINK -Target $env:NIANLAI_TEST_TARGET -ErrorAction Stop | Out-Null"])
+            .env("NIANLAI_TEST_LINK", &alias)
+            .env("NIANLAI_TEST_TARGET", &real)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let target = alias.join("git-gui.exe");
+        let launch =
+            app_discovery::checked_launch_target(target.clone(), Some(String::new()), &|_| true)
+                .unwrap();
+        assert_eq!(launch.path, target);
+        assert_eq!(
+            normalize_data_root(launch.resolved_path.as_deref().unwrap()),
+            normalize_data_root(&real.join("git-gui.exe"))
+        );
+        for excluded in [&alias, &real] {
+            assert!(
+                app_discovery::checked_launch_target(target.clone(), None, &|candidate| {
+                    !candidate
+                        .path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&excluded.to_string_lossy())
+                })
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn launcher_merges_only_equivalent_targets() {
         use crate::{AppDiscoveryBatch, AppDiscoverySource, AppLaunchTarget, DiscoveredAppTarget};
         let tmp = tempfile::tempdir().unwrap();
@@ -1372,6 +1414,7 @@ mod tests {
             if file.extension == "lnk" {
                 entry.launch_target = Some(AppLaunchTarget {
                     path: target.clone(),
+                    resolved_path: None,
                     arguments: Some(
                         match file.name.as_str() {
                             "Profile A" => "--profile=a",
