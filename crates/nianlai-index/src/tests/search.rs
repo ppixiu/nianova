@@ -605,3 +605,40 @@ fn ranked_page_rejects_stale_revision_and_query() {
     req.page_size = 101;
     assert!(validate_ranked_page(&req, revision).is_err());
 }
+
+#[test]
+fn ranked_title_highlights_cover_unicode_and_match_kinds() {
+    use crate::{literal_title_highlights, ranked_title_highlights};
+    use std::ops::Range;
+    fn hit(title: &str, parent: &str) -> nianlai_ext_sdk::SearchResultItem {
+        crate::LauncherApp::File(make_entry(
+            &format!("{parent}/{title}"),
+            title,
+            parent,
+            "txt",
+            false,
+        ))
+        .item(1)
+    }
+    let cases: &[(&str, &str, &[Range<usize>])] = &[
+        ("预算", "Budget预算.xlsx", &[6..12]),
+        ("yinhang", "银行账单.txt", &[0..6]),
+        ("yh", "银行账单.txt", &[0..6]),
+        ("chongqing", "重庆.txt", &[0..6]),
+        ("abc", "a_b_c.txt", &[0..1, 2..3, 4..5]),
+        ("预算", "🙂预算.xlsx", &[4..10]),
+    ];
+    for &(query, title, expected) in cases {
+        assert_eq!(
+            ranked_title_highlights(query, &[hit(title, "D:/test")])[0],
+            expected,
+            "{query} / {title}"
+        );
+    }
+    assert_eq!(literal_title_highlights("i\u{307}", "İX"), vec![0..2]);
+    assert!(ranked_title_highlights("D:/预算", &[hit("report.txt", "D:/预算")])[0].is_empty());
+    assert_eq!(
+        ranked_title_highlights("D:/预算/rep", &[hit("Report.txt", "D:/预算")])[0],
+        vec![0..3]
+    );
+}

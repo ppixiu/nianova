@@ -18,6 +18,7 @@ globset.workspace = true
 notify.workspace = true
 ib-pinyin.workspace = true
 nucleo-matcher.workspace = true
+unicode-segmentation = "1.14"
 
 [dev-dependencies]
 tempfile.workspace = true

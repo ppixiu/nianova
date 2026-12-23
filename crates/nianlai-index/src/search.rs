@@ -29,7 +29,7 @@ const SCORE_PATH_MATCH: i64 = 1_000;
 const APP_BONUS: i64 = 150;
 
 const CANCEL_CHECK_INTERVAL: usize = 1024;
-const PINYIN_NOTATIONS: PinyinNotation =
+pub(crate) const PINYIN_NOTATIONS: PinyinNotation =
     PinyinNotation::Ascii.union(PinyinNotation::AsciiFirstLetter);
 
 static PINYIN_DATA: std::sync::LazyLock<PinyinData> =
@@ -188,7 +188,7 @@ impl<'a> ChunkAcc<'a> {
 
 /// Stateless search runner owning pre-initialized pinyin tables.
 pub struct SearchEngine {
-    pinyin_data: &'static PinyinData,
+    pub(crate) pinyin_data: &'static PinyinData,
 }
 
 impl Default for SearchEngine {
@@ -842,15 +842,7 @@ fn score_name(
             && let Some(pm) = pinyin_matcher
             && let Some(m) = pm.find(name)
         {
-            let py_score = if m.is_pattern_partial() {
-                SCORE_PINYIN_PARTIAL - (m.start().min(200) as i64)
-            } else if m.start() == 0 && m.end() == stem.len() {
-                SCORE_PINYIN_EXACT_START
-            } else if m.start() == 0 {
-                SCORE_PINYIN_START
-            } else {
-                SCORE_PINYIN_FULL - (m.start().min(200) as i64)
-            };
+            let py_score = pinyin_score(m.start(), m.end(), m.is_pattern_partial(), stem.len());
             best = Some(best.map_or(py_score, |cur| cur.max(py_score)));
         }
 
@@ -885,7 +877,24 @@ fn score_name(
     }
 }
 
-fn score_ascii_direct(name: &str, stem: &str, is_dir: bool, query_lower: &str) -> Option<i64> {
+pub(crate) fn pinyin_score(start: usize, end: usize, partial: bool, stem_len: usize) -> i64 {
+    if partial {
+        SCORE_PINYIN_PARTIAL - (start.min(200) as i64)
+    } else if start == 0 && end == stem_len {
+        SCORE_PINYIN_EXACT_START
+    } else if start == 0 {
+        SCORE_PINYIN_START
+    } else {
+        SCORE_PINYIN_FULL - (start.min(200) as i64)
+    }
+}
+
+pub(crate) fn score_ascii_direct(
+    name: &str,
+    stem: &str,
+    is_dir: bool,
+    query_lower: &str,
+) -> Option<i64> {
     if name.eq_ignore_ascii_case(query_lower) {
         return Some(SCORE_EXACT_NAME);
     }
@@ -926,7 +935,7 @@ fn ascii_find_ignore_case(haystack: &str, needle_lower: &str) -> Option<usize> {
     None
 }
 
-fn name_stem(name: &str) -> &str {
+pub(crate) fn name_stem(name: &str) -> &str {
     match name.rfind('.') {
         Some(idx) if idx > 0 => &name[..idx],
         _ => name,

@@ -69,6 +69,54 @@ impl FullSearchSession {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SearchRow {
+    pub(crate) item: SearchResultItem,
+    pub(crate) title_highlights: Vec<std::ops::Range<usize>>,
+}
+
+impl SearchRow {
+    pub(crate) fn with_highlights(
+        item: SearchResultItem,
+        title_highlights: Vec<std::ops::Range<usize>>,
+    ) -> Self {
+        Self {
+            item,
+            title_highlights,
+        }
+    }
+}
+
+pub(crate) fn indexed_rows(query: &str, rows: Vec<SearchResultItem>) -> Vec<SearchRow> {
+    let highlights = nianlai_index::ranked_title_highlights(query, &rows);
+    rows.into_iter()
+        .zip(highlights)
+        .map(|(item, ranges)| SearchRow::with_highlights(item, ranges))
+        .collect()
+}
+
+pub(crate) fn provider_row(query: &str, item: SearchResultItem) -> SearchRow {
+    let ranges = if item.is_top_row {
+        Vec::new()
+    } else {
+        nianlai_index::literal_title_highlights(query, &item.title)
+    };
+    SearchRow::with_highlights(item, ranges)
+}
+
+pub(crate) fn selected_row_index(
+    rows: &[SearchRow],
+    previous: Option<&str>,
+    fallback: usize,
+) -> usize {
+    previous
+        .and_then(|previous| {
+            rows.iter()
+                .position(|row| result_key(&row.item) == previous)
+        })
+        .unwrap_or_else(|| fallback.min(rows.len().saturating_sub(1)))
+}
+
 pub(crate) fn result_key(item: &SearchResultItem) -> String {
     item.file_entry.as_ref().map_or_else(
         || item.id.clone(),
@@ -82,6 +130,7 @@ pub(crate) fn result_key(item: &SearchResultItem) -> String {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn selected_index(
     rows: &[SearchResultItem],
     previous: Option<&str>,
@@ -178,4 +227,25 @@ mod full_results_tests {
         assert_eq!(session.take_advance(99, 110), Some(100));
         assert_eq!(session.take_advance(99, 110), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn highlighted_search_row_preserves_title_and_actions() {
+    let item = SearchResultItem {
+        id: "provider-row".into(),
+        title: "Budget预算".into(),
+        subtitle: String::new(),
+        kind_label: String::new(),
+        icon_key: None,
+        file_entry: None,
+        command_id: Some("test.open".into()),
+        payload: Some("payload".into()),
+        score: 1,
+        is_top_row: true,
+        source_name: "test".into(),
+    };
+    let row = SearchRow::with_highlights(item.clone(), vec![6..12]);
+    assert_eq!(row.item, item);
+    assert_eq!(row.title_highlights, vec![6..12]);
 }

@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::search_session::{FullPageCursor, FullSearchSession, result_key, selected_index};
+use crate::search_session::{
+    FullPageCursor, FullSearchSession, SearchRow, indexed_rows, provider_row, result_key,
+    selected_row_index,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
     input::{Input, InputEvent, InputState},
@@ -287,7 +290,7 @@ pub struct SearchView {
     rename_target: Option<FileEntry>,
     query_text: String,
     selected_category: FileCategory,
-    results: Vec<SearchResultItem>,
+    results: Vec<SearchRow>,
     result_row_height: f32,
     result_item_sizes: Rc<Vec<Size<Pixels>>>,
     category_counts: CategoryCounts,
@@ -801,7 +804,7 @@ impl SearchView {
                     return None;
                 }
                 let context = Arc::new(ranking_context(storage.as_ref(), &index_engine));
-                let (mut index_items, counts) = if query.trim().is_empty() {
+                let (index_items, counts) = if query.trim().is_empty() {
                     let items = index_engine.quick_recommendations(category, &context, my_gen)?;
                     let mut counts = CategoryCounts::default();
                     for item in &items {
@@ -841,16 +844,16 @@ impl SearchView {
                                 item.id = format!("provider:{}:{}", provider.id(), item.id);
                             }
                             if item.is_top_row {
-                                top_rows.push(item);
+                                top_rows.push(provider_row(trimmed, item));
                             } else {
-                                other_provider_rows.push(item);
+                                other_provider_rows.push(provider_row(trimmed, item));
                             }
                         }
                     }
                     merged.extend(top_rows);
                     merged.extend(other_provider_rows);
                 }
-                merged.append(&mut index_items);
+                merged.extend(indexed_rows(trimmed, index_items));
                 merged.truncate(limit);
                 let stats = index_engine.stats();
                 Some((merged, counts, stats))
@@ -866,8 +869,12 @@ impl SearchView {
                 }
                 this.result_item_sizes =
                     Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
-                let selected = this.results.get(this.selected_idx).map(result_key);
-                this.selected_idx = selected_index(&items, selected.as_deref(), this.selected_idx);
+                let selected = this
+                    .results
+                    .get(this.selected_idx)
+                    .map(|row| result_key(&row.item));
+                this.selected_idx =
+                    selected_row_index(&items, selected.as_deref(), this.selected_idx);
                 this.results = items;
                 this.category_counts = counts;
                 this.index_stats = stats;
@@ -984,6 +991,7 @@ impl SearchView {
                             })
                     };
                     let result = result.map(|(items, counts, cursor)| {
+                        let items = indexed_rows(&query, items);
                         if providers.is_empty() {
                             return (items, counts, cursor);
                         }
@@ -1000,9 +1008,9 @@ impl SearchView {
                                     item.id = format!("provider:{}:{}", provider.id(), item.id);
                                 }
                                 if item.is_top_row {
-                                    top.push(item);
+                                    top.push(provider_row(&args.text, item));
                                 } else {
-                                    regular.push(item);
+                                    regular.push(provider_row(&args.text, item));
                                 }
                             }
                         }
@@ -1027,9 +1035,12 @@ impl SearchView {
                         }
                         this.browse.context = context;
                         if reset {
-                            let previous = this.results.get(this.selected_idx).map(result_key);
+                            let previous = this
+                                .results
+                                .get(this.selected_idx)
+                                .map(|row| result_key(&row.item));
                             this.selected_idx =
-                                selected_index(&items, previous.as_deref(), this.selected_idx);
+                                selected_row_index(&items, previous.as_deref(), this.selected_idx);
                             this.results = items;
                             this.category_counts = counts;
                             this.result_item_sizes =
@@ -1121,7 +1132,7 @@ impl SearchView {
         let Some(entry) = self
             .results
             .get(self.selected_idx)
-            .and_then(|item| item.file_entry.clone())
+            .and_then(|row| row.item.file_entry.clone())
         else {
             return;
         };
@@ -1303,7 +1314,11 @@ impl SearchView {
         if !self.visible || self.query_gen.published.is_none() || self.rename_target.is_some() {
             return;
         }
-        let Some(item) = self.results.get(self.selected_idx).cloned() else {
+        let Some(item) = self
+            .results
+            .get(self.selected_idx)
+            .map(|row| row.item.clone())
+        else {
             return;
         };
         if item.id.starts_with("shell-app:")
@@ -1460,7 +1475,7 @@ impl Render for SearchView {
             .query_gen
             .published
             .and_then(|_| self.results.get(self.selected_idx))
-            .and_then(|item| item.file_entry.clone());
+            .and_then(|row| row.item.file_entry.clone());
 
         let status_summary = if self.index_stats.is_paused {
             format!(
@@ -1900,10 +1915,14 @@ impl SearchView {
     fn render_result_row(
         &mut self,
         idx: usize,
-        item: SearchResultItem,
+        row: SearchRow,
         path_max_chars: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let SearchRow {
+            item,
+            title_highlights,
+        } = row;
         let theme = cx.theme();
         let bg = theme.background;
         let surface = theme.secondary;
@@ -2006,12 +2025,31 @@ impl SearchView {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .child(
+                    .child(if title_highlights.is_empty() {
                         Label::new(item.title)
                             .id(("result-title", idx))
                             .text_sm()
-                            .text_color(fg),
-                    )
+                            .text_color(fg)
+                            .into_any_element()
+                    } else {
+                        let title = SharedString::from(item.title);
+                        let style = HighlightStyle {
+                            color: Some(cx.theme().list_highlight_foreground),
+                            ..Default::default()
+                        };
+                        div()
+                            .id(("result-title", idx))
+                            .role(Role::Label)
+                            .aria_value(title.clone())
+                            .text_sm()
+                            .text_color(fg)
+                            .max_w_full()
+                            .truncate()
+                            .child(StyledText::new(title).with_highlights(
+                                title_highlights.into_iter().map(|range| (range, style)),
+                            ))
+                            .into_any_element()
+                    })
                     .child(
                         Label::new(subtitle)
                             .id(("result-subtitle", idx))
