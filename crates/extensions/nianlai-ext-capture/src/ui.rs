@@ -1,5 +1,7 @@
 //! Standalone capture window contributions and their request lifecycle.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::{
@@ -14,14 +16,17 @@ use nianlai_ui_sdk::{WindowSlotContext, WindowSlotFactory, prompt_save_png};
 use parking_lot::Mutex;
 
 use crate::overlay::{OverlaySession, OverlayView, display_images};
+use crate::pin::{PinAnchor, PreparedPin, open_pin};
 use crate::{
-    CMD_CAPTURE_START, CaptureRuntime, CaptureService, EXT_CAPTURE_ID, Editor, compose_png,
+    CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureRuntime, CaptureService,
+    EXT_CAPTURE_ID, Editor, compose_png, load_image_png,
 };
 
 /// Shared coordinator for the plugin's capture windows and active selection.
 pub struct CaptureWindows {
     service: Arc<CaptureService>,
     state: Mutex<WindowState>,
+    pins: Mutex<PinState<AnyWindowHandle>>,
 }
 
 #[derive(Default)]
@@ -30,6 +35,52 @@ struct WindowState {
     session: Option<Arc<OverlaySession>>,
     windows: Vec<AnyWindowHandle>,
     next_export: u64,
+}
+
+struct PinState<T> {
+    next: u64,
+    pending: BTreeSet<u64>,
+    windows: BTreeMap<u64, T>,
+}
+
+impl<T> Default for PinState<T> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            pending: BTreeSet::new(),
+            windows: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> PinState<T> {
+    fn start(&mut self) -> u64 {
+        self.next += 1;
+        self.pending.insert(self.next);
+        self.next
+    }
+
+    fn is_pending(&self, id: u64) -> bool {
+        self.pending.contains(&id)
+    }
+
+    fn open(&mut self, id: u64, handle: T) -> bool {
+        if !self.pending.remove(&id) {
+            return false;
+        }
+        self.windows.insert(id, handle);
+        true
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.pending.remove(&id);
+        self.windows.remove(&id);
+    }
+
+    fn close_all(&mut self) -> impl Iterator<Item = T> + use<T> {
+        self.pending.clear();
+        std::mem::take(&mut self.windows).into_values()
+    }
 }
 
 #[derive(Default)]
@@ -80,7 +131,7 @@ pub(crate) enum ExportResult {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ExportAction {
+pub(crate) enum ExportDestination {
     Clipboard,
     Save,
 }
@@ -105,6 +156,7 @@ impl CaptureWindows {
         Arc::new(Self {
             service,
             state: Mutex::new(WindowState::default()),
+            pins: Mutex::new(PinState::default()),
         })
     }
 
@@ -228,7 +280,12 @@ impl CaptureWindows {
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
-        let session = Arc::new(OverlaySession::new(id, desktop, Arc::clone(runtime)));
+        let session = Arc::new(OverlaySession::new(
+            id,
+            desktop,
+            Arc::clone(runtime),
+            context.clone(),
+        ));
         self.state.lock().session = Some(Arc::clone(&session));
         for ((monitor, images), display) in prepared.into_iter().zip(displays) {
             if !self.is_opening(id, runtime) {
@@ -338,7 +395,150 @@ impl CaptureWindows {
         }
     }
 
-    pub(crate) fn export(self: &Arc<Self>, action: ExportAction, cx: &mut App) {
+    fn close_pins(&self, cx: &mut App) {
+        let handles: Vec<_> = self.pins.lock().close_all().collect();
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    }
+
+    pub(crate) fn forget_pin(&self, id: u64) {
+        self.pins.lock().remove(id);
+    }
+
+    async fn show_prepared_pin(
+        self: &Arc<Self>,
+        prepared: PreparedPin,
+        anchor: Option<PinAnchor>,
+        runtime: Arc<CaptureRuntime>,
+        context: &WindowSlotContext,
+        request: u64,
+        cx: &mut AsyncApp,
+    ) -> Result<bool> {
+        if !runtime.is_active() || !self.pins.lock().is_pending(request) {
+            return Ok(false);
+        }
+        let owner = Arc::clone(self);
+        let pin_runtime = Arc::clone(&runtime);
+        let handle = cx
+            .update(|cx| open_pin(prepared, anchor, context, owner, pin_runtime, request, cx))
+            .await?;
+        if runtime.is_active() && self.pins.lock().open(request, handle) {
+            return Ok(true);
+        }
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        Ok(false)
+    }
+
+    fn pin_image(
+        self: &Arc<Self>,
+        path: PathBuf,
+        context: &WindowSlotContext,
+        cx: &mut App,
+    ) -> Result<()> {
+        let runtime = self
+            .service
+            .runtime()
+            .filter(|runtime| runtime.is_active())
+            .ok_or_else(|| NianlaiError::PermissionDenied("截图插件尚未启用".into()))?;
+        let request = self.pins.lock().start();
+        let owner = Arc::clone(self);
+        let context = context.clone();
+        let reader = Arc::clone(&runtime.file_reader);
+        let task = cx.background_executor().spawn(async move {
+            let image = load_image_png(reader.as_ref(), &path)?;
+            PreparedPin::new(image)
+        });
+        cx.spawn(async move |cx| {
+            let result = match task.await {
+                Ok(pin) => {
+                    owner
+                        .show_prepared_pin(pin, None, Arc::clone(&runtime), &context, request, cx)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            if !matches!(result, Ok(true)) {
+                if let Err(error) = result
+                    && runtime.is_active()
+                    && owner.pins.lock().is_pending(request)
+                {
+                    runtime.notifier.notify(&format!("贴图失败：{error}"));
+                }
+                owner.forget_pin(request);
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    pub(crate) fn pin_selection(self: &Arc<Self>, cx: &mut App) {
+        let Some(snapshot) = self.begin_selection_export() else {
+            return;
+        };
+        let Some(session) = self.state.lock().session.clone() else {
+            return;
+        };
+        cx.refresh_windows();
+        let selection = snapshot.editor.selection();
+        let toolbar_monitor = session.edit.lock().toolbar_monitor;
+        let anchor = session
+            .desktop
+            .frames()
+            .iter()
+            .find(|frame| frame.monitor().id == toolbar_monitor)
+            .map(|frame| PinAnchor {
+                selection,
+                monitor: frame.monitor(),
+            });
+        let runtime = Arc::clone(&session.runtime);
+        let context = session.context.clone();
+        let owner = Arc::clone(self);
+        let export_id = snapshot.request_id;
+        let pin_request = self.pins.lock().start();
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let image = compose_png(&snapshot.desktop, &snapshot.editor)?;
+                    PreparedPin::new(image)
+                })
+                .await;
+            let outcome = if owner.is_current_selection_export(export_id) {
+                match result {
+                    Ok(pin) => {
+                        owner
+                            .show_prepared_pin(
+                                pin,
+                                anchor,
+                                Arc::clone(&runtime),
+                                &context,
+                                pin_request,
+                                cx,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                Ok(false)
+            };
+            if matches!(outcome, Ok(true)) && !owner.is_current_selection_export(export_id) {
+                let handle = owner.pins.lock().windows.remove(&pin_request);
+                if let Some(handle) = handle {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            } else if !matches!(outcome, Ok(true)) {
+                owner.forget_pin(pin_request);
+            }
+            cx.update(|cx| owner.complete_selection_export(export_id, outcome, cx));
+        })
+        .detach();
+    }
+
+    pub(crate) fn export(self: &Arc<Self>, destination: ExportDestination, cx: &mut App) {
         let Some(snapshot) = self.begin_selection_export() else {
             return;
         };
@@ -357,9 +557,9 @@ impl CaptureWindows {
             if !owner.is_current_selection_export(id) {
                 return;
             }
-            let result = match (action, image) {
+            let result = match (destination, image) {
                 (_, Err(error)) => Err(error),
-                (ExportAction::Save, Ok(image)) => {
+                (ExportDestination::Save, Ok(image)) => {
                     let exporter = Arc::new(SelectionFileExporter {
                         owner: Arc::clone(&owner),
                         request: id,
@@ -368,7 +568,7 @@ impl CaptureWindows {
                     cx.update(|cx| prompt_save_png(exporter, image.png_bytes, cx))
                         .await
                 }
-                (ExportAction::Clipboard, Ok(image)) => {
+                (ExportDestination::Clipboard, Ok(image)) => {
                     let exporter = Arc::clone(&owner);
                     cx.background_executor()
                         .spawn(async move {
@@ -420,18 +620,34 @@ impl WindowSlotFactory for CaptureWindowFactory {
     }
     fn open_with_context(
         &self,
-        _payload: Option<&str>,
+        payload: Option<&str>,
         context: &WindowSlotContext,
         cx: &mut App,
     ) -> Result<()> {
-        if self.command_id == CMD_CAPTURE_START {
-            self.windows.start(context, cx)
-        } else {
-            Err(NianlaiError::InvalidInput("无法识别截图命令".into()))
+        match self.command_id {
+            CMD_CAPTURE_START => self.windows.start(context, cx),
+            CMD_CAPTURE_PIN => {
+                self.windows.pin_selection(cx);
+                Ok(())
+            }
+            CMD_CAPTURE_PIN_IMAGE => {
+                let path = payload
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| NianlaiError::InvalidInput("贴图需要图片文件路径".into()))?;
+                self.windows.pin_image(PathBuf::from(path), context, cx)
+            }
+            _ => Err(NianlaiError::InvalidInput("无法识别截图命令".into())),
         }
     }
+    fn requires_payload(&self) -> bool {
+        self.command_id == CMD_CAPTURE_PIN_IMAGE
+    }
     fn close_window(&self, cx: &mut App) {
-        self.windows.close_overlay(None, cx);
+        match self.command_id {
+            CMD_CAPTURE_START => self.windows.close_overlay(None, cx),
+            CMD_CAPTURE_PIN | CMD_CAPTURE_PIN_IMAGE => self.windows.close_pins(cx),
+            _ => {}
+        }
     }
 }
 
@@ -494,6 +710,47 @@ mod tests {
         };
         let frame = ScreenFrame::new(monitor, vec![255; 64 * 48 * 4]).unwrap();
         ScreenSnapshot::new(vec![frame], ScreenPoint { x: 0, y: 0 }).unwrap()
+    }
+
+    #[test]
+    fn pin_lifecycle_cancels_old_generation() {
+        let mut pins = super::PinState::<u32>::default();
+        let first = pins.start();
+        let second = pins.start();
+        assert!(pins.open(first, 101));
+        assert!(pins.open(second, 102));
+        pins.remove(first);
+        assert_eq!(pins.windows.values().copied().collect::<Vec<_>>(), [102]);
+
+        let late = pins.start();
+        assert_eq!(pins.close_all().collect::<Vec<_>>(), [102]);
+        assert!(pins.windows.is_empty());
+        let fresh = pins.start();
+        assert!(!pins.open(late, 103));
+        assert!(pins.open(fresh, 104));
+        assert_eq!(pins.windows.values().copied().collect::<Vec<_>>(), [104]);
+    }
+
+    #[test]
+    fn selection_pin_failure_keeps_editor() {
+        let mut edit = OverlayEdit::default();
+        let mut pins = super::PinState::<u32>::default();
+        assert!(edit.begin_export(1).is_none());
+        assert!(pins.windows.is_empty());
+
+        let selection = desktop().frames()[0].monitor().bounds;
+        edit.set_selection(selection, 1);
+        assert!(edit.begin_export(2).is_some());
+        assert_eq!(
+            edit.finish_export(2, Err(NianlaiError::Platform("cannot create a pin".into()))),
+            ExportResult::KeepOpen
+        );
+        assert_eq!(edit.editor().unwrap().selection(), selection);
+        assert!(edit.begin_export(3).is_some());
+        let pin = pins.start();
+        assert!(pins.open(pin, 101));
+        assert_eq!(edit.finish_export(3, Ok(true)), ExportResult::Close);
+        assert_eq!(pins.windows.values().copied().collect::<Vec<_>>(), [101]);
     }
 
     #[test]

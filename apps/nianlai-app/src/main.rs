@@ -1024,6 +1024,101 @@ mod tests {
     }
 
     #[test]
+    fn capture_builtin_contributions() {
+        use nianlai_ext_sdk::{FileCategory, FileEntry, Permission};
+
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(
+            SqliteAppStorage::open(AppDataPaths {
+                mode: RunMode::Custom,
+                scope: StorageScope::User,
+                root: dir.path().to_path_buf(),
+            })
+            .unwrap(),
+        );
+        let mut manager = ExtensionManager::new(storage, EventBus::new());
+        manager.set_screen_capture_backend(Arc::new(SmokeScreenCapture));
+        let mut ui = UiContributionRegistry::new();
+        registry::register_builtin_extensions(&mut manager, &mut ui, Arc::new(|_, _| Ok(())))
+            .unwrap();
+        manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        let capture = manager
+            .list_statuses()
+            .into_iter()
+            .find(|entry| entry.manifest.id == "official.capture")
+            .expect("the app registers Capture");
+        assert!(capture.enabled && capture.active);
+        assert_eq!(
+            capture.manifest.permissions,
+            [
+                Permission::ScreenCapture,
+                Permission::ClipboardWrite,
+                Permission::FileRead,
+                Permission::FileOps,
+                Permission::GlobalHotkey,
+            ]
+        );
+        assert!(manager.official_tray_entries().iter().any(|entry| {
+            entry.id == "official.capture.tray" && entry.command_id == "official.capture.start"
+        }));
+        let hotkeys: BTreeMap<_, _> = manager
+            .all_hotkey_slots()
+            .into_iter()
+            .filter(|entry| entry.extension_id == "official.capture")
+            .map(|entry| (entry.command_id, entry.current.display()))
+            .collect();
+        assert_eq!(
+            hotkeys,
+            BTreeMap::from([
+                ("official.capture.pin".into(), "Alt+P".into()),
+                ("official.capture.start".into(), "Alt+A".into()),
+            ])
+        );
+        let image = FileEntry {
+            id: 1,
+            name: "截图.png".into(),
+            path: "C:/截图.png".into(),
+            parent_dir: "C:/".into(),
+            extension: "png".into(),
+            category: FileCategory::Image,
+            size_bytes: 24,
+            modified_ts: 0,
+            is_dir: false,
+            is_hidden: false,
+            is_system: false,
+        };
+        assert!(
+            manager
+                .resolved_context_actions_for(&image)
+                .2
+                .iter()
+                .any(|entry| {
+                    entry.action.id == "official.capture.pin_image_action"
+                        && entry.action.command_id == "official.capture.pin_image"
+                })
+        );
+        assert_eq!(
+            ui.window_commands_for("official.capture"),
+            [
+                "official.capture.pin",
+                "official.capture.pin_image",
+                "official.capture.start"
+            ]
+        );
+        assert!(
+            ui.window_factory_for("official.capture.pin_image")
+                .unwrap()
+                .requires_payload()
+        );
+        assert!(
+            !ui.window_factory_for("official.capture.pin")
+                .unwrap()
+                .requires_payload()
+        );
+    }
+
+    #[test]
     fn registry_registers_builtin_modules_and_routes_callbacks() {
         use nianlai_ext_calc::EXT_CALC_ID;
         use nianlai_ext_clipboard::{

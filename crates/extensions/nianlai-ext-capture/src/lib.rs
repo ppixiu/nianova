@@ -17,6 +17,8 @@ mod editor;
 #[cfg(feature = "ui-gpui")]
 mod overlay;
 #[cfg(feature = "ui-gpui")]
+mod pin;
+#[cfg(feature = "ui-gpui")]
 pub mod ui;
 
 pub use compose::{

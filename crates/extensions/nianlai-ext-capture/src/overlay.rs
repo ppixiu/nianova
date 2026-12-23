@@ -18,16 +18,17 @@ use image::{Frame, RgbaImage};
 use nianlai_ext_sdk::{
     NianlaiError, Result, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
 };
+use nianlai_ui_sdk::WindowSlotContext;
 use nianlai_ui_sdk::design::{design_tokens, ghost_button, primary_button, tonal_button};
 use parking_lot::Mutex;
 
 use crate::compose::render_annotations;
 use crate::editor::{bottom_edge, from_edges, intersection, right_edge};
-use crate::ui::{CaptureWindows, ExportAction, ExportResult, dpi_scale, point_in_desktop};
+use crate::ui::{CaptureWindows, ExportDestination, ExportResult, dpi_scale, point_in_desktop};
 use crate::{Annotation, CaptureRuntime, Editor, selection_from_drag};
 
 const TILE_EDGE: usize = 2048;
-const TOOLBAR_WIDTH: f32 = 424.0;
+const TOOLBAR_WIDTH: f32 = 474.0;
 const TOOLBAR_HEIGHT: f32 = 42.0;
 const MAX_EDIT_ANNOTATIONS: usize = 256;
 const MAX_BRUSH_POINTS: usize = 8192;
@@ -36,15 +37,22 @@ pub(crate) struct OverlaySession {
     pub id: u64,
     pub desktop: Arc<ScreenSnapshot>,
     pub runtime: Arc<CaptureRuntime>,
+    pub context: WindowSlotContext,
     pub edit: Mutex<OverlayEdit>,
 }
 
 impl OverlaySession {
-    pub fn new(id: u64, desktop: Arc<ScreenSnapshot>, runtime: Arc<CaptureRuntime>) -> Self {
+    pub fn new(
+        id: u64,
+        desktop: Arc<ScreenSnapshot>,
+        runtime: Arc<CaptureRuntime>,
+        context: WindowSlotContext,
+    ) -> Self {
         Self {
             id,
             desktop,
             runtime,
+            context,
             edit: Mutex::new(OverlayEdit::default()),
         }
     }
@@ -128,8 +136,8 @@ impl OverlaySession {
 
 #[derive(Clone)]
 pub(crate) struct PlacedImage {
-    bounds: ScreenRect,
-    image: Arc<RenderImage>,
+    pub bounds: ScreenRect,
+    pub image: Arc<RenderImage>,
 }
 
 pub(crate) fn display_images(bounds: ScreenRect, rgba: &[u8]) -> Result<Vec<PlacedImage>> {
@@ -237,7 +245,7 @@ pub(crate) struct OverlayEdit {
     tool: Tool,
     drag: Option<Drag>,
     text_at: Option<(u64, ScreenPoint)>,
-    toolbar_monitor: u64,
+    pub(crate) toolbar_monitor: u64,
     busy: Option<u64>,
     feedback: Option<String>,
     redo_depth: usize,
@@ -735,12 +743,19 @@ impl OverlayView {
         let copy = ghost_button("capture-copy", "复制", cx)
             .small()
             .disabled(mute)
-            .on_click(cx.listener(|this, _, _, cx| this.owner.export(ExportAction::Clipboard, cx)));
+            .on_click(
+                cx.listener(|this, _, _, cx| this.owner.export(ExportDestination::Clipboard, cx)),
+            );
         let save = primary_button("capture-save", "保存", cx)
             .small()
             .accessibility_label("保存")
             .disabled(mute)
-            .on_click(cx.listener(|this, _, _, cx| this.owner.export(ExportAction::Save, cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.owner.export(ExportDestination::Save, cx)));
+        let pin = ghost_button("capture-pin", "贴图", cx)
+            .small()
+            .accessibility_label("贴图")
+            .disabled(mute)
+            .on_click(cx.listener(|this, _, _, cx| this.owner.pin_selection(cx)));
         let cancel = ghost_button("capture-cancel", "取消", cx).small().on_click(
             cx.listener(|this, _, _, cx| this.owner.close_overlay(Some(this.session.id), cx)),
         );
@@ -768,7 +783,7 @@ impl OverlayView {
                     .flex_wrap()
                     .gap(px(1.0))
                     .children(buttons)
-                    .children([undo_button, redo_button, copy, save, cancel]),
+                    .children([undo_button, redo_button, copy, save, pin, cancel]),
             )
             .when(typing, |view| {
                 let confirm = primary_button("capture-confirm-text", "确定", cx)

@@ -4793,6 +4793,7 @@ dependencies = [
  "gpui-kit",
  "nianlai-core",
  "nianlai-ext-calc",
+ "nianlai-ext-capture",
  "nianlai-ext-clipboard",
  "nianlai-ext-context-menu",
  "nianlai-ext-preview",

@@ -41,6 +41,7 @@ nianlai-ext-calc = { path = "crates/extensions/nianlai-ext-calc" }
 nianlai-ext-preview = { path = "crates/extensions/nianlai-ext-preview" }
 nianlai-ext-context-menu = { path = "crates/extensions/nianlai-ext-context-menu" }
 nianlai-ext-clipboard = { path = "crates/extensions/nianlai-ext-clipboard" }
+nianlai-ext-capture = { path = "crates/extensions/nianlai-ext-capture" }
 
 # External dependencies
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

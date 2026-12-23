@@ -17,6 +17,7 @@ nianlai-ext-calc = { workspace = true, features = ["ui-gpui"] }
 nianlai-ext-preview = { workspace = true, features = ["ui-gpui"] }
 nianlai-ext-context-menu.workspace = true
 nianlai-ext-clipboard = { workspace = true, features = ["ui-gpui"] }
+nianlai-ext-capture = { workspace = true, features = ["ui-gpui"] }
 anyhow.workspace = true
 async-channel.workspace = true
 parking_lot.workspace = true
