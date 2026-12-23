@@ -4844,6 +4844,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nianlai-ext-capture"
+version = "0.1.2"
+dependencies = [
+ "cosmic-text",
+ "gpui-kit",
+ "image",
+ "nianlai-core",
+ "nianlai-ext-sdk",
+ "nianlai-store",
+ "nianlai-ui-sdk",
+ "parking_lot",
+ "png",
+ "tempfile",
+ "tiny-skia",
+]
+
+[[package]]
 name = "nianlai-ext-clipboard"
 version = "0.1.2"
 dependencies = [

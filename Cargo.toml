@@ -14,6 +14,7 @@ members = [
     "crates/extensions/nianlai-ext-preview",
     "crates/extensions/nianlai-ext-context-menu",
     "crates/extensions/nianlai-ext-clipboard",
+    "crates/extensions/nianlai-ext-capture",
     "apps/nianlai-app",
     "apps/nianlai-indexd",
     "apps/nianlai-installer",

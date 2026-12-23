@@ -1,0 +1,207 @@
+//! Screenshot and desktop image pinning extension.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use nianlai_ext_sdk::{
+    ActionGroup, CommandContribution, CommandHandler, ContextActionContribution, EXT_API_VERSION,
+    ExtensionHost, ExtensionKind, ExtensionManifest, FilePredicate, HostClipboard, HostFileReader,
+    HostNotifier, HostScreenCapture, HotkeyContribution, HotkeySpec, NianlaiExtension, Permission,
+    Result, TrayEntryContribution,
+};
+use parking_lot::RwLock;
+
+mod compose;
+mod editor;
+
+pub use compose::{
+    AnnotationLayer, CaptureImage, compose_png, load_image_png, render_annotation_layer,
+};
+pub use editor::{Annotation, Editor, selection_from_drag};
+
+pub const EXT_CAPTURE_ID: &str = "official.capture";
+pub const CMD_CAPTURE_START: &str = "official.capture.start";
+pub const CMD_CAPTURE_PIN: &str = "official.capture.pin";
+pub const CMD_CAPTURE_PIN_IMAGE: &str = "official.capture.pin_image";
+pub const HOTKEY_CAPTURE_START: &str = "official.capture.start_hotkey";
+pub const HOTKEY_CAPTURE_PIN: &str = "official.capture.pin_hotkey";
+pub const TRAY_CAPTURE_ENTRY: &str = "official.capture.tray";
+pub const ACTION_CAPTURE_PIN_IMAGE: &str = "official.capture.pin_image_action";
+
+const DISPLAY_NAME: &str = "截图编辑贴图";
+const DEFAULT_START_HOTKEY: &str = "Alt+A";
+const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
+
+/// A capture extension's host capabilities for one activation.
+pub struct CaptureRuntime {
+    active: AtomicBool,
+    pub screen_capture: Arc<dyn HostScreenCapture>,
+    pub clipboard: Arc<dyn HostClipboard>,
+    pub file_reader: Arc<dyn HostFileReader>,
+    pub notifier: Arc<dyn HostNotifier>,
+}
+
+impl CaptureRuntime {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+/// Shared activation state for the window factories contributed by Capture.
+#[derive(Default)]
+pub struct CaptureService {
+    runtime: RwLock<Option<Arc<CaptureRuntime>>>,
+}
+
+impl CaptureService {
+    pub fn runtime(&self) -> Option<Arc<CaptureRuntime>> {
+        self.runtime.read().clone()
+    }
+}
+
+/// The official screenshot editor and desktop image pinning extension.
+pub struct CaptureExtension {
+    manifest: ExtensionManifest,
+    service: Arc<CaptureService>,
+}
+
+impl Default for CaptureExtension {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaptureExtension {
+    pub fn new() -> Self {
+        Self {
+            manifest: ExtensionManifest {
+                id: EXT_CAPTURE_ID.into(),
+                display_name: DISPLAY_NAME.into(),
+                version: "1.0.0".into(),
+                api_version: EXT_API_VERSION,
+                kind: ExtensionKind::OfficialFeature,
+                description: "跨屏截取并标注画面，支持保存、复制与贴图。".into(),
+                icon_key: Some("capture".into()),
+                permissions: vec![
+                    Permission::ScreenCapture,
+                    Permission::ClipboardWrite,
+                    Permission::FileRead,
+                    Permission::FileOps,
+                    Permission::GlobalHotkey,
+                ],
+                can_disable: true,
+                default_enabled: true,
+            },
+            service: Arc::new(CaptureService::default()),
+        }
+    }
+
+    pub fn service(&self) -> Arc<CaptureService> {
+        Arc::clone(&self.service)
+    }
+}
+
+/// The UI host executes the window contribution before falling back to this handler.
+struct CaptureFallbackHandler;
+
+impl CommandHandler for CaptureFallbackHandler {
+    fn execute(&self, _payload: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl NianlaiExtension for CaptureExtension {
+    fn manifest(&self) -> &ExtensionManifest {
+        &self.manifest
+    }
+
+    fn declared_hotkeys(&self) -> Vec<HotkeyContribution> {
+        [
+            (
+                HOTKEY_CAPTURE_START,
+                CMD_CAPTURE_START,
+                DEFAULT_START_HOTKEY,
+                "开始截图",
+            ),
+            (
+                HOTKEY_CAPTURE_PIN,
+                CMD_CAPTURE_PIN,
+                DEFAULT_PIN_HOTKEY,
+                "贴图到桌面",
+            ),
+        ]
+        .into_iter()
+        .map(|(id, command, key, description)| HotkeyContribution {
+            id: id.into(),
+            command_id: command.into(),
+            default_hotkey: HotkeySpec::parse(key).expect("capture default hotkeys are valid"),
+            description: description.into(),
+        })
+        .collect()
+    }
+
+    fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
+        let screen_capture = host.screen_capture()?;
+        let clipboard = host.clipboard()?;
+        let file_reader = host.file_reader()?;
+        let notifier = host.notifier();
+
+        for (id, title, description) in [
+            (CMD_CAPTURE_START, "开始截图", "选取、标注或导出桌面区域"),
+            (CMD_CAPTURE_PIN, "贴图到桌面", "把截图选区贴在桌面上"),
+            (CMD_CAPTURE_PIN_IMAGE, "贴图到桌面", "将图片文件贴在桌面上"),
+        ] {
+            host.register_command(CommandContribution {
+                id: id.into(),
+                title: title.into(),
+                description: description.into(),
+                handler: Arc::new(CaptureFallbackHandler),
+            })?;
+        }
+        host.register_context_action(ContextActionContribution {
+            id: ACTION_CAPTURE_PIN_IMAGE.into(),
+            command_id: CMD_CAPTURE_PIN_IMAGE.into(),
+            label: "贴图到桌面".into(),
+            group: ActionGroup::Advanced,
+            source_name: DISPLAY_NAME.into(),
+            predicate: FilePredicate::Extensions(
+                IMAGE_EXTENSIONS
+                    .iter()
+                    .map(|extension| (*extension).into())
+                    .collect(),
+            ),
+            order: 30,
+        })?;
+        host.register_tray_entry(TrayEntryContribution {
+            id: TRAY_CAPTURE_ENTRY.into(),
+            command_id: CMD_CAPTURE_START.into(),
+            label: "截图".into(),
+            hotkey_hint: Some(DEFAULT_START_HOTKEY.into()),
+            order: 20,
+        })?;
+        for hotkey in self.declared_hotkeys() {
+            host.register_hotkey(hotkey)?;
+        }
+
+        *self.service.runtime.write() = Some(Arc::new(CaptureRuntime {
+            active: AtomicBool::new(true),
+            screen_capture,
+            clipboard,
+            file_reader,
+            notifier,
+        }));
+        Ok(())
+    }
+
+    fn deactivate(&self, _host: &mut dyn ExtensionHost) {
+        let mut runtime = self.service.runtime.write();
+        if let Some(active) = runtime.as_ref() {
+            active.active.store(false, Ordering::Release);
+        }
+        *runtime = None;
+    }
+}
+
+#[cfg(test)]
+mod tests;

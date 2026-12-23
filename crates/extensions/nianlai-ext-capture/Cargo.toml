@@ -1,0 +1,24 @@
+[package]
+name = "nianlai-ext-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ui-gpui = ["dep:gpui-kit", "dep:nianlai-ui-sdk"]
+
+[dependencies]
+nianlai-ext-sdk.workspace = true
+parking_lot.workspace = true
+image.workspace = true
+png = "0.18.1"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
+gpui-kit = { workspace = true, optional = true }
+nianlai-ui-sdk = { workspace = true, optional = true }
+
+[dev-dependencies]
+nianlai-core.workspace = true
+nianlai-store.workspace = true
+tempfile.workspace = true
