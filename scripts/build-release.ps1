@@ -1,7 +1,7 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Build and package Nianlai (拈来) Windows release artifacts.
+    Build and package Nianova Windows release artifacts.
 .DESCRIPTION
     Reads the workspace version from Cargo.toml, optionally runs workspace tests,
     builds release binaries, stages and packages portable and/or installed
@@ -179,23 +179,23 @@ function New-PortableReadmeContent {
     )
 
     $lines = @(
-        "拈来 (Nianlai) v$Version 便携版使用说明",
+        "Nianova v$Version 便携版使用说明",
         "========================================",
         "",
         "1. 启动方式",
-        "   双击 nianlai-app.exe 即可启动程序。",
+        "   双击 nianova-app.exe 即可启动程序。",
         "",
         "2. 数据存储",
         "   本便携版已包含 portable 标记文件，所有配置与数据均保存在当前目录下的",
-        "   nianlai-data\ 文件夹中。请勿删除 portable 标记文件。",
+        "   nianova-data\ 文件夹中。请勿删除 portable 标记文件。",
         "",
         "3. 迁移与备份",
         "   移动、复制或备份整个文件夹即可完整保留所有配置、历史记录与数据。",
         "",
         "4. 索引服务说明",
-        "   便携模式不会自动安装或注册提权的 nianlai-indexd Windows 索引服务。",
+        "   便携模式不会自动安装或注册提权的 nianova-indexd Windows 索引服务。",
         "   若系统未安装该服务，程序会自动回退至目录索引模式运行。",
-        "   nianlai-indexd.exe 仅在需要独立索引服务时使用。"
+        "   nianova-indexd.exe 仅在需要独立索引服务时使用。"
     )
     return ($lines -join "`r`n") + "`r`n"
 }
@@ -207,16 +207,16 @@ function New-InstalledReadmeContent {
     )
 
     $lines = @(
-        "拈来 (Nianlai) v$Version 安装版使用说明",
+        "Nianova v$Version 安装版使用说明",
         "========================================",
         "",
         "1. 程序组成",
-        "   - nianlai-app.exe    ：主程序（普通权限，常驻系统托盘）",
-        "   - nianlai-indexd.exe ：独立文件索引服务（可选提权运行）",
+        "   - nianova-app.exe    ：主程序（普通权限，常驻系统托盘）",
+        "   - nianova-indexd.exe ：独立文件索引服务（可选提权运行）",
         "",
         "2. 数据存储",
-        "   安装版用户数据默认保存在：%LOCALAPPDATA%\nookloom\nianlai",
-        "   索引服务系统级数据保存在：%ProgramData%\nookloom\nianlai",
+        "   安装版用户数据默认保存在：%LOCALAPPDATA%\nookloom\nianova",
+        "   索引服务系统级数据保存在：%ProgramData%\nookloom\nianova",
         "",
         "3. 卸载方式",
         "   可通过 Windows「设置 -> 应用」（已安装的应用）卸载，",
@@ -263,7 +263,7 @@ $releaseDir = Join-Path $targetRoot 'release'
 $stagingRoot = Join-Path $outRoot '_staging'
 $artifacts = @()
 
-Write-Host "Nianlai Windows Release Build"
+Write-Host "Nianova Windows Release Build"
 Write-Host "  Repo Root : $repoRoot"
 Write-Host "  Version   : $version"
 Write-Host "  Target    : $Target"
@@ -290,23 +290,23 @@ try {
         Write-Host '>>> Skipping workspace tests (-SkipTests).'
     }
 
-    $buildArgs = @('build', '--release', '--locked', '-p', 'nianlai-app', '-p', 'nianlai-indexd')
+    $buildArgs = @('build', '--release', '--locked', '-p', 'nianova-app', '-p', 'nianova-indexd')
     if ($buildInstalled) {
-        $buildArgs += @('-p', 'nianlai-installer')
+        $buildArgs += @('-p', 'nianova-installer')
     }
     if ($Offline) {
         $buildArgs += '--offline'
     }
     Invoke-External -FilePath 'cargo' -Arguments $buildArgs -Description 'Building release binaries'
 
-    $appExe = Join-Path $releaseDir 'nianlai-app.exe'
-    $indexdExe = Join-Path $releaseDir 'nianlai-indexd.exe'
-    Assert-FileExists -Path $appExe -Label 'release binary nianlai-app.exe'
-    Assert-FileExists -Path $indexdExe -Label 'release binary nianlai-indexd.exe'
+    $appExe = Join-Path $releaseDir 'nianova-app.exe'
+    $indexdExe = Join-Path $releaseDir 'nianova-indexd.exe'
+    Assert-FileExists -Path $appExe -Label 'release binary nianova-app.exe'
+    Assert-FileExists -Path $indexdExe -Label 'release binary nianova-indexd.exe'
 
-    $installerExe = Join-Path $releaseDir 'nianlai-installer.exe'
+    $installerExe = Join-Path $releaseDir 'nianova-installer.exe'
     if ($buildInstalled) {
-        Assert-FileExists -Path $installerExe -Label 'release binary nianlai-installer.exe'
+        Assert-FileExists -Path $installerExe -Label 'release binary nianova-installer.exe'
     }
 
     if (-not (Test-Path -LiteralPath $outRoot -PathType Container)) {
@@ -318,7 +318,7 @@ try {
     Remove-FileIfExists -Path $checksumPath
 
     if ($buildPortable) {
-        $portableName = "nianlai-$version-x64-portable"
+        $portableName = "nianova-$version-x64-portable"
         $portableDir = Join-Path $outRoot $portableName
         $portableZip = Join-Path $outRoot "$portableName.zip"
 
@@ -326,8 +326,8 @@ try {
         Write-Host ">>> Staging Portable Edition: $portableDir"
         Reset-Directory -Path $portableDir
 
-        Copy-Item -LiteralPath $appExe -Destination (Join-Path $portableDir 'nianlai-app.exe') -Force
-        Copy-Item -LiteralPath $indexdExe -Destination (Join-Path $portableDir 'nianlai-indexd.exe') -Force
+        Copy-Item -LiteralPath $appExe -Destination (Join-Path $portableDir 'nianova-app.exe') -Force
+        Copy-Item -LiteralPath $indexdExe -Destination (Join-Path $portableDir 'nianova-indexd.exe') -Force
 
         $portableMarker = Join-Path $portableDir 'portable'
         [System.IO.File]::WriteAllBytes($portableMarker, [byte[]]@())
@@ -344,14 +344,14 @@ try {
 
     if ($buildInstalled) {
         $installedStagingDir = Join-Path $stagingRoot 'installed'
-        $setupExe = Join-Path $outRoot "nianlai-$version-x64-setup.exe"
+        $setupExe = Join-Path $outRoot "nianova-$version-x64-setup.exe"
 
         Write-Host ""
         Write-Host ">>> Staging Installed Edition: $installedStagingDir"
         Reset-Directory -Path $installedStagingDir
 
-        Copy-Item -LiteralPath $appExe -Destination (Join-Path $installedStagingDir 'nianlai-app.exe') -Force
-        Copy-Item -LiteralPath $indexdExe -Destination (Join-Path $installedStagingDir 'nianlai-indexd.exe') -Force
+        Copy-Item -LiteralPath $appExe -Destination (Join-Path $installedStagingDir 'nianova-app.exe') -Force
+        Copy-Item -LiteralPath $indexdExe -Destination (Join-Path $installedStagingDir 'nianova-indexd.exe') -Force
 
         $installedReadme = Join-Path $installedStagingDir 'README.txt'
         Write-Utf8NoBom -Path $installedReadme -Content (New-InstalledReadmeContent -Version $version)

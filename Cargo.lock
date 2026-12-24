@@ -4785,24 +4785,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
-name = "nianlai-app"
+name = "nianova-app"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "gpui-kit",
- "nianlai-core",
- "nianlai-ext-calc",
- "nianlai-ext-capture",
- "nianlai-ext-clipboard",
- "nianlai-ext-context-menu",
- "nianlai-ext-preview",
- "nianlai-ext-sdk",
- "nianlai-index",
- "nianlai-platform",
- "nianlai-store",
- "nianlai-ui",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-ext-calc",
+ "nianova-ext-capture",
+ "nianova-ext-clipboard",
+ "nianova-ext-context-menu",
+ "nianova-ext-preview",
+ "nianova-ext-sdk",
+ "nianova-index",
+ "nianova-platform",
+ "nianova-store",
+ "nianova-ui",
+ "nianova-ui-sdk",
  "parking_lot",
  "tempfile",
  "tracing",
@@ -4810,12 +4810,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-core"
+name = "nianova-core"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "nianlai-ext-sdk",
- "nianlai-store",
+ "nianova-ext-sdk",
+ "nianova-store",
  "parking_lot",
  "serde",
  "serde_json",
@@ -4825,37 +4825,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-design"
+name = "nianova-design"
 version = "0.2.0"
 dependencies = [
  "gpui-kit",
 ]
 
 [[package]]
-name = "nianlai-ext-calc"
+name = "nianova-ext-calc"
 version = "0.2.0"
 dependencies = [
  "gpui-kit",
- "nianlai-core",
- "nianlai-ext-sdk",
- "nianlai-store",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-ext-sdk",
+ "nianova-store",
+ "nianova-ui-sdk",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "nianlai-ext-capture"
+name = "nianova-ext-capture"
 version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "gpui-kit",
  "image",
  "moxcms",
- "nianlai-core",
- "nianlai-ext-sdk",
- "nianlai-store",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-ext-sdk",
+ "nianova-store",
+ "nianova-ui-sdk",
  "parking_lot",
  "png",
  "serde_json",
@@ -4864,16 +4864,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-ext-clipboard"
+name = "nianova-ext-clipboard"
 version = "0.2.0"
 dependencies = [
  "chrono",
  "gpui-kit",
  "image",
- "nianlai-core",
- "nianlai-ext-sdk",
- "nianlai-store",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-ext-sdk",
+ "nianova-store",
+ "nianova-ui-sdk",
  "parking_lot",
  "serde",
  "serde_json",
@@ -4883,31 +4883,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-ext-context-menu"
+name = "nianova-ext-context-menu"
 version = "0.2.0"
 dependencies = [
- "nianlai-core",
- "nianlai-ext-sdk",
- "nianlai-store",
+ "nianova-core",
+ "nianova-ext-sdk",
+ "nianova-store",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "nianlai-ext-preview"
+name = "nianova-ext-preview"
 version = "0.2.0"
 dependencies = [
  "gpui-kit",
- "nianlai-core",
- "nianlai-ext-sdk",
- "nianlai-store",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-ext-sdk",
+ "nianova-store",
+ "nianova-ui-sdk",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "nianlai-ext-sdk"
+name = "nianova-ext-sdk"
 version = "0.2.0"
 dependencies = [
  "serde",
@@ -4916,14 +4916,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-index"
+name = "nianova-index"
 version = "0.2.0"
 dependencies = [
  "globset",
  "ib-pinyin",
- "nianlai-ext-sdk",
- "nianlai-ipc",
- "nianlai-platform",
+ "nianova-ext-sdk",
+ "nianova-ipc",
+ "nianova-platform",
  "notify",
  "nucleo-matcher",
  "parking_lot",
@@ -4937,15 +4937,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-indexd"
+name = "nianova-indexd"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "nianlai-ext-sdk",
- "nianlai-index",
- "nianlai-ipc",
- "nianlai-platform",
- "nianlai-store",
+ "nianova-ext-sdk",
+ "nianova-index",
+ "nianova-ipc",
+ "nianova-platform",
+ "nianova-store",
  "parking_lot",
  "tempfile",
  "tracing",
@@ -4954,7 +4954,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-installer"
+name = "nianova-installer"
 version = "0.2.0"
 dependencies = [
  "anyhow",
@@ -4962,8 +4962,8 @@ dependencies = [
  "dirs 7.0.0",
  "flate2",
  "gpui-kit",
- "nianlai-design",
- "nianlai-ext-sdk",
+ "nianova-design",
+ "nianova-ext-sdk",
  "parking_lot",
  "postcard",
  "raw-window-handle",
@@ -4975,17 +4975,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-ipc"
+name = "nianova-ipc"
 version = "0.2.0"
 dependencies = [
- "nianlai-ext-sdk",
+ "nianova-ext-sdk",
  "postcard",
  "serde",
  "thiserror 2.0.21",
 ]
 
 [[package]]
-name = "nianlai-platform"
+name = "nianova-platform"
 version = "0.2.0"
 dependencies = [
  "async-channel",
@@ -4994,7 +4994,7 @@ dependencies = [
  "global-hotkey",
  "half",
  "image",
- "nianlai-ext-sdk",
+ "nianova-ext-sdk",
  "raw-window-handle",
  "tempfile",
  "tray-icon",
@@ -5003,11 +5003,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-store"
+name = "nianova-store"
 version = "0.2.0"
 dependencies = [
  "chrono",
- "nianlai-ext-sdk",
+ "nianova-ext-sdk",
  "parking_lot",
  "rusqlite",
  "serde",
@@ -5018,20 +5018,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-ui"
+name = "nianova-ui"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "chrono",
  "gpui-kit",
- "nianlai-core",
- "nianlai-design",
- "nianlai-ext-sdk",
- "nianlai-index",
- "nianlai-platform",
- "nianlai-store",
- "nianlai-ui-sdk",
+ "nianova-core",
+ "nianova-design",
+ "nianova-ext-sdk",
+ "nianova-index",
+ "nianova-platform",
+ "nianova-store",
+ "nianova-ui-sdk",
  "parking_lot",
  "serde_json",
  "tempfile",
@@ -5039,12 +5039,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "nianlai-ui-sdk"
+name = "nianova-ui-sdk"
 version = "0.2.0"
 dependencies = [
  "gpui-kit",
- "nianlai-design",
- "nianlai-ext-sdk",
+ "nianova-design",
+ "nianova-ext-sdk",
 ]
 
 [[package]]

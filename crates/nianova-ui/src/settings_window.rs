@@ -1,0 +1,2032 @@
+//! Standalone 6-tab settings window coexisting with the search window.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
+    input::{Input, InputState},
+    label::Label,
+    searchable_list::SearchableVec,
+    select::{Select, SelectEvent, SelectState},
+    switch::Switch,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use nianova_core::{
+    DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT,
+    MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
+};
+use nianova_ext_sdk::ContextMenuPolicy;
+use nianova_index::{
+    ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
+    preset_rule_packs,
+};
+use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
+
+use crate::assets::{
+    image_source_from_png_bytes, nianova_icon_source, nianova_mascot_source, theme_preview_colors,
+};
+use crate::design::{
+    chip, design_tokens, empty_state, ghost_button, nav_item, primary_button, scroll_area,
+    secondary_button, section_header, separator, status_badge, surface_card, tonal_button,
+};
+use crate::format::{
+    exclusion_rule_kind_label, format_bytes, is_valid_global_hotkey, keystroke_to_hotkey_spec,
+    truncate_middle_path,
+};
+use crate::runtime::{
+    HOTKEY_OCCUPIED_STATUS_MSG, SettingsTab, UiController, load_exclusion_config,
+};
+use crate::settings_features::FeatureSubPage;
+
+pub(crate) const SYSTEM_FONT_LABEL: &str = "跟随系统默认";
+const PREFERRED_FONTS: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Segoe UI",
+];
+
+pub(crate) fn build_font_options(installed: Vec<String>) -> Vec<SharedString> {
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    seen.insert(SYSTEM_FONT_LABEL.to_lowercase());
+
+    for raw in installed {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('.') {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            unique.push(trimmed.to_owned());
+        }
+    }
+
+    let mut options = Vec::with_capacity(unique.len() + 1);
+    options.push(SharedString::from(SYSTEM_FONT_LABEL));
+
+    let mut used = vec![false; unique.len()];
+    for &preferred in PREFERRED_FONTS {
+        let pref_key = preferred.to_lowercase();
+        if let Some((idx, name)) = unique
+            .iter()
+            .enumerate()
+            .find(|(i, n)| !used[*i] && n.to_lowercase() == pref_key)
+        {
+            used[idx] = true;
+            options.push(SharedString::from(name.clone()));
+        }
+    }
+
+    let mut rest: Vec<String> = unique
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, n)| (!used[i]).then_some(n))
+        .collect();
+    rest.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    options.extend(rest.into_iter().map(SharedString::from));
+    options
+}
+
+/// Standard desktop settings window with 6 navigation sections.
+pub struct SettingsView {
+    pub(crate) controller: UiController,
+    active_tab: SettingsTab,
+    pub(crate) active_feature_page: Option<FeatureSubPage>,
+    pub(crate) active_plugin_id: Option<String>,
+    pub(crate) plugin_icon_cache: HashMap<String, Option<ImageSource>>,
+    window_focus: FocusHandle,
+    // General typography state
+    font_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    // Indexing draft state
+    draft_roots: Vec<String>,
+    root_input: Entity<InputState>,
+    preset_pack_names: Vec<String>,
+    draft_exclusions: ExclusionConfig,
+    new_rule_kind: ExclusionRuleKind,
+    new_rule_input: Entity<InputState>,
+    max_size_mb_input: Entity<InputState>,
+    next_rule_seq: u64,
+    // Shared inline hotkey capture state
+    pub(crate) capturing_hotkey_id: Option<String>,
+    // Feedback line (message, is_error)
+    feedback: Option<(String, bool)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn collect_preset_pack_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for rule in preset_rule_packs() {
+        if let Some(pack) = rule.source_pack
+            && !names.contains(&pack)
+        {
+            names.push(pack);
+        }
+    }
+    names
+}
+
+impl SettingsView {
+    pub fn new(
+        controller: UiController,
+        initial_tab: SettingsTab,
+        initial_target_phys: PhysRect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
+            PlatformWindow::set_window_icon_from_exe(hwnd);
+            cx.spawn(async move |_, _| {
+                let _ =
+                    PlatformWindow::set_window_bounds_phys_exact(hwnd, initial_target_phys, false);
+            })
+            .detach();
+        }
+        let draft_roots = controller.services().settings.read().index_roots.clone();
+        let draft_exclusions = {
+            let settings = controller.services().settings.read();
+            load_exclusion_config(controller.services().storage.as_ref(), &settings)
+        };
+        let preset_pack_names = collect_preset_pack_names();
+        let max_size_str = draft_exclusions
+            .max_file_size_bytes
+            .map(|b| (b / (1024 * 1024)).max(1).to_string())
+            .unwrap_or_default();
+
+        let root_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("例如：D:\\Work 或 C:\\Users\\..."));
+        let new_rule_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("目录路径、通配符或扩展名（如 *.log）")
+        });
+        let max_size_mb_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("留空表示不限制");
+            if !max_size_str.is_empty() {
+                st.set_value(max_size_str, window, cx);
+            }
+            st
+        });
+
+        let window_focus = cx.focus_handle();
+
+        let font_options = build_font_options(cx.text_system().all_font_names());
+        let saved_font_family = controller.services().settings.read().font_family.clone();
+        let selected_font_idx = saved_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|target| {
+                let target_key = target.to_lowercase();
+                font_options
+                    .iter()
+                    .position(|opt| opt.to_lowercase() == target_key)
+            })
+            .unwrap_or(0);
+        let font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(font_options),
+                Some(IndexPath::default().row(selected_font_idx)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+
+        let font_sub = cx.subscribe(
+            &font_select,
+            |this, _, ev: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(value) = ev;
+                let next_family = value
+                    .as_ref()
+                    .map(|v| v.as_ref())
+                    .filter(|s| *s != SYSTEM_FONT_LABEL && !s.trim().is_empty())
+                    .map(str::to_owned);
+                let (font_size, ui_scale_percent) = {
+                    let s = this.controller.services().settings.read();
+                    (s.font_size, s.ui_scale_percent)
+                };
+                match this.controller.set_typography(
+                    next_family.clone(),
+                    font_size,
+                    ui_scale_percent,
+                    cx,
+                ) {
+                    Ok(()) => {
+                        let label = next_family.as_deref().unwrap_or(SYSTEM_FONT_LABEL);
+                        this.set_feedback(format!("界面字体已切换为：{label}"), false);
+                    }
+                    Err(err) => this.set_feedback(err.to_string(), true),
+                }
+                cx.notify();
+            },
+        );
+
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.capturing_hotkey_id.is_some() {
+                if this.cancel_hotkey_capture(cx) {
+                    this.set_feedback("窗口失焦，已取消快捷键录制并恢复原键位", false);
+                }
+                cx.notify();
+            }
+        });
+
+        let plugin_icon_cache = {
+            let mgr = controller.services().ext_manager.read();
+            mgr.list_statuses()
+                .into_iter()
+                .map(|status| {
+                    let id = status.manifest.id;
+                    let source = mgr
+                        .plugin_icon_png(&id)
+                        .map(|bytes| image_source_from_png_bytes(&bytes));
+                    (id, source)
+                })
+                .collect()
+        };
+
+        Self {
+            controller,
+            active_tab: initial_tab,
+            active_feature_page: None,
+            active_plugin_id: None,
+            plugin_icon_cache,
+            window_focus,
+            font_select,
+            draft_roots,
+            root_input,
+            preset_pack_names,
+            draft_exclusions,
+            new_rule_kind: ExclusionRuleKind::GlobPattern,
+            new_rule_input,
+            max_size_mb_input,
+            next_rule_seq: 1,
+            capturing_hotkey_id: None,
+            feedback: None,
+            _subscriptions: vec![font_sub, activation_sub],
+        }
+    }
+
+    pub(crate) fn begin_hotkey_capture(
+        &mut self,
+        binding_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.begin_hotkey_capture();
+        self.capturing_hotkey_id = Some(binding_id);
+        self.window_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_hotkey_capture(&mut self, cx: &mut Context<Self>) -> bool {
+        self.capturing_hotkey_id = None;
+        let failures = self.controller.end_hotkey_capture();
+        if failures.is_empty() {
+            true
+        } else {
+            self.set_feedback(
+                format!("有 {} 项快捷键被占用，未能恢复", failures.len()),
+                true,
+            );
+            self.controller
+                .set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+            false
+        }
+    }
+
+    pub(crate) fn reset_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture(cx);
+        match self.controller.reset_hotkey_to_default(binding_id, cx) {
+            Ok(()) => self.set_feedback("快捷键已恢复默认", false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_hotkey(&mut self, binding_id: &str, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture(cx);
+        match self.controller.retry_register_hotkey(binding_id, cx) {
+            Ok(()) => self.set_feedback("快捷键已重新注册", false),
+            Err(err) => self.set_feedback(format!("重试失败：{err}"), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_all_failed_hotkeys(&mut self, cx: &mut Context<Self>) {
+        self.cancel_hotkey_capture(cx);
+        let failures = self.controller.retry_all_failed_hotkeys(cx);
+        if failures.is_empty() {
+            self.set_feedback("全部快捷键已重新注册", false);
+        } else {
+            self.set_feedback(format!("仍有 {} 项快捷键被占用", failures.len()), true);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_feature_overview(&mut self, cx: &mut Context<Self>) {
+        self.active_feature_page = None;
+        self.feedback = None;
+        self.cancel_hotkey_capture(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_feature_page(&mut self, page: FeatureSubPage, cx: &mut Context<Self>) {
+        self.active_feature_page = Some(page);
+        self.feedback = None;
+        self.cancel_hotkey_capture(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_plugins_list(&mut self, cx: &mut Context<Self>) {
+        self.active_plugin_id = None;
+        self.feedback = None;
+        self.cancel_hotkey_capture(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_plugin_detail(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        self.active_plugin_id = Some(plugin_id);
+        self.feedback = None;
+        self.cancel_hotkey_capture(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_plugin(
+        &mut self,
+        ext_id: &str,
+        display_name: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !enabled {
+            self.cancel_hotkey_capture(cx);
+        }
+        match self.controller.set_extension_enabled(ext_id, enabled, cx) {
+            Ok(()) => self.set_feedback(
+                format!("{display_name}已{}", if enabled { "启用" } else { "停用" }),
+                false,
+            ),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_context_menu_policy(
+        &mut self,
+        policy: ContextMenuPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.save_context_menu_policy(policy, cx) {
+            Ok(()) => self.set_feedback("右键菜单配置已保存", false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_preview_route(
+        &mut self,
+        ext: &str,
+        provider_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.set_preview_route(ext, provider_id, cx) {
+            Ok(()) => self.set_feedback(format!(".{ext} 预览默认方案已更新"), false),
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        self.active_feature_page = None;
+        self.active_plugin_id = None;
+        self.feedback = None;
+        self.cancel_hotkey_capture(cx);
+        cx.notify();
+    }
+
+    /// Triggers a repaint so live index statistics update immediately.
+    pub fn refresh_index_status(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    pub(crate) fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.feedback = Some((msg.into(), is_error));
+    }
+
+    fn header_title(&self) -> &'static str {
+        match (
+            self.active_tab,
+            self.active_feature_page,
+            &self.active_plugin_id,
+        ) {
+            (SettingsTab::Features, Some(FeatureSubPage::Hotkeys), _) => "功能 · 快捷键",
+            (SettingsTab::Features, Some(FeatureSubPage::ContextMenu), _) => "功能 · 右键菜单",
+            (SettingsTab::Features, Some(FeatureSubPage::Preview), _) => "功能 · 文件预览",
+            (SettingsTab::Plugins, _, Some(_)) => "插件详情",
+            (tab, _, _) => tab.label(),
+        }
+    }
+
+    fn toggle_preset_pack(&mut self, pack_name: &str, cx: &mut Context<Self>) {
+        let existing_indices: Vec<usize> = self
+            .draft_exclusions
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.source_pack.as_deref() == Some(pack_name))
+            .map(|(i, _)| i)
+            .collect();
+
+        if existing_indices.is_empty() {
+            let additions: Vec<ExclusionRule> = preset_rule_packs()
+                .into_iter()
+                .filter(|r| r.source_pack.as_deref() == Some(pack_name))
+                .collect();
+            self.draft_exclusions.rules.extend(additions);
+            self.set_feedback(
+                format!("已展开预置规则包「{pack_name}」，点击保存规则后生效"),
+                false,
+            );
+        } else {
+            let all_enabled = existing_indices
+                .iter()
+                .all(|&i| self.draft_exclusions.rules[i].enabled);
+            let target = !all_enabled;
+            for i in existing_indices {
+                self.draft_exclusions.rules[i].enabled = target;
+            }
+            let state_label = if target { "启用" } else { "停用" };
+            self.set_feedback(
+                format!("已{state_label}预置规则包「{pack_name}」，点击保存规则后生效"),
+                false,
+            );
+        }
+        cx.notify();
+    }
+
+    fn add_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut pattern = self.new_rule_input.read(cx).value().trim().to_owned();
+        if pattern.is_empty() {
+            self.set_feedback("请输入有效的排除规则内容", true);
+            cx.notify();
+            return;
+        }
+        if self.new_rule_kind == ExclusionRuleKind::Extension {
+            pattern = pattern
+                .strip_prefix("*.")
+                .unwrap_or(&pattern)
+                .trim_start_matches('.')
+                .to_lowercase();
+            if pattern.is_empty() || pattern.contains(['*', '?', '/', '\\', '.']) {
+                self.set_feedback("请输入单个扩展名，例如 log 或 *.log", true);
+                cx.notify();
+                return;
+            }
+        }
+        let id = format!(
+            "custom.v2.{}.{}",
+            chrono::Utc::now().timestamp_millis(),
+            self.next_rule_seq
+        );
+        self.next_rule_seq += 1;
+        self.draft_exclusions.rules.push(ExclusionRule {
+            id,
+            kind: self.new_rule_kind,
+            pattern,
+            enabled: true,
+            source_pack: None,
+        });
+        self.new_rule_input
+            .update(cx, |st, cx| st.set_value("", window, cx));
+        self.set_feedback("已添加规则草稿，点击“保存规则”后生效", false);
+        cx.notify();
+    }
+
+    fn save_exclusions(&mut self, cx: &mut Context<Self>) {
+        let raw_mb = self.max_size_mb_input.read(cx).value().trim().to_owned();
+        let max_bytes = if raw_mb.is_empty() {
+            None
+        } else {
+            match raw_mb.parse::<u64>() {
+                Ok(mb) if mb > 0 => mb.checked_mul(1024 * 1024),
+                _ => {
+                    self.set_feedback("文件大小上限必须是正整数（MB）或留空", true);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        if !raw_mb.is_empty() && max_bytes.is_none() {
+            self.set_feedback("文件大小上限数值过大", true);
+            cx.notify();
+            return;
+        }
+        self.draft_exclusions.max_file_size_bytes = max_bytes;
+        match self
+            .controller
+            .save_exclusions(self.draft_exclusions.clone(), cx)
+        {
+            Ok(reply) => {
+                let saved = self.draft_exclusions.clone();
+                self.set_feedback("规则已保存，正在更新索引…", false);
+                cx.spawn(async move |weak, cx| {
+                    let Ok(result) = reply.recv().await else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.draft_exclusions != saved {
+                            return;
+                        }
+                        match result {
+                            Ok(diff) => {
+                                let mut parts = vec!["规则已保存".to_owned()];
+                                if diff.newly_excluded_count > 0 {
+                                    parts.push(format!("移除 {} 项", diff.newly_excluded_count));
+                                }
+                                if this.controller.services().settings.read().index_paused
+                                    && diff.has_removals
+                                {
+                                    parts.push("恢复索引后补扫".to_owned());
+                                } else if diff.needs_full_rescan {
+                                    parts.push("已请求后台重建索引".to_owned());
+                                } else if !diff.removed_dirs.is_empty() {
+                                    parts.push(format!(
+                                        "已请求补扫 {} 个目录",
+                                        diff.removed_dirs.len()
+                                    ));
+                                }
+                                if let Some(message) = this.blocking_rule_message() {
+                                    parts.push(message);
+                                }
+                                this.set_feedback(parts.join(" · "), false);
+                            }
+                            Err(err) => {
+                                this.set_feedback(format!("规则已保存，更新索引失败：{err}"), true)
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    fn add_root(&mut self, path: String, cx: &mut Context<Self>) -> bool {
+        let root = std::path::Path::new(&path);
+        if !valid_local_root(root) {
+            self.set_feedback("请使用本地磁盘的绝对路径，不支持网络路径或相对目录", true);
+            cx.notify();
+            return false;
+        }
+        let mut roots = self.draft_roots.clone();
+        if !insert_root(&mut roots, path) {
+            self.set_feedback("该目录或其上级目录已在索引列表中", false);
+            cx.notify();
+            return false;
+        }
+        self.draft_roots = roots;
+        self.save_roots(cx);
+        true
+    }
+
+    fn blocking_rule_message(&self) -> Option<String> {
+        self.draft_roots.iter().find_map(|root| {
+            let rule = self
+                .draft_exclusions
+                .blocking_root_rule(std::path::Path::new(root))
+                .ok()??;
+            Some(format!(
+                "{} 被{}规则「{}」排除，可在下方停用该规则",
+                truncate_middle_path(root, 32),
+                rule.source_pack.as_deref().unwrap_or("自定义"),
+                rule.pattern
+            ))
+        })
+    }
+
+    fn save_roots(&mut self, cx: &mut Context<Self>) {
+        let result = self
+            .controller
+            .save_index_roots(self.draft_roots.clone(), cx);
+        self.track_root_save(result, cx);
+    }
+
+    fn track_root_save(
+        &mut self,
+        result: anyhow::Result<async_channel::Receiver<anyhow::Result<()>>>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(result) => {
+                self.set_feedback("正在保存索引目录…", false);
+                cx.spawn(async move |weak, cx| {
+                    let Ok(result) = result.recv().await else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => this.set_feedback(
+                                this.blocking_rule_message()
+                                    .unwrap_or_else(|| "索引目录已保存".into()),
+                                false,
+                            ),
+                            Err(err) => {
+                                this.draft_roots = this
+                                    .controller
+                                    .services()
+                                    .settings
+                                    .read()
+                                    .index_roots
+                                    .clone();
+                                this.set_feedback(err.to_string(), true);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+}
+
+fn valid_local_root(path: &std::path::Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+fn insert_root(roots: &mut Vec<String>, path: String) -> bool {
+    fn key(path: &str) -> std::path::PathBuf {
+        #[cfg(windows)]
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase();
+        std::path::PathBuf::from(path)
+    }
+    let new = key(&path);
+    if roots.iter().any(|root| new.starts_with(key(root))) {
+        return false;
+    }
+    roots.retain(|root| !key(root).starts_with(&new));
+    roots.push(path);
+    true
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let surface = theme.secondary;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let danger = theme.danger;
+
+        let active_tab = self.active_tab;
+        let header_title = self.header_title();
+        let feedback = self.feedback.clone();
+
+        let page_content: AnyElement = match active_tab {
+            SettingsTab::General => self.render_general(cx).into_any_element(),
+            SettingsTab::Indexing => self.render_indexing(cx).into_any_element(),
+            SettingsTab::Features => self.render_features(cx),
+            SettingsTab::Appearance => self.render_appearance(cx).into_any_element(),
+            SettingsTab::Plugins => self.render_plugins(window, cx),
+            SettingsTab::About => self.render_about(cx).into_any_element(),
+        };
+
+        div()
+            .id("settings-root")
+            .role(Role::Region)
+            .track_focus(&self.window_focus)
+            .size_full()
+            .flex()
+            .bg(bg)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let Some(binding_id) = this.capturing_hotkey_id.clone() else {
+                    return;
+                };
+                cx.stop_propagation();
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.platform
+                {
+                    if this.cancel_hotkey_capture(cx) {
+                        this.set_feedback("已取消快捷键修改", false);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(spec) = keystroke_to_hotkey_spec(&ev.keystroke) else {
+                    return;
+                };
+                if !is_valid_global_hotkey(&spec) {
+                    this.set_feedback(
+                        "请包含 Ctrl / Alt / Shift / Win 修饰键，或使用 F1–F24",
+                        true,
+                    );
+                    cx.notify();
+                    return;
+                }
+                let check_result = {
+                    let mgr = this.controller.services().ext_manager.read();
+                    let hotkeys = mgr.hotkeys();
+                    let unchanged = mgr
+                        .all_hotkey_slots()
+                        .into_iter()
+                        .any(|b| b.id == binding_id && b.current == spec);
+                    if unchanged {
+                        Ok(true)
+                    } else if let Some(owner) = hotkeys.check_conflict(&binding_id, &spec) {
+                        Err(owner)
+                    } else {
+                        Ok(false)
+                    }
+                };
+                match check_result {
+                    Ok(true) => {
+                        if this.cancel_hotkey_capture(cx) {
+                            this.set_feedback("快捷键未变化", false);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Err(owner) => {
+                        this.set_feedback(
+                            format!("{} 与「{owner}」冲突，请更换组合键", spec.display()),
+                            true,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    Ok(false) => {}
+                }
+                match this.controller.rebind_hotkey(&binding_id, spec.clone(), cx) {
+                    Ok(()) => {
+                        this.capturing_hotkey_id = None;
+                        let restore_failures = this.controller.end_hotkey_capture();
+                        if restore_failures.is_empty() {
+                            this.set_feedback(format!("快捷键已更新为 {}", spec.display()), false);
+                        } else {
+                            this.set_feedback(
+                                format!(
+                                    "已更新为 {}，但有 {} 项快捷键被占用",
+                                    spec.display(),
+                                    restore_failures.len()
+                                ),
+                                true,
+                            );
+                            this.controller
+                                .set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.set_feedback(format!("{} {err}，请更换组合键", spec.display()), true);
+                    }
+                }
+                cx.notify();
+            }))
+            // Left navigation sidebar
+            .child(
+                div()
+                    .w(px(196.0))
+                    .h_full()
+                    .bg(surface)
+                    .border_r_1()
+                    .border_color(border)
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                img(nianova_icon_source())
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                Label::new("Nianova 设置")
+                                    .id("settings-sidebar-brand")
+                                    .text_sm()
+                                    .text_color(fg),
+                            ),
+                    )
+                    .children(SettingsTab::all().iter().copied().map(|tab| {
+                        let selected = tab == active_tab;
+                        nav_item(("settings-nav", tab as usize), tab.label(), selected, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tab(tab, cx);
+                            }))
+                    })),
+            )
+            // Right content area
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(bg)
+                    .child(
+                        div()
+                            .px_6()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                Label::new(header_title)
+                                    .id("settings-header-title")
+                                    .flex_shrink_0()
+                                    .text_lg()
+                                    .text_color(fg),
+                            )
+                            .when_some(feedback, |el, (msg, is_error)| {
+                                el.child(if is_error {
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(520.0))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(10.0))
+                                        .bg(danger.opacity(0.12))
+                                        .border_1()
+                                        .border_color(danger.opacity(0.30))
+                                        .child(
+                                            Label::new(msg)
+                                                .id("settings-feedback-error")
+                                                .text_xs()
+                                                .text_color(danger)
+                                                .whitespace_normal(),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .min_w_0()
+                                        .max_w(px(460.0))
+                                        .child(status_badge(msg, cx))
+                                        .into_any_element()
+                                })
+                            }),
+                    )
+                    .child(
+                        scroll_area("settings-scroll-body")
+                            .p_6()
+                            .child(page_content),
+                    ),
+            )
+    }
+}
+
+impl SettingsView {
+    fn render_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let (auto_launch, index_paused, font_family, font_size, ui_scale_percent, effective_px) = {
+            let s = self.controller.services().settings.read();
+            (
+                s.auto_launch,
+                s.index_paused,
+                s.font_family.clone(),
+                s.font_size,
+                s.ui_scale_percent,
+                s.effective_font_size_px(),
+            )
+        };
+        let autolaunch_available = self.controller.services().autolaunch.is_some();
+        let info = self.controller.services().storage.info();
+        let font_size_presets = [13u16, 14, 15, 16, 18, 20];
+        let ui_scale_presets = [90u16, 100, 110, 125, 140];
+        let fam_dec = font_family.clone();
+        let fam_inc = font_family.clone();
+        let fam_scale_dec = font_family.clone();
+        let fam_scale_inc = font_family.clone();
+        let fam_size_preset = font_family.clone();
+        let fam_scale_preset = font_family;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                surface_card(cx).id("general-autolaunch-card").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(section_header("开机自动启动", cx))
+                                .child(
+                                    Label::new(if autolaunch_available {
+                                        "登录系统后自动在托盘待命"
+                                    } else {
+                                        "当前运行环境未启用自启动后端"
+                                    })
+                                    .id("general-autolaunch-desc")
+                                    .text_xs()
+                                    .text_color(muted),
+                                ),
+                        )
+                        .child(
+                            Switch::new("settings-autolaunch-switch")
+                                .checked(auto_launch)
+                                .disabled(!autolaunch_available)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    match this.controller.set_auto_launch(*checked, cx) {
+                                        Ok(()) => this.set_feedback("开机自启设置已更新", false),
+                                        Err(err) => this.set_feedback(err.to_string(), true),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                surface_card(cx).id("general-pause-card").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(section_header("暂停后台索引", cx))
+                                .child(
+                                    Label::new("暂停后保留现有索引快照，仍可继续搜索")
+                                        .id("general-pause-desc")
+                                        .text_xs()
+                                        .text_color(muted),
+                                ),
+                        )
+                        .child(
+                            Switch::new("settings-pause-index-switch")
+                                .checked(index_paused)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    match this.controller.set_index_paused(*checked, cx) {
+                                        Ok(()) => this.set_feedback(
+                                            if *checked {
+                                                "已请求暂停后台索引"
+                                            } else {
+                                                "已请求恢复后台索引"
+                                            },
+                                            false,
+                                        ),
+                                        Err(err) => this.set_feedback(err.to_string(), true),
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+            )
+            .child(
+                surface_card(cx)
+                    .id("general-display-card")
+                    .child(section_header("字体与显示缩放", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                Label::new("界面字体")
+                                    .id("general-font-label")
+                                    .text_xs()
+                                    .text_color(fg),
+                            )
+                            .child(
+                                div().w(px(280.0)).child(
+                                    Select::new(&self.font_select)
+                                        .id("general-font-select")
+                                        .menu_max_h(px(280.0))
+                                        .search_placeholder("搜索系统字体…")
+                                        .accessibility_label("界面字体"),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                Label::new("字体大小")
+                                    .id("general-font-size-label")
+                                    .text_xs()
+                                    .text_color(fg),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        secondary_button("general-font-size-dec", "-", cx)
+                                            .small()
+                                            .disabled(font_size <= MIN_FONT_SIZE)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next = font_size
+                                                    .saturating_sub(1)
+                                                    .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                                                match this.controller.set_typography(
+                                                    fam_dec.clone(),
+                                                    next,
+                                                    ui_scale_percent,
+                                                    cx,
+                                                ) {
+                                                    Ok(()) => this.set_feedback(
+                                                        format!("字体大小已调整为 {next} px"),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Label::new(format!("{font_size} px"))
+                                            .id("general-font-size-value")
+                                            .text_xs()
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        secondary_button("general-font-size-inc", "+", cx)
+                                            .small()
+                                            .disabled(font_size >= MAX_FONT_SIZE)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next = font_size
+                                                    .saturating_add(1)
+                                                    .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                                                match this.controller.set_typography(
+                                                    fam_inc.clone(),
+                                                    next,
+                                                    ui_scale_percent,
+                                                    cx,
+                                                ) {
+                                                    Ok(()) => this.set_feedback(
+                                                        format!("字体大小已调整为 {next} px"),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(font_size_presets.into_iter().enumerate().map(
+                                        |(idx, preset)| {
+                                            let selected = font_size == preset;
+                                            let fam = fam_size_preset.clone();
+                                            let btn = if selected {
+                                                primary_button(
+                                                    ("general-font-size-preset", idx),
+                                                    format!("{preset}"),
+                                                    cx,
+                                                )
+                                            } else {
+                                                secondary_button(
+                                                    ("general-font-size-preset", idx),
+                                                    format!("{preset}"),
+                                                    cx,
+                                                )
+                                            };
+                                            btn.small().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    match this.controller.set_typography(
+                                                        fam.clone(),
+                                                        preset,
+                                                        ui_scale_percent,
+                                                        cx,
+                                                    ) {
+                                                        Ok(()) => this.set_feedback(
+                                                            format!("字体大小已调整为 {preset} px"),
+                                                            false,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err.to_string(), true)
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                Label::new("界面缩放")
+                                    .id("general-ui-scale-label")
+                                    .text_xs()
+                                    .text_color(fg),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        secondary_button("general-ui-scale-dec", "-", cx)
+                                            .small()
+                                            .disabled(ui_scale_percent <= MIN_UI_SCALE_PERCENT)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next =
+                                                    ui_scale_percent.saturating_sub(5).clamp(
+                                                        MIN_UI_SCALE_PERCENT,
+                                                        MAX_UI_SCALE_PERCENT,
+                                                    );
+                                                match this.controller.set_typography(
+                                                    fam_scale_dec.clone(),
+                                                    font_size,
+                                                    next,
+                                                    cx,
+                                                ) {
+                                                    Ok(()) => this.set_feedback(
+                                                        format!("界面缩放已调整为 {next}%"),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Label::new(format!("{ui_scale_percent}%"))
+                                            .id("general-ui-scale-value")
+                                            .text_xs()
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        secondary_button("general-ui-scale-inc", "+", cx)
+                                            .small()
+                                            .disabled(ui_scale_percent >= MAX_UI_SCALE_PERCENT)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let next =
+                                                    ui_scale_percent.saturating_add(5).clamp(
+                                                        MIN_UI_SCALE_PERCENT,
+                                                        MAX_UI_SCALE_PERCENT,
+                                                    );
+                                                match this.controller.set_typography(
+                                                    fam_scale_inc.clone(),
+                                                    font_size,
+                                                    next,
+                                                    cx,
+                                                ) {
+                                                    Ok(()) => this.set_feedback(
+                                                        format!("界面缩放已调整为 {next}%"),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .children(ui_scale_presets.into_iter().enumerate().map(
+                                        |(idx, preset)| {
+                                            let selected = ui_scale_percent == preset;
+                                            let fam = fam_scale_preset.clone();
+                                            let btn = if selected {
+                                                primary_button(
+                                                    ("general-ui-scale-preset", idx),
+                                                    format!("{preset}%"),
+                                                    cx,
+                                                )
+                                            } else {
+                                                secondary_button(
+                                                    ("general-ui-scale-preset", idx),
+                                                    format!("{preset}%"),
+                                                    cx,
+                                                )
+                                            };
+                                            btn.small().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    match this.controller.set_typography(
+                                                        fam.clone(),
+                                                        font_size,
+                                                        preset,
+                                                        cx,
+                                                    ) {
+                                                        Ok(()) => this.set_feedback(
+                                                            format!("界面缩放已调整为 {preset}%"),
+                                                            false,
+                                                        ),
+                                                        Err(err) => {
+                                                            this.set_feedback(err.to_string(), true)
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(separator())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Label::new(format!("实际基准字号：{effective_px:.1} px"))
+                                            .id("general-effective-font-size")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        Label::new("预览：轻量极速，一键即达 · Nianova 0123456789")
+                                            .id("general-typography-preview")
+                                            .text_base()
+                                            .text_color(fg),
+                                    ),
+                            )
+                            .child(
+                                ghost_button("general-typography-reset", "恢复默认", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        match this.controller.set_typography(
+                                            None,
+                                            DEFAULT_FONT_SIZE,
+                                            DEFAULT_UI_SCALE_PERCENT,
+                                            cx,
+                                        ) {
+                                            Ok(()) => {
+                                                this.font_select.update(cx, |s, cx| {
+                                                    s.set_selected_index(
+                                                        Some(IndexPath::default().row(0)),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                                this.set_feedback(
+                                                    "字体与显示缩放已恢复默认",
+                                                    false,
+                                                );
+                                            }
+                                            Err(err) => this.set_feedback(err.to_string(), true),
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                surface_card(cx).id("general-mode-card").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(section_header("运行模式与数据位置", cx))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Label::new("当前模式：")
+                                        .id("general-mode-label")
+                                        .text_xs()
+                                        .text_color(fg),
+                                )
+                                .child(status_badge(info.mode.label(), cx)),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "数据目录：{}",
+                                truncate_middle_path(&info.root_dir.display().to_string(), 68)
+                            ))
+                            .id("general-data-dir-label")
+                            .text_xs()
+                            .text_color(muted),
+                        ),
+                ),
+            )
+    }
+
+    fn render_indexing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let stats = self.controller.services().index_engine.stats();
+        let volumes = self.controller.services().index_engine.volume_statuses();
+        let service_version = self.controller.services().index_engine.service_version();
+        let kind_options = [
+            ExclusionRuleKind::Directory,
+            ExclusionRuleKind::GlobPattern,
+            ExclusionRuleKind::Extension,
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            // Mode summary card
+            .child(
+                surface_card(cx)
+                    .id("indexing-summary-card")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(section_header("当前索引模式", cx))
+                                    .child(
+                                        Label::new(format!(
+                                            "共 {} 个文件 · {} 个目录 · {} 个程序{}{}",
+                                            stats.file_count,
+                                            stats.dir_count,
+                                            stats.app_count,
+                                            if stats.offline_roots > 0 { format!(" · {} 个目录离线", stats.offline_roots) } else { String::new() },
+                                            if stats.is_scanning { " · 扫描中…" } else { "" }
+                                        ))
+                                        .id("indexing-stats-label")
+                                        .text_xs()
+                                        .text_color(muted),
+                                    )
+                                    .when_some(
+                                        service_version
+                                            .filter(|_| stats.mode == IndexMode::ServiceConnected),
+                                        |el, ver| {
+                                            el.child(
+                                                Label::new(format!("服务版本 v{ver}"))
+                                                    .id("indexing-service-version")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(status_badge(stats.mode.label(), cx)),
+                    )
+                    .when(!volumes.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .children(volumes.into_iter().map(|vol| match vol {
+                                    VolumeBackendStatusDto::UsnMft { volume } => {
+                                        chip(format!("{volume} · USN/MFT"), true, cx)
+                                    }
+                                    VolumeBackendStatusDto::DirFallback { volume, reason } => chip(
+                                        format!("{volume} · 目录回退（{reason}）"),
+                                        false,
+                                        cx,
+                                    ),
+                                })),
+                        )
+                    }),
+            )
+            // Index roots card
+            .child(
+                surface_card(cx)
+                    .id("indexing-roots-card")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(section_header("索引根目录", cx))
+                            .child(
+                                primary_button("pick-root-btn", "选择文件夹", cx)
+                                    .small()
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                            files: false,
+                                            directories: true,
+                                            multiple: false,
+                                            prompt: Some("选择索引目录".into()),
+                                        });
+                                        cx.spawn(async move |weak, cx| {
+                                            let Ok(Ok(Some(paths))) = rx.await else {
+                                                return;
+                                            };
+                                            let Some(picked) = paths.into_iter().next() else {
+                                                return;
+                                            };
+                                            let picked_str = picked.to_string_lossy().into_owned();
+                                            if picked_str.trim().is_empty() {
+                                                return;
+                                            }
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.add_root(picked_str, cx);
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(self.draft_roots.iter().enumerate().map(|(idx, root)| {
+                                let root_path = root.clone();
+                                div()
+                                    .id(("root-row", idx))
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(12.0))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(truncate_middle_path(root, 64))
+                                            .id(("root-path-label", idx))
+                                            .text_xs()
+                                            .text_color(fg),
+                                    )
+                                    .when(stats.offline_roots > 0, |row| row.child(
+                                        ghost_button(("rebind-root-btn", idx), "重新绑定当前卷", cx).small()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let result = this.controller.rebind_index_root(root_path.clone(), cx);
+                                                this.track_root_save(result, cx);
+                                            }))
+                                    ))
+                                    .child(
+                                        ghost_button(("rm-root-btn", idx), "移除", cx)
+                                            .small()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.draft_roots.len() {
+                                                    this.draft_roots.remove(idx);
+                                                    this.save_roots(cx);
+                                                }
+                                            })),
+                                    )
+                            }))
+                            .when(self.draft_roots.is_empty(), |el| {
+                                el.child(empty_state(
+                                    "尚未配置索引目录",
+                                    "点击“选择文件夹”添加要索引的目录",
+                                ))
+                            }),
+                    )
+                    .child(separator())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.root_input)))
+                            .child(
+                                tonal_button("add-root-btn", "添加目录", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let path =
+                                            this.root_input.read(cx).value().trim().to_owned();
+                                        if path.is_empty() {
+                                            return;
+                                        }
+                                        if this.add_root(path, cx) {
+                                            this.root_input.update(cx, |st, cx| st.set_value("", window, cx));
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            // Exclusion rules card
+            .child(
+                surface_card(cx)
+                    .id("indexing-exclusions-card")
+                    .child(section_header("排除规则", cx))
+                    .child(Label::new("通配符 * 匹配单层，** 可跨目录，末尾 / 仅匹配目录。开发目录预设不排除手动指定的根目录。")
+                        .id("index-rule-help").text_xs().text_color(fg))
+                    // Preset packs
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new("预置规则包：")
+                                    .id("excl-presets-heading")
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .children(self.preset_pack_names.iter().enumerate().map(
+                                |(idx, pack)| {
+                                    let pack_name = pack.clone();
+                                    let matching: Vec<_> = self
+                                        .draft_exclusions
+                                        .rules
+                                        .iter()
+                                        .filter(|r| r.source_pack.as_deref() == Some(pack.as_str()))
+                                        .collect();
+                                    let is_on =
+                                        !matching.is_empty() && matching.iter().all(|r| r.enabled);
+                                    let label = if is_on {
+                                        format!("{pack} · 已启用")
+                                    } else if matching.iter().any(|r| r.enabled) {
+                                        format!("{pack} · 部分启用")
+                                    } else {
+                                        format!("{pack} · 已停用")
+                                    };
+                                    let btn = if is_on {
+                                        primary_button(("preset-pack-btn", idx), label, cx)
+                                    } else {
+                                        secondary_button(("preset-pack-btn", idx), label, cx)
+                                    };
+                                    btn.small().on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_preset_pack(&pack_name, cx);
+                                    }))
+                                },
+                            )),
+                    )
+                    // Hidden/system & max file size controls
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                Switch::new("excl-hidden-switch")
+                                    .small()
+                                    .checked(self.draft_exclusions.exclude_hidden)
+                                    .label("排除隐藏文件")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.draft_exclusions.exclude_hidden = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Switch::new("excl-system-switch")
+                                    .small()
+                                    .checked(self.draft_exclusions.exclude_system)
+                                    .label("排除系统文件")
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.draft_exclusions.exclude_system = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Label::new("大小上限 (MB)")
+                                            .id("excl-maxsize-label")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .child(Input::new(&self.max_size_mb_input)),
+                                    ),
+                            ),
+                    )
+                    .child(separator())
+                    // Add custom rule row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(kind_options.into_iter().enumerate().map(
+                                        |(idx, kind)| {
+                                            let selected = self.new_rule_kind == kind;
+                                            div()
+                                                .id(("rule-kind-chip", idx))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.new_rule_kind = kind;
+                                                    cx.notify();
+                                                }))
+                                                .child(chip(
+                                                    exclusion_rule_kind_label(kind),
+                                                    selected,
+                                                    cx,
+                                                ))
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.new_rule_input)),
+                            )
+                            .child(
+                                tonal_button("add-rule-btn", "添加规则", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_rule(window, cx);
+                                    })),
+                            ),
+                    )
+                    // Rule list
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .children(self.draft_exclusions.rules.iter().enumerate().map(
+                                |(idx, rule)| {
+                                    div()
+                                        .id(("excl-rule-row", idx))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(12.0))
+                                        .bg(bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(chip(
+                                            exclusion_rule_kind_label(rule.kind),
+                                            false,
+                                            cx,
+                                        ))
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Label::new(truncate_middle_path(&rule.pattern, 48))
+                                                    .id(("excl-rule-pattern", idx))
+                                                    .text_xs()
+                                                    .text_color(fg),
+                                            ),
+                                        )
+                                        .when_some(rule.source_pack.clone(), |el, pack| {
+                                            el.child(
+                                                Label::new(pack)
+                                                    .id(("excl-rule-pack", idx))
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                        })
+                                        .child(
+                                            Switch::new(("rule-toggle", idx))
+                                                .small()
+                                                .checked(rule.enabled)
+                                                .on_change(cx.listener(
+                                                    move |this, checked: &bool, _, cx| {
+                                                        if let Some(r) =
+                                                            this.draft_exclusions.rules.get_mut(idx)
+                                                        {
+                                                            r.enabled = *checked;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            ghost_button(("rm-rule-btn", idx), "删除", cx)
+                                                .small()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if idx < this.draft_exclusions.rules.len() {
+                                                        this.draft_exclusions.rules.remove(idx);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                primary_button("save-rules-btn", "保存规则", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_exclusions(cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let tokens = design_tokens(cx);
+        let surface = theme.secondary;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.primary;
+
+        let active_theme = self.controller.services().settings.read().theme;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                surface_card(cx).id("appearance-intro-card").child(
+                    Label::new(
+                        "所有 6 套主题共用同一套静态品牌图标（猫耳放大镜），仅切换界面配色。",
+                    )
+                    .id("appearance-intro-label")
+                    .text_xs()
+                    .text_color(muted),
+                ),
+            )
+            .child(div().flex().flex_wrap().gap_3().children(
+                ThemeId::all().iter().copied().enumerate().map(|(idx, id)| {
+                    let selected = id == active_theme;
+                    let (sw_bg, sw_primary, sw_secondary) = theme_preview_colors(id);
+                    let name_label = if id == ThemeId::Teal {
+                        format!("{}（默认）", id.display_name())
+                    } else {
+                        id.display_name().to_owned()
+                    };
+                    div()
+                        .id(("theme-card", idx))
+                        .w(px(206.0))
+                        .p_3()
+                        .rounded(px(tokens.card_radius))
+                        .bg(surface)
+                        .border_2()
+                        .border_color(if selected { accent } else { border })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.controller.set_theme(id, cx) {
+                                Ok(()) => this.set_feedback(
+                                    format!("已切换主题：{}", id.display_name()),
+                                    false,
+                                ),
+                                Err(err) => this.set_feedback(err.to_string(), true),
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .h(px(54.0))
+                                .rounded(px(10.0))
+                                .bg(sw_bg)
+                                .border_1()
+                                .border_color(border)
+                                .p_2()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(26.0)).h(px(26.0)).rounded_full().bg(sw_primary))
+                                .child(
+                                    div().flex_1().h(px(14.0)).rounded(px(6.0)).bg(sw_secondary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Label::new(name_label)
+                                        .id(("theme-name-label", idx))
+                                        .text_sm()
+                                        .text_color(fg),
+                                )
+                                .when(selected, |el| el.child(status_badge("当前", cx))),
+                        )
+                }),
+            ))
+    }
+
+    fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let tokens = design_tokens(cx);
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let info = self.controller.services().storage.info();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                surface_card(cx)
+                    .id("about-brand-card")
+                    .content_style(
+                        StyleRefinement::default()
+                            .rounded(px(tokens.card_radius))
+                            .shadow_none()
+                            .p_5()
+                            .gap_0(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                img(nianova_icon_source())
+                                    .w(px(56.0))
+                                    .h(px(56.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                img(nianova_mascot_source())
+                                    .w(px(64.0))
+                                    .h(px(64.0))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        Label::new("Nianova")
+                                            .id("about-app-title")
+                                            .text_lg()
+                                            .text_color(fg),
+                                    )
+                                    .child(
+                                        Label::new("轻量极速，一键即达")
+                                            .id("about-app-slogan")
+                                            .text_sm()
+                                            .text_color(muted),
+                                    )
+                                    .child(
+                                        Label::new(format!("版本 v{}", env!("CARGO_PKG_VERSION")))
+                                            .id("about-app-version")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                surface_card(cx)
+                    .id("about-storage-card")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(section_header("运行模式：", cx))
+                            .child(status_badge(info.mode.label(), cx)),
+                    )
+                    .child(
+                        Label::new(format!("数据根目录：{}", info.root_dir.display()))
+                            .id("about-data-dir-label")
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(separator())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                primary_button("about-open-data-dir", "打开数据目录", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match this.controller.open_data_dir() {
+                                            Ok(()) => this.set_feedback(
+                                                "已在文件管理器中打开数据目录",
+                                                false,
+                                            ),
+                                            Err(err) => this.set_feedback(err.to_string(), true),
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                tonal_button("about-clear-cache", "清理缓存", cx)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let task = this.controller.clear_rebuildable_cache(cx);
+                                        this.set_feedback("正在清理缓存…", false);
+                                        cx.spawn(async move |weak, cx| {
+                                            let result = task.await;
+                                            let _ = weak.update(cx, |this, cx| {
+                                                match result {
+                                                    Ok(reclaimed) => this.set_feedback(
+                                                        format!(
+                                                            "缓存已清理，释放 {}",
+                                                            format_bytes(reclaimed)
+                                                        ),
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(all(test, windows))]
+mod root_tests {
+    use super::{insert_root, valid_local_root};
+    #[test]
+    fn roots_are_local_absolute_and_component_deduplicated() {
+        for invalid in [r"folder", r"C:relative", r"C:\a\..\b", r"\\server\share"] {
+            assert!(!valid_local_root(invalid.as_ref()));
+        }
+        let mut roots = vec![r"C:\Docs\A".to_owned(), r"C:\Docs2".to_owned()];
+        assert!(insert_root(&mut roots, r"C:\docs".to_owned()));
+        assert!(!insert_root(&mut roots, r"\\?\C:\DOCS\B".to_owned()));
+        assert_eq!(roots, [r"C:\Docs2", r"C:\docs"]);
+    }
+}

@@ -1,0 +1,721 @@
+//! Bounded empty-query ranking and keyset pagination over the current arena.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use nianova_ext_sdk::{FileCategory, FileEntry, SearchResultItem};
+use serde::{Deserialize, Serialize};
+
+use crate::arena::{CategoryCounts, FLAG_IS_DIR, IndexStore};
+use crate::exclusion::normalize_dir_key;
+use crate::ranked_page::{RankedPageCandidates, RankedPageRequest};
+use crate::ranking::{DAY_MS, RankingContext, frequency_bonus, opened_bonus};
+use crate::search::{indexed_app_files, indexed_boosts};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchRevision {
+    pub session: u64,
+    pub files: u64,
+    pub apps: u64,
+    pub config: u64,
+    pub volumes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowseCursor {
+    pub revision: SearchRevision,
+    pub category: FileCategory,
+    pub last_modified_ts: i64,
+    pub last_path_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowseRequest {
+    pub category: FileCategory,
+    pub page_size: u16,
+    pub cursor: Option<BrowseCursor>,
+}
+
+pub struct BrowsePage {
+    pub items: Vec<SearchResultItem>,
+    pub counts: CategoryCounts,
+    pub next_cursor: Option<BrowseCursor>,
+    pub revision: SearchRevision,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BrowseError {
+    CursorInvalid,
+    Cancelled,
+    Unavailable(String),
+}
+
+#[derive(Clone, Copy)]
+enum Candidate {
+    File(usize, usize),
+    App(usize, usize),
+}
+
+struct Ranked {
+    score: i64,
+    key: String,
+    row: Candidate,
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (Reverse(self.score), &self.key).cmp(&(Reverse(other.score), &other.key))
+    }
+}
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Ranked {}
+
+fn keep(heap: &mut BinaryHeap<Ranked>, limit: usize, candidate: Ranked) {
+    if heap.len() < limit || heap.peek().is_some_and(|last| &candidate < last) {
+        if heap.len() == limit {
+            heap.pop();
+        }
+        heap.push(candidate);
+    }
+}
+
+/// Fetches a page using a bounded heap. The caller holds read guards for all sources.
+pub fn browse_stores(
+    stores: &[&IndexStore],
+    req: &BrowseRequest,
+    revision: SearchRevision,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BrowsePage, BrowseError> {
+    browse_stores_filtered(stores, req, revision, &HashSet::new(), cancelled)
+}
+
+pub fn browse_stores_filtered(
+    stores: &[&IndexStore],
+    req: &BrowseRequest,
+    revision: SearchRevision,
+    catalog_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BrowsePage, BrowseError> {
+    if req
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.revision != revision || cursor.category != req.category)
+    {
+        return Err(BrowseError::CursorInvalid);
+    }
+    if !(1..=100).contains(&req.page_size) {
+        return Err(BrowseError::Unavailable("无效的每页条目数".into()));
+    }
+    let limit = usize::from(req.page_size);
+    let mut counts = CategoryCounts::default();
+    let mut heap = BinaryHeap::<Ranked>::new();
+    let app_keys: HashSet<_> = stores
+        .iter()
+        .flat_map(|store| store.apps_slice())
+        .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
+        .collect();
+    let after = req.cursor.as_ref().map(|cursor| {
+        (
+            Reverse(cursor.last_modified_ts),
+            cursor.last_path_key.as_str(),
+        )
+    });
+
+    let mut consider = |score: i64, key: &dyn Fn() -> String, row: Candidate| {
+        if heap.len() > limit && heap.peek().is_some_and(|last| last.score > score) {
+            return;
+        }
+        if after.is_some_and(|(Reverse(time), _)| score > time) {
+            return;
+        }
+        let key = key();
+        if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
+            keep(&mut heap, limit + 1, Ranked { score, key, row });
+        }
+    };
+    for (source, store) in stores.iter().enumerate() {
+        for (idx, file) in store.files().iter().enumerate() {
+            if idx % 1024 == 0 && cancelled() {
+                return Err(BrowseError::Cancelled);
+            }
+            if !file.alive {
+                continue;
+            }
+            let score = file.modified_ts.max(0);
+            let kind = file.category;
+            let key =
+                || {
+                    normalize_dir_key(&store.materialize_path(
+                        file.parent,
+                        store.pool_str(file.name_off, file.name_len),
+                    ))
+                };
+            if kind == FileCategory::App
+                && req.category == FileCategory::App
+                && (!app_keys.is_empty() || !catalog_paths.is_empty())
+            {
+                let key = key();
+                if app_keys.contains(&key) || catalog_paths.contains(&key) {
+                    continue;
+                }
+                counts.inc(kind);
+                consider(score, &|| key.clone(), Candidate::File(source, idx));
+                continue;
+            }
+            counts.inc(kind);
+            if req.category == kind
+                || (req.category == FileCategory::All && file.flags & FLAG_IS_DIR == 0)
+            {
+                consider(score, &key, Candidate::File(source, idx));
+            }
+        }
+        for (idx, app) in store.apps_slice().iter().enumerate() {
+            counts.inc(app.category());
+            if req.category == FileCategory::App {
+                consider(
+                    app.modified_ts().max(0),
+                    &|| app.key(),
+                    Candidate::App(source, idx),
+                );
+            }
+        }
+    }
+    if cancelled() {
+        return Err(BrowseError::Cancelled);
+    }
+    let has_more = heap.len() > limit;
+    let rows = heap.into_sorted_vec();
+    let next_cursor = has_more.then(|| {
+        let tail = &rows[limit - 1];
+        BrowseCursor {
+            revision,
+            category: req.category,
+            last_modified_ts: tail.score,
+            last_path_key: tail.key.clone(),
+        }
+    });
+    let items = rows
+        .into_iter()
+        .take(limit)
+        .map(|row| materialize(stores, row))
+        .collect();
+    Ok(BrowsePage {
+        items,
+        counts,
+        next_cursor,
+        revision,
+    })
+}
+
+/// Match the ranked-page cursor and merge order for empty queries.
+pub(crate) fn empty_ranked_page(
+    store: &IndexStore,
+    request: &RankedPageRequest,
+    catalog_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<RankedPageCandidates> {
+    // Use the existing 30-day window for both recently used apps and recent file activity.
+    const RECENT_MS: i64 = 30 * DAY_MS;
+    // Reserve a separate score range above all possible file timestamps.
+    const USED_APP_BASE: i64 = 1 << 60;
+    let now = request.context.now_ms.max(0);
+    let opened_since = now.saturating_sub(RECENT_MS);
+    let recent_since = opened_since / 1000;
+    let latest_timestamp = if now > 0 {
+        now / 1000
+    } else {
+        USED_APP_BASE - 1
+    };
+    let usage: HashMap<_, _> = request
+        .context
+        .usage
+        .iter()
+        .filter_map(|(path, stats)| {
+            let opened = stats.last_opened_at_ms?.min(now);
+            if stats.open_count == 0 || opened <= 0 || opened < opened_since {
+                return None;
+            }
+            let bonus = frequency_bonus(stats.open_count) + opened_bonus(Some(opened), now);
+            let score = USED_APP_BASE + bonus * (RECENT_MS + 1) + (opened - opened_since);
+            Some((path.clone(), score))
+        })
+        .collect();
+    let file_usage = indexed_boosts(store, &usage);
+    let duplicate_files = indexed_app_files(store, catalog_paths);
+    let limit = usize::from(request.page_size);
+    let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
+    let mut counts = CategoryCounts::default();
+    let after = request
+        .cursor
+        .as_ref()
+        .map(|cursor| (Reverse(cursor.last_score), cursor.last_key.as_str()));
+    let recent_score = |modified: i64, activity: i64| {
+        let recent = activity.clamp(0, latest_timestamp);
+        let modified = modified.clamp(0, latest_timestamp);
+        if now > 0 && recent > 0 && recent >= recent_since {
+            modified.max(recent)
+        } else {
+            modified
+        }
+    };
+    let mut consider = |score: i64, row: Candidate, key: &dyn Fn() -> String| {
+        if heap.len() > limit && heap.peek().is_some_and(|last| score < last.score) {
+            return;
+        }
+        if after.is_some_and(|(Reverse(previous), _)| score > previous) {
+            return;
+        }
+        let key = key();
+        if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
+            keep(&mut heap, limit + 1, Ranked { score, key, row });
+        }
+    };
+    for (idx, file) in store.files().iter().enumerate() {
+        if idx % 1024 == 0 && cancelled() {
+            return None;
+        }
+        if !file.alive || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
+            continue;
+        }
+        counts.inc(file.category);
+        if file.category != request.category
+            && (request.category != FileCategory::All || file.flags & FLAG_IS_DIR != 0)
+        {
+            continue;
+        }
+        let activity = store
+            .created_ts(idx)
+            .and_then(|ts| i64::try_from(ts).ok())
+            .unwrap_or_default();
+        let score = if file.category == FileCategory::App {
+            file_usage
+                .get(&idx)
+                .copied()
+                .unwrap_or_else(|| recent_score(file.modified_ts, activity))
+        } else {
+            recent_score(file.modified_ts, activity)
+        };
+        consider(score, Candidate::File(0, idx), &|| {
+            normalize_dir_key(
+                &store.materialize_path(file.parent, store.pool_str(file.name_off, file.name_len)),
+            )
+        });
+    }
+    for (idx, app) in store.apps_slice().iter().enumerate() {
+        if idx % 1024 == 0 && cancelled() {
+            return None;
+        }
+        counts.inc(app.category());
+        if request.category != FileCategory::All && request.category != app.category() {
+            continue;
+        }
+        let key = app.key();
+        let score = usage
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| recent_score(app.modified_ts(), app.activity_ts()));
+        consider(score, Candidate::App(0, idx), &|| key.clone());
+    }
+    if cancelled() {
+        return None;
+    }
+    let has_more = heap.len() > limit;
+    let items = heap
+        .into_sorted_vec()
+        .into_iter()
+        .take(limit)
+        .map(|row| materialize(&[store], row))
+        .collect();
+    Some(RankedPageCandidates {
+        items,
+        counts,
+        has_more,
+    })
+}
+
+fn materialize(stores: &[&IndexStore], row: Ranked) -> SearchResultItem {
+    match row.row {
+        Candidate::App(source, idx) => stores[source].apps_slice()[idx].item(row.score),
+        Candidate::File(source, idx) => {
+            result_item(stores[source].materialize_entry(idx), row.score)
+        }
+    }
+}
+
+fn result_item(entry: FileEntry, score: i64) -> SearchResultItem {
+    SearchResultItem {
+        id: format!("file:{}", entry.path),
+        title: entry.name.clone(),
+        subtitle: entry.parent_dir.clone(),
+        kind_label: entry.category.label().into(),
+        icon_key: None,
+        file_entry: Some(entry),
+        command_id: None,
+        payload: None,
+        score,
+        is_top_row: false,
+        source_name: "文件索引".into(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecommendationGroup {
+    UsedApp,
+    NewFile,
+    UsedFile,
+    App,
+    ModifiedFile,
+}
+
+pub type Recommendation = (RecommendationGroup, SearchResultItem);
+
+pub fn recommendation_candidates(
+    stores: &[&IndexStore],
+    category: FileCategory,
+    context: &RankingContext,
+    app_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<Recommendation>> {
+    use RecommendationGroup::*;
+    let mut heaps: [BinaryHeap<Ranked>; 5] = std::array::from_fn(|_| BinaryHeap::new());
+    let own: HashSet<_> = stores
+        .iter()
+        .flat_map(|s| s.apps_slice())
+        .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
+        .collect();
+    let epoch = u64::try_from(context.now_ms.max(0) / 1000).unwrap_or(0);
+    let cutoff = epoch.saturating_sub((30 * DAY_MS / 1000) as u64);
+    let mut select = |candidate,
+                      path: &dyn Fn() -> String,
+                      kind: FileCategory,
+                      created: Option<u64>,
+                      modified,
+                      usage: i64| {
+        if category != FileCategory::All && category != kind {
+            return;
+        }
+        let (group, score) = if kind == FileCategory::App {
+            if usage > 0 {
+                (UsedApp, usage)
+            } else {
+                (App, 0)
+            }
+        } else if let Some(created) = created.filter(|ts| *ts >= cutoff) {
+            (NewFile, created.min(epoch) as i64)
+        } else if usage > 0 {
+            (UsedFile, usage)
+        } else {
+            (ModifiedFile, modified)
+        };
+        let heap = &mut heaps[group as usize];
+        if heap.len() == 50 && heap.peek().is_some_and(|worst| worst.score > score) {
+            return;
+        }
+        let key = path();
+        if matches!(candidate, Candidate::File(_, _))
+            && (own.contains(&key) || app_paths.contains(&key))
+        {
+            return;
+        }
+        keep(
+            heap,
+            50,
+            Ranked {
+                score,
+                key,
+                row: candidate,
+            },
+        );
+    };
+    let boosts: HashMap<_, _> = context
+        .usage
+        .iter()
+        .map(|(path, stats)| {
+            (
+                path.clone(),
+                frequency_bonus(stats.open_count)
+                    + opened_bonus(stats.last_opened_at_ms, context.now_ms),
+            )
+        })
+        .collect();
+    for (source, store) in stores.iter().enumerate() {
+        let file_boosts = crate::search::indexed_boosts(store, &boosts);
+        for (idx, file) in store.files().iter().enumerate() {
+            if idx % 1024 == 0 && cancelled() {
+                return None;
+            }
+            if !file.alive
+                || file.flags & FLAG_IS_DIR != 0
+                || (category != FileCategory::All && category != file.category)
+            {
+                continue;
+            }
+            let path =
+                || {
+                    normalize_dir_key(&store.materialize_path(
+                        file.parent,
+                        store.pool_str(file.name_off, file.name_len),
+                    ))
+                };
+            select(
+                Candidate::File(source, idx),
+                &path,
+                file.category,
+                store.created_ts(idx),
+                file.modified_ts,
+                file_boosts.get(&idx).copied().unwrap_or(0),
+            );
+        }
+        for (idx, app) in store.apps_slice().iter().enumerate() {
+            let key = app.key();
+            select(
+                Candidate::App(source, idx),
+                &|| key.clone(),
+                app.category(),
+                None,
+                app.modified_ts(),
+                boosts.get(&key).copied().unwrap_or(0),
+            );
+        }
+    }
+    if cancelled() {
+        return None;
+    }
+    Some(
+        [UsedApp, NewFile, UsedFile, App, ModifiedFile]
+            .into_iter()
+            .zip(heaps)
+            .flat_map(|(group, heap)| {
+                heap.into_sorted_vec()
+                    .into_iter()
+                    .map(move |row| (group, materialize(stores, row)))
+            })
+            .collect(),
+    )
+}
+
+pub fn select_recommendations(candidates: Vec<Recommendation>) -> Vec<SearchResultItem> {
+    use RecommendationGroup::*;
+    let mut buckets: [Vec<(String, SearchResultItem)>; 5] = std::array::from_fn(|_| Vec::new());
+    for (group, item) in candidates {
+        let key = item
+            .file_entry
+            .as_ref()
+            .map_or_else(|| item.id.clone(), |entry| normalize_dir_key(&entry.path));
+        buckets[group as usize].push((key, item));
+    }
+    for (idx, bucket) in buckets.iter_mut().enumerate() {
+        bucket.sort_by(|a, b| {
+            b.1.score
+                .cmp(&a.1.score)
+                .then_with(|| {
+                    if idx == App as usize {
+                        a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase())
+                    } else {
+                        Ordering::Equal
+                    }
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    let mut queues = buckets.map(|items| items.into_iter());
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(50);
+    for (group, count) in [
+        (UsedApp, 30),
+        (NewFile, 20),
+        (UsedApp, 50),
+        (NewFile, 50),
+        (UsedFile, 50),
+        (App, 50),
+        (ModifiedFile, 50),
+    ] {
+        let until = (result.len() + count).min(50);
+        for (key, item) in queues[group as usize].by_ref() {
+            if seen.insert(key) {
+                result.push(item);
+            }
+            if result.len() == until {
+                break;
+            }
+        }
+        if result.len() == 50 {
+            break;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_quick_empty_quota_and_cold_start() {
+        let mut store = IndexStore::new();
+        let parent = store.insert_dir(crate::NO_PARENT, "suggestions", false, false);
+        let mut context = RankingContext {
+            now_ms: 1_750_000_000_000,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            let app = format!("app{i:02}.exe");
+            store.insert_file(parent, &app, "exe", FileCategory::App, 1, 100, false, false);
+            let key = normalize_dir_key(&store.materialize_path(parent, &app));
+            context.usage.insert(
+                key,
+                crate::ranking::UsageStats {
+                    open_count: 5,
+                    last_opened_at_ms: Some(context.now_ms),
+                },
+            );
+            store.insert_file(
+                parent,
+                &format!("file{i:02}.txt"),
+                "txt",
+                FileCategory::Document,
+                1,
+                100,
+                false,
+                false,
+            );
+            store.set_last_created_ts(Some(context.now_ms as u64 / 1000));
+        }
+        let rows = select_recommendations(
+            recommendation_candidates(
+                &[&store],
+                FileCategory::All,
+                &context,
+                &HashSet::new(),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(rows.len(), 50);
+        assert!(
+            rows[..30]
+                .iter()
+                .all(|item| item.file_entry.as_ref().unwrap().category == FileCategory::App)
+        );
+        assert!(
+            rows[30..]
+                .iter()
+                .all(|item| item.file_entry.as_ref().unwrap().category == FileCategory::Document)
+        );
+        let cold = select_recommendations(
+            recommendation_candidates(
+                &[&store],
+                FileCategory::All,
+                &RankingContext::default(),
+                &HashSet::new(),
+                &|| false,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cold.len(), 50);
+    }
+
+    #[test]
+    #[ignore = "synthetic 2M entry benchmark; run explicitly in release mode"]
+    fn bench_browse_page() {
+        let mut store = IndexStore::new();
+        for group in 0..2000 {
+            let parent =
+                store.insert_dir(crate::NO_PARENT, &format!("group-{group:04}"), false, false);
+            for idx in 0..1000 {
+                let time = ((idx * 27 + group * 13) % 10_000) as i64;
+                store.insert_file(
+                    parent,
+                    &format!("fixture-{idx:04}.txt"),
+                    "txt",
+                    FileCategory::Document,
+                    1,
+                    time,
+                    false,
+                    false,
+                );
+            }
+        }
+        let request = BrowseRequest {
+            category: FileCategory::All,
+            page_size: 100,
+            cursor: None,
+        };
+        let time_page = || {
+            let start = std::time::Instant::now();
+            let page =
+                browse_stores(&[&store], &request, SearchRevision::default(), &|| false).unwrap();
+            assert_eq!(page.items.len(), 100);
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        let _ = time_page();
+        let mut times: Vec<_> = (0..20).map(|_| time_page()).collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "browse first page, 2M entries: p50={:.2}ms p95={:.2}ms",
+            times[9], times[18]
+        );
+    }
+
+    #[test]
+    fn browse_all_1205_entries() {
+        let mut store = IndexStore::new();
+        let parent = store.insert_dir(crate::NO_PARENT, "browse-fixture", false, false);
+        for idx in 0..1205 {
+            store.insert_file(
+                parent,
+                &format!("doc{idx:04}.txt"),
+                "txt",
+                FileCategory::Document,
+                1,
+                100,
+                false,
+                false,
+            );
+        }
+        store.insert_file(
+            parent,
+            "folder",
+            "",
+            FileCategory::Folder,
+            0,
+            200,
+            false,
+            false,
+        );
+        let rev = SearchRevision::default();
+        let cancel = || false;
+        let mut req = BrowseRequest {
+            category: FileCategory::All,
+            page_size: 100,
+            cursor: None,
+        };
+        let mut names = Vec::new();
+        loop {
+            let page = browse_stores(&[&store], &req, rev, &cancel).unwrap();
+            assert!(page.items.len() <= 100);
+            names.extend(page.items.into_iter().map(|r| r.title));
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            req.cursor = Some(next);
+        }
+        assert_eq!(names.len(), 1205);
+        assert_eq!(names[0], "doc0000.txt");
+        assert_eq!(names[1204], "doc1204.txt");
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+        assert!(matches!(
+            browse_stores(&[&store], &req, SearchRevision { files: 1, ..rev }, &cancel),
+            Err(BrowseError::CursorInvalid)
+        ));
+    }
+}

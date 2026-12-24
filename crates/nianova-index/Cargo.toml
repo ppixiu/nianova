@@ -1,0 +1,24 @@
+[package]
+name = "nianova-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianova-ext-sdk.workspace = true
+nianova-ipc.workspace = true
+nianova-platform.workspace = true
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+globset.workspace = true
+notify.workspace = true
+ib-pinyin.workspace = true
+nucleo-matcher.workspace = true
+unicode-segmentation = "1.14"
+
+[dev-dependencies]
+tempfile.workspace = true

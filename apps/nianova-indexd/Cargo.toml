@@ -1,0 +1,22 @@
+[package]
+name = "nianova-indexd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianova-ext-sdk.workspace = true
+nianova-ipc.workspace = true
+nianova-index.workspace = true
+nianova-platform.workspace = true
+nianova-store.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

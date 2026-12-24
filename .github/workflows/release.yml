@@ -99,8 +99,8 @@ jobs:
           }
           "release_tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
-          "setup_file=nianlai-$version-x64-setup.exe" >> $env:GITHUB_OUTPUT
-          "portable_file=nianlai-$version-x64-portable.zip" >> $env:GITHUB_OUTPUT
+          "setup_file=nianova-$version-x64-setup.exe" >> $env:GITHUB_OUTPUT
+          "portable_file=nianova-$version-x64-portable.zip" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -140,7 +140,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v6
         with:
-          name: nianlai-${{ steps.meta.outputs.version }}-windows-x64
+          name: nianova-${{ steps.meta.outputs.version }}-windows-x64
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -166,7 +166,7 @@ jobs:
       - name: Download built release artifacts
         uses: actions/download-artifact@v7
         with:
-          name: nianlai-${{ needs.build.outputs.version }}-windows-x64
+          name: nianova-${{ needs.build.outputs.version }}-windows-x64
           path: dist
 
       - name: Upload assets to GitHub Release
@@ -208,8 +208,8 @@ jobs:
             throw "gh release view failed with exit code $LASTEXITCODE."
           }
 
-          $markerStart = '<!-- nianlai-commit-log-start -->'
-          $markerEnd = '<!-- nianlai-commit-log-end -->'
+          $markerStart = '<!-- nianova-commit-log-start -->'
+          $markerEnd = '<!-- nianova-commit-log-end -->'
           $pattern = "(?s)\r?\n?$([regex]::Escape($markerStart)).*?$([regex]::Escape($markerEnd))\r?\n?"
           $cleanBody = [regex]::Replace($existingBody, $pattern, '').TrimEnd()
 

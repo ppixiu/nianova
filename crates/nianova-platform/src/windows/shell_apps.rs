@@ -1,0 +1,292 @@
+//! AppsFolder and shortcut metadata for the current Windows user.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use nianova_ext_sdk::{NianovaError, Result};
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Storage::EnhancedStorage::{
+    PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2, IShellLinkW,
+    KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject,
+    SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW,
+    ShellLink,
+};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    FindPackagesByPackageFamily, GetPackagePathByFullName, PACKAGE_FILTER_HEAD,
+};
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+use super::app_discovery::{
+    activity_timestamp, checked_launch_target, launchable_name, local_drive_path,
+};
+use super::{ComInitGuard, PidlGuard, path_to_wide_null};
+use crate::{
+    AppDiscoveryBatch, AppDiscoveryPath, AppDiscoverySource, BuiltinAppScope, DiscoveredApp,
+    DiscoveredAppTarget,
+};
+
+fn shell_string(value: PWSTR) -> Option<OsString> {
+    if value.0.is_null() {
+        return None;
+    }
+    // Shell allocates the NUL-terminated string with the COM task allocator.
+    unsafe {
+        let result = OsString::from_wide(value.as_wide());
+        CoTaskMemFree(value.0.cast());
+        (!result.is_empty()).then_some(result)
+    }
+}
+
+fn apps_folder() -> windows::core::Result<IEnumShellItems> {
+    // Bind the current user's AppsFolder to its documented enumerator.
+    unsafe {
+        let folder: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_AppsFolder, KNOWN_FOLDER_FLAG(0), None)?;
+        folder.BindToHandler(None, &BHID_EnumItems)
+    }
+}
+
+fn item_string(item: &IShellItem2, key: &PROPERTYKEY) -> Option<OsString> {
+    shell_string(unsafe { item.GetString(key) }.ok()?)
+}
+
+fn app_id(item: &IShellItem) -> Option<String> {
+    let item: IShellItem2 = item.cast().ok()?;
+    item_string(&item, &PKEY_AppUserModel_ID)?
+        .into_string()
+        .ok()
+}
+
+fn package_directory(aumid: &str) -> Option<PathBuf> {
+    let (family, _) = aumid.split_once('!')?;
+    let family: Vec<_> = family.encode_utf16().chain([0]).collect();
+    let mut count = 0;
+    let mut len = 0;
+    let status = unsafe {
+        FindPackagesByPackageFamily(
+            family.as_ptr(),
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            ptr::null_mut(),
+            &mut len,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER || count != 1 || !(1..=32_768).contains(&len) {
+        return None;
+    }
+    let mut names = [ptr::null_mut()];
+    let mut buf = vec![0u16; len as usize];
+    if unsafe {
+        FindPackagesByPackageFamily(
+            family.as_ptr(),
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut len,
+            buf.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    } != ERROR_SUCCESS
+        || count != 1
+        || names[0].is_null()
+    {
+        return None;
+    }
+    let mut path_len = 0;
+    if unsafe { GetPackagePathByFullName(names[0], &mut path_len, ptr::null_mut()) }
+        != ERROR_INSUFFICIENT_BUFFER
+        || !(2..=32_768).contains(&path_len)
+    {
+        return None;
+    }
+    let mut path = vec![0u16; path_len as usize];
+    if unsafe { GetPackagePathByFullName(names[0], &mut path_len, path.as_mut_ptr()) }
+        != ERROR_SUCCESS
+        || path_len == 0
+    {
+        return None;
+    }
+    let end = path.iter().position(|u| *u == 0)?;
+    let path = PathBuf::from(OsString::from_wide(&path[..end]));
+    local_drive_path(&path).then_some(path)
+}
+
+fn each_item(mut visit: impl FnMut(IShellItem) -> bool) -> windows::core::Result<()> {
+    let items = apps_folder()?;
+    loop {
+        let mut slot = [None];
+        let mut fetched = 0;
+        unsafe {
+            items.Next(&mut slot, Some(&mut fetched))?;
+        }
+        let Some(item) = slot[0].take() else {
+            return Ok(());
+        };
+        if !visit(item) {
+            return Ok(());
+        }
+    }
+}
+
+pub(super) fn discover(permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool) -> AppDiscoveryBatch {
+    let mut batch = AppDiscoveryBatch {
+        source: AppDiscoverySource::AppsFolder,
+        entries: Vec::new(),
+        complete: false,
+    };
+    let Ok(_com) = ComInitGuard::init_sta() else {
+        return batch;
+    };
+    batch.complete = each_item(|item| {
+        if let Some(app) = discover_item(&item, permit) {
+            batch.entries.push(app);
+        }
+        true
+    })
+    .is_ok();
+    batch
+}
+
+fn discover_item(
+    item: &IShellItem,
+    permit: &dyn Fn(&AppDiscoveryPath<'_>) -> bool,
+) -> Option<DiscoveredApp> {
+    let properties: IShellItem2 = item.cast().ok()?;
+    let aumid = item_string(&properties, &PKEY_AppUserModel_ID)?
+        .into_string()
+        .ok()?;
+    let name = shell_string(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?)?;
+    let name = name.to_string_lossy();
+    if !launchable_name(&name) {
+        return None;
+    }
+    let (root, launch_target) = if let Some(root) = package_directory(&aumid) {
+        (root, None)
+    } else {
+        let file_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            .ok()
+            .and_then(shell_string)
+            .map(PathBuf::from);
+        let link_target = item_string(&properties, &PKEY_Link_TargetParsingPath).map(PathBuf::from);
+        let arguments = item_string(&properties, &PKEY_Link_Arguments)
+            .and_then(|value| value.into_string().ok());
+        let path = link_target
+            .or_else(|| file_path.clone())
+            .filter(|path| local_drive_path(path))?;
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || !path
+                .file_stem()
+                .is_some_and(|stem| launchable_name(&stem.to_string_lossy()))
+        {
+            return None;
+        }
+        let root = path.parent()?.to_owned();
+        let arguments = arguments.or_else(|| (file_path.as_ref() == Some(&path)).then(String::new));
+        (root, Some(checked_launch_target(path, arguments, permit)?))
+    };
+    let activity_ts = launch_target.as_ref().map_or_else(
+        || {
+            std::fs::metadata(&root)
+                .ok()
+                .as_ref()
+                .map_or(0, activity_timestamp)
+        },
+        |target| target.activity_ts,
+    );
+    Some(DiscoveredApp {
+        target: DiscoveredAppTarget::Shell {
+            aumid,
+            display_name: name.into_owned(),
+        },
+        root,
+        launch_target,
+        activity_ts,
+        scope: BuiltinAppScope::InstalledApps,
+    })
+}
+
+pub(super) fn shortcut_target(path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let _guard = ComInitGuard::init_sta().ok()?;
+    let wide = path_to_wide_null(path).ok()?;
+    // Load link metadata without resolving remote targets or invoking its verb.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 32_768];
+        link.GetPath(&mut buf, ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let target = PathBuf::from(read_link_value(&buf)?);
+        if !local_drive_path(&target) {
+            return None;
+        }
+        let args = (|| {
+            buf.fill(0);
+            link.GetWorkingDirectory(&mut buf).ok()?;
+            let working = PathBuf::from(read_link_value(&buf)?);
+            if !working.as_os_str().is_empty()
+                && !target.parent().is_some_and(|parent| {
+                    super::normalize_data_root(parent) == super::normalize_data_root(&working)
+                })
+            {
+                return None;
+            }
+            buf.fill(0);
+            link.GetArguments(&mut buf).ok()?;
+            read_link_value(&buf)?.into_string().ok()
+        })();
+        Some((target, args))
+    }
+}
+
+fn read_link_value(buf: &[u16]) -> Option<OsString> {
+    let len = buf.iter().position(|u| *u == 0)?;
+    Some(OsString::from_wide(&buf[..len]))
+}
+
+pub(super) fn launch(aumid: &str) -> Result<()> {
+    let _com = ComInitGuard::init_sta()?;
+    let mut matched = None;
+    each_item(|item| {
+        if app_id(&item).is_some_and(|id| id.eq_ignore_ascii_case(aumid)) {
+            matched = Some(item);
+            false
+        } else {
+            true
+        }
+    })
+    .map_err(platform_error)?;
+    let item = matched.ok_or_else(|| NianovaError::Platform("该应用已不可用".into()))?;
+    // Use the PIDL returned by the current user shell item, retaining ownership until return.
+    let pidl = PidlGuard(
+        unsafe { SHGetIDListFromObject(&item) }
+            .map_err(platform_error)?
+            .cast(),
+    );
+    let mut shell = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_IDLIST,
+        lpIDList: pidl.0.cast(),
+        nShow: 1,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut shell) }.map_err(platform_error)
+}
+
+fn platform_error(err: windows::core::Error) -> NianovaError {
+    NianovaError::Platform(err.to_string())
+}

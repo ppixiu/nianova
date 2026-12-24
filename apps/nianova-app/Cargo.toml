@@ -1,0 +1,28 @@
+[package]
+name = "nianova-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+nianova-ext-sdk.workspace = true
+nianova-store.workspace = true
+nianova-platform.workspace = true
+nianova-index.workspace = true
+nianova-core.workspace = true
+nianova-ui-sdk.workspace = true
+nianova-ui.workspace = true
+nianova-ext-calc = { workspace = true, features = ["ui-gpui"] }
+nianova-ext-preview = { workspace = true, features = ["ui-gpui"] }
+nianova-ext-context-menu.workspace = true
+nianova-ext-clipboard = { workspace = true, features = ["ui-gpui"] }
+nianova-ext-capture = { workspace = true, features = ["ui-gpui"] }
+anyhow.workspace = true
+async-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

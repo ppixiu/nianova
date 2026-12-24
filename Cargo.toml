@@ -1,23 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/nianlai-ext-sdk",
-    "crates/nianlai-store",
-    "crates/nianlai-platform",
-    "crates/nianlai-ipc",
-    "crates/nianlai-index",
-    "crates/nianlai-core",
-    "crates/nianlai-design",
-    "crates/nianlai-ui-sdk",
-    "crates/nianlai-ui",
-    "crates/extensions/nianlai-ext-calc",
-    "crates/extensions/nianlai-ext-preview",
-    "crates/extensions/nianlai-ext-context-menu",
-    "crates/extensions/nianlai-ext-clipboard",
-    "crates/extensions/nianlai-ext-capture",
-    "apps/nianlai-app",
-    "apps/nianlai-indexd",
-    "apps/nianlai-installer",
+    "crates/nianova-ext-sdk",
+    "crates/nianova-store",
+    "crates/nianova-platform",
+    "crates/nianova-ipc",
+    "crates/nianova-index",
+    "crates/nianova-core",
+    "crates/nianova-design",
+    "crates/nianova-ui-sdk",
+    "crates/nianova-ui",
+    "crates/extensions/nianova-ext-calc",
+    "crates/extensions/nianova-ext-preview",
+    "crates/extensions/nianova-ext-context-menu",
+    "crates/extensions/nianova-ext-clipboard",
+    "crates/extensions/nianova-ext-capture",
+    "apps/nianova-app",
+    "apps/nianova-indexd",
+    "apps/nianova-installer",
 ]
 exclude = ["poc/gpui-kit-win"]
 
@@ -28,20 +28,20 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 # Internal workspace crates
-nianlai-ext-sdk = { path = "crates/nianlai-ext-sdk" }
-nianlai-store = { path = "crates/nianlai-store" }
-nianlai-platform = { path = "crates/nianlai-platform" }
-nianlai-ipc = { path = "crates/nianlai-ipc" }
-nianlai-index = { path = "crates/nianlai-index" }
-nianlai-core = { path = "crates/nianlai-core" }
-nianlai-design = { path = "crates/nianlai-design" }
-nianlai-ui-sdk = { path = "crates/nianlai-ui-sdk" }
-nianlai-ui = { path = "crates/nianlai-ui" }
-nianlai-ext-calc = { path = "crates/extensions/nianlai-ext-calc" }
-nianlai-ext-preview = { path = "crates/extensions/nianlai-ext-preview" }
-nianlai-ext-context-menu = { path = "crates/extensions/nianlai-ext-context-menu" }
-nianlai-ext-clipboard = { path = "crates/extensions/nianlai-ext-clipboard" }
-nianlai-ext-capture = { path = "crates/extensions/nianlai-ext-capture" }
+nianova-ext-sdk = { path = "crates/nianova-ext-sdk" }
+nianova-store = { path = "crates/nianova-store" }
+nianova-platform = { path = "crates/nianova-platform" }
+nianova-ipc = { path = "crates/nianova-ipc" }
+nianova-index = { path = "crates/nianova-index" }
+nianova-core = { path = "crates/nianova-core" }
+nianova-design = { path = "crates/nianova-design" }
+nianova-ui-sdk = { path = "crates/nianova-ui-sdk" }
+nianova-ui = { path = "crates/nianova-ui" }
+nianova-ext-calc = { path = "crates/extensions/nianova-ext-calc" }
+nianova-ext-preview = { path = "crates/extensions/nianova-ext-preview" }
+nianova-ext-context-menu = { path = "crates/extensions/nianova-ext-context-menu" }
+nianova-ext-clipboard = { path = "crates/extensions/nianova-ext-clipboard" }
+nianova-ext-capture = { path = "crates/extensions/nianova-ext-capture" }
 
 # External dependencies
 gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }

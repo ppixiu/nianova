@@ -1,0 +1,1628 @@
+//! Nianova desktop entry point (Phase 1 console subsystem for visible diagnostics).
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
+
+mod registry;
+
+use std::cell::RefCell;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow};
+use gpui_kit::QuitMode;
+use nianova_core::{
+    AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_RENAME,
+    CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreCommandCallback,
+    CoreEvent, EventBus, ExtensionManager,
+};
+use nianova_ext_sdk::{
+    BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
+    HostClipboard, HostClipboardMonitor, HostNotifier, HostScreenCapture, HostThumbnailProvider,
+    NianovaError, ScreenFrame, ScreenSnapshot, StorageBucket,
+};
+use nianova_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
+use nianova_platform::{
+    AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
+    ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
+    GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
+    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, ThumbnailProvider,
+    TrayBackend, TrayEvent, TrayMouseButton, desktop_monitor_layout, try_acquire_single_instance,
+};
+use nianova_store::{
+    AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths,
+};
+use nianova_ui::{
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, UiController, apply_theme_with_typography,
+    load_exclusion_config, nianova_icon_png, run_smoke_sequence, seed_preset_exclusions_if_needed,
+};
+use nianova_ui_sdk::UiContributionRegistry;
+use parking_lot::{Mutex, RwLock};
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, fmt};
+
+const TRAY_TOOLTIP: &str = "Nianova";
+const AUTOLAUNCH_APP_NAME: &str = "Nianova";
+
+thread_local! {
+    static NATIVE_HANDLES: RefCell<Option<TrayBackend>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    data_dir: Option<PathBuf>,
+    smoke_test: bool,
+    version: bool,
+}
+
+enum CoreCommandMsg {
+    Execute {
+        cmd_id: String,
+        payload: Option<String>,
+    },
+    NotifyStatus {
+        message: String,
+    },
+}
+
+struct NativeScreenCapture(PlatformScreenCapture);
+
+impl HostScreenCapture for NativeScreenCapture {
+    fn capture_desktop(&self) -> nianova_ext_sdk::Result<ScreenSnapshot> {
+        self.0.capture_desktop()
+    }
+}
+
+struct SmokeScreenCapture;
+
+impl HostScreenCapture for SmokeScreenCapture {
+    fn capture_desktop(&self) -> nianova_ext_sdk::Result<ScreenSnapshot> {
+        let (monitors, cursor) = desktop_monitor_layout()?;
+        let frames = monitors
+            .into_iter()
+            .map(|monitor| {
+                let pixels = monitor.bounds.checked_capture_pixels()?;
+                ScreenFrame::new(monitor, [42, 162, 142, 255].repeat(pixels))
+            })
+            .collect::<nianova_ext_sdk::Result<Vec<_>>>()?;
+        ScreenSnapshot::new(frames, cursor)
+    }
+}
+
+struct NativeHostClipboard(Arc<PlatformClipboard>);
+
+fn to_platform_payload(payload: &ClipboardPayload) -> PlatformClipboardPayload {
+    match payload {
+        ClipboardPayload::Text(text) => PlatformClipboardPayload::Text(text.clone()),
+        ClipboardPayload::ImagePng {
+            png_bytes,
+            width,
+            height,
+        } => PlatformClipboardPayload::ImagePng {
+            png_bytes: png_bytes.clone(),
+            width: *width,
+            height: *height,
+        },
+        ClipboardPayload::Files(paths) => {
+            PlatformClipboardPayload::Files(paths.iter().map(PathBuf::from).collect())
+        }
+    }
+}
+
+fn from_platform_outcome(outcome: ClipboardReadOutcome) -> ClipboardReadResult {
+    match outcome {
+        ClipboardReadOutcome::Empty => ClipboardReadResult::Empty,
+        ClipboardReadOutcome::SensitiveSkipped => ClipboardReadResult::SensitiveSkipped,
+        ClipboardReadOutcome::Unsupported => ClipboardReadResult::Unsupported,
+        ClipboardReadOutcome::Content { payload, sequence } => ClipboardReadResult::Content {
+            payload: match payload {
+                PlatformClipboardPayload::Text(text) => ClipboardPayload::Text(text),
+                PlatformClipboardPayload::ImagePng {
+                    png_bytes,
+                    width,
+                    height,
+                } => ClipboardPayload::ImagePng {
+                    png_bytes,
+                    width,
+                    height,
+                },
+                PlatformClipboardPayload::Files(paths) => ClipboardPayload::Files(
+                    paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                ),
+            },
+            sequence,
+        },
+    }
+}
+
+impl HostClipboard for NativeHostClipboard {
+    fn write_text(&self, text: &str) -> nianova_ext_sdk::Result<()> {
+        self.0
+            .write(&PlatformClipboardPayload::Text(text.to_owned()))
+            .map(|_| ())
+    }
+
+    fn write_payload(&self, payload: &ClipboardPayload) -> nianova_ext_sdk::Result<u32> {
+        self.0.write(&to_platform_payload(payload))
+    }
+
+    fn read_current(&self) -> nianova_ext_sdk::Result<ClipboardReadResult> {
+        self.0.read().map(from_platform_outcome)
+    }
+
+    fn sequence_number(&self) -> u32 {
+        self.0.sequence_number()
+    }
+
+    fn capture_foreground_window(&self) -> Option<isize> {
+        self.0.foreground_window()
+    }
+
+    fn paste_to_target(&self, target_hwnd: Option<isize>) -> nianova_ext_sdk::Result<bool> {
+        self.0.paste_to_window(target_hwnd)
+    }
+}
+
+struct NativeHostClipboardMonitor(Arc<PlatformClipboard>);
+
+impl HostClipboardMonitor for NativeHostClipboardMonitor {
+    fn subscribe(
+        &self,
+        on_change: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> nianova_ext_sdk::Result<ClipboardSubscription> {
+        let guard: ClipboardListenerGuard =
+            self.0.start_listener(Box::new(move |seq| on_change(seq)))?;
+        let slot = Arc::new(Mutex::new(Some(guard)));
+        Ok(ClipboardSubscription::new(move || {
+            let _ = slot.lock().take();
+        }))
+    }
+}
+
+struct ChannelHostNotifier(async_channel::Sender<CoreCommandMsg>);
+
+impl HostNotifier for ChannelHostNotifier {
+    fn notify(&self, message: &str) {
+        let _ = self.0.try_send(CoreCommandMsg::NotifyStatus {
+            message: message.to_owned(),
+        });
+    }
+}
+
+const THUMBNAIL_CACHE_NAMESPACE: &str = "thumbnails";
+const APP_ICON_CACHE_NAMESPACE: &str = "app-icons";
+const INDEX_CACHE_NAMESPACE: &str = "index";
+const INDEX_SNAPSHOT_KEY: &str = "fallback-snapshot.bin";
+
+fn snapshot_ref() -> BlobRef {
+    BlobRef {
+        bucket: StorageBucket::Cache,
+        namespace: INDEX_CACHE_NAMESPACE.to_owned(),
+        key: INDEX_SNAPSHOT_KEY.to_owned(),
+    }
+}
+
+fn save_index_snapshot_once(engine: &HybridIndexEngine, store: &dyn BlobStore) {
+    if let Err(err) = engine.persist_snapshot(|snapshot| {
+        match snapshot {
+            Some(bytes) => {
+                store.put(INDEX_SNAPSHOT_KEY, bytes)?;
+                tracing::info!(bytes = bytes.len(), "saved fallback index snapshot");
+            }
+            None => store.delete(&snapshot_ref())?,
+        }
+        Ok(())
+    }) {
+        // A failed write remains dirty. Retry only on another change or clean exit.
+        tracing::warn!(error = %err, "failed to persist fallback index snapshot");
+    }
+}
+
+/// One bounded notification channel per application. The callback owns only
+/// the sender. Stopping the engine closes the channel and wakes the writer.
+fn spawn_snapshot_writer(
+    engine: &Arc<HybridIndexEngine>,
+    store: Arc<dyn BlobStore>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    let (wake, updates) = sync_channel(1);
+    let weak = Arc::downgrade(engine);
+    let worker = std::thread::Builder::new()
+        .name("nianova-index-snap".into())
+        .spawn(move || {
+            while updates.recv().is_ok() {
+                // Coalesce bursts of filesystem notifications, including updates
+                // arriving during the preceding write. Shutdown skips the delay.
+                loop {
+                    match updates.recv_timeout(std::time::Duration::from_millis(750)) {
+                        Ok(()) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => break,
+                    }
+                }
+                let Some(engine) = weak.upgrade() else {
+                    return;
+                };
+                save_index_snapshot_once(&engine, store.as_ref());
+            }
+        })?;
+    engine.set_snapshot_callback(Arc::new(move || {
+        let _ = wake.try_send(());
+    }));
+    Ok(worker)
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn thumbnail_cache_key(path: &Path, size_bytes: u64, modified_ts: u128, size_px: u32) -> String {
+    let canonical = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_lowercase();
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0xaf63_dc4c_8601_ec8cu64;
+    for chunk in [
+        canonical.as_bytes(),
+        &[0],
+        &size_bytes.to_le_bytes(),
+        &modified_ts.to_le_bytes(),
+        &size_px.to_le_bytes(),
+    ] {
+        h1 = fnv1a_64_update(h1, chunk);
+        h2 = fnv1a_64_update(h2.rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15, chunk);
+    }
+    format!("{h1:016x}-{h2:016x}.png")
+}
+
+struct CachingHostThumbnailProvider {
+    inner: PlatformThumbnails,
+    cache: Option<Arc<dyn BlobStore>>,
+    app_icon_cache: Option<Arc<dyn BlobStore>>,
+}
+
+impl CachingHostThumbnailProvider {
+    fn metadata_cache_key(path: &Path, size_px: u32) -> Option<String> {
+        fs::metadata(path).ok().and_then(|meta| {
+            meta.is_file().then(|| {
+                let modified_ts = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                thumbnail_cache_key(path, meta.len(), modified_ts, size_px)
+            })
+        })
+    }
+
+    fn cached_png(
+        cache: Option<&Arc<dyn BlobStore>>,
+        namespace: &str,
+        key: Option<&str>,
+    ) -> Option<Vec<u8>> {
+        let (cache, key) = (cache?, key?);
+        let blob_ref = BlobRef {
+            bucket: StorageBucket::Cache,
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        };
+        match cache.get(&blob_ref) {
+            Ok(Some(cached)) if !cached.is_empty() => Some(cached),
+            _ => None,
+        }
+    }
+
+    fn store_cached_png(
+        cache: Option<&Arc<dyn BlobStore>>,
+        key: Option<&str>,
+        bytes: Option<&[u8]>,
+    ) {
+        if let (Some(cache), Some(key), Some(bytes)) = (cache, key, bytes)
+            && !bytes.is_empty()
+            && let Err(err) = cache.put(key, bytes)
+        {
+            tracing::debug!(key, error = %err, "failed to persist cached PNG entry");
+        }
+    }
+}
+
+impl HostThumbnailProvider for CachingHostThumbnailProvider {
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianova_ext_sdk::Result<Option<Vec<u8>>> {
+        let cache_key = Self::metadata_cache_key(path, size_px);
+        if let Some(cached) = Self::cached_png(
+            self.cache.as_ref(),
+            THUMBNAIL_CACHE_NAMESPACE,
+            cache_key.as_deref(),
+        ) {
+            return Ok(Some(cached));
+        }
+
+        let generated = self.inner.thumbnail_png(path, size_px)?;
+        Self::store_cached_png(
+            self.cache.as_ref(),
+            cache_key.as_deref(),
+            generated.as_deref(),
+        );
+        Ok(generated)
+    }
+}
+
+impl ThumbnailProvider for CachingHostThumbnailProvider {
+    fn thumbnail_png(&self, path: &Path, size_px: u32) -> nianova_ext_sdk::Result<Option<Vec<u8>>> {
+        HostThumbnailProvider::thumbnail_png(self, path, size_px)
+    }
+
+    fn file_icon_png(&self, path: &Path, size_px: u32) -> nianova_ext_sdk::Result<Option<Vec<u8>>> {
+        let cache_key = Self::metadata_cache_key(path, size_px);
+        if let Some(cached) = Self::cached_png(
+            self.app_icon_cache.as_ref(),
+            APP_ICON_CACHE_NAMESPACE,
+            cache_key.as_deref(),
+        ) {
+            return Ok(Some(cached));
+        }
+
+        let generated = self.inner.file_icon_png(path, size_px)?;
+        Self::store_cached_png(
+            self.app_icon_cache.as_ref(),
+            cache_key.as_deref(),
+            generated.as_deref(),
+        );
+        Ok(generated)
+    }
+}
+
+enum AppSignal {
+    IndexStatusChanged,
+}
+
+#[derive(Clone)]
+struct LogFileMakeWriter(Arc<Mutex<fs::File>>);
+
+struct LogFileWriter(Arc<Mutex<fs::File>>);
+
+impl Write for LogFileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().flush()
+    }
+}
+
+impl<'a> fmt::MakeWriter<'a> for LogFileMakeWriter {
+    type Writer = LogFileWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogFileWriter(Arc::clone(&self.0))
+    }
+}
+
+fn parse_cli_args<I, S>(args: I) -> std::result::Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = CliArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        match arg {
+            "--smoke-test" => parsed.smoke_test = true,
+            "--version" => parsed.version = true,
+            "--data-dir" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --data-dir <path>".to_owned())?;
+                let value = value.as_ref();
+                if value.trim().is_empty() {
+                    return Err("value for --data-dir cannot be empty".to_owned());
+                }
+                parsed.data_dir = Some(PathBuf::from(value));
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--data-dir=") {
+                    if value.trim().is_empty() {
+                        return Err("value for --data-dir cannot be empty".to_owned());
+                    }
+                    parsed.data_dir = Some(PathBuf::from(value));
+                } else {
+                    return Err(format!(
+                        "unknown argument: {arg}\nusage: nianova-app [--data-dir <path>] [--smoke-test] [--version]"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn init_logging(log_dir: &Path) -> Result<()> {
+    let log_path = log_dir.join("nianova.log");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("failed to open log file {}", log_path.display()))?;
+    let file_writer = LogFileMakeWriter(Arc::new(Mutex::new(file)));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_writer(std::io::stdout))
+        .with(fmt::layer().with_ansi(false).with_writer(file_writer))
+        .try_init()
+        .map_err(|err| anyhow!("failed to initialize tracing subscriber: {err}"))?;
+
+    tracing::info!(log_file = %log_path.display(), "logging initialized");
+    Ok(())
+}
+
+fn build_file_entry_from_path(path_str: &str) -> FileEntry {
+    let path = Path::new(path_str);
+    let is_dir = path.is_dir();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path_str.to_owned());
+    let parent_dir = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = if is_dir {
+        String::new()
+    } else {
+        path.extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let category = FileCategory::from_extension(&extension, is_dir);
+    FileEntry {
+        id: 0,
+        name,
+        path: path_str.to_owned(),
+        parent_dir,
+        extension,
+        category,
+        size_bytes: 0,
+        modified_ts: 0,
+        is_dir,
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+fn dispatch_core_command(
+    controller: &UiController,
+    cmd_id: &str,
+    payload: Option<&str>,
+    cx: &mut gpui_kit::App,
+) {
+    match cmd_id {
+        CMD_SEARCH_TOGGLE | CMD_SEARCH_FULL | CMD_SETTINGS_OPEN | CMD_APP_QUIT => {
+            if let Err(err) = controller.execute_command(cmd_id, payload, cx) {
+                tracing::warn!(cmd_id, error = %err, "core command failed");
+            }
+        }
+        CMD_FILE_OPEN | CMD_FILE_REVEAL | CMD_FILE_COPY_PATH | CMD_FILE_DELETE => {
+            let Some(path) = payload.filter(|p| !p.is_empty()) else {
+                tracing::warn!(cmd_id, "core file command missing path payload");
+                return;
+            };
+            let entry = build_file_entry_from_path(path);
+            if let Err(err) = controller.execute_file_action(cmd_id, &entry, cx) {
+                tracing::warn!(cmd_id, path, error = %err, "core file command failed");
+            }
+        }
+        CMD_FILE_RENAME => {
+            // Inline rename is driven directly by SearchView's in-window rename bar.
+            tracing::debug!(
+                cmd_id,
+                payload,
+                "CMD_FILE_RENAME is UI-only; ignored on core callback"
+            );
+        }
+        other => {
+            // Do not route back into ExtensionManager to avoid recursive callback loops.
+            tracing::warn!(cmd_id = other, "unhandled core command callback");
+        }
+    }
+}
+
+fn run(cli: CliArgs) -> Result<()> {
+    let exe_path = std::env::current_exe().context("failed to determine executable path")?;
+    let exe_dir = exe_path
+        .parent()
+        .context("executable path has no parent directory")?;
+    let app_dirs = PlatformAppDirs;
+
+    let paths = resolve_app_data_paths(
+        exe_dir,
+        cli.data_dir.as_deref(),
+        app_dirs.user_data_base_dir().as_deref(),
+        StorageScope::User,
+    )
+    .map_err(|err| anyhow!("{err}"))?;
+    let Some(_single_instance_guard) =
+        try_acquire_single_instance(&paths.root).map_err(|err| anyhow!("{err}"))?
+    else {
+        eprintln!(
+            "Nianova is already running for data directory: {}",
+            paths.root.display()
+        );
+        return Ok(());
+    };
+    paths.ensure_dirs().map_err(|err| anyhow!("{err}"))?;
+
+    init_logging(&paths.bucket_dir(StorageBucket::Logs))?;
+    tracing::info!(
+        mode = ?paths.mode,
+        root = %paths.root.display(),
+        smoke_test = cli.smoke_test,
+        "starting Nianova"
+    );
+
+    let storage = Arc::new(SqliteAppStorage::open(paths).map_err(|err| anyhow!("{err}"))?);
+    if let Err(err) = storage.clear_bucket(StorageBucket::Temp) {
+        tracing::warn!(error = %err, "failed to clear stale temp bucket on startup");
+    }
+
+    let mut settings = AppSettings::load(storage.as_ref()).map_err(|err| anyhow!("{err}"))?;
+
+    if let Err(err) = seed_preset_exclusions_if_needed(storage.as_ref()) {
+        tracing::warn!(error = %err, "failed to seed preset exclusion rules");
+    }
+    let exclusion_config = nianova_ui::runtime::effective_exclusions(
+        storage.as_ref(),
+        load_exclusion_config(storage.as_ref(), &settings),
+    );
+    let observed_volumes = if cli.smoke_test {
+        Vec::new()
+    } else {
+        nianova_platform::VolumeBackend::volumes(&nianova_platform::PlatformVolumes)
+            .unwrap_or_default()
+    };
+    let original_settings = settings.clone();
+    let search_locations = if cli.smoke_test {
+        Default::default()
+    } else {
+        app_dirs.default_search_locations()
+    };
+    let bound_roots = nianova_ui::runtime::effective_bound_roots(
+        &mut settings,
+        &search_locations,
+        &observed_volumes,
+    );
+    let bound_exclusions = nianova_ui::runtime::configured_bound_exclusions(
+        &mut settings,
+        &exclusion_config,
+        &observed_volumes,
+    );
+    if !cli.smoke_test && settings != original_settings {
+        settings
+            .save(storage.as_ref())
+            .map_err(|err| anyhow!("{err}"))?;
+    }
+    // Portable mode does not auto-install/register `nianova-indexd`, yet still attempts
+    // to connect and falls back automatically per `docs/architecture.md` §5.9.1.
+    let index_engine = Arc::new(
+        HybridIndexEngine::new(
+            exclusion_config.clone(),
+            (!cli.smoke_test).then(|| DEFAULT_PIPE_NAME.to_owned()),
+        )
+        .map_err(|err| anyhow!("{err}"))?,
+    );
+    index_engine.set_paused(settings.index_paused);
+    index_engine.set_bound_exclusions(bound_exclusions);
+
+    let events = EventBus::new();
+    let (hotkey_tx, hotkey_rx) = async_channel::unbounded::<HotkeyEvent>();
+    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded::<CoreCommandMsg>();
+    let (signal_tx, signal_rx) = async_channel::bounded::<AppSignal>(16);
+
+    let tx_idx = signal_tx.clone();
+    index_engine.set_status_callback(Arc::new(move || {
+        let _ = tx_idx.try_send(AppSignal::IndexStatusChanged);
+    }));
+
+    let index_cache_store: Option<Arc<dyn BlobStore>> =
+        match storage.blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE) {
+            Ok(store) => Some(Arc::from(store)),
+            Err(err) => {
+                tracing::warn!(error = %err, "index cache bucket unavailable; snapshot disabled");
+                None
+            }
+        };
+    let snapshot_writer = index_cache_store
+        .as_ref()
+        .filter(|_| !cli.smoke_test)
+        .and_then(|store| {
+            spawn_snapshot_writer(&index_engine, store.clone())
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "failed to spawn index snapshot thread");
+                })
+                .ok()
+        });
+
+    let cmd_tx_cb = cmd_tx.clone();
+    let core_callback: CoreCommandCallback = Arc::new(move |cmd_id, payload| {
+        cmd_tx_cb
+            .try_send(CoreCommandMsg::Execute {
+                cmd_id: cmd_id.to_owned(),
+                payload: payload.map(str::to_owned),
+            })
+            .map_err(|err| {
+                NianovaError::Other(format!("failed to enqueue core command {cmd_id}: {err}"))
+            })
+    });
+
+    let platform_clipboard = Arc::new(PlatformClipboard);
+    let host_clipboard: Arc<dyn HostClipboard> =
+        Arc::new(NativeHostClipboard(Arc::clone(&platform_clipboard)));
+    let host_clipboard_monitor: Arc<dyn HostClipboardMonitor> =
+        Arc::new(NativeHostClipboardMonitor(platform_clipboard));
+    let host_notifier: Arc<dyn HostNotifier> = Arc::new(ChannelHostNotifier(cmd_tx));
+    let thumbnail_cache: Option<Arc<dyn BlobStore>> = match storage
+        .blobs(StorageBucket::Cache, THUMBNAIL_CACHE_NAMESPACE)
+    {
+        Ok(store) => Some(Arc::from(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "thumbnail cache bucket unavailable; caching disabled");
+            None
+        }
+    };
+    let app_icon_cache: Option<Arc<dyn BlobStore>> = match storage
+        .blobs(StorageBucket::Cache, APP_ICON_CACHE_NAMESPACE)
+    {
+        Ok(store) => Some(Arc::from(store)),
+        Err(err) => {
+            tracing::warn!(error = %err, "app icon cache bucket unavailable; disk caching disabled");
+            None
+        }
+    };
+    let shared_thumbnails = Arc::new(CachingHostThumbnailProvider {
+        inner: PlatformThumbnails,
+        cache: thumbnail_cache,
+        app_icon_cache,
+    });
+    let host_thumbnails: Arc<dyn HostThumbnailProvider> =
+        Arc::clone(&shared_thumbnails) as Arc<dyn HostThumbnailProvider>;
+    let ui_thumbnails: Arc<dyn ThumbnailProvider> =
+        Arc::clone(&shared_thumbnails) as Arc<dyn ThumbnailProvider>;
+    let mut manager = ExtensionManager::with_full_services(
+        storage.clone(),
+        events.clone(),
+        host_clipboard,
+        host_notifier,
+        host_thumbnails,
+    );
+    let host_capture: Arc<dyn HostScreenCapture> = if cli.smoke_test {
+        Arc::new(SmokeScreenCapture)
+    } else {
+        Arc::new(NativeScreenCapture(PlatformScreenCapture))
+    };
+    manager.set_screen_capture_backend(host_capture);
+    manager.set_clipboard_monitor(host_clipboard_monitor);
+    manager.set_context_menu_policy(settings.context_menu_policy.clone());
+    manager.set_preview_routes(settings.preview_routes.clone());
+    let mut ui_contributions = UiContributionRegistry::new();
+    registry::register_builtin_extensions(&mut manager, &mut ui_contributions, core_callback)
+        .map_err(|err| anyhow!("{err}"))?;
+    manager.activate_with_preferences(
+        &settings.enabled_extensions,
+        &settings.disabled_extensions,
+        &settings.hotkey_overrides,
+    );
+    let ext_manager = Arc::new(RwLock::new(manager));
+    let ui_contributions = Arc::new(RwLock::new(ui_contributions));
+
+    let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
+    if !cli.smoke_test {
+        #[cfg(windows)]
+        let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
+        #[cfg(not(windows))]
+        let roots: Vec<PathBuf> = bound_roots
+            .iter()
+            .map(|root| root.configured_path.clone())
+            .collect();
+        if !roots.is_empty()
+            && let Some(ref cache_store) = index_cache_store
+        {
+            match cache_store.get(&snapshot_ref()) {
+                Ok(Some(bytes)) => match index_engine.load_snapshot_bytes(&bytes, &roots) {
+                    Ok(SnapshotLoadStatus::Loaded {
+                        file_count,
+                        dir_count,
+                        saved_at_ts,
+                    }) => {
+                        tracing::info!(
+                            file_count,
+                            dir_count,
+                            saved_at_ts,
+                            bytes = bytes.len(),
+                            "hydrated fallback index snapshot"
+                        );
+                    }
+                    Ok(SnapshotLoadStatus::MismatchedConfig) => {
+                        tracing::info!(
+                            "fallback index snapshot skipped: roots or exclusions changed"
+                        );
+                    }
+                    Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
+                        tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to load fallback index snapshot");
+                    }
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to read fallback index snapshot");
+                }
+            }
+        }
+        tracing::info!(roots = ?roots, "configuring initial directory scan");
+        #[cfg(windows)]
+        index_engine.apply_bound_roots(bound_roots);
+        #[cfg(not(windows))]
+        index_engine.start_full_scan(roots);
+    } else {
+        tracing::info!("smoke-test mode: skipping full directory scan");
+    }
+
+    let initial_theme = settings.theme;
+    let initial_font_family = settings.font_family.clone();
+    let initial_font_size_px = settings.effective_font_size_px();
+    let smoke_mode = cli.smoke_test;
+
+    GlobalHotkeyBackend::set_event_handler(hotkey_tx);
+    TrayBackend::set_event_handler(tray_tx);
+
+    let index_for_exit = Arc::clone(&index_engine);
+    let storage_ui = storage;
+    let ext_ui = ext_manager;
+    let ui_contrib_ui = ui_contributions;
+    let index_ui = index_engine;
+    let file_ops_ui = file_ops;
+    let events_ui = events;
+
+    gpui_kit::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            nianova_ui_sdk::design::init_design_style(
+                nianova_ui_sdk::design::DesignPreset::Material3,
+                cx,
+            );
+            if let Err(err) = apply_theme_with_typography(
+                initial_theme,
+                initial_font_family.as_deref(),
+                initial_font_size_px,
+                cx,
+            ) {
+                tracing::warn!(error = %err, ?initial_theme, "failed to apply initial theme");
+            }
+
+            let hotkeys = match GlobalHotkeyBackend::new() {
+                Ok(backend) => Some(Rc::new(backend)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "global hotkey backend unavailable");
+                    None
+                }
+            };
+
+            match TrayBackend::from_png_bytes(TRAY_TOOLTIP, nianova_icon_png()) {
+                Ok(tray) => {
+                    NATIVE_HANDLES.with(|slot| {
+                        *slot.borrow_mut() = Some(tray);
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "system tray icon unavailable");
+                }
+            }
+
+            let autolaunch = match AutoLaunchBackend::new(AUTOLAUNCH_APP_NAME, &exe_path, &[]) {
+                Ok(backend) => Some(Arc::new(backend)),
+                Err(err) => {
+                    tracing::warn!(error = %err, "auto-launch backend unavailable");
+                    None
+                }
+            };
+
+            if let Some(backend) = &autolaunch {
+                match backend.is_enabled() {
+                    Ok(enabled) => settings.auto_launch = enabled,
+                    Err(err) => tracing::warn!(%err, "failed to read auto-launch state"),
+                }
+            }
+            let services = Rc::new(AppServices {
+                storage: storage_ui,
+                ext_manager: ext_ui,
+                ui_contributions: ui_contrib_ui,
+                index_engine: index_ui,
+                settings: RwLock::new(settings),
+                file_ops: file_ops_ui,
+                search_locations,
+                thumbnails: ui_thumbnails,
+                autolaunch,
+                hotkeys,
+                events: events_ui,
+            });
+
+            let controller = UiController::new(services, smoke_mode);
+            controller.refresh_launcher_apps(cx);
+            let failures = controller.sync_os_hotkeys();
+            if !failures.is_empty() {
+                tracing::warn!(?failures, "some global hotkeys failed to register");
+                controller.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+            }
+
+            let ctrl_hk = controller.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(event) = hotkey_rx.recv().await {
+                    if event.pressed {
+                        cx.update(|cx| ctrl_hk.handle_os_hotkey(event.id, cx));
+                    }
+                }
+            })
+            .detach();
+
+            let ctrl_tray = controller.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(TrayEvent::Click { rect, button }) = tray_rx.recv().await {
+                    if matches!(button, TrayMouseButton::Left | TrayMouseButton::Right) {
+                        cx.update(|cx| ctrl_tray.toggle_tray_popover(rect, cx));
+                    }
+                }
+            })
+            .detach();
+
+            let ctrl_cmd = controller.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(msg) = cmd_rx.recv().await {
+                    match msg {
+                        CoreCommandMsg::Execute { cmd_id, payload } => {
+                            cx.update(|cx| {
+                                dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx)
+                            });
+                        }
+                        CoreCommandMsg::NotifyStatus { message } => {
+                            cx.update(|cx| {
+                                ctrl_cmd.set_search_status(message, cx);
+                            });
+                        }
+                    }
+                }
+            })
+            .detach();
+
+            let ctrl_sig = controller.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(sig) = signal_rx.recv().await {
+                    match sig {
+                        AppSignal::IndexStatusChanged => {
+                            cx.update(|cx| {
+                                ctrl_sig
+                                    .services()
+                                    .events
+                                    .publish(&CoreEvent::IndexStatusChanged);
+                                ctrl_sig.notify_index_status_changed(cx);
+                            });
+                        }
+                    }
+                }
+            })
+            .detach();
+
+            if smoke_mode {
+                run_smoke_sequence(controller, cx);
+            } else {
+                tracing::info!("Nianova ready (idle in system tray)");
+            }
+        });
+
+    index_for_exit.stop();
+    if let Some(writer) = snapshot_writer
+        && writer.join().is_err()
+    {
+        tracing::warn!("index snapshot worker panicked");
+    }
+    if !smoke_mode
+        && index_for_exit.is_snapshot_dirty()
+        && let Some(ref cache_store) = index_cache_store
+    {
+        save_index_snapshot_once(&index_for_exit, cache_store.as_ref());
+    }
+
+    NATIVE_HANDLES.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+    tracing::info!("Nianova exited cleanly");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli_args(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if cli.version {
+        println!("nianova {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(err) = run(cli) {
+        eprintln!("Error: {err:#}");
+        return ExitCode::FAILURE;
+    }
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use nianova_core::EXT_CORE_ID;
+    use nianova_index::ExclusionRuleKind;
+    use nianova_store::{AppDataPaths, ExclusionRuleRecord, RunMode};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn parse_cli_args_handles_valid_flags_and_errors() {
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()).unwrap(),
+            CliArgs::default()
+        );
+        assert_eq!(
+            parse_cli_args(["--smoke-test", "--data-dir", r"D:\tmp\nl"]).unwrap(),
+            CliArgs {
+                data_dir: Some(PathBuf::from(r"D:\tmp\nl")),
+                smoke_test: true,
+                version: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--data-dir=C:\\data", "--version"]).unwrap(),
+            CliArgs {
+                data_dir: Some(PathBuf::from(r"C:\data")),
+                smoke_test: false,
+                version: true,
+            }
+        );
+
+        assert!(parse_cli_args(["--data-dir"]).is_err());
+        assert!(parse_cli_args(["--data-dir", "   "]).is_err());
+        assert!(parse_cli_args(["--data-dir="]).is_err());
+        assert!(parse_cli_args(["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn capture_builtin_contributions() {
+        use nianova_ext_sdk::{FileCategory, FileEntry, Permission};
+
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(
+            SqliteAppStorage::open(AppDataPaths {
+                mode: RunMode::Custom,
+                scope: StorageScope::User,
+                root: dir.path().to_path_buf(),
+            })
+            .unwrap(),
+        );
+        let mut manager = ExtensionManager::new(storage, EventBus::new());
+        manager.set_screen_capture_backend(Arc::new(SmokeScreenCapture));
+        let mut ui = UiContributionRegistry::new();
+        registry::register_builtin_extensions(&mut manager, &mut ui, Arc::new(|_, _| Ok(())))
+            .unwrap();
+        manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        let capture = manager
+            .list_statuses()
+            .into_iter()
+            .find(|entry| entry.manifest.id == "official.capture")
+            .expect("the app registers Capture");
+        assert!(capture.enabled && capture.active);
+        assert_eq!(
+            capture.manifest.permissions,
+            [
+                Permission::ScreenCapture,
+                Permission::ClipboardWrite,
+                Permission::FileRead,
+                Permission::FileOps,
+                Permission::GlobalHotkey,
+                Permission::Storage,
+            ]
+        );
+        assert!(manager.official_tray_entries().iter().any(|entry| {
+            entry.id == "official.capture.tray" && entry.command_id == "official.capture.start"
+        }));
+        let hotkeys: BTreeMap<_, _> = manager
+            .all_hotkey_slots()
+            .into_iter()
+            .filter(|entry| entry.extension_id == "official.capture")
+            .map(|entry| (entry.command_id, entry.current.display()))
+            .collect();
+        assert_eq!(
+            hotkeys,
+            BTreeMap::from([
+                ("official.capture.pin".into(), "Alt+P".into()),
+                ("official.capture.start".into(), "Alt+A".into()),
+            ])
+        );
+        let image = FileEntry {
+            id: 1,
+            name: "截图.png".into(),
+            path: "C:/截图.png".into(),
+            parent_dir: "C:/".into(),
+            extension: "png".into(),
+            category: FileCategory::Image,
+            size_bytes: 24,
+            modified_ts: 0,
+            is_dir: false,
+            is_hidden: false,
+            is_system: false,
+        };
+        assert!(
+            manager
+                .resolved_context_actions_for(&image)
+                .2
+                .iter()
+                .any(|entry| {
+                    entry.action.id == "official.capture.pin_image_action"
+                        && entry.action.command_id == "official.capture.pin_image"
+                })
+        );
+        assert_eq!(
+            ui.window_commands_for("official.capture"),
+            [
+                "official.capture.pin",
+                "official.capture.pin_image",
+                "official.capture.start"
+            ]
+        );
+        assert!(
+            ui.window_factory_for("official.capture.pin_image")
+                .unwrap()
+                .requires_payload()
+        );
+        assert!(
+            !ui.window_factory_for("official.capture.pin")
+                .unwrap()
+                .requires_payload()
+        );
+        assert!(ui.settings_panel_for("official.capture").is_some());
+    }
+
+    #[test]
+    fn registry_registers_builtin_modules_and_routes_callbacks() {
+        use nianova_ext_calc::EXT_CALC_ID;
+        use nianova_ext_clipboard::{
+            ACTION_CLIPBOARD_COPY_FILE, CMD_CLIPBOARD_TOGGLE, EXT_CLIPBOARD_ID,
+            HOTKEY_CLIPBOARD_TOGGLE,
+        };
+        use nianova_ext_context_menu::{CMD_COPY_NAME, EXT_CONTEXT_MENU_ID};
+        use nianova_ext_preview::EXT_PREVIEW_ID;
+        use nianova_ext_sdk::{
+            ContextActionSort, ContextMenuPolicy, HostCapability, PreviewContent, SearchQuery,
+        };
+
+        struct RecordingClipboard(Arc<Mutex<Vec<String>>>);
+        impl HostClipboard for RecordingClipboard {
+            fn write_text(&self, text: &str) -> nianova_ext_sdk::Result<()> {
+                self.0.lock().push(text.to_owned());
+                Ok(())
+            }
+        }
+
+        struct RecordingNotifier(Arc<Mutex<Vec<String>>>);
+        impl HostNotifier for RecordingNotifier {
+            fn notify(&self, message: &str) {
+                self.0.lock().push(message.to_owned());
+            }
+        }
+
+        struct StubThumbnails(Vec<u8>);
+        impl HostThumbnailProvider for StubThumbnails {
+            fn thumbnail_png(
+                &self,
+                _path: &Path,
+                _size_px: u32,
+            ) -> nianova_ext_sdk::Result<Option<Vec<u8>>> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(
+            SqliteAppStorage::open(AppDataPaths {
+                mode: RunMode::Custom,
+                scope: StorageScope::User,
+                root: dir.path().to_path_buf(),
+            })
+            .unwrap(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let cb: CoreCommandCallback = Arc::new(move |cmd, payload| {
+            seen_clone
+                .lock()
+                .push((cmd.to_owned(), payload.map(str::to_owned)));
+            Ok(())
+        });
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let thumb_bytes = vec![0x89, b'P', b'N', b'G', 9, 8, 7];
+
+        let mut manager = ExtensionManager::with_full_services(
+            storage,
+            EventBus::new(),
+            Arc::new(RecordingClipboard(Arc::clone(&copied))),
+            Arc::new(RecordingNotifier(Arc::clone(&notices))),
+            Arc::new(StubThumbnails(thumb_bytes.clone())),
+        );
+        let mut ui_contributions = UiContributionRegistry::new();
+        registry::register_builtin_extensions(&mut manager, &mut ui_contributions, cb).unwrap();
+        manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+        assert!(manager.is_enabled(EXT_CORE_ID));
+        assert!(manager.is_enabled(EXT_CALC_ID));
+        assert!(manager.is_enabled(EXT_PREVIEW_ID));
+        assert!(manager.is_enabled(EXT_CONTEXT_MENU_ID));
+        assert!(manager.is_enabled(EXT_CLIPBOARD_ID));
+        assert!(manager.has_capability(HostCapability::PreviewPanel));
+        assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
+
+        // Plugin-owned settings panels registered only for extensions with private settings.
+        assert!(ui_contributions.settings_panel_for(EXT_CALC_ID).is_some());
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_PREVIEW_ID)
+                .is_some()
+        );
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_CLIPBOARD_ID)
+                .is_some()
+        );
+        assert_eq!(
+            ui_contributions.window_commands_for(EXT_CLIPBOARD_ID),
+            vec![CMD_CLIPBOARD_TOGGLE.to_owned()]
+        );
+        assert!(
+            manager
+                .all_hotkey_slots()
+                .iter()
+                .any(|s| s.id == HOTKEY_CLIPBOARD_TOGGLE && s.default.display() == "Alt+V")
+        );
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_CONTEXT_MENU_ID)
+                .is_none()
+        );
+
+        // Core callback
+        manager.execute_command(CMD_SETTINGS_OPEN, None).unwrap();
+        assert_eq!(*seen.lock(), vec![(CMD_SETTINGS_OPEN.to_owned(), None)]);
+
+        // Calculator evaluates, copies silently via clipboard, and explicitly emits feedback.
+        let calc_items = manager.search_providers()[0].query(&SearchQuery {
+            text: "1280*0.85".into(),
+            category: FileCategory::All,
+            limit: 10,
+        });
+        assert_eq!(calc_items[0].title, "= 1088");
+        manager
+            .execute_command(
+                calc_items[0].command_id.as_deref().unwrap(),
+                calc_items[0].payload.as_deref(),
+            )
+            .unwrap();
+
+        // Preview supports simple text, chunked text stream, image thumbnails, and skips complex formats.
+        let txt_path = dir.path().join("demo.txt");
+        fs::write(&txt_path, "hello nianova").unwrap();
+        let txt_entry = build_file_entry_from_path(&txt_path.to_string_lossy());
+        assert_eq!(
+            manager.preview_for(&txt_entry).unwrap(),
+            Some(PreviewContent::Text {
+                text: "hello nianova".into(),
+                language: Some("Text".into()),
+            })
+        );
+        let text_stream = manager
+            .preview_provider_for(&txt_entry)
+            .unwrap()
+            .open_text_stream(&txt_entry)
+            .unwrap()
+            .expect("expected chunked text stream for demo.txt");
+        let chunk = text_stream.read_chunk(0, 64).unwrap();
+        assert_eq!(chunk.text, "hello nianova");
+        assert!(chunk.eof);
+
+        let png_path = dir.path().join("thumb.png");
+        let mut png_header = vec![0u8; 24];
+        png_header[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_header[12..16].copy_from_slice(b"IHDR");
+        png_header[16..20].copy_from_slice(&32u32.to_be_bytes());
+        png_header[20..24].copy_from_slice(&16u32.to_be_bytes());
+        fs::write(&png_path, png_header).unwrap();
+        let png_entry = build_file_entry_from_path(&png_path.to_string_lossy());
+        assert_eq!(
+            manager.preview_for(&png_entry).unwrap(),
+            Some(PreviewContent::ImageThumbnail {
+                png_bytes: thumb_bytes,
+                width: Some(32),
+                height: Some(16),
+                path: png_entry.path.clone(),
+            })
+        );
+
+        let pdf_entry = build_file_entry_from_path(&dir.path().join("doc.pdf").to_string_lossy());
+        assert_eq!(manager.preview_for(&pdf_entry).unwrap(), None);
+
+        // Context menu returns 5 core + 4 advanced (3 context-menu + 1 clipboard copy_file) and respects host policy pinning.
+        let (core, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(core.len(), 5);
+        assert!(pinned.is_empty());
+        assert_eq!(grouped.len(), 4);
+        assert!(
+            grouped
+                .iter()
+                .any(|a| a.action.id == ACTION_CLIPBOARD_COPY_FILE)
+        );
+        manager.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: vec![CMD_COPY_NAME.into()],
+            sort_mode: ContextActionSort::Order,
+        });
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].action.id, CMD_COPY_NAME);
+        assert_eq!(grouped.len(), 3);
+        manager
+            .execute_command(CMD_COPY_NAME, Some(&txt_entry.path))
+            .unwrap();
+        assert_eq!(*copied.lock(), vec!["1088", "demo.txt"]);
+        assert_eq!(*notices.lock(), vec!["已复制：1088", "已复制：demo.txt"]);
+
+        // Disabling each module leaves the others unaffected
+        manager.set_enabled(EXT_CALC_ID, false).unwrap();
+        assert!(manager.search_providers().is_empty());
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len() + grouped.len(), 4);
+
+        manager.set_enabled(EXT_CONTEXT_MENU_ID, false).unwrap();
+        assert!(!manager.has_capability(HostCapability::AdvancedContextMenu));
+        let (core, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(core.len(), 5);
+        assert!(pinned.is_empty());
+        assert!(grouped.is_empty());
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+
+        manager.set_enabled(EXT_PREVIEW_ID, false).unwrap();
+        assert!(!manager.has_capability(HostCapability::PreviewPanel));
+        assert_eq!(manager.preview_for(&txt_entry).unwrap(), None);
+
+        // Re-enabling restores all three cleanly
+        manager.set_enabled(EXT_CALC_ID, true).unwrap();
+        manager.set_enabled(EXT_CONTEXT_MENU_ID, true).unwrap();
+        manager.set_enabled(EXT_PREVIEW_ID, true).unwrap();
+        assert!(manager.has_capability(HostCapability::PreviewPanel));
+        assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
+        assert_eq!(manager.search_providers().len(), 1);
+        let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(grouped.len(), 3);
+        assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+    }
+
+    #[test]
+    fn discovery_default_scope_preserves_explicit_roots() {
+        let settings = AppSettings::default();
+        let locations = nianova_platform::DefaultSearchLocations {
+            user_roots: vec![PathBuf::from("D:/Personal")],
+            install_roots: vec![PathBuf::from("D:/Installed")],
+            ..Default::default()
+        };
+        let scope = nianova_ui::runtime::resolve_search_scope(&settings, &locations);
+        assert!(settings.index_roots.is_empty());
+        assert_eq!(scope.file_roots, locations.user_roots);
+        assert_eq!(scope.apps.install_roots, locations.install_roots);
+    }
+
+    #[test]
+    fn saved_empty_custom_roots_stay_empty() {
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_owned(),
+        })
+        .unwrap();
+        let mut settings = AppSettings::load(&storage).unwrap();
+        assert!(settings.index_roots.is_empty());
+        settings.index_roots.clear();
+        settings.save(&storage).unwrap();
+        let next = AppSettings::load(&storage).unwrap();
+        assert!(next.index_roots.is_empty());
+    }
+
+    #[test]
+    fn browse_release_contract() {
+        use nianova_index::browse::BrowseRequest;
+        use nianova_index::client::RankedQuery;
+        use nianova_index::ranking::RankingContext;
+        let tmp = TempDir::new().unwrap();
+        for i in 0..1205 {
+            std::fs::write(tmp.path().join(format!("fixture-{i:04}.txt")), b"content").unwrap();
+        }
+        let settings = AppSettings::default();
+        let locations = nianova_platform::DefaultSearchLocations {
+            user_roots: vec![tmp.path().to_owned()],
+            ..Default::default()
+        };
+        let scope = nianova_ui::runtime::resolve_search_scope(&settings, &locations);
+        assert_eq!(scope.file_roots, vec![tmp.path().to_owned()]);
+        let engine = HybridIndexEngine::new(Default::default(), None).unwrap();
+        engine.apply_roots(scope.file_roots);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.stats().is_scanning {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut request = BrowseRequest {
+            category: nianova_ext_sdk::FileCategory::All,
+            page_size: 100,
+            cursor: None,
+        };
+        let mut paths = std::collections::HashSet::new();
+        loop {
+            let page = engine.browse(&request, engine.next_query_gen()).unwrap();
+            for item in page.items {
+                assert!(paths.insert(item.file_entry.unwrap().path));
+            }
+            request.cursor = page.next_cursor;
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paths.len(), 1205);
+        let search = |limit| {
+            let query = RankedQuery {
+                query: "fixture".into(),
+                category: nianova_ext_sdk::FileCategory::All,
+                limit,
+                context: Arc::new(RankingContext::default()),
+            };
+            engine
+                .search_ranked(&query, engine.next_query_gen())
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(50), search(200)[..50]);
+    }
+
+    #[test]
+    fn shutdown_joins_writer_before_flushing_pending_cache_deletion() {
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_owned(),
+        })
+        .unwrap();
+        let store: Arc<dyn BlobStore> = Arc::from(
+            storage
+                .blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE)
+                .unwrap(),
+        );
+        store.put(INDEX_SNAPSHOT_KEY, b"obsolete").unwrap();
+        let engine = Arc::new(HybridIndexEngine::new(Default::default(), None).unwrap());
+        let writer = spawn_snapshot_writer(&engine, store.clone()).unwrap();
+        engine.start_full_scan(vec![]);
+        engine.stop();
+        writer.join().unwrap();
+        save_index_snapshot_once(&engine, store.as_ref());
+        assert!(!engine.is_snapshot_dirty());
+        assert!(store.get(&snapshot_ref()).unwrap().is_none());
+    }
+
+    #[test]
+    fn ranked_search_release_contract() {
+        use nianova_index::{ExclusionConfig, ExclusionRule, LauncherApp, ranked_page::*};
+        let tmp = TempDir::new().unwrap();
+        let images = tmp.path().join("ignored");
+        fs::create_dir(&images).unwrap();
+        for n in 0..1205 {
+            fs::write(tmp.path().join(format!("Report-{n:04}.txt")), []).unwrap();
+        }
+        fs::write(images.join("Report-ignored.txt"), []).unwrap();
+        let config = ExclusionConfig {
+            rules: vec![ExclusionRule {
+                id: "hidden-report".into(),
+                kind: ExclusionRuleKind::Directory,
+                pattern: images.to_string_lossy().into_owned(),
+                enabled: true,
+                source_pack: None,
+            }],
+            ..Default::default()
+        };
+        let engine = HybridIndexEngine::new(config, None).unwrap();
+        engine.set_launcher_apps(vec![LauncherApp::Shell {
+            aumid: "Reports.Test!App".into(),
+            display_name: "Report".into(),
+            activity_ts: 0,
+        }]);
+        engine.apply_roots(vec![tmp.path().to_owned()]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while engine.stats().is_scanning && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(engine.stats().file_count, 1205);
+        let mut req = RankedPageRequest {
+            query: "report".into(),
+            category: FileCategory::All,
+            page_size: 100,
+            context: Default::default(),
+            session_id: 1,
+            cursor: None,
+        };
+        let first = engine
+            .search_ranked_page(&req, engine.next_query_gen())
+            .unwrap();
+        assert_eq!(first.counts.all, 1206);
+        let quick = engine
+            .search_ranked(
+                &nianova_index::client::RankedQuery {
+                    query: req.query.clone(),
+                    category: req.category,
+                    limit: 50,
+                    context: req.context.clone(),
+                },
+                engine.next_query_gen(),
+            )
+            .unwrap();
+        assert_eq!(&first.items[..50], quick.0.as_slice());
+        assert!(
+            nianova_index::ranked_title_highlights("report", &first.items)
+                .iter()
+                .all(|r| r.as_slice() == std::slice::from_ref(&(0..6)))
+        );
+        req.cursor = first.next_cursor;
+        engine.apply_roots(vec![]);
+        assert!(matches!(
+            engine.search_ranked_page(&req, engine.next_query_gen()),
+            Err(nianova_index::browse::BrowseError::CursorInvalid)
+        ));
+    }
+
+    #[test]
+    fn preset_exclusions_seed_once_and_respect_cleared_state() {
+        use nianova_index::preset_rule_packs;
+
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_path_buf(),
+        })
+        .unwrap();
+
+        let settings = AppSettings {
+            exclude_hidden: false,
+            exclude_system: true,
+            max_file_size_bytes: Some(4096),
+            ..AppSettings::default()
+        };
+
+        // Fresh DB seeds built-in presets exactly once.
+        assert!(seed_preset_exclusions_if_needed(&storage).unwrap());
+        let cfg = load_exclusion_config(&storage, &settings);
+        assert!(!cfg.exclude_hidden);
+        assert!(cfg.exclude_system);
+        assert_eq!(cfg.max_file_size_bytes, Some(4096));
+        assert_eq!(cfg.rules.len(), preset_rule_packs().len());
+
+        // User intentionally clears all rules; subsequent startup must NOT re-seed.
+        storage.db().replace_exclusion_rules(&[]).unwrap();
+        assert!(!seed_preset_exclusions_if_needed(&storage).unwrap());
+        assert!(load_exclusion_config(&storage, &settings).rules.is_empty());
+
+        let runtime = nianova_ui::runtime::effective_exclusions(
+            &storage,
+            load_exclusion_config(&storage, &settings),
+        );
+        let matcher = nianova_index::ExclusionMatcher::compile(&runtime).unwrap();
+        for path in ["cache/index/fallback-snapshot.bin", "logs/nianova.log"] {
+            assert!(matcher.should_exclude_file(
+                &dir.path().join(path),
+                "test",
+                "",
+                1,
+                false,
+                false
+            ));
+        }
+        assert!(!matcher.should_exclude_file(
+            &dir.path().join("cache/user.txt"),
+            "user.txt",
+            "txt",
+            1,
+            false,
+            false
+        ));
+        assert!(storage.db().list_exclusion_rules().unwrap().is_empty());
+
+        // Legacy unseeded DB with custom rules preserves them and marks seeded.
+        let legacy_dir = TempDir::new().unwrap();
+        let legacy = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: legacy_dir.path().to_path_buf(),
+        })
+        .unwrap();
+        legacy
+            .db()
+            .replace_exclusion_rules(&[ExclusionRuleRecord {
+                id: "r1".into(),
+                kind: "ext".into(),
+                pattern: "tmp".into(),
+                enabled: true,
+                source_pack: Some("cache".into()),
+                created_at: 1,
+            }])
+            .unwrap();
+        assert!(!seed_preset_exclusions_if_needed(&legacy).unwrap());
+        let legacy_cfg = load_exclusion_config(&legacy, &settings);
+        assert_eq!(legacy_cfg.rules.len(), 1);
+        assert_eq!(legacy_cfg.rules[0].kind, ExclusionRuleKind::Extension);
+        assert_eq!(legacy_cfg.rules[0].pattern, "tmp");
+    }
+
+    #[test]
+    fn build_file_entry_from_path_populates_metadata() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("notes.md");
+        fs::write(&file, b"# hi").unwrap();
+
+        let entry = build_file_entry_from_path(&file.to_string_lossy());
+        assert_eq!(entry.name, "notes.md");
+        assert_eq!(entry.extension, "md");
+        assert_eq!(entry.category, FileCategory::Document);
+        assert!(!entry.is_dir);
+
+        let dir_entry = build_file_entry_from_path(&dir.path().to_string_lossy());
+        assert!(dir_entry.is_dir);
+        assert_eq!(dir_entry.category, FileCategory::Folder);
+    }
+}

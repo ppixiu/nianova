@@ -1,0 +1,524 @@
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
+use image::metadata::Orientation;
+use image::{GenericImageView as _, ImageDecoder, ImageFormat, ImageReader, Limits};
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+use nianova_ext_sdk::{
+    HostFileReader, MAX_CAPTURE_PIXELS, NianovaError, Result, ScreenPoint, ScreenRect,
+    ScreenSnapshot,
+};
+use parking_lot::Mutex;
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8,
+    Stroke, Transform,
+};
+
+use crate::editor::{Annotation, Editor, bottom_edge, from_edges, intersection, right_edge};
+
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const STROKE_WIDTH: f32 = 3.0;
+const MOSAIC_BLOCK: i64 = 12;
+const TEXT_SIZE: f32 = 22.0;
+const TEXT_LINE_HEIGHT: f32 = 27.0;
+const ANNOTATION_COLOR: [u8; 3] = [0xe0, 0x65, 0x5f];
+
+/// Screenshot or pinned source image with an sRGB PNG representation.
+#[derive(Clone, Debug)]
+pub struct CaptureImage {
+    pub png_bytes: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A rendered annotation for preview, clipped to the selection in physical pixels.
+pub struct AnnotationLayer {
+    /// Bounds are relative to the selection origin.
+    pub bounds: ScreenRect,
+    /// Tightly packed, straight-alpha sRGB RGBA8, top row first.
+    pub rgba: Vec<u8>,
+}
+
+struct Layer {
+    bounds: ScreenRect,
+    pixmap: Pixmap,
+}
+
+fn image_error(error: impl std::fmt::Display) -> NianovaError {
+    NianovaError::InvalidInput(format!("无法处理图片：{error}"))
+}
+
+fn pixmap(width: u32, height: u32) -> Result<Pixmap> {
+    Pixmap::new(width, height).ok_or_else(|| image_error("无效的图像尺寸"))
+}
+
+fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<CaptureImage> {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut writer = encoder.write_header().map_err(image_error)?;
+        writer.write_image_data(pixels).map_err(image_error)?;
+        writer.finish().map_err(image_error)?;
+    }
+    Ok(CaptureImage {
+        png_bytes: png_bytes.into(),
+        width,
+        height,
+    })
+}
+
+/// Loads the first frame of a supported image through the host's bounded reader.
+pub fn load_image_png(reader: &dyn HostFileReader, path: &Path) -> Result<CaptureImage> {
+    let prefix = reader.read_prefix(path, MAX_IMAGE_BYTES)?;
+    if prefix.truncated || prefix.bytes.len() > MAX_IMAGE_BYTES {
+        return Err(image_error("文件超过 32 MiB"));
+    }
+    let input = ImageReader::new(Cursor::new(&prefix.bytes)).with_guessed_format()?;
+    let format = input
+        .format()
+        .filter(|format| {
+            matches!(
+                format,
+                ImageFormat::Png
+                    | ImageFormat::Jpeg
+                    | ImageFormat::Gif
+                    | ImageFormat::WebP
+                    | ImageFormat::Bmp
+                    | ImageFormat::Ico
+            )
+        })
+        .ok_or_else(|| image_error("不支持的图片格式"))?;
+    let mut input = ImageReader::with_format(input.into_inner(), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CAPTURE_PIXELS as u32);
+    limits.max_image_height = Some(MAX_CAPTURE_PIXELS as u32);
+    input.limits(limits);
+    let mut decoder = input.into_decoder().map_err(image_error)?;
+    let (width, height) = decoder.dimensions();
+    ScreenRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
+    .checked_capture_pixels()?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(image_error)?;
+    if orientation != Orientation::NoTransforms {
+        decoded.apply_orientation(orientation);
+    }
+    let (width, height) = decoded.dimensions();
+    let rgba = match profile {
+        None => decoded.into_rgba8().into_raw(),
+        // Fall back to standard sRGB RGBA8 if an embedded ICC profile is CMYK or unsupported.
+        Some(profile) => {
+            convert_profile(&decoded, &profile).unwrap_or_else(|_| decoded.into_rgba8().into_raw())
+        }
+    };
+    encode_png(width, height, &rgba)
+}
+
+fn convert_profile(decoded: &image::DynamicImage, profile: &[u8]) -> Result<Vec<u8>> {
+    let source = ColorProfile::new_from_slice(profile).map_err(image_error)?;
+    let destination = ColorProfile::new_srgb();
+    if source.color_space == DataColorSpace::Gray {
+        let (width, height) = (decoded.width(), decoded.height());
+        let transform = source
+            .create_transform_8bit(
+                Layout::GrayAlpha,
+                &destination,
+                Layout::Rgba,
+                TransformOptions::default(),
+            )
+            .map_err(image_error)?;
+        let gray = decoded.to_luma_alpha8().into_raw();
+        let mut rgba = vec![0; width as usize * height as usize * 4];
+        transform.transform(&gray, &mut rgba).map_err(image_error)?;
+        return Ok(rgba);
+    }
+    if source.color_space != DataColorSpace::Rgb {
+        return Err(image_error("不支持此图片内嵌色彩配置"));
+    }
+    let transform = source
+        .create_in_place_transform_8bit(Layout::Rgba, &destination, TransformOptions::default())
+        .map_err(image_error)?;
+    let mut rgba = decoded.to_rgba8().into_raw();
+    transform.transform(&mut rgba).map_err(image_error)?;
+    Ok(rgba)
+}
+
+/// The frozen desktop pixels already use the output color space.
+fn crop(desktop: &ScreenSnapshot, selection: ScreenRect) -> Result<Pixmap> {
+    let mut bitmap = pixmap(selection.width, selection.height)?;
+    let dest = bitmap.pixels_mut();
+    for frame in desktop.frames() {
+        let monitor = frame.monitor().bounds;
+        let Some(area) = intersection(selection, monitor) else {
+            continue;
+        };
+        let sx = (i64::from(area.x) - i64::from(monitor.x)) as usize;
+        let sy = (i64::from(area.y) - i64::from(monitor.y)) as usize;
+        let dx = (i64::from(area.x) - i64::from(selection.x)) as usize;
+        let dy = (i64::from(area.y) - i64::from(selection.y)) as usize;
+        let width = area.width as usize;
+        for row in 0..area.height as usize {
+            let source_offset = ((sy + row) * monitor.width as usize + sx) * 4;
+            let dest_offset = (dy + row) * selection.width as usize + dx;
+            let source = &frame.rgba()[source_offset..source_offset + width * 4];
+            for (source, dest) in source
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(&mut dest[dest_offset..dest_offset + width])
+            {
+                *dest = tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
+                    .premultiply();
+            }
+        }
+    }
+    Ok(bitmap)
+}
+
+/// Renders the current edits over the frozen selection and exports a single sRGB PNG.
+pub fn compose_png(desktop: &ScreenSnapshot, editor: &Editor) -> Result<CaptureImage> {
+    let selection = editor.selection();
+    selection.checked_capture_pixels()?;
+    let mut output = crop(desktop, selection)?;
+    paint_annotations(desktop, editor, &mut output)?;
+    encode_png(
+        selection.width,
+        selection.height,
+        &output.take_demultiplied(),
+    )
+}
+
+fn paint_annotations(desktop: &ScreenSnapshot, editor: &Editor, output: &mut Pixmap) -> Result<()> {
+    let selection = editor.selection();
+    for annotation in editor.annotations() {
+        let Some(layer) = render_layer(desktop, selection, annotation)? else {
+            continue;
+        };
+        output.draw_pixmap(
+            layer.bounds.x,
+            layer.bounds.y,
+            layer.pixmap.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ui-gpui")]
+pub(crate) fn render_annotations(
+    desktop: &ScreenSnapshot,
+    editor: &Editor,
+) -> Result<Option<AnnotationLayer>> {
+    if editor.annotations().is_empty() {
+        return Ok(None);
+    }
+    let selection = editor.selection();
+    selection.checked_capture_pixels()?;
+    let mut image = pixmap(selection.width, selection.height)?;
+    paint_annotations(desktop, editor, &mut image)?;
+    Ok(Some(AnnotationLayer {
+        bounds: local_selection(selection),
+        rgba: image.take_demultiplied(),
+    }))
+}
+
+/// Rasterizes one preview layer with the same geometry, colors and clipping as PNG export.
+pub fn render_annotation_layer(
+    desktop: &ScreenSnapshot,
+    selection: ScreenRect,
+    annotation: &Annotation,
+) -> Result<Option<AnnotationLayer>> {
+    selection.checked_capture_pixels()?;
+    Ok(
+        render_layer(desktop, selection, annotation)?.map(|layer| AnnotationLayer {
+            bounds: layer.bounds,
+            rgba: layer.pixmap.take_demultiplied(),
+        }),
+    )
+}
+
+fn local_selection(selection: ScreenRect) -> ScreenRect {
+    ScreenRect {
+        x: 0,
+        y: 0,
+        ..selection
+    }
+}
+
+fn render_layer(
+    desktop: &ScreenSnapshot,
+    selection: ScreenRect,
+    annotation: &Annotation,
+) -> Result<Option<Layer>> {
+    let clip = local_selection(selection);
+    match annotation {
+        Annotation::Mosaic { bounds } => mosaic_layer(desktop, selection, *bounds),
+        Annotation::Text { origin, value } => text_layer(clip, *origin, value),
+        _ => shape_layer(clip, annotation),
+    }
+}
+
+fn shape_layer(clip: ScreenRect, annotation: &Annotation) -> Result<Option<Layer>> {
+    let Some((path, filled)) = annotation_path(annotation) else {
+        return Ok(None);
+    };
+    let edges = path.bounds();
+    let pad = 2.0;
+    let Some(bounds) = from_edges(
+        ((edges.left() - pad).floor() as i64).max(i64::from(clip.x)),
+        ((edges.top() - pad).floor() as i64).max(i64::from(clip.y)),
+        ((edges.right() + pad).ceil() as i64).min(right_edge(clip)),
+        ((edges.bottom() + pad).ceil() as i64).min(bottom_edge(clip)),
+    ) else {
+        return Ok(None);
+    };
+    let mut bitmap = pixmap(bounds.width, bounds.height)?;
+    let mut paint = Paint::default();
+    let [r, g, b] = ANNOTATION_COLOR;
+    paint.set_color_rgba8(r, g, b, 255);
+    let shift = Transform::from_translate(-(bounds.x as f32), -(bounds.y as f32));
+    if filled {
+        bitmap.fill_path(&path, &paint, FillRule::Winding, shift, None);
+    } else {
+        bitmap.stroke_path(
+            &path,
+            &paint,
+            &Stroke {
+                width: STROKE_WIDTH,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Default::default()
+            },
+            shift,
+            None,
+        );
+    }
+    Ok(Some(Layer {
+        bounds,
+        pixmap: bitmap,
+    }))
+}
+
+fn annotation_path(annotation: &Annotation) -> Option<(tiny_skia::Path, bool)> {
+    let mut path = PathBuilder::new();
+    match annotation {
+        Annotation::Rect { bounds } => path.push_rect(tiny_skia::Rect::from_xywh(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.width as f32,
+            bounds.height as f32,
+        )?),
+        Annotation::Arrow { start, end } => {
+            let (x, y) = (end.x as f32, end.y as f32);
+            let (a, b) = (start.x as f32, start.y as f32);
+            let dx = x - a;
+            let dy = y - b;
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                return None;
+            }
+            let size = (length * 0.42).min(12.0);
+            let (ux, uy) = (dx / length * size, dy / length * size);
+            path.move_to(a, b);
+            path.line_to(x, y);
+            path.move_to(x - ux - uy * 0.55, y - uy + ux * 0.55);
+            path.line_to(x, y);
+            path.line_to(x - ux + uy * 0.55, y - uy - ux * 0.55);
+        }
+        Annotation::Brush { points } => {
+            let first = points.first()?;
+            if points.iter().all(|p| p == first) {
+                return Some((
+                    PathBuilder::from_circle(first.x as f32, first.y as f32, STROKE_WIDTH / 2.0)?,
+                    true,
+                ));
+            }
+            path.move_to(first.x as f32, first.y as f32);
+            for point in &points[1..] {
+                path.line_to(point.x as f32, point.y as f32);
+            }
+        }
+        _ => return None,
+    }
+    Some((path.finish()?, false))
+}
+
+fn mosaic_layer(
+    desktop: &ScreenSnapshot,
+    selection: ScreenRect,
+    annotation: ScreenRect,
+) -> Result<Option<Layer>> {
+    let Some(bounds) = intersection(local_selection(selection), annotation) else {
+        return Ok(None);
+    };
+    let mut bitmap = pixmap(bounds.width, bounds.height)?;
+    let top = i64::from(bounds.y).div_euclid(MOSAIC_BLOCK) * MOSAIC_BLOCK;
+    let left = i64::from(bounds.x).div_euclid(MOSAIC_BLOCK) * MOSAIC_BLOCK;
+    for y in (top..bottom_edge(bounds)).step_by(MOSAIC_BLOCK as usize) {
+        for x in (left..right_edge(bounds)).step_by(MOSAIC_BLOCK as usize) {
+            let block = ScreenRect {
+                x: x as i32,
+                y: y as i32,
+                width: MOSAIC_BLOCK as u32,
+                height: MOSAIC_BLOCK as u32,
+            };
+            let sample = intersection(local_selection(selection), block)
+                .expect("block intersects selection");
+            let absolute = ScreenRect {
+                x: selection.x + sample.x,
+                y: selection.y + sample.y,
+                ..sample
+            };
+            let Some(color) = average_frozen(desktop, absolute) else {
+                continue;
+            };
+            let fill = intersection(bounds, block).expect("block intersects mosaic");
+            for frame in desktop.frames() {
+                let monitor = frame.monitor().bounds;
+                let absolute_fill = ScreenRect {
+                    x: selection.x + fill.x,
+                    y: selection.y + fill.y,
+                    ..fill
+                };
+                let Some(visible) = intersection(absolute_fill, monitor) else {
+                    continue;
+                };
+                let start_x =
+                    (i64::from(visible.x) - i64::from(selection.x) - i64::from(bounds.x)) as usize;
+                let start_y =
+                    (i64::from(visible.y) - i64::from(selection.y) - i64::from(bounds.y)) as usize;
+                for row in 0..visible.height as usize {
+                    let start = (start_y + row) * bounds.width as usize + start_x;
+                    bitmap.pixels_mut()[start..start + visible.width as usize].fill(color);
+                }
+            }
+        }
+    }
+    Ok(Some(Layer {
+        bounds,
+        pixmap: bitmap,
+    }))
+}
+
+fn average_frozen(desktop: &ScreenSnapshot, block: ScreenRect) -> Option<PremultipliedColorU8> {
+    let mut channels = [0_u32; 3];
+    let mut samples = 0_u32;
+    for y in i64::from(block.y)..bottom_edge(block) {
+        for x in i64::from(block.x)..right_edge(block) {
+            // Later frames are drawn above earlier ones when outputs are mirrored.
+            let Some((frame, bounds)) = desktop.frames().iter().rev().find_map(|frame| {
+                let bounds = frame.monitor().bounds;
+                (x >= i64::from(bounds.x)
+                    && x < right_edge(bounds)
+                    && y >= i64::from(bounds.y)
+                    && y < bottom_edge(bounds))
+                .then_some((frame, bounds))
+            }) else {
+                continue;
+            };
+            let offset = (((y - i64::from(bounds.y)) as usize * bounds.width as usize)
+                + (x - i64::from(bounds.x)) as usize)
+                * 4;
+            let pixel = &frame.rgba()[offset..offset + 4];
+            if pixel[3] == 0 {
+                continue;
+            }
+            for (sum, &component) in channels.iter_mut().zip(pixel) {
+                *sum += u32::from(component);
+            }
+            samples += 1;
+        }
+    }
+    if samples == 0 {
+        return None;
+    }
+    let [r, g, b] = channels.map(|sum| ((sum + samples / 2) / samples) as u8);
+    PremultipliedColorU8::from_rgba(r, g, b, 255)
+}
+
+fn text_layer(clip: ScreenRect, origin: ScreenPoint, value: &str) -> Result<Option<Layer>> {
+    if value.trim().is_empty()
+        || i64::from(origin.x) >= right_edge(clip)
+        || i64::from(origin.y) >= bottom_edge(clip)
+    {
+        return Ok(None);
+    }
+    // Share one process-wide font database and glyph cache across background worker threads
+    // so system fonts are scanned once instead of once per executor thread.
+    static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
+    let mut guard = FONTS
+        .get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
+        .lock();
+    let (fonts, cache) = &mut *guard;
+    let mut buffer = Buffer::new(fonts, Metrics::new(TEXT_SIZE, TEXT_LINE_HEIGHT));
+    buffer.set_size(
+        Some((right_edge(clip) - i64::from(origin.x)) as f32),
+        Some((bottom_edge(clip) - i64::from(origin.y)) as f32),
+    );
+    buffer.set_text(value, &Attrs::new(), Shaping::Advanced, None);
+
+    let [r, g, b] = ANNOTATION_COLOR;
+    let color = Color::rgb(r, g, b);
+    // Measure actual glyph coverage before allocating a clipped annotation texture.
+    let mut measured: Option<(i64, i64, i64, i64)> = None;
+    let glyph_rect = |x: i32, y: i32, width: u32, height: u32| {
+        let x = i64::from(origin.x) + i64::from(x);
+        let y = i64::from(origin.y) + i64::from(y);
+        from_edges(
+            x.max(i64::from(clip.x)),
+            y.max(i64::from(clip.y)),
+            (x + i64::from(width)).min(right_edge(clip)),
+            (y + i64::from(height)).min(bottom_edge(clip)),
+        )
+    };
+    buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
+        let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
+            return;
+        };
+        let (x, y, end_x, end_y) = (
+            i64::from(glyph.x),
+            i64::from(glyph.y),
+            right_edge(glyph),
+            bottom_edge(glyph),
+        );
+        measured = Some(measured.map_or((x, y, end_x, end_y), |(l, t, r, b)| {
+            (l.min(x), t.min(y), r.max(end_x), b.max(end_y))
+        }));
+    });
+    let Some(bounds) = measured.and_then(|(l, t, r, b)| from_edges(l, t, r, b)) else {
+        return Ok(None);
+    };
+    let mut bitmap = pixmap(bounds.width, bounds.height)?;
+    buffer.draw(fonts, cache, color, |x, y, width, height, pixel| {
+        let Some(glyph) = glyph_rect(x, y, width, height).filter(|_| pixel.a() != 0) else {
+            return;
+        };
+        let [r, g, b, a] = pixel.as_rgba();
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(r, g, b, a);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(
+            (glyph.x - bounds.x) as f32,
+            (glyph.y - bounds.y) as f32,
+            glyph.width as f32,
+            glyph.height as f32,
+        ) {
+            bitmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    });
+    Ok(Some(Layer {
+        bounds,
+        pixmap: bitmap,
+    }))
+}
