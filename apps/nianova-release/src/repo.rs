@@ -367,6 +367,12 @@ fn run_cmd_impl(
 ) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(repo_root).stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if enable_askpass && let Ok(exe) = std::env::current_exe() {
         let exe_str = exe.to_string_lossy().into_owned();
         let git_askpass = exe_str.replace('\\', "/");
@@ -400,9 +406,11 @@ pub fn inspect_repo(repo_root: &Path) -> Result<RepoStatus> {
         fs::read_to_string(repo_root.join("Cargo.toml")).context("读取 Cargo.toml 失败")?;
     let current_version = parse_workspace_version(&cargo_text)?;
     let branch = run_cmd(repo_root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unknown".into());
-    let status_out = run_cmd(repo_root, "git", &["status", "--porcelain"]).unwrap_or_default();
+        .context("读取当前 Git 分支失败")?
+        .trim()
+        .to_owned();
+    let status_out =
+        run_cmd(repo_root, "git", &["status", "--porcelain"]).context("读取 Git 工作区状态失败")?;
     let dirty_files: Vec<String> = status_out
         .lines()
         .map(str::trim)
@@ -418,7 +426,8 @@ pub fn inspect_repo(repo_root: &Path) -> Result<RepoStatus> {
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty());
 
-    let remotes_out = run_cmd(repo_root, "git", &["remote", "-v"]).unwrap_or_default();
+    let remotes_out =
+        run_cmd(repo_root, "git", &["remote", "-v"]).context("读取 Git 远程仓库列表失败")?;
     let remotes = parse_git_remotes(&remotes_out);
 
     let (commit_notes_draft, commit_count) = collect_commit_notes(repo_root, latest_tag.as_deref());

@@ -111,14 +111,13 @@ impl ReleaseView {
             .map(|r| r.name.clone())
             .unwrap_or_default();
         let remote_labels = build_remote_labels(&status.remotes);
-        let remote_select = cx.new(|cx| {
-            SelectState::new(
-                remote_labels,
-                Some(IndexPath::default().row(default_idx)),
-                window,
-                cx,
-            )
-        });
+        let initial_selected = if status.remotes.is_empty() {
+            None
+        } else {
+            Some(IndexPath::default().row(default_idx))
+        };
+        let remote_select =
+            cx.new(|cx| SelectState::new(remote_labels, initial_selected, window, cx));
         let remote_sub = cx.subscribe(
             &remote_select,
             |this, _, ev: &SelectEvent<Vec<SharedString>>, cx| {
@@ -217,21 +216,45 @@ impl ReleaseView {
             .map(|r| r.name.clone())
             .unwrap_or_default();
         let labels = build_remote_labels(&self.status.remotes);
+        let selected = if self.status.remotes.is_empty() {
+            None
+        } else {
+            Some(IndexPath::default().row(idx))
+        };
         self.remote_select.update(cx, |s, cx| {
             s.set_items(labels, window, cx);
-            s.set_selected_index(Some(IndexPath::default().row(idx)), window, cx);
+            s.set_selected_index(selected, window, cx);
         });
     }
 
     fn refresh_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match inspect_repo(&self.status.repo_root) {
             Ok(fresh) => {
+                let draft_ver = self.version_input.read(cx).value().trim().to_owned();
+                if validate_release_version(&fresh.current_version, &draft_ver).is_err()
+                    && let Ok(next) = bump_version(&fresh.current_version, BumpKind::Patch)
+                {
+                    self.version_input.update(cx, |s, cx| {
+                        s.set_value(next, window, cx);
+                    });
+                }
+                let summary = format!(
+                    "已刷新仓库状态：分支 {}，未提交 {} 项，上个标签 {}，新增 {} 条提交，远程 {} 个",
+                    fresh.branch,
+                    fresh.dirty_files.len(),
+                    fresh.latest_tag.as_deref().unwrap_or("无"),
+                    fresh.commit_count,
+                    fresh.remotes.len()
+                );
                 self.status = fresh;
                 self.sync_remote_select(window, cx);
-                self.feedback = Some(("已刷新仓库与远程列表".into(), false));
+                self.push_log(summary.clone());
+                self.feedback = Some((summary, false));
             }
             Err(err) => {
-                self.feedback = Some((format!("{err:#}"), true));
+                let msg = format!("刷新仓库状态失败：{err:#}");
+                self.push_log(msg.clone());
+                self.feedback = Some((msg, true));
             }
         }
         cx.notify();
@@ -334,8 +357,9 @@ impl ReleaseView {
                             this.busy = false;
                             this.push_log(format!("完成：{done_msg}"));
                             this.feedback = Some((done_msg, false));
-                            if let Ok(fresh) = inspect_repo(&this.status.repo_root) {
-                                this.status = fresh;
+                            match inspect_repo(&this.status.repo_root) {
+                                Ok(fresh) => this.status = fresh,
+                                Err(err) => this.push_log(format!("刷新仓库状态失败：{err:#}")),
                             }
                             cx.notify();
                             false
@@ -344,8 +368,9 @@ impl ReleaseView {
                             this.busy = false;
                             this.push_log(format!("失败：{err_msg}"));
                             this.feedback = Some((err_msg, true));
-                            if let Ok(fresh) = inspect_repo(&this.status.repo_root) {
-                                this.status = fresh;
+                            match inspect_repo(&this.status.repo_root) {
+                                Ok(fresh) => this.status = fresh,
+                                Err(err) => this.push_log(format!("刷新仓库状态失败：{err:#}")),
                             }
                             cx.notify();
                             false
