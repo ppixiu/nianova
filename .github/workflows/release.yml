@@ -277,6 +277,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           SETUP_FILE: ${{ needs.build.outputs.setup_file }}
           PORTABLE_FILE: ${{ needs.build.outputs.portable_file }}

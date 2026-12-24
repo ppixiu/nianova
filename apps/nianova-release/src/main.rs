@@ -4,11 +4,14 @@
     windows_subsystem = "windows"
 )]
 
+mod askpass;
 mod repo;
 mod ui;
 
 use std::io::Write as _;
 use std::process::ExitCode;
+
+use askpass::{AskpassClientConfig, CacheLookup};
 
 const DEFAULT_ASKPASS_PROMPT: &str = "请输入远程仓库密码或密钥口令：";
 
@@ -38,20 +41,37 @@ fn resolve_askpass_prompt(args: &[String], env_askpass: bool) -> Option<String> 
     None
 }
 
+fn write_secret_and_exit(secret: &str) -> ExitCode {
+    let mut out = std::io::stdout();
+    if writeln!(out, "{secret}").is_ok() && out.flush().is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let env_askpass = std::env::var(repo::ASKPASS_ENV_FLAG).ok().as_deref() == Some("1");
+    let env_askpass = std::env::var(askpass::ASKPASS_ENV_FLAG).ok().as_deref() == Some("1");
 
     // Invoked by Git/OpenSSH via `GIT_ASKPASS` / `SSH_ASKPASS` when pushing requires auth.
     if let Some(prompt) = resolve_askpass_prompt(&args, env_askpass) {
-        return match ui::run_askpass_gui(prompt) {
-            Some(secret) => {
-                let mut out = std::io::stdout();
-                if writeln!(out, "{secret}").is_ok() && out.flush().is_ok() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
+        let cache_client = AskpassClientConfig::from_env();
+        let mut is_retry = false;
+        if let Some(client) = cache_client.as_ref() {
+            match client.try_get_cached(&prompt) {
+                CacheLookup::Hit(secret) => return write_secret_and_exit(&secret),
+                CacheLookup::Miss { retry } => is_retry = retry,
+            }
+        }
+        return match ui::run_askpass_gui(prompt, cache_client.is_some(), is_retry) {
+            Some(reply) => {
+                if reply.remember
+                    && let Some(client) = cache_client.as_ref()
+                {
+                    client.store_secret(&reply.prompt, &reply.secret);
                 }
+                write_secret_and_exit(&reply.secret)
             }
             None => ExitCode::FAILURE,
         };

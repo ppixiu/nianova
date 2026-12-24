@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Theme, ThemeConfig,
-    input::{Input, InputContentType, InputState, Textarea, TextareaState},
+    input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
     select::{Select, SelectEvent, SelectState},
     switch::Switch,
@@ -1040,16 +1040,29 @@ impl Render for ReleaseView {
     }
 }
 
+pub struct AskpassReply {
+    pub prompt: String,
+    pub secret: String,
+    pub remember: bool,
+}
+
 struct AskpassView {
     prompt: String,
+    can_remember: bool,
+    is_retry: bool,
+    remember: bool,
+    finished: bool,
     input: Entity<InputState>,
-    result_slot: Arc<std::sync::Mutex<Option<String>>>,
+    result_slot: Arc<std::sync::Mutex<Option<AskpassReply>>>,
+    _input_sub: Subscription,
 }
 
 impl AskpassView {
     fn new(
         prompt: String,
-        result_slot: Arc<std::sync::Mutex<Option<String>>>,
+        can_remember: bool,
+        is_retry: bool,
+        result_slot: Arc<std::sync::Mutex<Option<AskpassReply>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -1059,22 +1072,45 @@ impl AskpassView {
                 .masked(true)
         });
         input.read(cx).focus_handle(cx).focus(window, cx);
+        // `InputState` handles Enter internally and emits `PressEnter`, so subscribe directly.
+        let input_sub = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit(cx);
+            }
+        });
         Self {
             prompt,
+            can_remember,
+            is_retry,
+            remember: can_remember,
+            finished: false,
             input,
             result_slot,
+            _input_sub: input_sub,
         }
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         let secret = self.input.read(cx).value().to_string();
         if let Ok(mut guard) = self.result_slot.lock() {
-            *guard = Some(secret);
+            *guard = Some(AskpassReply {
+                prompt: self.prompt.clone(),
+                secret,
+                remember: self.can_remember && self.remember,
+            });
         }
         cx.quit();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
         if let Ok(mut guard) = self.result_slot.lock() {
             *guard = None;
         }
@@ -1087,6 +1123,7 @@ impl Render for AskpassView {
         let theme = cx.theme();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
+        let danger = theme.danger;
 
         div()
             .id("askpass-root")
@@ -1110,6 +1147,14 @@ impl Render for AskpassView {
                     .flex_col()
                     .gap_2()
                     .child(section_header("远程仓库认证", cx))
+                    .when(self.is_retry, |el| {
+                        el.child(
+                            Label::new("上次密码未通过验证，请重新输入。")
+                                .id("askpass-retry-hint")
+                                .text_xs()
+                                .text_color(danger),
+                        )
+                    })
                     .child(
                         Label::new(self.prompt.clone())
                             .id("askpass-prompt")
@@ -1122,11 +1167,40 @@ impl Render for AskpassView {
                             .content_type(InputContentType::Password)
                             .mask_toggle(),
                     )
+                    .when(self.can_remember, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    Label::new("本次发布过程记住此密码")
+                                        .id("askpass-remember-label")
+                                        .text_xs()
+                                        .text_color(fg),
+                                )
+                                .child(
+                                    Switch::new("askpass-remember")
+                                        .checked(self.remember)
+                                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                            this.remember = *checked;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
-                        Label::new("输入内容仅本次传给 Git/SSH，不会写入磁盘或日志。")
-                            .id("askpass-privacy-note")
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(if self.can_remember {
+                            "仅暂存于本次发布内存，结束后自动清除，不写入磁盘或日志。"
+                        } else {
+                            "输入内容仅本次传给 Git/SSH，不会写入磁盘或日志。"
+                        })
+                        .id("askpass-privacy-note")
+                        .text_xs()
+                        .text_color(muted),
                     ),
             )
             .child(
@@ -1149,23 +1223,32 @@ impl Render for AskpassView {
     }
 }
 
-pub fn run_askpass_gui(prompt: String) -> Option<String> {
+pub fn run_askpass_gui(prompt: String, can_remember: bool, is_retry: bool) -> Option<AskpassReply> {
     let result_slot = Arc::new(std::sync::Mutex::new(None));
     let slot_cb = Arc::clone(&result_slot);
+    let height = if can_remember {
+        if is_retry { 295.0 } else { 270.0 }
+    } else if is_retry {
+        250.0
+    } else {
+        225.0
+    };
     gpui_kit::application().run(move |cx| {
         init_theme(cx);
-        let bounds = Bounds::centered(None, size(px(460.0), px(225.0)), cx);
+        let bounds = Bounds::centered(None, size(px(460.0), px(height)), cx);
         let handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(380.0), px(200.0))),
+                window_min_size: Some(size(px(380.0), px(height - 20.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Nianova 发布工具 · 认证".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| AskpassView::new(prompt, slot_cb, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| AskpassView::new(prompt, can_remember, is_retry, slot_cb, window, cx))
+            },
         );
         handle.detach();
     });

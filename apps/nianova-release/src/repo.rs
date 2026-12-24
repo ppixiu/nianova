@@ -9,9 +9,10 @@ use async_channel::Sender;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use crate::askpass::{ASKPASS_ADDR_ENV, ASKPASS_ENV_FLAG, ASKPASS_TOKEN_ENV, AskpassSession};
+
 pub const RELEASE_META_FILENAME: &str = "release-meta.json";
 pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/ppixiu/nianova";
-pub const ASKPASS_ENV_FLAG: &str = "NIANOVA_RELEASE_ASKPASS";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitRemote {
@@ -352,11 +353,24 @@ pub fn write_release_meta(repo_root: &Path, meta: &ReleaseMeta) -> Result<()> {
 }
 
 fn run_cmd(repo_root: &Path, program: &str, args: &[&str]) -> Result<String> {
-    run_cmd_impl(repo_root, program, args, false)
+    run_cmd_impl(repo_root, program, args, false, None)
 }
 
-fn run_git_remote_cmd(repo_root: &Path, args: &[&str]) -> Result<String> {
-    run_cmd_impl(repo_root, "git", args, true)
+fn run_git_remote_cmd(
+    repo_root: &Path,
+    args: &[&str],
+    askpass: Option<&AskpassSession>,
+) -> Result<String> {
+    if let Some(session) = askpass {
+        session.begin_command();
+    }
+    let result = run_cmd_impl(repo_root, "git", args, true, askpass);
+    if result.is_err()
+        && let Some(session) = askpass
+    {
+        session.evict_last_served();
+    }
+    result
 }
 
 fn run_cmd_impl(
@@ -364,6 +378,7 @@ fn run_cmd_impl(
     program: &str,
     args: &[&str],
     enable_askpass: bool,
+    askpass: Option<&AskpassSession>,
 ) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(repo_root).stdin(Stdio::null());
@@ -384,6 +399,10 @@ fn run_cmd_impl(
             .env("DISPLAY", "nianova-release:0")
             .env("GIT_ASKPASS", &git_askpass)
             .env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(session) = askpass {
+            cmd.env(ASKPASS_ADDR_ENV, session.addr())
+                .env(ASKPASS_TOKEN_ENV, session.token());
+        }
     }
     let output = cmd
         .output()
@@ -702,6 +721,20 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             bail!("本地已存在标签 {tag}，请先撤回或使用更高版本号");
         }
 
+        let askpass = if req.push_to_remote {
+            match AskpassSession::start() {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    log(format!(
+                        "警告：临时密码缓存启动失败，本次将逐次提示输入：{err:#}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let remote_name = req.remote_name.trim();
         if req.push_to_remote {
             if remote_name.is_empty() {
@@ -718,6 +751,7 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
                     remote_name,
                     &format!("refs/tags/{tag}"),
                 ],
+                askpass.as_ref(),
             )?;
             if !remote.trim().is_empty() {
                 bail!("远程仓库 {remote_name} 已存在标签 {tag}，请先撤回或使用更高版本号");
@@ -823,9 +857,17 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
 
         if req.push_to_remote {
             log(format!("推送分支与标签 {tag} 到 {remote_name}…"));
-            run_git_remote_cmd(&req.repo_root, &["push", remote_name, "HEAD"])?;
+            run_git_remote_cmd(
+                &req.repo_root,
+                &["push", remote_name, "HEAD"],
+                askpass.as_ref(),
+            )?;
             state.pushed_head = true;
-            run_git_remote_cmd(&req.repo_root, &["push", remote_name, &tag])?;
+            run_git_remote_cmd(
+                &req.repo_root,
+                &["push", remote_name, &tag],
+                askpass.as_ref(),
+            )?;
             Ok(format!(
                 "已推送 {tag} 到 {remote_name}，GitHub Actions 正在构建并先创建 Draft Release（{}）",
                 if req.draft_only {
@@ -888,8 +930,13 @@ pub fn rollback_release_tag(
             if remote.is_empty() {
                 bail!("未选择远程仓库，无法删除远程标签");
             }
+            let askpass = AskpassSession::start().ok();
             log(format!("正在删除远程 {remote} 上的标签 {tag}…"));
-            run_git_remote_cmd(repo_root, &["push", remote, &format!(":refs/tags/{tag}")])?;
+            run_git_remote_cmd(
+                repo_root,
+                &["push", remote, &format!(":refs/tags/{tag}")],
+                askpass.as_ref(),
+            )?;
         }
         Ok(format!(
             "已撤回标签 {tag}{}；如 GitHub 上残留 Draft Release，可在 Releases 页面直接删除。",
