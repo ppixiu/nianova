@@ -1,8 +1,8 @@
 {
-  "version": "0.2.0",
-  "breaking_update": false,
-  "breaking_reason": null,
-  "min_compatible_version": null,
-  "draft": false,
-  "notes_md": ""
+  "version": "0.3.0",
+  "breaking_update": true,
+  "breaking_reason": "应用名变更",
+  "min_compatible_version": "0.3.0",
+  "draft": true,
+  "notes_md": "### 重要变更（破坏性更新：品牌更名）\n\n- 应用正式由 **拈来 / Nianlai** 更名为 **Nianova**。\n- 可执行文件、Windows 索引服务（`NianovaIndexd`）、安装/数据目录标识（`nianova` / `nianova-data` / `nianova.db`）以及发行包命名均已统一迁移为 `nianova-*`。\n- 从 `v0.2.0` 及更早版本升级时，安装程序会提示并默认勾选「先卸载旧版本程序文件（推荐）」与「保留个人数据」；便携版用户请留意数据目录名已由旧版目录变更为 `nianova-data/`。\n\n### 新增功能\n\n- **应用内更新与升级支持**\n- 设置「关于」页新增检查更新卡片，支持 HTTPS + SHA-256 校验、Markdown 更新日志预览与破坏性更新显著标识；侧边栏「关于」与托盘设置按钮同步显示待更新提示点。\n- 仅追踪稳定版更新，支持定时检查与手动下载/重启更新（默认 `auto_check` 开启、`auto_download` 关闭）。\n- 安装版支持静默原地升级并同步替换同目录 `NianovaIndexd` 服务，保留既有快捷方式与自启设置；检测到破坏性/不兼容更新时自动切换为交互向导并给出卸载旧版本选项。\n- 便携版支持安全解压更新包（路径与白名单严格校验），升级时自动保留 `portable` / `.portable` 标记与 `nianova-data/` 数据目录；自定义 `--data-dir` 模式仅检查并提示更新。\n\n### 发布与工程改进\n\n- GitHub Actions 发布流程调整为推送 `v*` 标签触发：先创建 Draft Release，产出并校验 `setup.exe`、`portable.zip`、`SHA256SUMS.txt` 与 `latest.json` 后再发布。\n- 新增 `nianova-release` 本地可视化发布工具，支持多远程仓库选择、`--askpass` 凭据弹窗、破坏性更新标记与失败自动撤回（不包含在用户安装包与便携版中）。\n\n### 下载文件\n\n| 类型 | 文件名 |\n| :--- | :--- |\n| 安装版（推荐） | `nianova-<version>-x64-setup.exe` |\n| 便携版 | `nianova-<version>-x64-portable.zip` |\n| 校验与更新清单 | `SHA256SUMS.txt` / `latest.json` |"
 }
