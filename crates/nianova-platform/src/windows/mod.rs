@@ -1283,6 +1283,410 @@ impl Drop for WindowsSingleInstance {
     }
 }
 
+/// Returns the current process ID.
+pub fn current_pid() -> u32 {
+    std::process::id()
+}
+
+/// Waits for `pid` to exit up to `timeout`.
+///
+/// Returns `Ok(true)` if the process exited (or no longer exists), and `Ok(false)` on timeout.
+pub fn wait_for_pid_exit(pid: u32, timeout: std::time::Duration) -> Result<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    if pid == 0 {
+        return Ok(true);
+    }
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_INVALID_PARAMETER {
+            return Ok(true);
+        }
+        return Err(NianovaError::Platform(format!(
+            "OpenProcess({pid}) failed: error {err}"
+        )));
+    }
+    let timeout_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+    let wait_res = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    let last_err = unsafe { GetLastError() };
+    unsafe {
+        CloseHandle(handle);
+    }
+    match wait_res {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        other => Err(NianovaError::Platform(format!(
+            "WaitForSingleObject({pid}) failed: result {other}, error {last_err}"
+        ))),
+    }
+}
+
+/// Spawns `exe` detached from the current process console/job without waiting for it.
+pub fn spawn_detached(exe: &Path, args: &[String], workdir: Option<&Path>) -> Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let build = |flags: u32| {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags);
+        if let Some(dir) = workdir {
+            cmd.current_dir(dir);
+        }
+        cmd
+    };
+
+    if build(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    build(DETACHED_PROCESS)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| NianovaError::Platform(format!("failed to spawn {}: {err}", exe.display())))
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Launches `exe` with UAC elevation (`runas`) without waiting for exit.
+///
+/// Returns `Ok(false)` when the user cancels the UAC prompt.
+pub fn spawn_elevated_detached(
+    exe: &Path,
+    args: &[String],
+    workdir: Option<&Path>,
+) -> Result<bool> {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let params = args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let verb_w = to_wide_null("runas")?;
+    let file_w = to_wide_null(&exe.to_string_lossy())?;
+    let params_w = to_wide_null(&params)?;
+    let dir_w = match workdir.or_else(|| exe.parent()) {
+        Some(dir) => Some(to_wide_null(&dir.to_string_lossy())?),
+        None => None,
+    };
+
+    // SAFETY: `SHELLEXECUTEINFOW` is zero-initializable; all string buffers live through the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.lpVerb = verb_w.as_ptr();
+    info.lpFile = file_w.as_ptr();
+    info.lpParameters = params_w.as_ptr();
+    info.lpDirectory = dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+    info.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Ok(false);
+        }
+        return Err(NianovaError::Platform(format!(
+            "failed to launch {} elevated: {err}",
+            exe.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// Checks whether `dir` is currently writable by creating and removing a probe file.
+pub fn is_dir_writable(dir: &Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if !dir.is_dir() {
+        return false;
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".nianova-write-probe-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_process_elevated() -> bool {
+    use std::mem::size_of;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+fn is_protected_system_path(path: &Path) -> bool {
+    let norm = normalize_data_root(path);
+    let mut roots = vec![
+        r"c:\program files".to_owned(),
+        r"c:\program files (x86)".to_owned(),
+        r"c:\programdata".to_owned(),
+    ];
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            roots.push(normalize_data_root(Path::new(val.trim())));
+        }
+    }
+    roots
+        .iter()
+        .any(|root| norm == *root || norm.strip_prefix(root).is_some_and(|r| r.starts_with('\\')))
+}
+
+/// Returns `true` when the current process lacks write access to `dir` (or it is protected).
+pub fn requires_elevation_for_dir(dir: &Path) -> bool {
+    if is_process_elevated() {
+        return false;
+    }
+    if is_protected_system_path(dir) {
+        return true;
+    }
+    let mut probe_dir = Some(dir);
+    while let Some(cur) = probe_dir {
+        if cur.exists() {
+            return !is_dir_writable(cur);
+        }
+        probe_dir = cur.parent();
+    }
+    true
+}
+
+fn query_uninstall_install_location(scope: crate::traits::InstalledScope) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let root = match scope {
+        crate::traits::InstalledScope::User => HKEY_CURRENT_USER,
+        crate::traits::InstalledScope::System => HKEY_LOCAL_MACHINE,
+    };
+    let subkey_w =
+        to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Nianova").ok()?;
+    let value_name_w = to_wide_null("InstallLocation").ok()?;
+    let mut hkey: HKEY = ptr::null_mut();
+    if unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS {
+        return None;
+    }
+    let mut value_type = 0u32;
+    let mut byte_len = 0u32;
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name_w.as_ptr(),
+            ptr::null_mut(),
+            &mut value_type,
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if size_status != ERROR_SUCCESS
+        || byte_len == 0
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+    {
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(size_of::<u16>())];
+    let mut actual_bytes = (buf.len() * size_of::<u16>()) as u32;
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name_w.as_ptr(),
+            ptr::null_mut(),
+            &mut value_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut actual_bytes,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if read_status != ERROR_SUCCESS {
+        return None;
+    }
+    let len_u16 = (actual_bytes as usize) / size_of::<u16>();
+    let slice = &buf[..len_u16.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let path_str = OsString::from_wide(&slice[..end])
+        .to_string_lossy()
+        .trim()
+        .to_owned();
+    (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+}
+
+fn parse_sc_qc_binary_path(output: &str) -> Option<PathBuf> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(after) = trimmed.strip_prefix("BINARY_PATH_NAME") else {
+            continue;
+        };
+        let value = after.trim_start().strip_prefix(':')?.trim();
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(rest) = value.strip_prefix('"') {
+            let end = rest.find('"')?;
+            let exe = &rest[..end];
+            return (!exe.trim().is_empty()).then(|| PathBuf::from(exe));
+        }
+        let end = value
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(value.len());
+        return (!value[..end].is_empty()).then(|| PathBuf::from(&value[..end]));
+    }
+    None
+}
+
+fn is_indexd_service_in_dir(install_dir: &Path) -> bool {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(output) = Command::new("sc.exe")
+        .args(["qc", "NianovaIndexd"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Some(exe) = parse_sc_qc_binary_path(&String::from_utf8_lossy(&output.stdout)) else {
+        return false;
+    };
+    let norm_exe = normalize_data_root(&exe);
+    let norm_dir = normalize_data_root(install_dir);
+    norm_exe == norm_dir
+        || norm_exe
+            .strip_prefix(&norm_dir)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Detects installation scope and whether `NianovaIndexd` resides inside `exe_dir`.
+pub fn query_installed_app_info(exe_dir: &Path) -> Option<crate::traits::InstalledAppInfo> {
+    use crate::traits::{InstalledAppInfo, InstalledScope};
+
+    let norm_exe_dir = normalize_data_root(exe_dir);
+    let scope = [InstalledScope::System, InstalledScope::User]
+        .into_iter()
+        .find(|scope| {
+            query_uninstall_install_location(*scope)
+                .is_some_and(|loc| normalize_data_root(&loc) == norm_exe_dir)
+        })
+        .unwrap_or_else(|| {
+            if is_protected_system_path(exe_dir) {
+                InstalledScope::System
+            } else {
+                InstalledScope::User
+            }
+        });
+    let indexd_service_in_dir = is_indexd_service_in_dir(exe_dir);
+    Some(InstalledAppInfo {
+        scope,
+        install_dir: exe_dir.to_path_buf(),
+        indexd_service_in_dir,
+    })
+}
+
 /// Acquires a session-local single-instance mutex keyed by `data_root`.
 ///
 /// Returns `Ok(None)` when another instance already owns the mutex for the same

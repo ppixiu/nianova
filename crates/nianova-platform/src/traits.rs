@@ -449,10 +449,35 @@ impl SingleInstanceGuard {
         Self { _inner: inner }
     }
 
+    /// Drops the OS single-instance lock.
     #[cfg(target_os = "linux")]
     pub(crate) fn new(inner: crate::linux::LinuxSingleInstance) -> Self {
         Self { _inner: inner }
     }
+}
+
+/// Registry installation scope of an installed Nianova copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstalledScope {
+    User,
+    System,
+}
+
+impl InstalledScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Metadata detected for an installed copy of Nianova.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledAppInfo {
+    pub scope: InstalledScope,
+    pub install_dir: PathBuf,
+    pub indexd_service_in_dir: bool,
 }
 
 /// Validates a target filename passed to [`FileOpsBackend::rename_path`].

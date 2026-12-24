@@ -1,18 +1,24 @@
 name: Release (Windows)
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: '可选：目标 Release 标签（如 v0.2.0）；留空则仅执行构建验证与产物上传'
+        description: '可选：目标 Release 标签（如 v0.3.0）；留空则仅执行构建验证'
         required: false
         type: string
       min_compatible_version:
-        description: '可选：传递给安装包的最小兼容版本（例如 0.1.0）'
+        description: '可选：覆盖 release-meta.json 中的最低兼容版本'
         required: false
         type: string
+      force_draft:
+        description: '强制保留为 Draft Release（等待手动 Publish）'
+        required: false
+        default: false
+        type: boolean
       skip_tests:
         description: '仅在未指定发布标签的手动验证中跳过 cargo test'
         required: false
@@ -22,7 +28,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-windows-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  group: release-windows-${{ github.ref_name || inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -39,18 +45,19 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       setup_file: ${{ steps.meta.outputs.setup_file }}
       portable_file: ${{ steps.meta.outputs.portable_file }}
+      keep_draft: ${{ steps.meta.outputs.keep_draft }}
     steps:
       - name: Resolve target ref
         id: ref
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
-          EVENT_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
           DEFAULT_REF: ${{ github.ref }}
         run: |
-          $tag = if ($env:EVENT_NAME -eq 'release') {
-            $env:EVENT_TAG
+          $tag = if ($env:EVENT_NAME -eq 'push') {
+            $env:REF_NAME
           } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
             $env:INPUT_TAG.Trim()
           } else {
@@ -66,11 +73,12 @@ jobs:
           ref: ${{ steps.ref.outputs.checkout_ref }}
           fetch-depth: 0
 
-      - name: Validate version against Cargo.toml
+      - name: Validate version and release-meta.json
         id: meta
         shell: pwsh
         env:
           RELEASE_TAG: ${{ steps.ref.outputs.release_tag }}
+          FORCE_DRAFT: ${{ inputs.force_draft }}
         run: |
           $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw -Encoding UTF8
           $inSection = $false
@@ -97,10 +105,19 @@ jobs:
               throw "Release 标签 ($env:RELEASE_TAG) 与 Cargo.toml 版本 ($version) 不一致，请先同步版本号再发布。"
             }
           }
+          $metaDraft = $false
+          if (Test-Path -LiteralPath 'release-meta.json' -PathType Leaf) {
+            $meta = Get-Content -LiteralPath 'release-meta.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($meta -and "$($meta.version)".Trim() -eq $version -and $meta.draft -eq $true) {
+              $metaDraft = $true
+            }
+          }
+          $keepDraft = ($metaDraft -or ($env:FORCE_DRAFT -eq 'true')).ToString().ToLowerInvariant()
           "release_tag=$env:RELEASE_TAG" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           "setup_file=nianova-$version-x64-setup.exe" >> $env:GITHUB_OUTPUT
           "portable_file=nianova-$version-x64-portable.zip" >> $env:GITHUB_OUTPUT
+          "keep_draft=$keepDraft" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -109,18 +126,95 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-release
-          save-if: ${{ github.event_name == 'release' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' || github.ref == 'refs/heads/main' }}
 
       - name: Test workspace
         if: github.event_name != 'workflow_dispatch' || steps.ref.outputs.release_tag != '' || !inputs.skip_tests
         run: cargo test --workspace --locked
 
-      - name: Build installer and portable packages
+      - name: Prepare release notes for manifest and GitHub Release
+        id: notes
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $tag = if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { "v$($env:VERSION)" }
+
+          $metaBreaking = $false
+          $metaBreakingReason = ''
+          $metaNotes = ''
+          if (Test-Path -LiteralPath 'release-meta.json' -PathType Leaf) {
+            $meta = Get-Content -LiteralPath 'release-meta.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($meta -and "$($meta.version)".Trim() -eq $env:VERSION) {
+              $metaBreaking = [bool]$meta.breaking_update
+              if ($null -ne $meta.breaking_reason) { $metaBreakingReason = "$($meta.breaking_reason)".Trim() }
+              if ($null -ne $meta.notes_md) { $metaNotes = "$($meta.notes_md)".Trim() }
+            }
+          }
+
+          $prevTag = ''
+          $global:LASTEXITCODE = 0
+          $describeOut = git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($describeOut)) {
+            $prevTag = $describeOut.Trim()
+          }
+          $headerRange = if ($prevTag) { "``$prevTag...$tag``" } else { "``$tag``（首次发布，最多显示最近 50 条）" }
+          $global:LASTEXITCODE = 0
+          if ($prevTag) {
+            $commits = @(git -c core.quotepath=false log "$prevTag..$tag" --no-merges --pretty=format:'- %s (%h)')
+            if ($commits.Count -eq 0) {
+              $commits = @(git -c core.quotepath=false log "$prevTag..$tag" --pretty=format:'- %s (%h)')
+            }
+          } else {
+            $commits = @(git -c core.quotepath=false log HEAD --no-merges -n 50 --pretty=format:'- %s (%h)')
+            if ($commits.Count -eq 0) {
+              $commits = @(git -c core.quotepath=false log HEAD -n 50 --pretty=format:'- %s (%h)')
+            }
+          }
+
+          $sections = @()
+          if ($metaBreaking) {
+            $reason = if ($metaBreakingReason) {
+              $metaBreakingReason
+            } else {
+              '此版本包含破坏性更新，升级时安装程序将默认勾选先卸载旧版本（可选保留个人数据）。'
+            }
+            $sections += "> [!WARNING]`n> **破坏性更新**：$reason"
+          }
+          if ($metaNotes) {
+            $sections += $metaNotes
+          } else {
+            $lines = @("### 更新记录（$headerRange）", '')
+            if ($commits.Count -gt 0) { $lines += $commits } else { $lines += '- （无新增提交记录）' }
+            $sections += ($lines -join "`n")
+          }
+          if ($prevTag) {
+            $sections += "**完整对比**：https://github.com/$env:REPO/compare/$prevTag...$tag"
+          }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesFile, ($sections -join "`n`n") + "`n", $utf8NoBom)
+          "notes_file=$notesFile" >> $env:GITHUB_OUTPUT
+          "release_url=https://github.com/$($env:REPO)/releases/tag/$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build installer, portable package, and latest.json
         shell: pwsh
         env:
           MIN_COMPATIBLE_VERSION: ${{ inputs.min_compatible_version }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
+          RELEASE_URL: ${{ steps.notes.outputs.release_url }}
         run: |
-          $scriptArgs = @('-Target', 'all', '-OutDir', 'dist', '-SkipTests')
+          $scriptArgs = @(
+            '-Target', 'all',
+            '-OutDir', 'dist',
+            '-SkipTests',
+            '-EmitManifest',
+            '-ReleaseNotesPath', $env:NOTES_FILE,
+            '-ReleaseUrl', $env:RELEASE_URL
+          )
           if (-not [string]::IsNullOrWhiteSpace($env:MIN_COMPATIBLE_VERSION)) {
             $scriptArgs += @('-MinCompatibleVersion', $env:MIN_COMPATIBLE_VERSION.Trim())
           }
@@ -136,6 +230,7 @@ jobs:
             dist/${{ steps.meta.outputs.setup_file }}
             dist/${{ steps.meta.outputs.portable_file }}
             dist/SHA256SUMS.txt
+            dist/latest.json
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v6
@@ -147,9 +242,18 @@ jobs:
             dist/${{ steps.meta.outputs.setup_file }}
             dist/${{ steps.meta.outputs.portable_file }}
             dist/SHA256SUMS.txt
+            dist/latest.json
+
+      - name: Upload release notes artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: nianova-${{ steps.meta.outputs.version }}-notes
+          if-no-files-found: error
+          retention-days: 14
+          path: ${{ steps.notes.outputs.notes_file }}
 
   publish:
-    name: Upload Assets & Append Commit Log
+    name: Create Draft Release, Verify & Publish
     needs: build
     if: ${{ needs.build.outputs.release_tag != '' }}
     runs-on: windows-latest
@@ -157,112 +261,68 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout repository history
-        uses: actions/checkout@v6
-        with:
-          ref: refs/tags/${{ needs.build.outputs.release_tag }}
-          fetch-depth: 0
-
       - name: Download built release artifacts
         uses: actions/download-artifact@v7
         with:
           name: nianova-${{ needs.build.outputs.version }}-windows-x64
           path: dist
 
-      - name: Upload assets to GitHub Release
+      - name: Download prepared release notes
+        uses: actions/download-artifact@v7
+        with:
+          name: nianova-${{ needs.build.outputs.version }}-notes
+          path: notes
+
+      - name: Create/update Draft Release, upload, verify, and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
           SETUP_FILE: ${{ needs.build.outputs.setup_file }}
           PORTABLE_FILE: ${{ needs.build.outputs.portable_file }}
+          KEEP_DRAFT: ${{ needs.build.outputs.keep_draft }}
         run: |
-          $files = @(
-            (Join-Path 'dist' $env:SETUP_FILE),
-            (Join-Path 'dist' $env:PORTABLE_FILE),
-            (Join-Path 'dist' 'SHA256SUMS.txt')
-          )
+          $tag = $env:RELEASE_TAG
+          $notesFile = Join-Path 'notes' 'release-notes.md'
+          $expectedNames = @($env:SETUP_FILE, $env:PORTABLE_FILE, 'SHA256SUMS.txt', 'latest.json')
+          $files = @($expectedNames | ForEach-Object { Join-Path 'dist' $_ })
           foreach ($f in $files) {
             if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
               throw "Missing release asset: $f"
             }
           }
-          gh release upload $env:RELEASE_TAG @files --clobber
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release upload failed with exit code $LASTEXITCODE."
-          }
 
-      - name: Append commit log to Release notes
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          $tag = $env:RELEASE_TAG
-
-          $existingBody = (gh release view $tag --json body --jq '.body') -join "`n"
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release view failed with exit code $LASTEXITCODE."
-          }
-
-          $markerStart = '<!-- nianova-commit-log-start -->'
-          $markerEnd = '<!-- nianova-commit-log-end -->'
-          $pattern = "(?s)\r?\n?$([regex]::Escape($markerStart)).*?$([regex]::Escape($markerEnd))\r?\n?"
-          $cleanBody = [regex]::Replace($existingBody, $pattern, '').TrimEnd()
-
-          $prevTag = ''
           $global:LASTEXITCODE = 0
-          $describeOut = git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>$null
-          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($describeOut)) {
-            $prevTag = $describeOut.Trim()
-          }
-
-          $headerRange = if ($prevTag) { "``$prevTag...$tag``" } else { "``$tag``（首次发布，最多显示最近 50 条）" }
-          $global:LASTEXITCODE = 0
-          if ($prevTag) {
-            $commits = @(git -c core.quotepath=false log "$prevTag..$tag" --no-merges --pretty=format:'- %s (%h)')
-            if ($commits.Count -eq 0) {
-              $commits = @(git -c core.quotepath=false log "$prevTag..$tag" --pretty=format:'- %s (%h)')
+          $existingJson = gh release view $tag --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingJson)) {
+            $existing = $existingJson | ConvertFrom-Json
+            if (-not $existing.isDraft) {
+              throw "Release $tag is already published (non-draft); refusing to overwrite live release."
             }
+            gh release edit $tag --title "Nianova $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)." }
           } else {
-            $commits = @(git -c core.quotepath=false log $tag --no-merges -n 50 --pretty=format:'- %s (%h)')
-            if ($commits.Count -eq 0) {
-              $commits = @(git -c core.quotepath=false log $tag -n 50 --pretty=format:'- %s (%h)')
+            gh release create $tag --draft --title "Nianova $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create --draft failed ($LASTEXITCODE)." }
+          }
+
+          gh release upload $tag @files --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)." }
+
+          $assetsJson = gh release view $tag --json assets
+          if ($LASTEXITCODE -ne 0) { throw "gh release view --json assets failed ($LASTEXITCODE)." }
+          $assets = ($assetsJson | ConvertFrom-Json).assets
+          foreach ($name in $expectedNames) {
+            $match = $assets | Where-Object { $_.name -eq $name -and $_.size -gt 0 }
+            if (-not $match) {
+              throw "Draft Release verification failed: missing or empty asset '$name'."
             }
           }
 
-          $logLines = @(
-            $markerStart,
-            '---',
-            '',
-            "### 提交记录（$headerRange）",
-            ''
-          )
-          if ($commits.Count -gt 0) {
-            $logLines += $commits
+          if ($env:KEEP_DRAFT -eq 'true') {
+            Write-Host "Draft Release $tag verified with all 4 assets. Kept as Draft per configuration."
           } else {
-            $logLines += '- （无新增提交记录）'
-          }
-          if ($prevTag) {
-            $logLines += ''
-            $logLines += "**完整对比**：https://github.com/$env:REPO/compare/$prevTag...$tag"
-          }
-          $logLines += $markerEnd
-
-          $commitBlock = $logLines -join "`n"
-          $finalBody = if ([string]::IsNullOrWhiteSpace($cleanBody)) {
-            $commitBlock
-          } else {
-            "$cleanBody`n`n$commitBlock"
-          }
-
-          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          [System.IO.File]::WriteAllText($notesFile, $finalBody + "`n", $utf8NoBom)
-
-          gh release edit $tag --notes-file $notesFile
-          if ($LASTEXITCODE -ne 0) {
-            throw "gh release edit failed with exit code $LASTEXITCODE."
+            gh release edit $tag --draft=false --latest
+            if ($LASTEXITCODE -ne 0) { throw "Failed to publish verified Draft Release $tag ($LASTEXITCODE)." }
+            Write-Host "Release $tag published successfully with all 4 verified assets."
           }

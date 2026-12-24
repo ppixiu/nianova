@@ -235,6 +235,7 @@ fn file_action_routes_window_command_with_file_path() {
             thumbnails: Arc::new(PlatformThumbnails),
             autolaunch: None,
             hotkeys: None,
+            updater: None,
         }),
         true,
     );
@@ -497,5 +498,74 @@ fn format_hotkey_error_zh_strips_english_platform_codes() {
                 && !msg.contains("platform"),
             "unexpected English error text in user message: {msg}"
         );
+    }
+}
+
+#[test]
+fn update_badge_reflects_pending_and_ready_states() {
+    use std::sync::{Arc, Mutex};
+    struct MockUpdater {
+        state: Mutex<crate::UpdateUiState>,
+    }
+    impl crate::UpdateService for MockUpdater {
+        fn snapshot(&self) -> crate::UpdateViewSnapshot {
+            crate::UpdateViewSnapshot {
+                current_version: "0.2.0".into(),
+                is_custom_mode: false,
+                is_portable_mode: false,
+                state: self.state.lock().unwrap().clone(),
+                last_checked_ts: None,
+            }
+        }
+        fn check_now(&self) {}
+        fn start_download(&self) {}
+        fn cancel_download(&self) {}
+        fn skip_version(&self, _version: &str) {}
+        fn set_auto_download(&self, _enabled: bool) {}
+        fn prepare_and_request_apply(&self) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn open_gui_installer(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn open_release_page(&self, _url: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let idle: Arc<dyn crate::UpdateService> = Arc::new(MockUpdater {
+        state: Mutex::new(crate::UpdateUiState::Idle),
+    });
+    assert!(!crate::has_pending_update_badge(None));
+    assert!(!crate::has_pending_update_badge(Some(&idle)));
+
+    for pending_state in [
+        crate::UpdateUiState::Available {
+            version: "0.3.0".into(),
+            pub_date: "2026-12-24T00:00:00Z".into(),
+            size_bytes: 1024,
+            notes_md: "- fix".into(),
+            release_url: "https://github.com/ppixiu/nianova/releases/tag/v0.3.0".into(),
+        },
+        crate::UpdateUiState::IncompatibleAvailable {
+            version: "1.0.0".into(),
+            pub_date: "2026-12-24T00:00:00Z".into(),
+            size_bytes: 1024,
+            reason: "major".into(),
+            notes_md: String::new(),
+            release_url: "https://github.com/ppixiu/nianova/releases/tag/v1.0.0".into(),
+        },
+        crate::UpdateUiState::ReadyToInstall {
+            version: "0.3.0".into(),
+            pub_date: "2026-12-24T00:00:00Z".into(),
+            notes_md: String::new(),
+            release_url: "https://github.com/ppixiu/nianova/releases/tag/v0.3.0".into(),
+            incompatible: false,
+        },
+    ] {
+        let svc: Arc<dyn crate::UpdateService> = Arc::new(MockUpdater {
+            state: Mutex::new(pending_state),
+        });
+        assert!(crate::has_pending_update_badge(Some(&svc)));
     }
 }

@@ -7,6 +7,7 @@ members = [
     "crates/nianova-ipc",
     "crates/nianova-index",
     "crates/nianova-core",
+    "crates/nianova-updater",
     "crates/nianova-design",
     "crates/nianova-ui-sdk",
     "crates/nianova-ui",
@@ -18,6 +19,7 @@ members = [
     "apps/nianova-app",
     "apps/nianova-indexd",
     "apps/nianova-installer",
+    "apps/nianova-release",
 ]
 exclude = ["poc/gpui-kit-win"]
 
@@ -34,6 +36,7 @@ nianova-platform = { path = "crates/nianova-platform" }
 nianova-ipc = { path = "crates/nianova-ipc" }
 nianova-index = { path = "crates/nianova-index" }
 nianova-core = { path = "crates/nianova-core" }
+nianova-updater = { path = "crates/nianova-updater" }
 nianova-design = { path = "crates/nianova-design" }
 nianova-ui-sdk = { path = "crates/nianova-ui-sdk" }
 nianova-ui = { path = "crates/nianova-ui" }
@@ -78,6 +81,11 @@ tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "
 cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
 sha2 = "0.11"
 flate2 = "1.1"
+semver = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+tokio = { version = "1", features = ["rt"] }
+futures-util = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

@@ -32,16 +32,23 @@ use nianova_platform::{
     ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
     GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
     PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, ThumbnailProvider,
-    TrayBackend, TrayEvent, TrayMouseButton, desktop_monitor_layout, try_acquire_single_instance,
+    TrayBackend, TrayEvent, TrayMouseButton, current_pid, desktop_monitor_layout,
+    query_installed_app_info, spawn_detached, try_acquire_single_instance, wait_for_pid_exit,
 };
 use nianova_store::{
-    AppStorage, BlobStore, SqliteAppStorage, StorageScope, resolve_app_data_paths,
+    AppStorage, BlobStore, RunMode, SqliteAppStorage, StorageScope, resolve_app_data_paths,
 };
 use nianova_ui::{
-    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, UiController, apply_theme_with_typography,
-    load_exclusion_config, nianova_icon_png, run_smoke_sequence, seed_preset_exclusions_if_needed,
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, UiController, UpdateService, UpdateUiState,
+    UpdateViewSnapshot, apply_theme_with_typography, load_exclusion_config, nianova_icon_png,
+    run_smoke_sequence, seed_preset_exclusions_if_needed,
 };
 use nianova_ui_sdk::UiContributionRegistry;
+use nianova_updater::{
+    DEFAULT_MANIFEST_URL, PendingUpdateApply, UpdateManager, UpdateRunMode, UpdateState,
+    UpdateTargetContext, apply_portable_staged_with_mode, cleanup_portable_update_artifacts,
+    cleanup_stale_downloads, validate_release_url,
+};
 use parking_lot::{Mutex, RwLock};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -58,6 +65,8 @@ struct CliArgs {
     data_dir: Option<PathBuf>,
     smoke_test: bool,
     version: bool,
+    wait_pid: Option<u32>,
+    cleanup_update_artifacts: bool,
 }
 
 enum CoreCommandMsg {
@@ -388,6 +397,164 @@ impl ThumbnailProvider for CachingHostThumbnailProvider {
 
 enum AppSignal {
     IndexStatusChanged,
+    UpdateStateChanged,
+}
+
+struct AppUpdateService {
+    manager: Arc<UpdateManager>,
+    file_ops: Arc<dyn FileOpsBackend>,
+}
+
+impl UpdateService for AppUpdateService {
+    fn snapshot(&self) -> UpdateViewSnapshot {
+        let snap = self.manager.snapshot();
+        let is_custom_mode = snap.mode == UpdateRunMode::Custom;
+        let is_portable_mode = snap.mode == UpdateRunMode::Portable;
+        let state = match snap.state {
+            UpdateState::Idle => UpdateUiState::Idle,
+            UpdateState::Checking => UpdateUiState::Checking,
+            UpdateState::UpToDate => UpdateUiState::UpToDate,
+            UpdateState::Available { manifest } => {
+                let size_bytes = if snap.mode == UpdateRunMode::Portable {
+                    manifest.assets.windows_x64_portable.size
+                } else {
+                    manifest.assets.windows_x64_setup.size
+                };
+                UpdateUiState::Available {
+                    version: manifest.version,
+                    pub_date: manifest.pub_date,
+                    size_bytes,
+                    notes_md: manifest.notes_md,
+                    release_url: manifest.release_url,
+                }
+            }
+            UpdateState::IncompatibleAvailable { manifest, reason } => {
+                let size_bytes = if snap.mode == UpdateRunMode::Portable {
+                    manifest.assets.windows_x64_portable.size
+                } else {
+                    manifest.assets.windows_x64_setup.size
+                };
+                UpdateUiState::IncompatibleAvailable {
+                    version: manifest.version,
+                    pub_date: manifest.pub_date,
+                    size_bytes,
+                    reason,
+                    notes_md: manifest.notes_md,
+                    release_url: manifest.release_url,
+                }
+            }
+            UpdateState::Downloading {
+                manifest,
+                downloaded,
+                total,
+            } => UpdateUiState::Downloading {
+                version: manifest.version,
+                downloaded,
+                total,
+            },
+            UpdateState::ReadyToInstall {
+                manifest,
+                artifact_path: _,
+                staging_dir: _,
+            } => {
+                let incompatible = matches!(
+                    nianova_updater::classify_update(&snap.current_version, &manifest),
+                    nianova_updater::UpdateCompatibility::IncompatibleUpgrade { .. }
+                );
+                UpdateUiState::ReadyToInstall {
+                    version: manifest.version,
+                    pub_date: manifest.pub_date,
+                    notes_md: manifest.notes_md,
+                    release_url: manifest.release_url,
+                    incompatible,
+                }
+            }
+            UpdateState::Applying { version } => UpdateUiState::Applying { version },
+            UpdateState::Error { message } => UpdateUiState::Error { message },
+        };
+        UpdateViewSnapshot {
+            current_version: snap.current_version,
+            is_custom_mode,
+            is_portable_mode,
+            state,
+            last_checked_ts: snap.last_checked_ts,
+        }
+    }
+
+    fn check_now(&self) {
+        self.manager.start_check(true);
+    }
+
+    fn start_download(&self) {
+        self.manager.start_download();
+    }
+
+    fn cancel_download(&self) {
+        self.manager.cancel_download();
+    }
+
+    fn skip_version(&self, version: &str) {
+        self.manager.set_skipped_version(Some(version.to_owned()));
+    }
+
+    fn set_auto_download(&self, enabled: bool) {
+        self.manager.set_auto_download(enabled);
+    }
+
+    fn prepare_and_request_apply(&self) -> Result<bool> {
+        self.manager
+            .prepare_and_request_apply()
+            .map_err(|err| anyhow!("{err}"))
+    }
+
+    fn open_gui_installer(&self) -> Result<()> {
+        let (installer, args) = self
+            .manager
+            .prepare_gui_installer()
+            .map_err(|err| anyhow!("{err}"))?;
+        let workdir = self.manager.target_context().updates_cache_dir();
+        spawn_detached(&installer, &args, Some(&workdir)).map_err(|err| anyhow!("{err}"))
+    }
+
+    fn open_release_page(&self, url: &str) -> Result<()> {
+        let validated = validate_release_url(url).map_err(|err| anyhow!("{err}"))?;
+        self.file_ops
+            .open_path(Path::new(validated.as_str()))
+            .map_err(|err| anyhow!("{err}"))
+    }
+}
+
+fn spawn_update_scheduler(
+    manager: Arc<UpdateManager>,
+    storage: Arc<SqliteAppStorage>,
+) -> (
+    std::sync::mpsc::SyncSender<()>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let handle = std::thread::Builder::new()
+        .name("nianova-update-sched".into())
+        .spawn(move || {
+            let mut delay = Duration::from_secs(30);
+            loop {
+                match stop_rx.recv_timeout(delay) {
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                let auto_check = AppSettings::load(storage.as_ref())
+                    .map(|s| s.update.auto_check)
+                    .unwrap_or(true);
+                if auto_check {
+                    manager.start_check(false);
+                }
+                delay = Duration::from_secs(24 * 60 * 60);
+            }
+        })
+        .ok();
+    (stop_tx, handle)
 }
 
 #[derive(Clone)]
@@ -425,6 +592,17 @@ where
         match arg {
             "--smoke-test" => parsed.smoke_test = true,
             "--version" => parsed.version = true,
+            "--cleanup-update-artifacts" => parsed.cleanup_update_artifacts = true,
+            "--wait-pid" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --wait-pid <pid>".to_owned())?;
+                let pid = value
+                    .as_ref()
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --wait-pid value: {}", value.as_ref()))?;
+                parsed.wait_pid = Some(pid);
+            }
             "--data-dir" => {
                 let value = iter
                     .next()
@@ -443,7 +621,7 @@ where
                     parsed.data_dir = Some(PathBuf::from(value));
                 } else {
                     return Err(format!(
-                        "unknown argument: {arg}\nusage: nianova-app [--data-dir <path>] [--smoke-test] [--version]"
+                        "unknown argument: {arg}\nusage: nianova-app [--data-dir <path>] [--wait-pid <pid>] [--cleanup-update-artifacts] [--smoke-test] [--version]"
                     ));
                 }
             }
@@ -552,6 +730,22 @@ fn run(cli: CliArgs) -> Result<()> {
         .context("executable path has no parent directory")?;
     let app_dirs = PlatformAppDirs;
 
+    if let Some(pid) = cli.wait_pid {
+        match wait_for_pid_exit(pid, std::time::Duration::from_secs(30)) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(anyhow!(
+                    "timed out waiting for previous Nianova instance (PID {pid}) to exit"
+                ));
+            }
+            Err(err) => {
+                return Err(anyhow!(
+                    "failed waiting for previous Nianova instance (PID {pid}): {err}"
+                ));
+            }
+        }
+    }
+
     let paths = resolve_app_data_paths(
         exe_dir,
         cli.data_dir.as_deref(),
@@ -579,6 +773,15 @@ fn run(cli: CliArgs) -> Result<()> {
     );
 
     let storage = Arc::new(SqliteAppStorage::open(paths).map_err(|err| anyhow!("{err}"))?);
+    if cli.cleanup_update_artifacts {
+        cleanup_portable_update_artifacts(exe_dir);
+    }
+    if !cli.smoke_test {
+        cleanup_stale_downloads(
+            &storage.info().bucket_dir(StorageBucket::Cache),
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
     if let Err(err) = storage.clear_bucket(StorageBucket::Temp) {
         tracing::warn!(error = %err, "failed to clear stale temp bucket on startup");
     }
@@ -734,6 +937,57 @@ fn run(cli: CliArgs) -> Result<()> {
     let ui_contributions = Arc::new(RwLock::new(ui_contributions));
 
     let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
+    let update_run_mode = match storage.info().mode {
+        RunMode::Installed => UpdateRunMode::Installed,
+        RunMode::Portable => UpdateRunMode::Portable,
+        RunMode::Custom => UpdateRunMode::Custom,
+    };
+    let installed_info = if update_run_mode == UpdateRunMode::Installed && !cli.smoke_test {
+        query_installed_app_info(exe_dir)
+    } else {
+        None
+    };
+    let update_ctx = UpdateTargetContext {
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        mode: update_run_mode,
+        exe_dir: exe_dir.to_path_buf(),
+        cache_dir: storage.info().bucket_dir(StorageBucket::Cache),
+        manifest_url: DEFAULT_MANIFEST_URL.to_owned(),
+        install_scope: installed_info.as_ref().map(|i| i.scope),
+        indexd_service_in_dir: installed_info
+            .as_ref()
+            .is_some_and(|i| i.indexd_service_in_dir),
+    };
+    let update_manager = Arc::new(UpdateManager::new(
+        update_ctx,
+        settings.update.skipped_version.clone(),
+        settings.update.last_checked_ts,
+        settings.update.auto_download,
+    ));
+    {
+        let tx_upd = signal_tx.clone();
+        update_manager.set_callback(Arc::new(move || {
+            let _ = tx_upd.try_send(AppSignal::UpdateStateChanged);
+        }));
+        let storage_for_ts = Arc::clone(&storage);
+        update_manager.set_on_checked_ts(Arc::new(move |ts| {
+            if let Ok(mut latest) = AppSettings::load(storage_for_ts.as_ref()) {
+                latest.update.last_checked_ts = Some(ts);
+                let _ = latest.save(storage_for_ts.as_ref());
+            }
+        }));
+    }
+    let update_service: Arc<dyn UpdateService> = Arc::new(AppUpdateService {
+        manager: Arc::clone(&update_manager),
+        file_ops: Arc::clone(&file_ops),
+    });
+    let (update_sched_stop, update_sched_handle) = if !cli.smoke_test {
+        let (tx, handle) =
+            spawn_update_scheduler(Arc::clone(&update_manager), Arc::clone(&storage));
+        (Some(tx), handle)
+    } else {
+        (None, None)
+    };
     if !cli.smoke_test {
         #[cfg(windows)]
         let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
@@ -796,6 +1050,7 @@ fn run(cli: CliArgs) -> Result<()> {
     TrayBackend::set_event_handler(tray_tx);
 
     let index_for_exit = Arc::clone(&index_engine);
+    let updater_for_exit = Arc::clone(&update_manager);
     let storage_ui = storage;
     let ext_ui = ext_manager;
     let ui_contrib_ui = ui_contributions;
@@ -867,6 +1122,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 autolaunch,
                 hotkeys,
                 events: events_ui,
+                updater: Some(update_service),
             });
 
             let controller = UiController::new(services, smoke_mode);
@@ -929,6 +1185,11 @@ fn run(cli: CliArgs) -> Result<()> {
                                 ctrl_sig.notify_index_status_changed(cx);
                             });
                         }
+                        AppSignal::UpdateStateChanged => {
+                            cx.update(|cx| {
+                                ctrl_sig.notify_update_state_changed(cx);
+                            });
+                        }
                     }
                 }
             })
@@ -940,6 +1201,13 @@ fn run(cli: CliArgs) -> Result<()> {
                 tracing::info!("Nianova ready (idle in system tray)");
             }
         });
+
+    if let Some(stop_tx) = update_sched_stop {
+        let _ = stop_tx.try_send(());
+    }
+    if let Some(handle) = update_sched_handle {
+        let _ = handle.join();
+    }
 
     index_for_exit.stop();
     if let Some(writer) = snapshot_writer
@@ -957,6 +1225,62 @@ fn run(cli: CliArgs) -> Result<()> {
     NATIVE_HANDLES.with(|slot| {
         *slot.borrow_mut() = None;
     });
+
+    if let Some(pending) = updater_for_exit.take_pending_apply() {
+        let cache_updates_dir = updater_for_exit.target_context().updates_cache_dir();
+        match pending {
+            PendingUpdateApply::AlreadyLaunched => {
+                tracing::info!("elevated installer already launched; exiting for update handoff");
+            }
+            PendingUpdateApply::InstalledSilent {
+                installer_path,
+                args,
+            } => {
+                tracing::info!(installer = %installer_path.display(), "launching silent updater");
+                if let Err(err) = spawn_detached(&installer_path, &args, Some(&cache_updates_dir)) {
+                    tracing::error!(error = %err, "failed to launch silent updater");
+                }
+            }
+            PendingUpdateApply::InstalledGui {
+                installer_path,
+                args,
+            } => {
+                tracing::info!(installer = %installer_path.display(), "launching GUI updater");
+                if let Err(err) = spawn_detached(&installer_path, &args, Some(&cache_updates_dir)) {
+                    tracing::error!(error = %err, "failed to launch GUI updater");
+                }
+            }
+            PendingUpdateApply::PortableStaged {
+                exe_dir,
+                staging_dir,
+                uninstall_old_first,
+            } => {
+                tracing::info!(
+                    dir = %exe_dir.display(),
+                    uninstall_old_first,
+                    "applying staged portable update"
+                );
+                match apply_portable_staged_with_mode(&exe_dir, &staging_dir, uninstall_old_first) {
+                    Ok(outcome) => {
+                        tracing::info!(?outcome, "portable update swapped successfully");
+                        let new_exe = exe_dir.join("nianova-app.exe");
+                        let args = vec![
+                            "--wait-pid".to_owned(),
+                            current_pid().to_string(),
+                            "--cleanup-update-artifacts".to_owned(),
+                        ];
+                        if let Err(err) = spawn_detached(&new_exe, &args, Some(&exe_dir)) {
+                            tracing::error!(error = %err, "failed to relaunch updated portable app");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "failed to apply portable update");
+                    }
+                }
+            }
+        }
+    }
+
     tracing::info!("Nianova exited cleanly");
     Ok(())
 }
@@ -1006,6 +1330,8 @@ mod tests {
                 data_dir: Some(PathBuf::from(r"D:\tmp\nl")),
                 smoke_test: true,
                 version: false,
+                wait_pid: None,
+                cleanup_update_artifacts: false,
             }
         );
         assert_eq!(
@@ -1014,8 +1340,21 @@ mod tests {
                 data_dir: Some(PathBuf::from(r"C:\data")),
                 smoke_test: false,
                 version: true,
+                wait_pid: None,
+                cleanup_update_artifacts: false,
             }
         );
+        assert_eq!(
+            parse_cli_args(["--wait-pid", "9999", "--cleanup-update-artifacts"]).unwrap(),
+            CliArgs {
+                data_dir: None,
+                smoke_test: false,
+                version: false,
+                wait_pid: Some(9999),
+                cleanup_update_artifacts: true,
+            }
+        );
+        assert!(parse_cli_args(["--wait-pid", "not-a-pid"]).is_err());
 
         assert!(parse_cli_args(["--data-dir"]).is_err());
         assert!(parse_cli_args(["--data-dir", "   "]).is_err());

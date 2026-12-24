@@ -1,0 +1,24 @@
+[package]
+name = "nianova-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianova-ext-sdk.workspace = true
+nianova-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+zip.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

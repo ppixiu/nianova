@@ -1413,6 +1413,152 @@ mod platform {
         Ok(())
     }
 
+    pub fn wait_for_pid_exit(pid: u32, timeout: Duration) -> Result<bool> {
+        use windows_sys::Win32::Foundation::{
+            ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+        if pid == 0 {
+            return Ok(true);
+        }
+        // SAFETY: waiting for an exiting process handle opened with SYNCHRONIZE.
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(true);
+            }
+            return Err(err).with_context(|| format!("failed to open process {pid} to wait"));
+        }
+        let handle = OwnedHandle(raw);
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let res = unsafe { WaitForSingleObject(handle.0, timeout_ms) };
+        match res {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            other => bail!("WaitForSingleObject({pid}) failed with code {other}"),
+        }
+    }
+
+    /// Launches `exe_path` with `args`. When the installer is elevated, drops privileges by
+    /// duplicating Explorer's desktop shell token so `nianova-app.exe` stays standard-user.
+    pub fn launch_app_de_elevated(exe_path: &Path, args: &[String]) -> Result<()> {
+        if !is_elevated() {
+            let mut cmd = Command::new(exe_path);
+            cmd.args(args);
+            if let Some(parent) = exe_path.parent() {
+                cmd.current_dir(parent);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to relaunch {}", exe_path.display()))?;
+            return Ok(());
+        }
+
+        use windows_sys::Win32::Security::{
+            DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_QUERY, TokenPrimary,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess, PROCESS_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetShellWindow, GetWindowThreadProcessId,
+        };
+
+        // SAFETY: Querying desktop shell window owned by Explorer.
+        let shell_hwnd = unsafe { GetShellWindow() };
+        if shell_hwnd.is_null() {
+            bail!("未找到桌面 Shell 窗口，无法降权重启 Nianova，请手动启动");
+        }
+        let mut shell_pid: u32 = 0;
+        unsafe {
+            let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        }
+        if shell_pid == 0 {
+            bail!("无法获取 Explorer 进程 ID，无法降权重启 Nianova，请手动启动");
+        }
+
+        let shell_proc_raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
+        let shell_proc = OwnedHandle::from_raw(shell_proc_raw)
+            .ok_or_else(|| anyhow::anyhow!("无法打开 Explorer 进程句柄，请手动启动 Nianova"))?;
+
+        let mut shell_tok_raw: HANDLE = ptr::null_mut();
+        if unsafe {
+            OpenProcessToken(
+                shell_proc.0,
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut shell_tok_raw,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("OpenProcessToken(Explorer) failed");
+        }
+        let shell_tok = OwnedHandle::from_raw(shell_tok_raw)
+            .ok_or_else(|| anyhow::anyhow!("Explorer token handle was null"))?;
+
+        let mut primary_tok_raw: HANDLE = ptr::null_mut();
+        let dup_ok = unsafe {
+            DuplicateTokenEx(
+                shell_tok.0,
+                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_tok_raw,
+            )
+        };
+        if dup_ok == 0 {
+            return Err(std::io::Error::last_os_error()).context("DuplicateTokenEx failed");
+        }
+        let primary_tok = OwnedHandle::from_raw(primary_tok_raw)
+            .ok_or_else(|| anyhow::anyhow!("duplicated primary token handle was null"))?;
+
+        let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
+        for arg in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_win_arg(arg));
+        }
+        let mut cmdline_w = to_wide_null(&cmdline);
+        let dir_w = exe_path
+            .parent()
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+        let ok = unsafe {
+            CreateProcessWithTokenW(
+                primary_tok.0,
+                LOGON_WITH_PROFILE,
+                ptr::null(),
+                cmdline_w.as_mut_ptr(),
+                0,
+                ptr::null(),
+                dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
+                &startup,
+                &mut proc_info,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("CreateProcessWithTokenW failed while relaunching de-elevated");
+        }
+        if !proc_info.hThread.is_null() {
+            unsafe { CloseHandle(proc_info.hThread) };
+        }
+        if !proc_info.hProcess.is_null() {
+            unsafe { CloseHandle(proc_info.hProcess) };
+        }
+        Ok(())
+    }
+
     pub fn schedule_self_delete(uninstall_exe: &Path, install_dir: &Path) -> Result<()> {
         if !is_safe_cmd_arg_path(uninstall_exe) || !is_safe_cmd_arg_path(install_dir) {
             bail!(
@@ -1507,6 +1653,12 @@ mod platform {
     pub fn launch_app(_exe_path: &Path) -> Result<()> {
         Ok(())
     }
+    pub fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> Result<bool> {
+        Ok(true)
+    }
+    pub fn launch_app_de_elevated(_exe_path: &Path, _args: &[String]) -> Result<()> {
+        Ok(())
+    }
     pub fn schedule_self_delete(_uninstall_exe: &Path, _install_dir: &Path) -> Result<()> {
         Ok(())
     }
@@ -1515,10 +1667,10 @@ mod platform {
 pub use platform::{
     attach_parent_console_if_cli, create_shortcut, current_user_sid_string,
     detect_existing_installs, install_or_replace_indexd_service, is_elevated, launch_app,
-    query_indexd_service, relaunch_elevated, remove_uninstall_registry,
+    launch_app_de_elevated, query_indexd_service, relaunch_elevated, remove_uninstall_registry,
     replace_staged_indexd_and_reinstall, schedule_self_delete, set_autolaunch,
     set_window_icon_from_exe, stop_indexd_service_and_wait, stop_running_app,
-    uninstall_indexd_service, write_uninstall_registry,
+    uninstall_indexd_service, wait_for_pid_exit, write_uninstall_registry,
 };
 
 #[cfg(test)]

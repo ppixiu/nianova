@@ -6,6 +6,7 @@ pub mod format;
 pub mod runtime;
 mod search_session;
 pub mod search_window;
+mod settings_about;
 mod settings_features;
 mod settings_hotkeys;
 mod settings_plugins;
@@ -25,6 +26,9 @@ pub use format::{
 pub use runtime::{
     AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, SettingsTab, UiController,
     load_exclusion_config, run_smoke_sequence, seed_preset_exclusions_if_needed,
+};
+pub use settings_about::{
+    UpdateService, UpdateUiState, UpdateViewSnapshot, has_pending_update_badge,
 };
 
 #[cfg(test)]

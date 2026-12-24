@@ -31,8 +31,8 @@ pub use traits::{
     AppDirsBackend, AppDiscoveryBatch, AppDiscoveryOptions, AppDiscoveryPath, AppDiscoverySource,
     AppLaunchTarget, BuiltinAppScope, ClipboardBackend, ClipboardListenerGuard, ClipboardPayload,
     ClipboardReadOutcome, DefaultSearchLocations, DiscoveredApp, DiscoveredAppTarget,
-    FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
-    merge_app_discovery,
+    FileOpsBackend, InstalledAppInfo, InstalledScope, PlatformWindowShim, SingleInstanceGuard,
+    ThumbnailProvider, merge_app_discovery,
 };
 pub use tray::TrayBackend;
 pub use types::{
@@ -51,21 +51,27 @@ pub use volumes::{PlatformVolumes, VolumeBackend, VolumeDescriptor, VolumeIdenti
 pub use windows::{
     WindowsAppDirs as PlatformAppDirs, WindowsClipboard as PlatformClipboard,
     WindowsFileOps as PlatformFileOps, WindowsThumbnailProvider as PlatformThumbnails,
-    WindowsWindowShim as PlatformWindow, try_acquire_single_instance,
+    WindowsWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
+    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
+    try_acquire_single_instance, wait_for_pid_exit,
 };
 
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacosAppDirs as PlatformAppDirs, MacosClipboard as PlatformClipboard,
     MacosFileOps as PlatformFileOps, MacosThumbnailProvider as PlatformThumbnails,
-    MacosWindowShim as PlatformWindow, try_acquire_single_instance,
+    MacosWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
+    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
+    try_acquire_single_instance, wait_for_pid_exit,
 };
 
 #[cfg(target_os = "linux")]
 pub use linux::{
     LinuxAppDirs as PlatformAppDirs, LinuxClipboard as PlatformClipboard,
     LinuxFileOps as PlatformFileOps, LinuxThumbnailProvider as PlatformThumbnails,
-    LinuxWindowShim as PlatformWindow, try_acquire_single_instance,
+    LinuxWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
+    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
+    try_acquire_single_instance, wait_for_pid_exit,
 };
 
 #[cfg(test)]
@@ -434,6 +440,18 @@ mod tests {
         drop(guard_a1);
         let guard_a2 = try_acquire_single_instance(dir_a.path()).unwrap();
         assert!(guard_a2.is_some());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_process_and_writability_helpers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(is_dir_writable(dir.path()));
+        assert!(!is_dir_writable(&dir.path().join("missing")));
+        assert!(wait_for_pid_exit(0, std::time::Duration::from_millis(50)).unwrap());
+        assert!(current_pid() > 0);
+        // Existing self PID must report timeout (not exited) on a short wait.
+        assert!(!wait_for_pid_exit(current_pid(), std::time::Duration::from_millis(10)).unwrap());
     }
 
     #[cfg(target_os = "windows")]

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Build and package Nianova Windows release artifacts.
@@ -28,7 +28,17 @@ param(
 
     [string]$OutDir = 'dist',
 
-    [string]$MinCompatibleVersion = ''
+    [string]$MinCompatibleVersion = '',
+
+    [switch]$EmitManifest,
+
+    [string]$ReleaseNotesPath = '',
+
+    [string]$ReleaseUrl = '',
+
+    [switch]$Breaking,
+
+    [string]$BreakingReason = ''
 )
 
 Set-StrictMode -Version Latest
@@ -225,6 +235,21 @@ function New-InstalledReadmeContent {
     return ($lines -join "`r`n") + "`r`n"
 }
 
+function Get-IpcProtocolVersion {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FramingRsPath
+    )
+
+    Assert-FileExists -Path $FramingRsPath -Label 'nianova-ipc framing.rs'
+    $raw = [System.IO.File]::ReadAllText($FramingRsPath, [System.Text.Encoding]::UTF8)
+    $match = [regex]::Match($raw, 'pub\s+const\s+PROTOCOL_VERSION\s*:\s*u16\s*=\s*(\d+)\s*;')
+    if (-not $match.Success) {
+        throw "Could not parse PROTOCOL_VERSION from '$FramingRsPath'."
+    }
+    return [int]$match.Groups[1].Value
+}
+
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     throw 'Parameter -OutDir cannot be empty.'
 }
@@ -263,9 +288,55 @@ $releaseDir = Join-Path $targetRoot 'release'
 $stagingRoot = Join-Path $outRoot '_staging'
 $artifacts = @()
 
+$releaseMetaPath = Join-Path $repoRoot 'release-meta.json'
+$metaBreaking = $false
+$metaBreakingReason = ''
+$metaMinCompat = ''
+$metaNotesMd = ''
+if (Test-Path -LiteralPath $releaseMetaPath -PathType Leaf) {
+    try {
+        $metaObj = Get-Content -LiteralPath $releaseMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($metaObj -and "$($metaObj.version)".Trim() -eq $version) {
+            $metaBreaking = [bool]$metaObj.breaking_update
+            if ($null -ne $metaObj.breaking_reason) {
+                $metaBreakingReason = "$($metaObj.breaking_reason)".Trim()
+            }
+            if ($null -ne $metaObj.min_compatible_version) {
+                $metaMinCompat = "$($metaObj.min_compatible_version)".Trim()
+            }
+            if ($null -ne $metaObj.notes_md) {
+                $metaNotesMd = "$($metaObj.notes_md)".Trim()
+            }
+        }
+    }
+    catch {
+        Write-Warning "Failed to parse release-meta.json: $($_.Exception.Message)"
+    }
+}
+
+$effectiveBreaking = ([bool]$Breaking) -or $metaBreaking
+$effectiveBreakingReason = if (-not [string]::IsNullOrWhiteSpace($BreakingReason)) {
+    $BreakingReason.Trim()
+} else {
+    $metaBreakingReason
+}
+$effectiveMinCompat = if (-not [string]::IsNullOrWhiteSpace($MinCompatibleVersion)) {
+    $MinCompatibleVersion.Trim()
+} elseif (-not [string]::IsNullOrWhiteSpace($metaMinCompat)) {
+    $metaMinCompat
+} elseif ($effectiveBreaking) {
+    $version
+} else {
+    ''
+}
+
 Write-Host "Nianova Windows Release Build"
 Write-Host "  Repo Root : $repoRoot"
 Write-Host "  Version   : $version"
+Write-Host "  Breaking  : $effectiveBreaking"
+if (-not [string]::IsNullOrWhiteSpace($effectiveMinCompat)) {
+    Write-Host "  MinCompat : $effectiveMinCompat"
+}
 Write-Host "  Target    : $Target"
 Write-Host "  Offline   : $([bool]$Offline)"
 Write-Host "  SkipTests : $([bool]$SkipTests)"
@@ -364,8 +435,8 @@ try {
             '--out', $setupExe,
             '--version', $version
         )
-        if (-not [string]::IsNullOrWhiteSpace($MinCompatibleVersion)) {
-            $packArgs += @('--min-compatible-version', $MinCompatibleVersion.Trim())
+        if (-not [string]::IsNullOrWhiteSpace($effectiveMinCompat)) {
+            $packArgs += @('--min-compatible-version', $effectiveMinCompat)
         }
         Invoke-External -FilePath $installerExe -Arguments $packArgs -Description 'Packing self-contained installer' -WaitGui
         Assert-FileExists -Path $setupExe -Label 'packed installer executable'
@@ -399,6 +470,72 @@ try {
 
     $checksumContent = ($checksumLines -join "`n") + "`n"
     Write-Utf8NoBom -Path $checksumPath -Content $checksumContent
+
+    if ($EmitManifest) {
+        if (-not ($buildInstalled -and $buildPortable)) {
+            throw '-EmitManifest requires -Target all so both setup and portable artifacts exist.'
+        }
+        $framingPath = Join-Path $repoRoot 'crates\nianova-ipc\src\framing.rs'
+        $ipcProtocol = Get-IpcProtocolVersion -FramingRsPath $framingPath
+        $tag = "v$version"
+        $resolvedReleaseUrl = if ([string]::IsNullOrWhiteSpace($ReleaseUrl)) {
+            "https://github.com/ppixiu/nianova/releases/tag/$tag"
+        } else {
+            $ReleaseUrl.Trim()
+        }
+        $notesMd = ''
+        if (-not [string]::IsNullOrWhiteSpace($ReleaseNotesPath)) {
+            Assert-FileExists -Path $ReleaseNotesPath -Label 'release notes file'
+            $notesMd = [System.IO.File]::ReadAllText($ReleaseNotesPath, [System.Text.Encoding]::UTF8).Trim()
+        } elseif (-not [string]::IsNullOrWhiteSpace($metaNotesMd)) {
+            $notesMd = $metaNotesMd
+        }
+        if ($effectiveBreaking -and ($notesMd -notmatch '破坏性更新')) {
+            $reasonLine = if (-not [string]::IsNullOrWhiteSpace($effectiveBreakingReason)) {
+                $effectiveBreakingReason
+            } else {
+                '此版本包含破坏性更新，升级时安装程序将默认勾选先卸载旧版本（可选保留个人数据）。'
+            }
+            $banner = "> [!WARNING]`n> **破坏性更新**：$reasonLine"
+            $notesMd = if ([string]::IsNullOrWhiteSpace($notesMd)) { $banner } else { "$banner`n`n$notesMd" }
+        }
+        $setupItem = Get-Item -LiteralPath (Join-Path $outRoot "nianova-$version-x64-setup.exe")
+        $portableItem = Get-Item -LiteralPath (Join-Path $outRoot "nianova-$version-x64-portable.zip")
+        $setupSha = (Get-FileHash -LiteralPath $setupItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $portableSha = (Get-FileHash -LiteralPath $portableItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $minCompatValue = if ([string]::IsNullOrWhiteSpace($effectiveMinCompat)) { $null } else { $effectiveMinCompat }
+        $breakingReasonValue = if ($effectiveBreaking -and -not [string]::IsNullOrWhiteSpace($effectiveBreakingReason)) { $effectiveBreakingReason } else { $null }
+        $manifestObj = [ordered]@{
+            schema_version         = 1
+            version                = $version
+            channel                = 'stable'
+            pub_date               = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+            min_compatible_version = $minCompatValue
+            breaking_update        = [bool]$effectiveBreaking
+            breaking_reason        = $breakingReasonValue
+            ipc_protocol_version   = $ipcProtocol
+            release_url            = $resolvedReleaseUrl
+            notes_md               = $notesMd
+            assets                 = [ordered]@{
+                windows_x64_setup    = [ordered]@{
+                    filename = $setupItem.Name
+                    url      = "https://github.com/ppixiu/nianova/releases/download/$tag/$($setupItem.Name)"
+                    size     = [int64]$setupItem.Length
+                    sha256   = $setupSha
+                }
+                windows_x64_portable = [ordered]@{
+                    filename = $portableItem.Name
+                    url      = "https://github.com/ppixiu/nianova/releases/download/$tag/$($portableItem.Name)"
+                    size     = [int64]$portableItem.Length
+                    sha256   = $portableSha
+                }
+            }
+        }
+        $manifestPath = Join-Path $outRoot 'latest.json'
+        $manifestJson = ($manifestObj | ConvertTo-Json -Depth 6) + "`n"
+        Write-Utf8NoBom -Path $manifestPath -Content $manifestJson
+        Write-Host "Update manifest written to: $manifestPath"
+    }
 
     Write-Host ""
     Write-Host ">>> Release artifacts generated successfully (v$version):"

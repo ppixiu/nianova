@@ -119,6 +119,7 @@ pub struct AppServices {
     pub autolaunch: Option<Arc<AutoLaunchBackend>>,
     pub hotkeys: Option<Rc<GlobalHotkeyBackend>>,
     pub events: EventBus,
+    pub updater: Option<Arc<dyn crate::settings_about::UpdateService>>,
 }
 
 fn exclusion_rules_to_records(rules: &[ExclusionRule]) -> Vec<ExclusionRuleRecord> {
@@ -2474,6 +2475,86 @@ impl UiController {
         }
         // The application owns shutdown and joins the engine after the GPUI loop exits.
         cx.quit();
+    }
+
+    /// Updates auto-check / auto-download preferences and notifies the updater service.
+    pub fn set_update_preferences(
+        &self,
+        auto_check: bool,
+        auto_download: bool,
+        cx: &mut App,
+    ) -> Result<()> {
+        self.persist_settings(|s| {
+            s.update.auto_check = auto_check;
+            s.update.auto_download = auto_download;
+        })?;
+        if let Some(svc) = self.services.updater.as_ref() {
+            svc.set_auto_download(auto_download);
+        }
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Marks `version` as skipped in settings and notifies the updater service.
+    pub fn skip_update_version(&self, version: &str, cx: &mut App) -> Result<()> {
+        let skipped = version.trim().to_owned();
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        self.persist_settings(|s| s.update.skipped_version = Some(skipped.clone()))?;
+        if let Some(svc) = self.services.updater.as_ref() {
+            svc.skip_version(&skipped);
+        }
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        self.notify_update_state_changed(cx);
+        Ok(())
+    }
+
+    /// Initiates update handoff. Returns `Ok(false)` when user cancels UAC (app stays alive).
+    pub fn request_apply_update(&self, cx: &mut App) -> Result<bool> {
+        let Some(svc) = self.services.updater.as_ref() else {
+            return Err(anyhow!("当前环境未启用更新服务"));
+        };
+        let proceed = svc.prepare_and_request_apply()?;
+        if proceed {
+            self.quit(cx);
+        }
+        Ok(proceed)
+    }
+
+    /// Launches the downloaded installer in GUI mode for incompatible major/policy upgrades.
+    pub fn open_update_gui_installer(&self) -> Result<()> {
+        let Some(svc) = self.services.updater.as_ref() else {
+            return Err(anyhow!("当前环境未启用更新服务"));
+        };
+        svc.open_gui_installer()
+    }
+
+    /// Opens the release notes page in the default browser.
+    pub fn open_update_release_page(&self, url: &str) -> Result<()> {
+        let Some(svc) = self.services.updater.as_ref() else {
+            return Err(anyhow!("当前环境未启用更新服务"));
+        };
+        svc.open_release_page(url)
+    }
+
+    /// Notifies open settings and tray windows to refresh update status and badges.
+    pub fn notify_update_state_changed(&self, cx: &mut App) {
+        let (settings_win, tray_win) = {
+            let inner = self.inner.borrow();
+            (inner.settings_window.clone(), inner.tray_popover.clone())
+        };
+        if let Some((win_handle, view)) = settings_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_update_state(cx));
+            });
+        }
+        if let Some((win_handle, view)) = tray_win {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| this.refresh_update_state(cx));
+            });
+        }
     }
 
     /// Notifies any open search, settings, or tray popover view to refresh live index stats.

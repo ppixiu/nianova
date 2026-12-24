@@ -177,6 +177,10 @@ impl TrayPopoverView {
         cx.notify();
     }
 
+    pub fn refresh_update_state(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
     fn close_without_blur(&mut self, window: &mut Window) {
         self.closing_by_action = true;
         self.controller.on_popover_closed(None);
@@ -525,18 +529,38 @@ impl Render for TrayPopoverView {
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .child(
-                        primary_button("tray-settings-btn", "设置", cx)
+                    .child({
+                        let has_update = crate::settings_about::has_pending_update_badge(
+                            self.controller.services().updater.as_ref(),
+                        );
+                        let target_tab = if has_update {
+                            SettingsTab::About
+                        } else {
+                            SettingsTab::General
+                        };
+                        let btn = primary_button("tray-settings-btn", "设置", cx)
                             .large()
                             .h(px(38.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .w_full()
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 let ctrl = this.controller.clone();
                                 this.close_without_blur(window);
-                                ctrl.open_settings(SettingsTab::General, cx);
-                            })),
-                    )
+                                ctrl.open_settings(target_tab, cx);
+                            }));
+                        div().relative().flex_1().child(btn).when(has_update, |el| {
+                            el.child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(danger)
+                                    .absolute()
+                                    .right_2()
+                                    .top_2(),
+                            )
+                        })
+                    })
                     .child(
                         danger_button("tray-quit-btn", "退出 Nianova", cx)
                             .large()

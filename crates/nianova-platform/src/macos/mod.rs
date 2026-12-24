@@ -159,6 +159,38 @@ pub fn try_acquire_single_instance(_data_root: &Path) -> Result<Option<SingleIns
     Err(NianovaError::Platform(NOT_IMPLEMENTED.into()))
 }
 
+pub fn current_pid() -> u32 {
+    std::process::id()
+}
+
+pub fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> Result<bool> {
+    Ok(true)
+}
+
+pub fn spawn_detached(_exe: &Path, _args: &[String], _workdir: Option<&Path>) -> Result<()> {
+    Err(NianovaError::Platform(NOT_IMPLEMENTED.into()))
+}
+
+pub fn spawn_elevated_detached(
+    _exe: &Path,
+    _args: &[String],
+    _workdir: Option<&Path>,
+) -> Result<bool> {
+    Err(NianovaError::Platform(NOT_IMPLEMENTED.into()))
+}
+
+pub fn is_dir_writable(_dir: &Path) -> bool {
+    false
+}
+
+pub fn requires_elevation_for_dir(_dir: &Path) -> bool {
+    false
+}
+
+pub fn query_installed_app_info(_exe_dir: &Path) -> Option<crate::traits::InstalledAppInfo> {
+    None
+}
+
 pub fn current_user_sid_string() -> Result<String> {
     Err(NianovaError::Platform(NOT_IMPLEMENTED.into()))
 }

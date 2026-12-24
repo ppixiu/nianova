@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, StyledExt as _, Theme, ThemeConfig, label::Label,
     switch::Switch,
@@ -28,12 +28,12 @@ use crate::win::{
     InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, create_shortcut, current_user_sid_string,
     default_data_dir, default_install_dir_for_scope, desktop_shortcut_path,
     detect_existing_installs, detect_install_in_dir, install_or_replace_indexd_service,
-    is_elevated, is_protected_system_path, launch_app, path_is_inside_dir,
+    is_elevated, is_protected_system_path, launch_app, launch_app_de_elevated, path_is_inside_dir,
     paths_equal_case_insensitive, purge_user_data_dir, query_indexd_service, recommended_scope,
     relaunch_elevated, remove_shortcuts, remove_uninstall_registry, requires_elevation_for_dir,
     schedule_self_delete, set_autolaunch, set_window_icon_from_exe, start_menu_shortcut_path,
     stop_indexd_service_and_wait, stop_running_app, uninstall_indexd_service, validate_install_dir,
-    write_uninstall_registry,
+    wait_for_pid_exit, write_uninstall_registry,
 };
 
 const NIANOVA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/nianova.png");
@@ -123,11 +123,24 @@ pub struct InstallOptions {
     pub install_service: bool,
     pub service_decision: ServiceDecision,
     pub upgrade_kind: UpgradeKind,
+    pub uninstall_old_on_incompatible: bool,
     pub purge_data_on_incompatible: bool,
     pub allowed_sid: Option<String>,
     pub no_shortcuts: bool,
     pub no_registry: bool,
     pub no_service: bool,
+    pub update_mode: bool,
+    pub wait_pid: Option<u32>,
+    pub relaunch: bool,
+}
+
+/// Returns `true` when an existing `NianovaIndexd` service should be overwritten during install.
+pub fn should_replace_existing_service(
+    no_service: bool,
+    has_existing_service: bool,
+    decision: ServiceDecision,
+) -> bool {
+    !no_service && has_existing_service && decision == ServiceDecision::Overwrite
 }
 
 #[derive(Clone, Debug)]
@@ -179,10 +192,19 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             .and_then(|s| s.exe_path.as_deref())
             .is_some_and(|p| path_is_inside_dir(p, &install_dir));
 
-        let should_replace_service = opts.install_service
-            && !opts.no_service
-            && existing_service.is_some()
-            && opts.service_decision == ServiceDecision::Overwrite;
+        let is_incompatible_or_downgrade = matches!(
+            opts.upgrade_kind,
+            UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. }
+        );
+        if opts.update_mode && is_incompatible_or_downgrade {
+            bail!("检测到不兼容版本或降级安装，请通过安装向导确认");
+        }
+
+        let should_replace_service = should_replace_existing_service(
+            opts.no_service,
+            existing_service.is_some(),
+            opts.service_decision,
+        );
         let should_install_fresh_service = opts.install_service
             && !opts.no_service
             && existing_service.is_none()
@@ -192,12 +214,19 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             );
         let keep_existing_service = existing_service.is_some() && !should_replace_service;
 
-        send_progress(
-            20.0,
-            "正在关闭运行中的 Nianova…",
-            Some("已检测并结束旧进程（如存在）"),
-        );
-        stop_running_app(APP_EXE_NAME);
+        if let Some(pid) = opts.wait_pid {
+            send_progress(20.0, "正在等待现有 Nianova 进程退出…", None);
+            if !wait_for_pid_exit(pid, Duration::from_secs(30))? {
+                bail!("等待现有 Nianova 进程退出超时（PID {pid}）");
+            }
+        } else {
+            send_progress(
+                20.0,
+                "正在关闭运行中的 Nianova…",
+                Some("已检测并结束旧进程（如存在）"),
+            );
+            stop_running_app(APP_EXE_NAME);
+        }
 
         let elevated = is_elevated();
         let indexd_mode = if should_replace_service {
@@ -218,15 +247,11 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
         };
 
         let mut purged_data = false;
-        let is_incompatible_or_downgrade = matches!(
-            opts.upgrade_kind,
-            UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. }
-        );
-        if is_incompatible_or_downgrade {
+        if is_incompatible_or_downgrade && opts.uninstall_old_on_incompatible {
             send_progress(
                 28.0,
                 "正在卸载旧版本程序文件…",
-                Some("检测到不兼容旧版本或降级安装，先清理旧程序文件"),
+                Some("检测到破坏性/不兼容旧版本或降级安装，先卸载旧程序文件"),
             );
             let skip_files: &[&str] = if indexd_mode == IndexdExtractMode::Overwrite {
                 &[]
@@ -275,14 +300,16 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
 
         let app_exe = install_dir.join(APP_EXE_NAME);
         if !opts.no_shortcuts {
-            send_progress(84.0, "正在创建快捷方式…", None);
+            send_progress(84.0, "正在更新快捷方式…", None);
             if opts.create_desktop_shortcut
                 && let Some(lnk) = desktop_shortcut_path(opts.scope)
+                && (!opts.update_mode || lnk.is_file())
             {
                 create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)?;
             }
             if opts.create_start_menu_shortcut
                 && let Some(lnk) = start_menu_shortcut_path(opts.scope)
+                && (!opts.update_mode || lnk.is_file())
             {
                 create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)?;
             }
@@ -291,7 +318,9 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
         if !opts.no_registry {
             send_progress(90.0, "正在写入系统卸载信息…", None);
             write_uninstall_registry(&install_dir, &version, estimated_kib, opts.scope)?;
-            set_autolaunch(&install_dir, opts.auto_launch)?;
+            if !opts.update_mode {
+                set_autolaunch(&install_dir, opts.auto_launch)?;
+            }
         }
 
         let service_note = if should_replace_service || should_install_fresh_service {
@@ -351,6 +380,18 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
         } else {
             None
         };
+
+        let mut service_note = service_note;
+        if opts.relaunch
+            && let Err(err) =
+                launch_app_de_elevated(&app_exe, &["--cleanup-update-artifacts".to_owned()])
+        {
+            let warn = format!("更新已完成，但自动重启失败：{err:#}，请手动启动 Nianova");
+            service_note = Some(match service_note {
+                Some((prev, _)) => (format!("{prev}；{warn}"), true),
+                None => (warn, true),
+            });
+        }
 
         send_progress(100.0, "安装完成", Some("所有安装步骤已执行完成"));
         Ok(InstallOutcome {
@@ -496,7 +537,8 @@ struct InstallWizardView {
     upgrade_kind: UpgradeKind,
     existing_service: Option<ExistingServiceInfo>,
     service_decision: ServiceDecision,
-    purge_data_on_incompatible: bool,
+    uninstall_old_on_incompatible: bool,
+    keep_data_on_incompatible: bool,
     create_desktop_shortcut: bool,
     create_start_menu_shortcut: bool,
     auto_launch: bool,
@@ -583,7 +625,8 @@ impl InstallWizardView {
             upgrade_kind: UpgradeKind::Fresh,
             existing_service,
             service_decision: ServiceDecision::None,
-            purge_data_on_incompatible: false,
+            uninstall_old_on_incompatible: true,
+            keep_data_on_incompatible: true,
             create_desktop_shortcut: true,
             create_start_menu_shortcut: true,
             auto_launch: false,
@@ -731,7 +774,11 @@ impl InstallWizardView {
             UpgradeKind::InPlaceUpgrade { .. } => "立即升级",
             UpgradeKind::Reinstall { .. } => "重新安装",
             UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. } => {
-                "卸载旧版并安装"
+                if self.uninstall_old_on_incompatible {
+                    "卸载旧版并安装"
+                } else {
+                    "直接覆盖安装"
+                }
             }
         }
     }
@@ -763,11 +810,16 @@ impl InstallWizardView {
             install_service: self.install_service,
             service_decision: self.service_decision,
             upgrade_kind: self.upgrade_kind.clone(),
-            purge_data_on_incompatible: self.purge_data_on_incompatible,
+            uninstall_old_on_incompatible: self.uninstall_old_on_incompatible,
+            purge_data_on_incompatible: self.uninstall_old_on_incompatible
+                && !self.keep_data_on_incompatible,
             allowed_sid: None,
             no_shortcuts: false,
             no_registry: false,
             no_service: false,
+            update_mode: false,
+            wait_pid: None,
+            relaunch: false,
         };
         if let Err(err) = std::thread::Builder::new()
             .name("nianova-install-worker".into())
@@ -940,8 +992,9 @@ impl InstallWizardView {
                     .into_any_element(),
             ),
             UpgradeKind::IncompatibleMajorOrPolicy { from, to, reason } => {
-                let text =
-                    format!("检测到不兼容旧版本 v{from}（{reason}），将先卸载旧版本再安装 v{to}");
+                let text = format!(
+                    "检测到当前已安装版本 v{from} 遇到破坏性/不兼容更新（{reason}），建议先卸载旧版本再安装 v{to}"
+                );
                 Some(self.render_incompatible_card(
                     "incompatible-upgrade-card",
                     "incompatible-upgrade-text",
@@ -990,13 +1043,29 @@ impl InstallWizardView {
                     .whitespace_normal(),
             )
             .child(nianova_design::setting_row(
-                "opt-purge-old-data",
-                "同时清除旧版本本地数据",
-                Some("默认关闭，保留个人配置、剪贴板历史与缓存".into()),
-                Switch::new("switch-purge-old-data")
-                    .checked(self.purge_data_on_incompatible)
+                "opt-uninstall-old-version",
+                "先卸载旧版本程序文件（推荐）",
+                Some("检测到破坏性更新时默认开启，避免旧程序残留冲突".into()),
+                Switch::new("switch-uninstall-old-version")
+                    .checked(self.uninstall_old_on_incompatible)
                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        this.purge_data_on_incompatible = *checked;
+                        this.uninstall_old_on_incompatible = *checked;
+                        if !*checked {
+                            this.keep_data_on_incompatible = true;
+                        }
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .child(nianova_design::setting_row(
+                "opt-keep-personal-data",
+                "保留个人数据",
+                Some("默认开启，保留个人配置、剪贴板历史与索引缓存；关闭后将在卸载旧版时清空本地数据".into()),
+                Switch::new("switch-keep-personal-data")
+                    .disabled(!self.uninstall_old_on_incompatible)
+                    .checked(self.keep_data_on_incompatible)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.keep_data_on_incompatible = *checked;
                         cx.notify();
                     })),
                 cx,

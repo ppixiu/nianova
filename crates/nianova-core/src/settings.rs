@@ -97,6 +97,27 @@ pub struct RootVolumeBinding {
     pub relative_path: String,
 }
 
+/// Update preferences stored inside [`AppSettings`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    pub auto_download: bool,
+    pub skipped_version: Option<String>,
+    pub last_checked_ts: Option<i64>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: false,
+            skipped_version: None,
+            last_checked_ts: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -118,6 +139,7 @@ pub struct AppSettings {
     pub ui_scale_percent: u16,
     pub context_menu_policy: ContextMenuPolicy,
     pub preview_routes: BTreeMap<String, String>,
+    pub update: UpdateSettings,
 }
 
 impl Default for AppSettings {
@@ -141,6 +163,7 @@ impl Default for AppSettings {
             ui_scale_percent: DEFAULT_UI_SCALE_PERCENT,
             context_menu_policy: ContextMenuPolicy::default(),
             preview_routes: BTreeMap::new(),
+            update: UpdateSettings::default(),
         }
     }
 }

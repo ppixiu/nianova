@@ -119,6 +119,8 @@ pub struct SettingsView {
     next_rule_seq: u64,
     // Shared inline hotkey capture state
     pub(crate) capturing_hotkey_id: Option<String>,
+    // About -> update notes toggle (`None` auto-expands for breaking updates)
+    pub(crate) show_update_notes: Option<bool>,
     // Feedback line (message, is_error)
     feedback: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
@@ -270,6 +272,7 @@ impl SettingsView {
             max_size_mb_input,
             next_rule_seq: 1,
             capturing_hotkey_id: None,
+            show_update_notes: None,
             feedback: None,
             _subscriptions: vec![font_sub, activation_sub],
         }
@@ -416,6 +419,11 @@ impl SettingsView {
 
     /// Triggers a repaint so live index statistics update immediately.
     pub fn refresh_index_status(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+    }
+
+    /// Triggers a repaint so update progress, badges, and actions refresh immediately.
+    pub fn refresh_update_state(&mut self, cx: &mut Context<Self>) {
         cx.notify();
     }
 
@@ -843,10 +851,34 @@ impl Render for SettingsView {
                     )
                     .children(SettingsTab::all().iter().copied().map(|tab| {
                         let selected = tab == active_tab;
-                        nav_item(("settings-nav", tab as usize), tab.label(), selected, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_tab(tab, cx);
-                            }))
+                        let show_dot = tab == SettingsTab::About
+                            && crate::settings_about::has_pending_update_badge(
+                                self.controller.services().updater.as_ref(),
+                            );
+                        let item =
+                            nav_item(("settings-nav", tab as usize), tab.label(), selected, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_tab(tab, cx);
+                                }));
+                        if show_dot {
+                            div()
+                                .relative()
+                                .w_full()
+                                .child(item)
+                                .child(
+                                    div()
+                                        .w(px(7.0))
+                                        .h(px(7.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().primary)
+                                        .absolute()
+                                        .right_3()
+                                        .top(px(14.0)),
+                                )
+                                .into_any_element()
+                        } else {
+                            item.into_any_element()
+                        }
                     })),
             )
             // Right content area
@@ -1946,6 +1978,7 @@ impl SettingsView {
                             ),
                     ),
             )
+            .child(self.render_update_card(cx))
             .child(
                 surface_card(cx)
                     .id("about-storage-card")

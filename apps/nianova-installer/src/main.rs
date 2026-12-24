@@ -14,8 +14,8 @@ use std::process::ExitCode;
 use anyhow::{Result, bail};
 
 use crate::payload::{
-    MANIFEST_FILENAME, classify_upgrade, hex_encode, pack_installer, read_and_verify_archive,
-    read_trailer,
+    MANIFEST_FILENAME, UpgradeKind, classify_upgrade, hex_encode, pack_installer,
+    read_and_verify_archive, read_trailer,
 };
 use crate::ui::{
     InstallOptions, ServiceDecision, UninstallOptions, WorkerEvent, run_install_gui,
@@ -33,7 +33,7 @@ const USAGE: &str = "\
 usage:
   nianova-installer [--install-dir <path>] [--scope <user|system>]
   nianova-installer --uninstall [--install-dir <path>] [--scope <user|system>]
-  nianova-installer --silent [--install-dir <path>] [--scope <user|system>] [--no-shortcuts] [--no-registry] [--no-service] [--autolaunch] [--install-service] [--allowed-sid <sid>] [--replace-existing-service | --skip-service-overwrite]
+  nianova-installer --silent [--install-dir <path>] [--scope <user|system>] [--update] [--wait-pid <pid>] [--relaunch] [--no-shortcuts] [--no-registry] [--no-service] [--autolaunch] [--install-service] [--allowed-sid <sid>] [--replace-existing-service | --skip-service-overwrite]
   nianova-installer --silent-uninstall [--install-dir <path>] [--scope <user|system>] [--no-registry] [--no-service] [--purge-data]
   nianova-installer --replace-service --install-dir <path> [--allowed-sid <sid>]
   nianova-installer --pack --input-dir <dir> --out <exe> --version <semver> [--min-compatible-version <semver>]
@@ -64,6 +64,9 @@ struct CliArgs {
     no_service: bool,
     autolaunch: bool,
     install_service: bool,
+    update_mode: bool,
+    wait_pid: Option<u32>,
+    relaunch: bool,
     purge_data: bool,
     smoke_test: bool,
     print_version: bool,
@@ -128,6 +131,20 @@ where
             "--no-service" => parsed.no_service = true,
             "--autolaunch" => parsed.autolaunch = true,
             "--install-service" => parsed.install_service = true,
+            "--update" => parsed.update_mode = true,
+            "--relaunch" => parsed.relaunch = true,
+            "--wait-pid" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing value for --wait-pid\n{USAGE}"))?;
+                let pid = v.as_ref().parse::<u32>().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid --wait-pid {:?}: expected positive integer\n{USAGE}",
+                        v.as_ref()
+                    )
+                })?;
+                parsed.wait_pid = Some(pid);
+            }
             "--purge-data" => parsed.purge_data = true,
             "--smoke-test" => parsed.smoke_test = true,
             "--help" | "-h" => parsed.help = true,
@@ -240,7 +257,7 @@ fn infer_uninstall_scope(install_dir: &Path, explicit: Option<InstallScope>) -> 
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_args(&raw_args) {
         Ok(c) => c,
@@ -256,11 +273,11 @@ fn run() -> Result<()> {
 
     if cli.help {
         println!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
     if cli.print_version {
         println!("nianova-installer {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let exe_path = std::env::current_exe()?;
@@ -273,7 +290,7 @@ fn run() -> Result<()> {
         match replace_staged_indexd_and_reinstall(&valid_dir, cli.allowed_sid.as_deref())? {
             ServiceOpOutcome::Installed => {
                 println!("NianovaIndexd service installed and started");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             ServiceOpOutcome::Cancelled => bail!("service replacement cancelled"),
             ServiceOpOutcome::Failed(reason) => bail!("{reason}"),
@@ -313,7 +330,7 @@ fn run() -> Result<()> {
                 "out": out_path,
             }))?
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cli.verify {
@@ -337,7 +354,7 @@ fn run() -> Result<()> {
                 })).collect::<Vec<_>>(),
             }))?
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cli.silent {
@@ -361,6 +378,15 @@ fn run() -> Result<()> {
             &archive.version,
             archive.min_compatible_version.as_deref(),
         );
+        if cli.update_mode
+            && matches!(
+                upgrade_kind,
+                UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. }
+            )
+        {
+            eprintln!("error: 检测到不兼容版本或降级安装，请通过安装向导确认");
+            return Ok(ExitCode::from(2));
+        }
         let service_decision = if cli.no_service {
             ServiceDecision::None
         } else if cli.skip_service_overwrite {
@@ -388,11 +414,15 @@ fn run() -> Result<()> {
             install_service: cli.install_service,
             service_decision,
             upgrade_kind,
+            uninstall_old_on_incompatible: !cli.update_mode,
             purge_data_on_incompatible: false,
             allowed_sid: cli.allowed_sid,
             no_shortcuts: cli.no_shortcuts,
             no_registry: cli.no_registry,
             no_service: cli.no_service,
+            update_mode: cli.update_mode,
+            wait_pid: cli.wait_pid,
+            relaunch: cli.relaunch,
         };
         run_install_worker(opts, &tx);
         while let Ok(ev) = rx.try_recv() {
@@ -409,12 +439,12 @@ fn run() -> Result<()> {
                     if let Some((note, _)) = service_note {
                         println!("Note: {note}");
                     }
-                    return Ok(());
+                    return Ok(ExitCode::SUCCESS);
                 }
                 WorkerEvent::Failed(err) => bail!("{err}"),
             }
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     if cli.silent_uninstall {
@@ -448,12 +478,12 @@ fn run() -> Result<()> {
                     if paths_equal_case_insensitive(&exe_path, &uninstall_exe) {
                         let _ = schedule_self_delete(&exe_path, &install_dir);
                     }
-                    return Ok(());
+                    return Ok(ExitCode::SUCCESS);
                 }
                 WorkerEvent::Failed(err) => bail!("{err}"),
             }
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let has_trailer = if cli.has_explicit_mode() {
@@ -476,16 +506,16 @@ fn run() -> Result<()> {
         let install_dir = infer_uninstall_dir(&exe_path, cli.install_dir)?;
         let scope = infer_uninstall_scope(&install_dir, cli.scope);
         run_uninstall_gui(exe_path, install_dir, scope);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     run_install_gui(exe_path, cli.install_dir, cli.scope, cli.smoke_test);
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
             ExitCode::FAILURE
@@ -551,6 +581,42 @@ mod tests {
 
         assert!(parse_args(["--replace-existing-service", "--skip-service-overwrite"]).is_err());
         assert!(parse_args(["--scope", "global"]).is_err());
+
+        let update = parse_args([
+            "--silent",
+            "--update",
+            "--wait-pid",
+            "12345",
+            "--relaunch",
+            "--replace-existing-service",
+        ])
+        .unwrap();
+        assert!(update.silent && update.update_mode && update.relaunch);
+        assert_eq!(update.wait_pid, Some(12345));
+        assert!(update.replace_existing_service);
+        assert!(!update.install_service);
+        assert!(parse_args(["--wait-pid", "abc"]).is_err());
+
+        assert!(crate::ui::should_replace_existing_service(
+            false,
+            true,
+            ServiceDecision::Overwrite
+        ));
+        assert!(!crate::ui::should_replace_existing_service(
+            true,
+            true,
+            ServiceDecision::Overwrite
+        ));
+        assert!(!crate::ui::should_replace_existing_service(
+            false,
+            false,
+            ServiceDecision::Overwrite
+        ));
+        assert!(!crate::ui::should_replace_existing_service(
+            false,
+            true,
+            ServiceDecision::KeepExisting
+        ));
     }
 
     #[test]

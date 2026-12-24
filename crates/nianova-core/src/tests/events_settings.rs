@@ -95,6 +95,25 @@ fn app_settings_round_trip_and_theme_metadata() {
     assert_eq!(legacy.ui_scale_percent, 100);
     assert_eq!(legacy.context_menu_policy, ContextMenuPolicy::default());
     assert!(legacy.preview_routes.is_empty());
+    assert_eq!(legacy.update, UpdateSettings::default());
+    assert!(legacy.update.auto_check);
+    assert!(!legacy.update.auto_download);
+    assert_eq!(legacy.update.skipped_version, None);
+    assert_eq!(legacy.update.last_checked_ts, None);
+
+    // Round-trip populated update settings
+    let with_update = AppSettings {
+        update: UpdateSettings {
+            auto_check: false,
+            auto_download: true,
+            skipped_version: Some("0.3.0".into()),
+            last_checked_ts: Some(1_735_000_000),
+        },
+        ..AppSettings::default()
+    };
+    with_update.save(storage.as_ref()).unwrap();
+    let loaded_update = AppSettings::load(storage.as_ref()).unwrap();
+    assert_eq!(loaded_update.update, with_update.update);
 
     // Round-trip populated context_menu_policy and preview_routes
     let mut routed = AppSettings {

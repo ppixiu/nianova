@@ -11,6 +11,7 @@ nianova-store.workspace = true
 nianova-platform.workspace = true
 nianova-index.workspace = true
 nianova-core.workspace = true
+nianova-updater.workspace = true
 nianova-ui-sdk.workspace = true
 nianova-ui.workspace = true
 nianova-ext-calc = { workspace = true, features = ["ui-gpui"] }

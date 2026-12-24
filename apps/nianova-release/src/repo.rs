@@ -1,0 +1,1230 @@
+//! Repository inspection, version bumping, release metadata, and git/cargo release operations.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+use async_channel::Sender;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+pub const RELEASE_META_FILENAME: &str = "release-meta.json";
+pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/ppixiu/nianova";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitRemote {
+    pub name: String,
+    pub push_url: String,
+}
+
+impl GitRemote {
+    pub fn display_label(&self) -> String {
+        format!("{} ({})", self.name, shorten_remote_url(&self.push_url))
+    }
+}
+
+pub fn shorten_remote_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.chars().count() <= 44 {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(20).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(21)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{prefix}…{suffix}")
+}
+
+/// Parses `git remote -v` output, preferring each remote's `(push)` URL.
+pub fn parse_git_remotes(output: &str) -> Vec<GitRemote> {
+    let mut remotes: Vec<GitRemote> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let Some(url) = parts.next() else {
+            continue;
+        };
+        let kind = parts.next().unwrap_or("");
+        let is_push = kind.contains("push");
+        if let Some(existing) = remotes.iter_mut().find(|r| r.name == name) {
+            if is_push {
+                existing.push_url = url.to_owned();
+            }
+        } else {
+            remotes.push(GitRemote {
+                name: name.to_owned(),
+                push_url: url.to_owned(),
+            });
+        }
+    }
+    remotes
+}
+
+/// Derives `https://github.com/<owner>/<repo>` from HTTPS or SSH GitHub remote URLs
+/// (including SSH host aliases such as `git@github-work:owner/repo.git`).
+pub fn derive_github_repo_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let path = if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://github.com/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let (host, p) = rest.split_once('/')?;
+        let host_only = host.rsplit('@').next().unwrap_or(host);
+        if !host_only.to_ascii_lowercase().contains("github") {
+            return None;
+        }
+        p
+    } else if let Some((left, right)) = trimmed.split_once(':') {
+        let host_only = left.rsplit('@').next().unwrap_or(left);
+        if !host_only.to_ascii_lowercase().contains("github") {
+            return None;
+        }
+        right
+    } else {
+        return None;
+    };
+    let clean = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
+    let mut segs = clean.split('/');
+    let owner = segs.next()?;
+    let repo = segs.next()?;
+    if owner.is_empty() || repo.is_empty() || segs.next().is_some() {
+        return None;
+    }
+    Some(format!("https://github.com/{owner}/{repo}"))
+}
+
+pub fn default_remote_index(remotes: &[GitRemote]) -> usize {
+    remotes.iter().position(|r| r.name == "origin").unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BumpKind {
+    Patch,
+    Minor,
+    Major,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseMeta {
+    pub version: String,
+    #[serde(default)]
+    pub breaking_update: bool,
+    #[serde(default)]
+    pub breaking_reason: Option<String>,
+    #[serde(default)]
+    pub min_compatible_version: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub notes_md: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RepoStatus {
+    pub repo_root: PathBuf,
+    pub branch: String,
+    pub dirty_files: Vec<String>,
+    pub current_version: String,
+    pub latest_tag: Option<String>,
+    pub remotes: Vec<GitRemote>,
+    pub commit_notes_draft: String,
+    pub commit_count: usize,
+    pub prev_meta: Option<ReleaseMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReleaseRequest {
+    pub repo_root: PathBuf,
+    pub current_version: String,
+    pub new_version: String,
+    pub remote_name: String,
+    pub breaking_update: bool,
+    pub breaking_reason: String,
+    pub min_compatible_version: Option<String>,
+    pub draft_only: bool,
+    pub notes_md: String,
+    pub push_to_remote: bool,
+    pub run_local_build_check: bool,
+    pub allow_non_main: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum WorkerMsg {
+    Log(String),
+    Done(String),
+    Failed(String),
+}
+
+pub fn find_repo_root() -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.to_path_buf());
+    }
+    for start in candidates {
+        for ancestor in start.ancestors() {
+            let cargo = ancestor.join("Cargo.toml");
+            if cargo.is_file()
+                && let Ok(text) = fs::read_to_string(&cargo)
+                && text.contains("[workspace.package]")
+                && text.contains("nianova-app")
+            {
+                return Ok(ancestor.to_path_buf());
+            }
+        }
+    }
+    bail!("未找到 Nianova 仓库根目录（需包含 Cargo.toml 与 [workspace.package]）")
+}
+
+pub fn parse_stable_version(raw: &str) -> Option<Version> {
+    let trimmed = raw.trim();
+    let core = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let parsed = Version::parse(core).ok()?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+pub fn bump_version(current: &str, kind: BumpKind) -> Result<String> {
+    let mut ver = parse_stable_version(current)
+        .ok_or_else(|| anyhow::anyhow!("当前版本号格式无效：{current}"))?;
+    match kind {
+        BumpKind::Patch => {
+            ver.patch += 1;
+        }
+        BumpKind::Minor => {
+            ver.minor += 1;
+            ver.patch = 0;
+        }
+        BumpKind::Major => {
+            ver.major += 1;
+            ver.minor = 0;
+            ver.patch = 0;
+        }
+    }
+    Ok(ver.to_string())
+}
+
+pub fn validate_release_version(current: &str, target: &str) -> Result<Version> {
+    let cur = parse_stable_version(current)
+        .ok_or_else(|| anyhow::anyhow!("当前版本号无效：{current}"))?;
+    let next = parse_stable_version(target)
+        .ok_or_else(|| anyhow::anyhow!("新版本号必须为稳定版 MAJOR.MINOR.PATCH 格式：{target}"))?;
+    if next <= cur {
+        bail!("新版本号 v{next} 必须大于当前版本 v{cur}");
+    }
+    Ok(next)
+}
+
+pub fn parse_workspace_version(cargo_toml: &str) -> Result<String> {
+    let mut in_section = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[workspace.package]" {
+            in_section = true;
+            continue;
+        }
+        if in_section && trimmed.starts_with('[') {
+            break;
+        }
+        if in_section && let Some(rest) = trimmed.strip_prefix("version") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim();
+                if let Some(inner) = val.strip_prefix('"').and_then(|s| s.split('"').next()) {
+                    return Ok(inner.to_owned());
+                }
+            }
+        }
+    }
+    bail!("未能从 Cargo.toml 的 [workspace.package] 读取 version")
+}
+
+/// Replaces `version = "..."` strictly inside `[workspace.package]`, preserving line endings.
+pub fn replace_workspace_version(cargo_toml: &str, new_version: &str) -> Result<String> {
+    let _ = parse_stable_version(new_version)
+        .ok_or_else(|| anyhow::anyhow!("无效的稳定版版本号：{new_version}"))?;
+    let line_ending = if cargo_toml.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_newline = cargo_toml.ends_with('\n');
+    let mut in_section = false;
+    let mut replaced = false;
+    let mut out = Vec::new();
+
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[workspace.package]" {
+            in_section = true;
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_section && trimmed.starts_with('[') {
+            in_section = false;
+        }
+        if in_section
+            && !replaced
+            && let Some(idx) = line.find("version")
+            && line[..idx].trim().is_empty()
+            && line[idx + "version".len()..].trim_start().starts_with('=')
+        {
+            let indent = &line[..idx];
+            out.push(format!("{indent}version = \"{new_version}\""));
+            replaced = true;
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+
+    if !replaced {
+        bail!("未能在 Cargo.toml 的 [workspace.package] 找到可替换的 version 字段");
+    }
+    let mut joined = out.join(line_ending);
+    if trailing_newline {
+        joined.push_str(line_ending);
+    }
+    Ok(joined)
+}
+
+pub fn compute_effective_min_compat(
+    new_version: &str,
+    breaking: bool,
+    explicit_input: &str,
+    prev_min_compat: Option<&str>,
+) -> Result<Option<String>> {
+    let explicit = explicit_input.trim();
+    if !explicit.is_empty() {
+        let parsed = parse_stable_version(explicit)
+            .ok_or_else(|| anyhow::anyhow!("最低兼容版本格式无效：{explicit}"))?;
+        let new_ver = parse_stable_version(new_version)
+            .ok_or_else(|| anyhow::anyhow!("新版本号格式无效：{new_version}"))?;
+        if parsed > new_ver {
+            bail!("最低兼容版本 v{parsed} 不能高于新版本 v{new_ver}");
+        }
+        return Ok(Some(parsed.to_string()));
+    }
+    if breaking {
+        return Ok(Some(new_version.trim().to_owned()));
+    }
+    if let Some(prev) = prev_min_compat.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(parsed) = parse_stable_version(prev)
+    {
+        return Ok(Some(parsed.to_string()));
+    }
+    Ok(None)
+}
+
+pub fn read_release_meta(repo_root: &Path) -> Option<ReleaseMeta> {
+    let path = repo_root.join(RELEASE_META_FILENAME);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_release_meta(repo_root: &Path, meta: &ReleaseMeta) -> Result<()> {
+    let path = repo_root.join(RELEASE_META_FILENAME);
+    let mut json = serde_json::to_string_pretty(meta)?;
+    json.push('\n');
+    fs::write(&path, json).with_context(|| format!("写入 {} 失败", path.display()))
+}
+
+fn run_cmd(repo_root: &Path, program: &str, args: &[&str]) -> Result<String> {
+    run_cmd_impl(repo_root, program, args, false)
+}
+
+fn run_git_remote_cmd(repo_root: &Path, args: &[&str]) -> Result<String> {
+    run_cmd_impl(repo_root, "git", args, true)
+}
+
+fn run_cmd_impl(
+    repo_root: &Path,
+    program: &str,
+    args: &[&str],
+    enable_askpass: bool,
+) -> Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(repo_root).stdin(Stdio::null());
+    if enable_askpass && let Ok(exe) = std::env::current_exe() {
+        let exe_str = exe.to_string_lossy().into_owned();
+        let git_askpass = exe_str.replace('\\', "/");
+        // Route SSH passphrases and HTTPS credentials through `--askpass` without persisting secrets.
+        cmd.env("SSH_ASKPASS", &exe_str)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "nianova-release:0")
+            .env("GIT_ASKPASS", &git_askpass)
+            .env("GIT_TERMINAL_PROMPT", "0");
+    }
+    let output = cmd
+        .output()
+        .with_context(|| format!("执行命令失败：{program} {}", args.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        bail!("{program} {} 失败：{detail}", args.join(" "));
+    }
+    Ok(stdout)
+}
+
+pub fn inspect_repo(repo_root: &Path) -> Result<RepoStatus> {
+    let cargo_text =
+        fs::read_to_string(repo_root.join("Cargo.toml")).context("读取 Cargo.toml 失败")?;
+    let current_version = parse_workspace_version(&cargo_text)?;
+    let branch = run_cmd(repo_root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".into());
+    let status_out = run_cmd(repo_root, "git", &["status", "--porcelain"]).unwrap_or_default();
+    let dirty_files: Vec<String> = status_out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let latest_tag = run_cmd(
+        repo_root,
+        "git",
+        &["describe", "--tags", "--abbrev=0", "--match", "v*"],
+    )
+    .ok()
+    .map(|s| s.trim().to_owned())
+    .filter(|s| !s.is_empty());
+
+    let remotes_out = run_cmd(repo_root, "git", &["remote", "-v"]).unwrap_or_default();
+    let remotes = parse_git_remotes(&remotes_out);
+
+    let (commit_notes_draft, commit_count) = collect_commit_notes(repo_root, latest_tag.as_deref());
+    let prev_meta = read_release_meta(repo_root);
+
+    Ok(RepoStatus {
+        repo_root: repo_root.to_path_buf(),
+        branch,
+        dirty_files,
+        current_version,
+        latest_tag,
+        remotes,
+        commit_notes_draft,
+        commit_count,
+        prev_meta,
+    })
+}
+
+pub fn collect_commit_notes(repo_root: &Path, prev_tag: Option<&str>) -> (String, usize) {
+    let range = prev_tag.map(|tag| format!("{tag}..HEAD"));
+    let args: Vec<&str> = match &range {
+        Some(r) => vec![
+            "-c",
+            "core.quotepath=false",
+            "log",
+            r.as_str(),
+            "--no-merges",
+            "--pretty=format:- %s (%h)",
+        ],
+        None => vec![
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "HEAD",
+            "--no-merges",
+            "-n",
+            "50",
+            "--pretty=format:- %s (%h)",
+        ],
+    };
+    let out = run_cmd(repo_root, "git", &args).unwrap_or_default();
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return ("- （暂无新增提交记录）".into(), 0);
+    }
+    let body = format!("### 更新内容\n\n{}", lines.join("\n"));
+    (body, lines.len())
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("读取 {} 失败", path.display())),
+    }
+}
+
+struct ReleaseRollbackState {
+    repo_root: PathBuf,
+    orig_head: String,
+    commit_msg: String,
+    tag: String,
+    remote_name: String,
+    original_cargo: Vec<u8>,
+    original_lock: Option<Vec<u8>>,
+    original_meta: Option<Vec<u8>>,
+    wrote_files: bool,
+    committed: bool,
+    created_local_tag: bool,
+    pushed_head: bool,
+}
+
+impl ReleaseRollbackState {
+    fn needs_rollback(&self) -> bool {
+        self.wrote_files || self.committed || self.created_local_tag
+    }
+}
+
+fn restore_release_files(
+    repo_root: &Path,
+    original_cargo: &[u8],
+    original_lock: Option<&[u8]>,
+    original_meta: Option<&[u8]>,
+) -> Result<()> {
+    let mut errors = Vec::new();
+
+    // Unstage release files first so the index matches HEAD before restoring working-tree bytes.
+    let _ = run_cmd(
+        repo_root,
+        "git",
+        &[
+            "reset",
+            "-q",
+            "HEAD",
+            "--",
+            "Cargo.toml",
+            "Cargo.lock",
+            RELEASE_META_FILENAME,
+        ],
+    );
+
+    let cargo_path = repo_root.join("Cargo.toml");
+    if let Err(err) = fs::write(&cargo_path, original_cargo) {
+        errors.push(format!("恢复 Cargo.toml 失败：{err}"));
+    }
+
+    let lock_path = repo_root.join("Cargo.lock");
+    match original_lock {
+        Some(bytes) => {
+            if let Err(err) = fs::write(&lock_path, bytes) {
+                errors.push(format!("恢复 Cargo.lock 失败：{err}"));
+            }
+        }
+        None => {
+            if let Err(err) = fs::remove_file(&lock_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                errors.push(format!("移除新增 Cargo.lock 失败：{err}"));
+            }
+        }
+    }
+
+    let meta_path = repo_root.join(RELEASE_META_FILENAME);
+    match original_meta {
+        Some(bytes) => {
+            if let Err(err) = fs::write(&meta_path, bytes) {
+                errors.push(format!("恢复 {RELEASE_META_FILENAME} 失败：{err}"));
+            }
+        }
+        None => {
+            if let Err(err) = fs::remove_file(&meta_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                errors.push(format!("移除新增 {RELEASE_META_FILENAME} 失败：{err}"));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("；"));
+    }
+}
+
+fn is_expected_release_commit(repo_root: &Path, orig_head: &str, commit_msg: &str) -> bool {
+    let Ok(head) = run_cmd(repo_root, "git", &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    if head.trim() == orig_head {
+        return false;
+    }
+    let Ok(parent) = run_cmd(repo_root, "git", &["rev-parse", "HEAD~1"]) else {
+        return false;
+    };
+    if parent.trim() != orig_head {
+        return false;
+    }
+    let Ok(subject) = run_cmd(repo_root, "git", &["log", "-1", "--format=%s", "HEAD"]) else {
+        return false;
+    };
+    subject.trim() == commit_msg
+}
+
+fn rollback_failed_release(state: &ReleaseRollbackState, log: &impl Fn(String)) -> String {
+    if !state.needs_rollback() {
+        return String::new();
+    }
+
+    log("发布失败，开始自动撤回本地变更…".into());
+    let mut actions = Vec::new();
+    let mut issues = Vec::new();
+
+    if state.created_local_tag {
+        match run_cmd(&state.repo_root, "git", &["tag", "-d", &state.tag]) {
+            Ok(_) => actions.push(format!("已删除本地标签 {}", state.tag)),
+            Err(err) => issues.push(format!("删除本地标签 {} 失败：{err:#}", state.tag)),
+        }
+    }
+
+    if state.pushed_head {
+        // Never reset or force-push a commit that already reached the remote branch.
+        actions.push(format!(
+            "分支提交已推送到 {}（保留本地与远程提交，未执行强推回退）",
+            state.remote_name
+        ));
+    } else {
+        let expected_commit =
+            is_expected_release_commit(&state.repo_root, &state.orig_head, &state.commit_msg);
+        if state.committed || expected_commit {
+            if expected_commit {
+                match run_cmd(
+                    &state.repo_root,
+                    "git",
+                    &["reset", "--hard", &state.orig_head],
+                ) {
+                    Ok(_) => actions.push("已回退本地发布提交并还原工作区".into()),
+                    Err(err) => issues.push(format!("回退本地发布提交失败：{err:#}")),
+                }
+            } else {
+                issues.push(
+                    "检测到 HEAD 已偏离预期发布提交，跳过 git reset --hard 以防误删改动".into(),
+                );
+            }
+        } else if state.wrote_files {
+            match restore_release_files(
+                &state.repo_root,
+                &state.original_cargo,
+                state.original_lock.as_deref(),
+                state.original_meta.as_deref(),
+            ) {
+                Ok(_) => actions.push(format!(
+                    "已还原 Cargo.toml、Cargo.lock 与 {RELEASE_META_FILENAME} 并取消暂存"
+                )),
+                Err(err) => issues.push(format!("还原文件失败：{err:#}")),
+            }
+        }
+    }
+
+    let summary = if issues.is_empty() {
+        format!("自动撤回完成：{}", actions.join("；"))
+    } else if actions.is_empty() {
+        format!("自动撤回未完全成功：{}", issues.join("；"))
+    } else {
+        format!(
+            "自动撤回部分完成：{}；需手动检查：{}",
+            actions.join("；"),
+            issues.join("；")
+        )
+    };
+    log(summary.clone());
+    summary
+}
+
+pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
+    let log = |msg: String| {
+        let _ = tx.try_send(WorkerMsg::Log(msg));
+    };
+
+    let mut rollback: Option<ReleaseRollbackState> = None;
+
+    let result = (|| -> Result<String> {
+        let next_ver = validate_release_version(&req.current_version, &req.new_version)?;
+        let tag = format!("v{next_ver}");
+        log(format!(
+            "准备发布 {tag}（当前版本 v{}）",
+            req.current_version
+        ));
+
+        let status = inspect_repo(&req.repo_root)?;
+        if !status.dirty_files.is_empty() {
+            bail!(
+                "工作区存在 {} 个未提交改动，请先提交或暂存后再发布",
+                status.dirty_files.len()
+            );
+        }
+        if status.branch != "main" && !req.allow_non_main {
+            bail!(
+                "当前分支为 {}（非 main），如需继续请勾选允许非 main 分支",
+                status.branch
+            );
+        }
+
+        // Check tag does not already exist locally.
+        if let Ok(existing) = run_cmd(&req.repo_root, "git", &["tag", "-l", &tag])
+            && existing.lines().any(|l| l.trim() == tag)
+        {
+            bail!("本地已存在标签 {tag}，请先撤回或使用更高版本号");
+        }
+
+        let remote_name = req.remote_name.trim();
+        if req.push_to_remote {
+            if remote_name.is_empty() {
+                bail!("未选择目标远程仓库，请先配置或选择 git remote");
+            }
+            log(format!(
+                "检查远程仓库 {remote_name} 是否已存在同名标签（若需认证将弹窗提示）…"
+            ));
+            let remote = run_git_remote_cmd(
+                &req.repo_root,
+                &[
+                    "ls-remote",
+                    "--tags",
+                    remote_name,
+                    &format!("refs/tags/{tag}"),
+                ],
+            )?;
+            if !remote.trim().is_empty() {
+                bail!("远程仓库 {remote_name} 已存在标签 {tag}，请先撤回或使用更高版本号");
+            }
+        }
+
+        let orig_head = run_cmd(&req.repo_root, "git", &["rev-parse", "HEAD"])
+            .context("读取当前 HEAD 失败")?
+            .trim()
+            .to_owned();
+        let cargo_path = req.repo_root.join("Cargo.toml");
+        let lock_path = req.repo_root.join("Cargo.lock");
+        let meta_path = req.repo_root.join(RELEASE_META_FILENAME);
+        let original_cargo_bytes = fs::read(&cargo_path).context("备份 Cargo.toml 失败")?;
+        let original_cargo =
+            String::from_utf8(original_cargo_bytes.clone()).context("Cargo.toml 不是有效 UTF-8")?;
+        let original_lock_bytes = read_optional_bytes(&lock_path)?;
+        let original_meta_bytes = read_optional_bytes(&meta_path)?;
+        let updated_cargo = replace_workspace_version(&original_cargo, &next_ver.to_string())?;
+        let commit_msg = format!("chore(release): {tag}");
+
+        let state = rollback.insert(ReleaseRollbackState {
+            repo_root: req.repo_root.clone(),
+            orig_head,
+            commit_msg: commit_msg.clone(),
+            tag: tag.clone(),
+            remote_name: remote_name.to_owned(),
+            original_cargo: original_cargo_bytes,
+            original_lock: original_lock_bytes,
+            original_meta: original_meta_bytes,
+            wrote_files: false,
+            committed: false,
+            created_local_tag: false,
+            pushed_head: false,
+        });
+
+        state.wrote_files = true;
+        log(format!("更新 Cargo.toml 版本为 {next_ver}"));
+        fs::write(&cargo_path, updated_cargo)?;
+
+        let meta = ReleaseMeta {
+            version: next_ver.to_string(),
+            breaking_update: req.breaking_update,
+            breaking_reason: if req.breaking_update && !req.breaking_reason.trim().is_empty() {
+                Some(req.breaking_reason.trim().to_owned())
+            } else {
+                None
+            },
+            min_compatible_version: req.min_compatible_version.clone(),
+            draft: req.draft_only,
+            notes_md: req.notes_md.trim().to_owned(),
+        };
+        log(format!("写入 {RELEASE_META_FILENAME}"));
+        write_release_meta(&req.repo_root, &meta)?;
+
+        log("同步 Cargo.lock 工作区版本…".into());
+        run_cmd(
+            &req.repo_root,
+            "cargo",
+            &["update", "--workspace", "--offline"],
+        )?;
+
+        if req.run_local_build_check {
+            log("执行本地打包校验（scripts/build-release.ps1 -EmitManifest）…".into());
+            let ps_script = req.repo_root.join("scripts").join("build-release.ps1");
+            run_cmd(
+                &req.repo_root,
+                "pwsh",
+                &[
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &ps_script.to_string_lossy(),
+                    "-Target",
+                    "all",
+                    "-Offline",
+                    "-EmitManifest",
+                ],
+            )?;
+            log("本地打包校验完成".into());
+        }
+
+        log("提交发布版本改动并创建标签…".into());
+        run_cmd(
+            &req.repo_root,
+            "git",
+            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
+        )?;
+        run_cmd(&req.repo_root, "git", &["commit", "-m", &commit_msg])?;
+        state.committed = true;
+
+        let tag_msg = if req.breaking_update {
+            format!(
+                "Nianova {tag} (Breaking Update)\n\n{}",
+                req.breaking_reason.trim()
+            )
+        } else {
+            format!("Nianova {tag}")
+        };
+        run_cmd(&req.repo_root, "git", &["tag", "-a", &tag, "-m", &tag_msg])?;
+        state.created_local_tag = true;
+
+        if req.push_to_remote {
+            log(format!("推送分支与标签 {tag} 到 {remote_name}…"));
+            run_git_remote_cmd(&req.repo_root, &["push", remote_name, "HEAD"])?;
+            state.pushed_head = true;
+            run_git_remote_cmd(&req.repo_root, &["push", remote_name, &tag])?;
+            Ok(format!(
+                "已推送 {tag} 到 {remote_name}，GitHub Actions 正在构建并先创建 Draft Release（{}）",
+                if req.draft_only {
+                    "完成后保留 Draft 等你手动发布"
+                } else {
+                    "全部产物校验通过后自动正式发布"
+                }
+            ))
+        } else {
+            let hint_remote = if remote_name.is_empty() {
+                "<remote>"
+            } else {
+                remote_name
+            };
+            Ok(format!(
+                "已在本地提交并创建标签 {tag}（未推送，可执行 git push {hint_remote} HEAD && git push {hint_remote} {tag}）"
+            ))
+        }
+    })();
+
+    match result {
+        Ok(msg) => {
+            let _ = tx.try_send(WorkerMsg::Done(msg));
+        }
+        Err(err) => {
+            let rollback_summary = rollback
+                .as_ref()
+                .map(|state| rollback_failed_release(state, &log))
+                .unwrap_or_default();
+            let message = if rollback_summary.is_empty() {
+                format!("{err:#}")
+            } else {
+                format!("{err:#}\n{rollback_summary}")
+            };
+            let _ = tx.try_send(WorkerMsg::Failed(message));
+        }
+    }
+}
+
+pub fn rollback_release_tag(
+    repo_root: &Path,
+    remote_name: &str,
+    raw_tag: &str,
+    delete_remote: bool,
+    tx: &Sender<WorkerMsg>,
+) {
+    let log = |msg: String| {
+        let _ = tx.try_send(WorkerMsg::Log(msg));
+    };
+
+    let result = (|| -> Result<String> {
+        let tag = raw_tag.trim();
+        if tag.is_empty() || !tag.starts_with('v') || parse_stable_version(tag).is_none() {
+            bail!("请输入合法的标签名（例如 v0.3.0）");
+        }
+        log(format!("正在撤回本地标签 {tag}…"));
+        let _ = run_cmd(repo_root, "git", &["tag", "-d", tag]);
+        if delete_remote {
+            let remote = remote_name.trim();
+            if remote.is_empty() {
+                bail!("未选择远程仓库，无法删除远程标签");
+            }
+            log(format!("正在删除远程 {remote} 上的标签 {tag}…"));
+            run_git_remote_cmd(repo_root, &["push", remote, &format!(":refs/tags/{tag}")])?;
+        }
+        Ok(format!(
+            "已撤回标签 {tag}{}；如 GitHub 上残留 Draft Release，可在 Releases 页面直接删除。",
+            if delete_remote {
+                format!("（含远程 {remote_name}）")
+            } else {
+                "（仅本地）".to_owned()
+            }
+        ))
+    })();
+
+    match result {
+        Ok(msg) => {
+            let _ = tx.try_send(WorkerMsg::Done(msg));
+        }
+        Err(err) => {
+            let _ = tx.try_send(WorkerMsg::Failed(format!("{err:#}")));
+        }
+    }
+}
+
+pub fn open_github_url(url: &str) -> Result<()> {
+    if !url.starts_with("https://github.com/") {
+        bail!("拒绝打开非 GitHub 官方地址：{url}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("打开浏览器失败：{url}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_replace_workspace_version_only_touches_workspace_package() {
+        let sample = "[workspace]\r\nmembers = [\"a\"]\r\n\r\n[workspace.package]\r\nversion = \"0.2.0\"\r\nedition = \"2024\"\r\n\r\n[workspace.dependencies]\r\nversion = \"9.9.9\"\r\n";
+        assert_eq!(parse_workspace_version(sample).unwrap(), "0.2.0");
+        let updated = replace_workspace_version(sample, "0.3.0").unwrap();
+        assert!(updated.contains("[workspace.package]\r\nversion = \"0.3.0\"\r\n"));
+        assert!(updated.contains("[workspace.dependencies]\r\nversion = \"9.9.9\"\r\n"));
+        assert!(replace_workspace_version(sample, "0.3.0-beta").is_err());
+    }
+
+    #[test]
+    fn bump_validate_and_min_compat_rules() {
+        assert_eq!(bump_version("0.2.0", BumpKind::Patch).unwrap(), "0.2.1");
+        assert_eq!(bump_version("0.2.3", BumpKind::Minor).unwrap(), "0.3.0");
+        assert_eq!(bump_version("0.2.3", BumpKind::Major).unwrap(), "1.0.0");
+        assert!(validate_release_version("0.2.0", "0.2.1").is_ok());
+        assert!(validate_release_version("0.2.0", "0.2.0").is_err());
+        assert!(validate_release_version("0.2.0", "0.1.9").is_err());
+
+        // Breaking raises min_compatible_version to new version automatically.
+        assert_eq!(
+            compute_effective_min_compat("0.3.0", true, "", Some("0.1.0")).unwrap(),
+            Some("0.3.0".into())
+        );
+        // Non-breaking inherits previous min_compatible_version so skipped users still see breaking warning.
+        assert_eq!(
+            compute_effective_min_compat("0.3.1", false, "", Some("0.3.0")).unwrap(),
+            Some("0.3.0".into())
+        );
+        // Explicit override cannot exceed new version.
+        assert!(compute_effective_min_compat("0.3.0", false, "0.4.0", None).is_err());
+        assert_eq!(
+            compute_effective_min_compat("0.3.0", false, "0.2.0", Some("0.1.0")).unwrap(),
+            Some("0.2.0".into())
+        );
+    }
+
+    #[test]
+    fn parse_remotes_and_derive_github_url() {
+        let sample = "\
+upstream\thttps://github.com/org/nianova-mirror.git (fetch)\n\
+upstream\thttps://github.com/org/nianova-mirror.git (push)\n\
+origin\tgit@github-ppixiu:ppixiu/nianova.git (fetch)\n\
+origin\tgit@github-ppixiu:ppixiu/nianova.git (push)\n\
+custom\tgit@gitlab.local:team/proj.git (push)\n";
+        let remotes = parse_git_remotes(sample);
+        assert_eq!(remotes.len(), 3);
+        assert_eq!(default_remote_index(&remotes), 1);
+        assert_eq!(remotes[1].name, "origin");
+        assert_eq!(
+            derive_github_repo_url(&remotes[0].push_url).as_deref(),
+            Some("https://github.com/org/nianova-mirror")
+        );
+        assert_eq!(
+            derive_github_repo_url(&remotes[1].push_url).as_deref(),
+            Some("https://github.com/ppixiu/nianova")
+        );
+        assert_eq!(
+            derive_github_repo_url("ssh://git@github.com/ppixiu/nianova.git").as_deref(),
+            Some("https://github.com/ppixiu/nianova")
+        );
+        assert_eq!(derive_github_repo_url(&remotes[2].push_url), None);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "nianova-release-{label}-{}-{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn init_temp_git_repo(dir: &Path, with_meta: bool) -> String {
+        run_cmd(dir, "git", &["init"]).unwrap();
+        run_cmd(dir, "git", &["config", "user.name", "Test User"]).unwrap();
+        run_cmd(dir, "git", &["config", "user.email", "test@example.com"]).unwrap();
+        run_cmd(dir, "git", &["config", "core.autocrlf", "false"]).unwrap();
+        fs::write(dir.join("Cargo.toml"), "version = \"0.2.0\"\n").unwrap();
+        fs::write(dir.join("Cargo.lock"), "lock = 1\n").unwrap();
+        if with_meta {
+            fs::write(dir.join(RELEASE_META_FILENAME), "{\"version\":\"0.2.0\"}\n").unwrap();
+        }
+        run_cmd(dir, "git", &["add", "."]).unwrap();
+        run_cmd(dir, "git", &["commit", "-m", "init"]).unwrap();
+        run_cmd(dir, "git", &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn restore_release_files_restores_existing_and_removes_new_meta() {
+        let dir = TempDirGuard::new("restore");
+        let orig_head = init_temp_git_repo(&dir.0, false);
+
+        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
+        fs::write(dir.0.join("Cargo.lock"), "lock = 2\n").unwrap();
+        fs::write(
+            dir.0.join(RELEASE_META_FILENAME),
+            "{\"version\":\"0.3.0\"}\n",
+        )
+        .unwrap();
+        run_cmd(
+            &dir.0,
+            "git",
+            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
+        )
+        .unwrap();
+
+        let state = ReleaseRollbackState {
+            repo_root: dir.0.clone(),
+            orig_head,
+            commit_msg: "chore(release): v0.3.0".into(),
+            tag: "v0.3.0".into(),
+            remote_name: "origin".into(),
+            original_cargo: b"version = \"0.2.0\"\n".to_vec(),
+            original_lock: Some(b"lock = 1\n".to_vec()),
+            original_meta: None,
+            wrote_files: true,
+            committed: false,
+            created_local_tag: false,
+            pushed_head: false,
+        };
+        let summary = rollback_failed_release(&state, &|_| {});
+        assert!(summary.contains("自动撤回完成"));
+        assert_eq!(
+            fs::read_to_string(dir.0.join("Cargo.toml")).unwrap(),
+            "version = \"0.2.0\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("Cargo.lock")).unwrap(),
+            "lock = 1\n"
+        );
+        assert!(!dir.0.join(RELEASE_META_FILENAME).exists());
+        assert!(
+            run_cmd(&dir.0, "git", &["status", "--porcelain"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rollback_failed_release_handles_commit_tag_and_pushed_head() {
+        // Case 1: local commit + tag created, push HEAD failed -> reset commit and remove tag.
+        let dir = TempDirGuard::new("rb-local");
+        let orig_head = init_temp_git_repo(&dir.0, true);
+        let original_cargo = fs::read(dir.0.join("Cargo.toml")).unwrap();
+        let original_lock = fs::read(dir.0.join("Cargo.lock")).unwrap();
+        let original_meta = fs::read(dir.0.join(RELEASE_META_FILENAME)).unwrap();
+
+        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
+        fs::write(dir.0.join("Cargo.lock"), "lock = 2\n").unwrap();
+        fs::write(
+            dir.0.join(RELEASE_META_FILENAME),
+            "{\"version\":\"0.3.0\"}\n",
+        )
+        .unwrap();
+        run_cmd(
+            &dir.0,
+            "git",
+            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
+        )
+        .unwrap();
+        run_cmd(&dir.0, "git", &["commit", "-m", "chore(release): v0.3.0"]).unwrap();
+        run_cmd(
+            &dir.0,
+            "git",
+            &["tag", "-a", "v0.3.0", "-m", "Nianova v0.3.0"],
+        )
+        .unwrap();
+
+        let local_state = ReleaseRollbackState {
+            repo_root: dir.0.clone(),
+            orig_head: orig_head.clone(),
+            commit_msg: "chore(release): v0.3.0".into(),
+            tag: "v0.3.0".into(),
+            remote_name: "origin".into(),
+            original_cargo: original_cargo.clone(),
+            original_lock: Some(original_lock.clone()),
+            original_meta: Some(original_meta.clone()),
+            wrote_files: true,
+            committed: true,
+            created_local_tag: true,
+            pushed_head: false,
+        };
+        let summary = rollback_failed_release(&local_state, &|_| {});
+        assert!(summary.contains("已删除本地标签 v0.3.0"));
+        assert!(summary.contains("已回退本地发布提交"));
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim(),
+            orig_head
+        );
+        assert!(
+            run_cmd(&dir.0, "git", &["tag", "-l", "v0.3.0"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        assert_eq!(fs::read(dir.0.join("Cargo.toml")).unwrap(), original_cargo);
+        assert_eq!(
+            fs::read(dir.0.join(RELEASE_META_FILENAME)).unwrap(),
+            original_meta
+        );
+        assert!(
+            run_cmd(&dir.0, "git", &["status", "--porcelain"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+
+        // Case 2: HEAD already pushed, tag push failed -> remove local tag only, keep commit.
+        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
+        run_cmd(&dir.0, "git", &["add", "Cargo.toml"]).unwrap();
+        run_cmd(&dir.0, "git", &["commit", "-m", "chore(release): v0.3.0"]).unwrap();
+        let release_head = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        run_cmd(
+            &dir.0,
+            "git",
+            &["tag", "-a", "v0.3.0", "-m", "Nianova v0.3.0"],
+        )
+        .unwrap();
+
+        let pushed_state = ReleaseRollbackState {
+            pushed_head: true,
+            ..local_state
+        };
+        let summary = rollback_failed_release(&pushed_state, &|_| {});
+        assert!(summary.contains("已删除本地标签 v0.3.0"));
+        assert!(summary.contains("未执行强推回退"));
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim(),
+            release_head
+        );
+        assert!(
+            run_cmd(&dir.0, "git", &["tag", "-l", "v0.3.0"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rollback_refuses_reset_when_head_is_unexpected_commit() {
+        let dir = TempDirGuard::new("rb-guard");
+        let orig_head = init_temp_git_repo(&dir.0, true);
+        fs::write(dir.0.join("other.txt"), "unrelated\n").unwrap();
+        run_cmd(&dir.0, "git", &["add", "other.txt"]).unwrap();
+        run_cmd(&dir.0, "git", &["commit", "-m", "unrelated change"]).unwrap();
+        let unrelated_head = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let state = ReleaseRollbackState {
+            repo_root: dir.0.clone(),
+            orig_head,
+            commit_msg: "chore(release): v0.3.0".into(),
+            tag: "v0.3.0".into(),
+            remote_name: "origin".into(),
+            original_cargo: Vec::new(),
+            original_lock: None,
+            original_meta: None,
+            wrote_files: true,
+            committed: true,
+            created_local_tag: false,
+            pushed_head: false,
+        };
+        let summary = rollback_failed_release(&state, &|_| {});
+        assert!(summary.contains("跳过 git reset --hard"));
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim(),
+            unrelated_head
+        );
+    }
+}
