@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub const RELEASE_META_FILENAME: &str = "release-meta.json";
 pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/ppixiu/nianova";
+pub const ASKPASS_ENV_FLAG: &str = "NIANOVA_RELEASE_ASKPASS";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitRemote {
@@ -369,8 +370,10 @@ fn run_cmd_impl(
     if enable_askpass && let Ok(exe) = std::env::current_exe() {
         let exe_str = exe.to_string_lossy().into_owned();
         let git_askpass = exe_str.replace('\\', "/");
-        // Route SSH passphrases and HTTPS credentials through `--askpass` without persisting secrets.
-        cmd.env("SSH_ASKPASS", &exe_str)
+        // Git/OpenSSH invoke the executable directly with the prompt as argv[1] (no custom flags),
+        // so mark the child env so the spawned process opens the password dialog instead of the main UI.
+        cmd.env(ASKPASS_ENV_FLAG, "1")
+            .env("SSH_ASKPASS", &exe_str)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("DISPLAY", "nianova-release:0")
             .env("GIT_ASKPASS", &git_askpass)
