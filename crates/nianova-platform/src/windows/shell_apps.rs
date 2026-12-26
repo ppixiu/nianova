@@ -1,12 +1,12 @@
 //! AppsFolder and shortcut metadata for the current Windows user.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use nianova_ext_sdk::{NianovaError, Result};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{PROPERTYKEY, SIZE};
 use windows::Win32::Storage::EnhancedStorage::{
     PKEY_AppUserModel_ID, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath,
 };
@@ -14,10 +14,11 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2, IShellLinkW,
-    KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST, SHELLEXECUTEINFOW, SHGetIDListFromObject,
-    SHGetKnownFolderItem, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW,
-    ShellLink,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+    IShellItemImageFactory, IShellLinkW, KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST, SHELLEXECUTEINFOW,
+    SHCreateItemFromParsingName, SHGetIDListFromObject, SHGetKnownFolderItem, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
@@ -83,10 +84,10 @@ fn package_directory(aumid: &str) -> Option<PathBuf> {
             ptr::null_mut(),
         )
     };
-    if status != ERROR_INSUFFICIENT_BUFFER || count != 1 || !(1..=32_768).contains(&len) {
+    if status != ERROR_INSUFFICIENT_BUFFER || count == 0 || count > 64 || !(1..=32_768).contains(&len) {
         return None;
     }
-    let mut names = [ptr::null_mut()];
+    let mut names = vec![ptr::null_mut(); count as usize];
     let mut buf = vec![0u16; len as usize];
     if unsafe {
         FindPackagesByPackageFamily(
@@ -99,28 +100,125 @@ fn package_directory(aumid: &str) -> Option<PathBuf> {
             ptr::null_mut(),
         )
     } != ERROR_SUCCESS
-        || count != 1
-        || names[0].is_null()
+        || count == 0
     {
         return None;
     }
-    let mut path_len = 0;
-    if unsafe { GetPackagePathByFullName(names[0], &mut path_len, ptr::null_mut()) }
-        != ERROR_INSUFFICIENT_BUFFER
-        || !(2..=32_768).contains(&path_len)
-    {
-        return None;
+    for &name in names.iter().take(count as usize) {
+        if name.is_null() {
+            continue;
+        }
+        let mut path_len = 0;
+        if unsafe { GetPackagePathByFullName(name, &mut path_len, ptr::null_mut()) }
+            != ERROR_INSUFFICIENT_BUFFER
+            || !(2..=32_768).contains(&path_len)
+        {
+            continue;
+        }
+        let mut path = vec![0u16; path_len as usize];
+        if unsafe { GetPackagePathByFullName(name, &mut path_len, path.as_mut_ptr()) }
+            != ERROR_SUCCESS
+            || path_len == 0
+        {
+            continue;
+        }
+        let Some(end) = path.iter().position(|u| *u == 0) else {
+            continue;
+        };
+        let path = PathBuf::from(OsString::from_wide(&path[..end]));
+        if local_drive_path(&path) {
+            return Some(path);
+        }
     }
-    let mut path = vec![0u16; path_len as usize];
-    if unsafe { GetPackagePathByFullName(names[0], &mut path_len, path.as_mut_ptr()) }
-        != ERROR_SUCCESS
-        || path_len == 0
-    {
-        return None;
+    None
+}
+
+pub(super) fn icon_png(aumid: &str, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let _com = ComInitGuard::init_sta()?;
+    let parsing = format!("shell:AppsFolder\\{aumid}");
+    let parsing_wide: Vec<u16> = parsing.encode_utf16().chain(std::iter::once(0)).collect();
+    let direct = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(
+            PCWSTR(parsing_wide.as_ptr()),
+            None,
+        )
+    };
+    let factory = match direct {
+        Ok(factory) => Some(factory),
+        Err(_) => {
+            let mut found = None;
+            each_item(|item| {
+                if app_id(&item).is_some_and(|id| id.eq_ignore_ascii_case(aumid)) {
+                    found = item.cast::<IShellItemImageFactory>().ok();
+                    false
+                } else {
+                    true
+                }
+            })
+            .map_err(platform_error)?;
+            found
+        }
+    };
+    let Some(factory) = factory else {
+        return Ok(None);
+    };
+    for flags in [
+        SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT,
+        SIIGBF_RESIZETOFIT,
+        SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT,
+        SIIGBF(0),
+    ] {
+        if let Ok(hbmp) = unsafe {
+            factory.GetImage(
+                SIZE {
+                    cx: target_px as i32,
+                    cy: target_px as i32,
+                },
+                flags,
+            )
+        } && !hbmp.0.is_null()
+        {
+            let guard = super::HBitmapGuard(hbmp.0);
+            if let Ok(Some(bytes)) = super::hbitmap_to_png(guard.0, target_px) {
+                return Ok(Some(bytes));
+            }
+        }
     }
-    let end = path.iter().position(|u| *u == 0)?;
-    let path = PathBuf::from(OsString::from_wide(&path[..end]));
-    local_drive_path(&path).then_some(path)
+    Ok(None)
+}
+
+pub(super) fn shortcut_icon_location(path: &Path) -> Option<(PathBuf, i32)> {
+    let _guard = ComInitGuard::init_sta().ok()?;
+    let wide = path_to_wide_null(path).ok()?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 32_768];
+        let mut icon_index = 0i32;
+        link.GetIconLocation(&mut buf, &mut icon_index).ok()?;
+        let raw = read_link_value(&buf)?;
+        if raw.is_empty() {
+            return None;
+        }
+        let raw_wide: Vec<u16> = raw.encode_wide().chain(std::iter::once(0)).collect();
+        let expand = windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+        let needed = expand(raw_wide.as_ptr(), ptr::null_mut(), 0);
+        if !(1..=32_768).contains(&needed) {
+            return None;
+        }
+        let mut expanded = vec![0u16; needed as usize];
+        let written = expand(raw_wide.as_ptr(), expanded.as_mut_ptr(), needed);
+        if written == 0 || written > needed {
+            return None;
+        }
+        let end = expanded.iter().position(|u| *u == 0).unwrap_or(written as usize);
+        let expanded = PathBuf::from(OsString::from_wide(&expanded[..end]));
+        if expanded.as_os_str().is_empty() {
+            return None;
+        }
+        Some((expanded, icon_index))
+    }
 }
 
 fn each_item(mut visit: impl FnMut(IShellItem) -> bool) -> windows::core::Result<()> {

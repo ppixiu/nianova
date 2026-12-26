@@ -46,20 +46,21 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData, ILCreateFromPathW, ILFree,
-    SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON,
-    SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SIIGBF,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY, ShellExecuteW,
+    ExtractIconExW, FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData,
+    ILCreateFromPathW, ILFree, SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW,
+    SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath,
+    SHOpenFolderAndSelectItems, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetIconInfo,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
     HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR,
-    LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_GETWORKAREA,
-    SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_SETICON,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    LR_SHARED, LoadImageW, PrivateExtractIconsW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_SETICON, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::{GUID, HRESULT};
 
@@ -1117,6 +1118,9 @@ fn hbitmap_to_png(hbmp: HBITMAP, target_px: u32) -> Result<Option<Vec<u8>>> {
     let Some(pixels) = read_bgra_dib(dc.0, hbmp, width, height) else {
         return Ok(None);
     };
+    if pixels.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
     encode_bgra_png(width, height, pixels, target_px, false)
 }
 
@@ -1160,14 +1164,156 @@ fn shell_thumbnail_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
     shell_item_image_png(&wide, target_px, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)
 }
 
-fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>>> {
-    // Keep missing Shell resources optional. The desktop integration test reports
-    // the failed stage without changing the application's fallback contract.
-    let unavailable = |_stage: &str| {
-        #[cfg(test)]
-        eprintln!("Shell icon unavailable at {_stage}");
-        Ok(None)
+fn decode_monochrome_icon_mask(
+    width: u32,
+    height: u32,
+    mask_bits: &[u8],
+    row_stride: usize,
+) -> Vec<u8> {
+    let width = width as usize;
+    let height = height as usize;
+    let mut rgba = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let and_row = &mask_bits[y * row_stride..(y + 1) * row_stride];
+        let xor_row = &mask_bits[(y + height) * row_stride..(y + height + 1) * row_stride];
+        for x in 0..width {
+            let bit = 0x80 >> (x & 7);
+            let and_bit = (and_row[x >> 3] & bit) != 0;
+            let xor_bit = (xor_row[x >> 3] & bit) != 0;
+            let pixel = match (and_bit, xor_bit) {
+                (true, false) => [0, 0, 0, 0],
+                (false, false) => [0, 0, 0, 255],
+                (false, true) | (true, true) => [255, 255, 255, 255],
+            };
+            let offset = (y * width + x) * 4;
+            rgba[offset..offset + 4].copy_from_slice(&pixel);
+        }
+    }
+    rgba
+}
+
+fn hicon_to_png(hicon: HICON, target_px: u32) -> Result<Option<Vec<u8>>> {
+    let mut info = ICONINFO {
+        fIcon: 0,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: ptr::null_mut(),
+        hbmColor: ptr::null_mut(),
     };
+    // SAFETY: `hicon` is a live icon handle owned by the caller for this call.
+    if unsafe { GetIconInfo(hicon, &mut info) } == 0 {
+        return Ok(None);
+    }
+    let hbm_color = HBitmapGuard(info.hbmColor);
+    let hbm_mask = HBitmapGuard(info.hbmMask);
+
+    if !hbm_color.0.is_null() {
+        let Some((width, height)) = read_bitmap_dimensions(hbm_color.0) else {
+            return Ok(None);
+        };
+        if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
+            return Ok(None);
+        }
+        let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
+        if dc.0.is_null() {
+            return Ok(None);
+        }
+        let Some(mut pixels) = read_bgra_dib(dc.0, hbm_color.0, width, height) else {
+            return Ok(None);
+        };
+        let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
+        let mask_applied = if all_alpha_zero && !hbm_mask.0.is_null() {
+            apply_icon_mask_alpha(dc.0, hbm_mask.0, width, height, &mut pixels)
+        } else {
+            false
+        };
+        return encode_bgra_png(width, height, pixels, target_px, mask_applied);
+    }
+
+    if hbm_color.0.is_null() && !hbm_mask.0.is_null() {
+        let Some((mask_w, mask_h)) = read_bitmap_dimensions(hbm_mask.0) else {
+            return Ok(None);
+        };
+        if !(1..=MAX_SHELL_BITMAP_DIM).contains(&mask_w)
+            || !(2..=MAX_SHELL_BITMAP_DIM * 2).contains(&mask_h)
+            || mask_h % 2 != 0
+        {
+            return Ok(None);
+        }
+        let row_stride = (mask_w as usize).div_ceil(32) * 4;
+        let Some(mask_len) = row_stride.checked_mul(mask_h as usize) else {
+            return Ok(None);
+        };
+        let mut mask_bits = vec![0u8; mask_len];
+        let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
+        if dc.0.is_null() {
+            return Ok(None);
+        }
+        let zero_quad = RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        };
+        let mut bmi = BitmapInfo1Bpp {
+            header: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: mask_w as i32,
+                biHeight: -(mask_h as i32),
+                biPlanes: 1,
+                biBitCount: 1,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            colors: [zero_quad, zero_quad],
+        };
+        // SAFETY: `bmi` has the 2-entry color table required by 1bpp `GetDIBits` and
+        // `mask_bits` has `row_stride * mask_h` bytes for the top-down DIB.
+        let lines = unsafe {
+            GetDIBits(
+                dc.0,
+                hbm_mask.0,
+                0,
+                mask_h,
+                mask_bits.as_mut_ptr().cast(),
+                (&mut bmi as *mut BitmapInfo1Bpp).cast(),
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines != mask_h as i32 {
+            return Ok(None);
+        }
+        let height = mask_h / 2;
+        let rgba = decode_monochrome_icon_mask(mask_w, height, &mask_bits, row_stride);
+        if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            return Ok(None);
+        }
+        let Some(rgba) = image::RgbaImage::from_raw(mask_w, height, rgba) else {
+            return Ok(None);
+        };
+        if target_px == 0 {
+            return Ok(None);
+        }
+        let final_rgba = if mask_w > target_px || height > target_px {
+            let scale =
+                (f64::from(target_px) / f64::from(mask_w)).min(f64::from(target_px) / f64::from(height));
+            let tw = ((f64::from(mask_w) * scale).round() as u32).clamp(1, target_px);
+            let th = ((f64::from(height) * scale).round() as u32).clamp(1, target_px);
+            image::imageops::thumbnail(&rgba, tw, th)
+        } else {
+            rgba
+        };
+        return crate::thumbnail::encode_rgba_png(&final_rgba).map(Some);
+    }
+
+    Ok(None)
+}
+
+fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>>> {
     let mut shfi = SHFILEINFOW {
         hIcon: ptr::null_mut(),
         iIcon: 0,
@@ -1186,61 +1332,87 @@ fn shgetfileinfo_icon_png(wide: &[u16], target_px: u32) -> Result<Option<Vec<u8>
         )
     };
     if ret == 0 || shfi.hIcon.is_null() {
-        return unavailable("SHGetFileInfoW");
+        return Ok(None);
     }
     let icon = HIconGuard(shfi.hIcon);
+    hicon_to_png(icon.0, target_px)
+}
 
-    let mut info = ICONINFO {
-        fIcon: 0,
-        xHotspot: 0,
-        yHotspot: 0,
-        hbmMask: ptr::null_mut(),
-        hbmColor: ptr::null_mut(),
+fn extract_private_icon_png(
+    path: &Path,
+    icon_index: i32,
+    target_px: u32,
+) -> Result<Option<Vec<u8>>> {
+    let wide = path_to_wide_null(path)?;
+    let mut hicon: HICON = ptr::null_mut();
+    let mut icon_id: u32 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `hicon`/`icon_id` are valid out-pointers.
+    let extracted = unsafe {
+        PrivateExtractIconsW(
+            wide.as_ptr(),
+            icon_index,
+            target_px as i32,
+            target_px as i32,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0,
+        )
     };
-    // SAFETY: `icon.0` is a valid `HICON` owned by `icon`.
-    if unsafe { GetIconInfo(icon.0, &mut info) } == 0 {
-        return unavailable("GetIconInfo");
+    if extracted == 0 || hicon.is_null() {
+        hicon = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `hicon` is a valid out-pointer.
+        unsafe {
+            ExtractIconExW(wide.as_ptr(), icon_index, &mut hicon, ptr::null_mut(), 1);
+        }
     }
-    let hbm_color = HBitmapGuard(info.hbmColor);
-    let hbm_mask = HBitmapGuard(info.hbmMask);
-    if hbm_color.0.is_null() {
-        return unavailable("missing color bitmap");
+    if hicon.is_null() {
+        return Ok(None);
+    }
+    let icon = HIconGuard(hicon);
+    hicon_to_png(icon.0, target_px)
+}
+
+fn shell_icon_png_inner(path: &Path, target_px: u32, depth: u8) -> Result<Option<Vec<u8>>> {
+    let wide = path_to_wide_null(&shell_parsing_path(path))?;
+    for flags in [
+        SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT,
+        SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT,
+        SIIGBF_RESIZETOFIT,
+    ] {
+        if let Ok(Some(bytes)) = shell_item_image_png(&wide, target_px, flags) {
+            return Ok(Some(bytes));
+        }
     }
 
-    let Some((width, height)) = read_bitmap_dimensions(hbm_color.0) else {
-        return unavailable("GetObjectW");
-    };
-    if width > MAX_SHELL_BITMAP_DIM || height > MAX_SHELL_BITMAP_DIM {
-        return unavailable("oversized bitmap");
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if depth == 0 && extension.eq_ignore_ascii_case("lnk") {
+        if let Some((icon_path, icon_index)) = shell_apps::shortcut_icon_location(path)
+            && let Ok(Some(bytes)) = extract_private_icon_png(&icon_path, icon_index, target_px)
+        {
+            return Ok(Some(bytes));
+        }
+        if let Some((target, _args)) = shell_apps::shortcut_target(path)
+            && let Ok(Some(bytes)) = shell_icon_png_inner(&target, target_px, 1)
+        {
+            return Ok(Some(bytes));
+        }
     }
 
-    let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
-    if dc.0.is_null() {
-        return unavailable("CreateCompatibleDC");
+    if ["exe", "dll", "ico", "cpl", "scr"]
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+        && let Ok(Some(bytes)) = extract_private_icon_png(path, 0, target_px)
+    {
+        return Ok(Some(bytes));
     }
-    let Some(mut pixels) = read_bgra_dib(dc.0, hbm_color.0, width, height) else {
-        return unavailable("GetDIBits");
-    };
 
-    let all_alpha_zero = pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
-    let mask_applied = if all_alpha_zero && !hbm_mask.0.is_null() {
-        apply_icon_mask_alpha(dc.0, hbm_mask.0, width, height, &mut pixels)
-    } else {
-        false
-    };
-
-    encode_bgra_png(width, height, pixels, target_px, mask_applied)
+    shgetfileinfo_icon_png(&wide, target_px)
 }
 
 fn shell_icon_png(path: &Path, target_px: u32) -> Result<Option<Vec<u8>>> {
     let _com = ComInitGuard::init_sta()?;
-    let wide = path_to_wide_null(&shell_parsing_path(path))?;
-    if let Ok(Some(bytes)) =
-        shell_item_image_png(&wide, target_px, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT)
-    {
-        return Ok(Some(bytes));
-    }
-    shgetfileinfo_icon_png(&wide, target_px)
+    shell_icon_png_inner(path, target_px, 0)
 }
 
 impl ThumbnailProvider for WindowsThumbnailProvider {
@@ -1260,11 +1432,20 @@ impl ThumbnailProvider for WindowsThumbnailProvider {
     }
 
     fn file_icon_png(&self, path: &Path, size_px: u32) -> Result<Option<Vec<u8>>> {
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() && !path.exists() {
             return Ok(None);
         }
         let target = size_px.clamp(crate::thumbnail::MIN_THUMBNAIL_PX, MAX_ICON_PX);
         shell_icon_png(path, target)
+    }
+
+    fn shell_app_icon_png(&self, aumid: &str, size_px: u32) -> Result<Option<Vec<u8>>> {
+        let trimmed = aumid.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Ok(None);
+        }
+        let target = size_px.clamp(crate::thumbnail::MIN_THUMBNAIL_PX, MAX_ICON_PX);
+        shell_apps::icon_png(trimmed, target)
     }
 }
 
@@ -2263,5 +2444,20 @@ mod tests {
         let decoded = image::load_from_memory(&png_bytes).unwrap();
         assert!(decoded.width() > 0 && decoded.width() <= 32);
         assert!(decoded.height() > 0 && decoded.height() <= 32);
+    }
+
+    #[test]
+    fn decode_monochrome_icon_mask_handles_all_four_and_xor_combinations() {
+        let mask_bits = [0x90, 0xFF, 0x30, 0x00];
+        let rgba = decode_monochrome_icon_mask(4, 1, &mask_bits, 2);
+        assert_eq!(
+            rgba,
+            vec![
+                0, 0, 0, 0,
+                0, 0, 0, 255,
+                255, 255, 255, 255,
+                255, 255, 255, 255,
+            ]
+        );
     }
 }

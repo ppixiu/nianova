@@ -13,8 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianova_core::{
-    DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT,
-    MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
+    DEFAULT_FONT_SIZE, DEFAULT_SEARCH_AUTO_CLEAR_SECS, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE,
+    MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
 };
 use nianova_ext_sdk::ContextMenuPolicy;
 use nianova_index::{
@@ -98,6 +98,17 @@ pub(crate) fn build_font_options(installed: Vec<String>) -> Vec<SharedString> {
     options
 }
 
+pub(crate) fn parse_auto_clear_secs(raw: &str) -> std::result::Result<u32, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 0 到 86400 之间的整数秒数");
+    }
+    match trimmed.parse::<u32>() {
+        Ok(secs) if secs <= MAX_SEARCH_AUTO_CLEAR_SECS => Ok(secs),
+        _ => Err("请输入 0 到 86400 之间的整数秒数"),
+    }
+}
+
 /// Standard desktop settings window with 6 navigation sections.
 pub struct SettingsView {
     pub(crate) controller: UiController,
@@ -108,6 +119,8 @@ pub struct SettingsView {
     window_focus: FocusHandle,
     // General typography state
     font_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    auto_clear_secs_input: Entity<InputState>,
+    last_auto_clear_secs: u32,
     // Indexing draft state
     draft_roots: Vec<String>,
     root_input: Entity<InputState>,
@@ -175,6 +188,15 @@ impl SettingsView {
             if !max_size_str.is_empty() {
                 st.set_value(max_size_str, window, cx);
             }
+            st
+        });
+        let initial_auto_clear = controller.services().settings.read().search_auto_clear_secs;
+        let last_auto_clear_secs =
+            initial_auto_clear.unwrap_or_else(|| DEFAULT_SEARCH_AUTO_CLEAR_SECS.unwrap_or(60));
+        let auto_clear_secs_input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder("秒数（0 表示隐藏立即清除）");
+            st.set_value(last_auto_clear_secs.to_string(), window, cx);
             st
         });
 
@@ -263,6 +285,8 @@ impl SettingsView {
             plugin_icon_cache,
             window_focus,
             font_select,
+            auto_clear_secs_input,
+            last_auto_clear_secs,
             draft_roots,
             root_input,
             preset_pack_names,
@@ -950,11 +974,20 @@ impl SettingsView {
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
 
-        let (auto_launch, index_paused, font_family, font_size, ui_scale_percent, effective_px) = {
+        let (
+            auto_launch,
+            index_paused,
+            auto_clear_secs,
+            font_family,
+            font_size,
+            ui_scale_percent,
+            effective_px,
+        ) = {
             let s = self.controller.services().settings.read();
             (
                 s.auto_launch,
                 s.index_paused,
+                s.search_auto_clear_secs,
                 s.font_family.clone(),
                 s.font_size,
                 s.ui_scale_percent,
@@ -1054,6 +1087,195 @@ impl SettingsView {
                         ),
                 ),
             )
+            .child({
+                let mut card = surface_card(cx)
+                    .id("general-auto-clear-card")
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(section_header("搜索栏自动清除", cx))
+                                    .child(
+                                        Label::new("搜索窗口隐藏后超过设定时间自动清除已输入文字")
+                                            .id("general-auto-clear-desc")
+                                            .text_xs()
+                                            .text_color(muted),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("settings-auto-clear-switch")
+                                    .checked(auto_clear_secs.is_some())
+                                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                        if *checked {
+                                            let secs = this.last_auto_clear_secs;
+                                            match this.controller.set_search_auto_clear(
+                                                Some(secs),
+                                                cx,
+                                            ) {
+                                                Ok(()) => {
+                                                    this.auto_clear_secs_input.update(
+                                                        cx,
+                                                        |st, cx| {
+                                                            st.set_value(
+                                                                secs.to_string(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    );
+                                                    this.set_feedback(
+                                                        format!("已开启搜索栏自动清除（{secs} 秒）"),
+                                                        false,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    this.set_feedback(err.to_string(), true)
+                                                }
+                                            }
+                                        } else {
+                                            match this.controller.set_search_auto_clear(None, cx) {
+                                                Ok(()) => {
+                                                    this.set_feedback("已关闭搜索栏自动清除", false)
+                                                }
+                                                Err(err) => {
+                                                    this.set_feedback(err.to_string(), true)
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                if let Some(current_secs) = auto_clear_secs {
+                    let presets = [
+                        (0u32, "立即"),
+                        (15, "15 秒"),
+                        (30, "30 秒"),
+                        (60, "1 分钟"),
+                        (180, "3 分钟"),
+                        (300, "5 分钟"),
+                    ];
+                    card = card
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .children(presets.into_iter().enumerate().map(
+                                    |(idx, (preset, label))| {
+                                        let btn = if current_secs == preset {
+                                            primary_button(
+                                                ("general-auto-clear-preset", idx),
+                                                label,
+                                                cx,
+                                            )
+                                        } else {
+                                            secondary_button(
+                                                ("general-auto-clear-preset", idx),
+                                                label,
+                                                cx,
+                                            )
+                                        };
+                                        btn.small().on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.last_auto_clear_secs = preset;
+                                                this.auto_clear_secs_input.update(
+                                                    cx,
+                                                    |st, cx| {
+                                                        st.set_value(
+                                                            preset.to_string(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                );
+                                                match this.controller.set_search_auto_clear(
+                                                    Some(preset),
+                                                    cx,
+                                                ) {
+                                                    Ok(()) => this.set_feedback(
+                                                        if preset == 0 {
+                                                            "已设为隐藏后立即清除".to_owned()
+                                                        } else {
+                                                            format!(
+                                                                "已设为隐藏 {preset} 秒后自动清除"
+                                                            )
+                                                        },
+                                                        false,
+                                                    ),
+                                                    Err(err) => {
+                                                        this.set_feedback(err.to_string(), true)
+                                                    }
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    Label::new("自定义时间（秒）")
+                                        .id("general-auto-clear-custom-label")
+                                        .text_xs()
+                                        .text_color(fg),
+                                )
+                                .child(
+                                    div().w(px(140.0)).child(Input::new(
+                                        &self.auto_clear_secs_input,
+                                    )),
+                                )
+                                .child(
+                                    tonal_button("general-auto-clear-apply", "应用", cx)
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            let raw = this
+                                                .auto_clear_secs_input
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            match parse_auto_clear_secs(&raw) {
+                                                Ok(secs) => {
+                                                    this.last_auto_clear_secs = secs;
+                                                    match this.controller.set_search_auto_clear(
+                                                        Some(secs),
+                                                        cx,
+                                                    ) {
+                                                        Ok(()) => this.set_feedback(
+                                                            if secs == 0 {
+                                                                "已设为隐藏后立即清除".to_owned()
+                                                            } else {
+                                                                format!(
+                                                                    "已设为隐藏 {secs} 秒后自动清除"
+                                                                )
+                                                            },
+                                                            false,
+                                                        ),
+                                                        Err(err) => this
+                                                            .set_feedback(err.to_string(), true),
+                                                    }
+                                                }
+                                                Err(err) => this.set_feedback(err, true),
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                }
+                card
+            })
             .child(
                 surface_card(cx)
                     .id("general-display-card")

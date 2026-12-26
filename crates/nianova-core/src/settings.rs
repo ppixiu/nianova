@@ -21,6 +21,10 @@ pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
 pub const MIN_UI_SCALE_PERCENT: u16 = 85;
 /// Maximum allowed UI scale percentage.
 pub const MAX_UI_SCALE_PERCENT: u16 = 150;
+/// Default auto-clear delay after hiding the search bar (`None` disables auto-clear).
+pub const DEFAULT_SEARCH_AUTO_CLEAR_SECS: Option<u32> = Some(60);
+/// Maximum allowed auto-clear delay in seconds (24 hours).
+pub const MAX_SEARCH_AUTO_CLEAR_SECS: u32 = 86_400;
 
 /// Built-in Material 3 theme identifiers backed by `assets/themes/*.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -140,6 +144,8 @@ pub struct AppSettings {
     pub context_menu_policy: ContextMenuPolicy,
     pub preview_routes: BTreeMap<String, String>,
     pub update: UpdateSettings,
+    #[serde(default = "default_search_auto_clear_secs")]
+    pub search_auto_clear_secs: Option<u32>,
 }
 
 impl Default for AppSettings {
@@ -164,6 +170,7 @@ impl Default for AppSettings {
             context_menu_policy: ContextMenuPolicy::default(),
             preview_routes: BTreeMap::new(),
             update: UpdateSettings::default(),
+            search_auto_clear_secs: DEFAULT_SEARCH_AUTO_CLEAR_SECS,
         }
     }
 }
@@ -203,6 +210,10 @@ impl AppSettings {
         })?;
         kv.set_json(SETTINGS_KV_KEY, value)
     }
+}
+
+fn default_search_auto_clear_secs() -> Option<u32> {
+    DEFAULT_SEARCH_AUTO_CLEAR_SECS
 }
 
 pub(crate) fn default_quick_search_hotkey() -> HotkeySpec {

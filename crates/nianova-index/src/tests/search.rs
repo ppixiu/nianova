@@ -647,14 +647,651 @@ fn empty_ranked_pages_prioritize_recently_used_apps_then_new_or_modified_items()
         [
             "frequent.exe",
             "last-open.exe",
+            "used-file.txt",
             "copied.txt",
             "updated.exe",
             "edited.txt",
             "old-history.exe",
-            "old.txt",
-            "used-file.txt"
+            "old.txt"
         ]
     );
+}
+
+fn collect_ranked_pages(
+    engine: &SearchEngine,
+    store: &IndexStore,
+    request: &crate::ranked_page::RankedPageRequest,
+    generation: &AtomicU64,
+) -> Vec<nianova_ext_sdk::SearchResultItem> {
+    use crate::ranked_page::*;
+    let mut req = request.clone();
+    let mut out = Vec::new();
+    loop {
+        let candidates = engine
+            .search_ranked_page_in_store(store, &req, &Default::default(), generation, 1)
+            .unwrap();
+        let page = finish_ranked_page(candidates, &req, RankedPageRevision::default());
+        assert!(page.items.len() <= usize::from(req.page_size));
+        out.extend(page.items);
+        req.cursor = page.next_cursor;
+        if req.cursor.is_none() {
+            break;
+        }
+        assert!(out.len() < 10_000, "cursor failed to advance");
+    }
+    out
+}
+
+#[test]
+fn ranked_search_prioritizes_apps_usage_and_recency_preserving_exact_hits() {
+    use crate::ranked_page::*;
+    use crate::ranking::{DAY_MS, RankingContext, UsageStats};
+    let now = 1_750_000_000_000;
+    let now_sec = now / 1000;
+    let day_sec = DAY_MS / 1000;
+    let old_sec = now_sec - 60 * day_sec;
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+
+    // Exact filename must beat fuzzy and path-only apps even when apps have heavy MRU.
+    let mut store = IndexStore::new();
+    let docs = store.insert_dir(NO_PARENT, "D:/docs", false, false);
+    store.insert_file(
+        docs,
+        "report.pdf",
+        "pdf",
+        FileCategory::Document,
+        10,
+        old_sec,
+        false,
+        false,
+    );
+    let tools = store.insert_dir(docs, "report.pdf-archive", false, false);
+    store.insert_file(
+        tools,
+        "unrelated.exe",
+        "exe",
+        FileCategory::App,
+        10,
+        old_sec,
+        false,
+        false,
+    );
+    let fuzzy_app_path = "D:/Apps/r_e_p_o_r_t.x_p_d_f.exe";
+    let mut fuzzy_entry = make_entry(
+        fuzzy_app_path,
+        "r_e_p_o_r_t.x_p_d_f.exe",
+        "D:/Apps",
+        "exe",
+        false,
+    );
+    fuzzy_entry.modified_ts = old_sec;
+    store.replace_launcher_apps(vec![crate::LauncherApp::File {
+        entry: fuzzy_entry,
+        activity_ts: old_sec,
+    }]);
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("D:/docs/report.pdf-archive/unrelated.exe"),
+        UsageStats {
+            open_count: 5_000,
+            last_opened_at_ms: Some(now),
+        },
+    );
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key(fuzzy_app_path),
+        UsageStats {
+            open_count: 1_000,
+            last_opened_at_ms: Some(now),
+        },
+    );
+    let (hits, _) = engine
+        .search_ranked_with_scores(
+            &store,
+            "report.pdf",
+            FileCategory::All,
+            10,
+            &context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    let titles: Vec<&str> = hits.iter().map(|(item, _)| item.title.as_str()).collect();
+    assert_eq!(titles.first(), Some(&"report.pdf"), "got {titles:?}");
+    let pos = |name: &str| titles.iter().position(|t| *t == name).unwrap();
+    assert!(pos("report.pdf") < pos("r_e_p_o_r_t.x_p_d_f.exe"));
+    assert!(pos("r_e_p_o_r_t.x_p_d_f.exe") < pos("unrelated.exe"));
+
+    // App name / pinyin priority: substring & pinyin apps outrank ordinary files.
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, "D:/work", false, false);
+    for (name, cat, modified) in [
+        (
+            "code-work-notes.txt",
+            FileCategory::Document,
+            now_sec - 30 * day_sec,
+        ),
+        (
+            "my-code-snippet.txt",
+            FileCategory::Document,
+            now_sec - 5 * day_sec,
+        ),
+        ("wx-notes.txt", FileCategory::Document, now_sec - 3_600),
+    ] {
+        store.insert_file(root, name, "txt", cat, 10, modified, false, false);
+    }
+    let mut vs_entry = make_entry(
+        "D:/Apps/Code.exe",
+        "Visual Studio Code",
+        "D:/Apps",
+        "exe",
+        false,
+    );
+    vs_entry.modified_ts = old_sec;
+    let mut wx_entry = make_entry("D:/Apps/Weixin.exe", "微信", "D:/Apps", "exe", false);
+    wx_entry.modified_ts = old_sec;
+    store.replace_launcher_apps(vec![
+        crate::LauncherApp::File {
+            entry: vs_entry,
+            activity_ts: old_sec,
+        },
+        crate::LauncherApp::File {
+            entry: wx_entry,
+            activity_ts: old_sec,
+        },
+    ]);
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("D:/Apps/Code.exe"),
+        UsageStats {
+            open_count: 8,
+            last_opened_at_ms: Some(now - DAY_MS / 2),
+        },
+    );
+    let (code_hits, _) = engine
+        .search_ranked_with_scores(
+            &store,
+            "code",
+            FileCategory::All,
+            10,
+            &context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    assert_eq!(code_hits[0].0.title, "Visual Studio Code");
+    assert_eq!(
+        code_hits
+            .iter()
+            .map(|(i, _)| i.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Visual Studio Code",
+            "code-work-notes.txt",
+            "my-code-snippet.txt"
+        ]
+    );
+    let (wx_hits, _) = engine
+        .search_ranked_with_scores(
+            &store,
+            "wx",
+            FileCategory::All,
+            10,
+            &context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    assert_eq!(wx_hits[0].0.title, "微信");
+
+    // Same base score app > file; within files MRU > fresh modified > old.
+    let mut store = IndexStore::new();
+    store.insert_dir(NO_PARENT, "D:/notes", false, false);
+    for (name, cat, created, modified) in [
+        (
+            "notes.txt",
+            FileCategory::Document,
+            old_sec,
+            now_sec - 3_600,
+        ),
+        ("notes-used.txt", FileCategory::Document, old_sec, old_sec),
+        (
+            "notes-recent.txt",
+            FileCategory::Document,
+            old_sec,
+            now_sec - 3_600,
+        ),
+        (
+            "notes-old.txt",
+            FileCategory::Document,
+            old_sec - 40 * day_sec,
+            old_sec - 40 * day_sec,
+        ),
+    ] {
+        let mut entry = make_entry(&format!("D:/notes/{name}"), name, "D:/notes", "txt", false);
+        entry.category = cat;
+        entry.modified_ts = modified;
+        store.upsert_entry_with_created(&entry, Some(created as u64));
+    }
+    let mut app_entry = make_entry("D:/notes/notes.exe", "notes.exe", "D:/notes", "exe", false);
+    app_entry.modified_ts = old_sec;
+    store.replace_launcher_apps(vec![crate::LauncherApp::File {
+        entry: app_entry,
+        activity_ts: old_sec,
+    }]);
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("D:/notes/notes-used.txt"),
+        UsageStats {
+            open_count: 20,
+            last_opened_at_ms: Some(now - DAY_MS),
+        },
+    );
+    let (hits, _) = engine
+        .search_ranked_with_scores(
+            &store,
+            "notes",
+            FileCategory::All,
+            10,
+            &context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    let titles: Vec<&str> = hits.iter().map(|(i, _)| i.title.as_str()).collect();
+    let pos = |name: &str| titles.iter().position(|t| *t == name).unwrap();
+    assert!(pos("notes.exe") < pos("notes.txt"), "got {titles:?}");
+    assert!(
+        pos("notes-used.txt") < pos("notes-recent.txt"),
+        "got {titles:?}"
+    );
+    assert!(
+        pos("notes-recent.txt") < pos("notes-old.txt"),
+        "got {titles:?}"
+    );
+
+    // Quick top-50 and paged results agree on both scores and order across page boundaries.
+    let mut store = IndexStore::new();
+    for i in 0..135 {
+        let dir = format!("D:/bulk/{i:04}");
+        let path = format!("{dir}/report-{i:04}.txt");
+        let mut entry = make_entry(&path, &format!("report-{i:04}.txt"), &dir, "txt", false);
+        entry.modified_ts = old_sec + i as i64;
+        store.upsert_entry(&entry);
+    }
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    for i in [3usize, 70, 132] {
+        let path = format!("d:/bulk/{i:04}/report-{i:04}.txt");
+        context.usage.insert(
+            path,
+            UsageStats {
+                open_count: 50,
+                last_opened_at_ms: Some(now - DAY_MS),
+            },
+        );
+    }
+    let req = RankedPageRequest {
+        query: "report".into(),
+        category: FileCategory::All,
+        page_size: 40,
+        context: std::sync::Arc::new(context.clone()),
+        session_id: 1,
+        cursor: None,
+    };
+    let paged = collect_ranked_pages(&engine, &store, &req, &generation);
+    let (quick, _) = engine
+        .search_ranked_with_scores(
+            &store,
+            "report",
+            FileCategory::All,
+            50,
+            &context,
+            &Default::default(),
+            &generation,
+            1,
+        )
+        .unwrap();
+    assert_eq!(paged.len(), 135);
+    assert_eq!(
+        paged[..50].iter().map(result_key).collect::<Vec<_>>(),
+        quick.iter().map(|(i, _)| result_key(i)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        paged[..50].iter().map(|i| i.score).collect::<Vec<_>>(),
+        quick.iter().map(|(_, s)| *s).collect::<Vec<_>>()
+    );
+    assert!(paged.windows(2).all(|w| w[0].score >= w[1].score));
+}
+
+#[test]
+fn empty_ranked_pages_five_bands_merge_and_category_filters() {
+    use crate::ranked_page::*;
+    use crate::ranking::{DAY_MS, RankingContext, UsageStats};
+
+    let now = 1_750_000_000_000;
+    let now_sec = now / 1000;
+    let day_sec = 86_400i64;
+    let day_ms = DAY_MS;
+    let old_sec = now_sec - 120 * day_sec;
+
+    let make_file = |dir: &str, name: &str, ext: &str, modified: i64, created: i64| {
+        let mut entry = make_entry(&format!("{dir}/{name}"), name, dir, ext, false);
+        entry.modified_ts = modified;
+        (entry, created)
+    };
+
+    let build_files_store = || {
+        let mut store = IndexStore::new();
+        store.insert_dir(NO_PARENT, "D:/docs", false, false);
+        for (name, modified, created) in [
+            ("created-new.txt", old_sec, now_sec - 2 * day_sec),
+            ("modified-new.txt", now_sec - 3 * day_sec, old_sec),
+            ("stale.txt", now_sec - 20 * day_sec, old_sec),
+            ("ancient.txt", now_sec - 90 * day_sec, old_sec),
+            ("used-doc-a.txt", now_sec - 60 * day_sec, old_sec),
+            ("used-doc-b.txt", now_sec - 50 * day_sec, old_sec),
+        ] {
+            let (entry, c) = make_file("D:/docs", name, "txt", modified, created);
+            store.upsert_entry_with_created(&entry, Some(c as u64));
+        }
+        for (name, modified, created) in [
+            ("used-indexed-app.exe", now_sec - 80 * day_sec, old_sec),
+            ("other-indexed-app.exe", now_sec - 50 * day_sec, old_sec),
+        ] {
+            let (entry, c) = make_file("D:/portable", name, "exe", modified, created);
+            store.upsert_entry_with_created(&entry, Some(c as u64));
+        }
+        store
+    };
+    let files_store = build_files_store();
+
+    let app_file = |name: &str, activity: i64, modified: i64| {
+        let mut entry = make_entry(&format!("D:/Apps/{name}"), name, "D:/Apps", "exe", false);
+        entry.modified_ts = modified;
+        crate::LauncherApp::File {
+            entry,
+            activity_ts: activity,
+        }
+    };
+    let apps = vec![
+        app_file("used-app-frequent.exe", 0, old_sec),
+        app_file("used-app-recent.exe", 0, old_sec),
+        app_file("reinstalled.exe", now_sec - 4 * day_sec, old_sec),
+        app_file("other-app.exe", 0, now_sec - 40 * day_sec),
+    ];
+    let mut apps_store = IndexStore::new();
+    apps_store.replace_launcher_apps(apps.clone());
+
+    let mut combined = build_files_store();
+    combined.replace_launcher_apps(apps);
+
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    let usage_entries = [
+        ("d:/apps/used-app-frequent.exe", 40u64, now - 2 * day_ms),
+        ("d:/apps/used-app-recent.exe", 2u64, now - day_ms / 2),
+        ("d:/portable/used-indexed-app.exe", 5u64, now - day_ms),
+        ("d:/docs/used-doc-a.txt", 3u64, now - 5 * day_ms),
+        ("d:/docs/used-doc-b.txt", 1u64, now - 10 * day_ms),
+    ];
+    for (key, open_count, last_opened_at_ms) in usage_entries {
+        context.usage.insert(
+            key.to_owned(),
+            UsageStats {
+                open_count,
+                last_opened_at_ms: Some(last_opened_at_ms),
+            },
+        );
+    }
+
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+    let base_req = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 5,
+        context: std::sync::Arc::new(context.clone()),
+        session_id: 7,
+        cursor: None,
+    };
+    let expected_all = [
+        "used-app-frequent.exe",
+        "used-app-recent.exe",
+        "used-indexed-app.exe",
+        "used-doc-a.txt",
+        "used-doc-b.txt",
+        "created-new.txt",
+        "modified-new.txt",
+        "reinstalled.exe",
+        "other-app.exe",
+        "other-indexed-app.exe",
+        "stale.txt",
+        "ancient.txt",
+    ];
+
+    let single_titles: Vec<String> =
+        collect_ranked_pages(&engine, &combined, &base_req, &generation)
+            .into_iter()
+            .map(|item| item.title)
+            .collect();
+    assert_eq!(single_titles, expected_all);
+
+    // Simulate indexd (files) + local apps_store merging and keyset cursors.
+    let mut merged_req = base_req.clone();
+    let mut merged_titles = Vec::new();
+    loop {
+        let p_files = engine
+            .search_ranked_page_in_store(
+                &files_store,
+                &merged_req,
+                &Default::default(),
+                &generation,
+                1,
+            )
+            .unwrap();
+        let p_apps = engine
+            .search_ranked_page_in_store(
+                &apps_store,
+                &merged_req,
+                &Default::default(),
+                &generation,
+                1,
+            )
+            .unwrap();
+        let merged = finish_ranked_page(
+            merge_ranked_candidates(vec![p_files, p_apps], merged_req.page_size),
+            &merged_req,
+            RankedPageRevision::default(),
+        );
+        assert_eq!(merged.counts.all, expected_all.len());
+        merged_titles.extend(merged.items.into_iter().map(|item| item.title));
+        merged_req.cursor = merged.next_cursor;
+        if merged_req.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        merged_titles.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected_all
+    );
+
+    // Category filter returns only that category in band order and keeps full counts.
+    for (category, expected) in [
+        (
+            FileCategory::App,
+            vec![
+                "used-app-frequent.exe",
+                "used-app-recent.exe",
+                "used-indexed-app.exe",
+                "reinstalled.exe",
+                "other-app.exe",
+                "other-indexed-app.exe",
+            ],
+        ),
+        (
+            FileCategory::Document,
+            vec![
+                "used-doc-a.txt",
+                "used-doc-b.txt",
+                "created-new.txt",
+                "modified-new.txt",
+                "stale.txt",
+                "ancient.txt",
+            ],
+        ),
+    ] {
+        let req = RankedPageRequest {
+            category,
+            page_size: 2,
+            ..base_req.clone()
+        };
+        let items = collect_ranked_pages(&engine, &combined, &req, &generation);
+        assert_eq!(
+            items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(items.iter().all(|i| {
+            i.file_entry
+                .as_ref()
+                .is_none_or(|entry| entry.category == category)
+        }));
+    }
+}
+
+#[test]
+fn empty_ranked_pages_cold_start_and_clock_skew_are_safe() {
+    use crate::ranked_page::*;
+    use crate::ranking::{DAY_MS, RankingContext, UsageStats};
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, "D:/cold", false, false);
+    store.insert_file(
+        root,
+        "newer-old.txt",
+        "txt",
+        FileCategory::Document,
+        1,
+        2_000,
+        false,
+        false,
+    );
+    store.insert_file(
+        root,
+        "older-old.txt",
+        "txt",
+        FileCategory::Document,
+        1,
+        1_000,
+        false,
+        false,
+    );
+    store.insert_file(
+        root,
+        "newer-app.exe",
+        "exe",
+        FileCategory::App,
+        1,
+        1_500,
+        false,
+        false,
+    );
+    let mut ctx = RankingContext::default(); // now_ms == 0
+    ctx.usage.insert(
+        crate::exclusion::normalize_dir_key("d:/cold/newer-old.txt"),
+        UsageStats {
+            open_count: 100,
+            last_opened_at_ms: Some(1_700_000_000_000),
+        },
+    );
+    let req = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 2,
+        context: std::sync::Arc::new(ctx),
+        session_id: 1,
+        cursor: None,
+    };
+    let items = collect_ranked_pages(&engine, &store, &req, &generation);
+    assert_eq!(
+        items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+        ["newer-app.exe", "newer-old.txt", "older-old.txt"]
+    );
+
+    // Clock skew: future last_opened clamped to now; negative timestamps ignored; extreme mtimes clamped.
+    let now = 1_750_000_000_000i64;
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, "D:/skew", false, false);
+    store.insert_file(
+        root,
+        "negative-history.txt",
+        "txt",
+        FileCategory::Document,
+        1,
+        now / 1000 - 40 * 86_400,
+        false,
+        false,
+    );
+    store.insert_file(
+        root,
+        "huge-mtime.exe",
+        "exe",
+        FileCategory::App,
+        1,
+        i64::MAX,
+        false,
+        false,
+    );
+    let mut context = RankingContext {
+        now_ms: now,
+        ..Default::default()
+    };
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("d:/skew/huge-mtime.exe"),
+        UsageStats {
+            open_count: 2,
+            last_opened_at_ms: Some(now + 5 * DAY_MS),
+        },
+    );
+    context.usage.insert(
+        crate::exclusion::normalize_dir_key("d:/skew/negative-history.txt"),
+        UsageStats {
+            open_count: 10,
+            last_opened_at_ms: Some(-100),
+        },
+    );
+    let req = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 10,
+        context: std::sync::Arc::new(context),
+        session_id: 1,
+        cursor: None,
+    };
+    let items = collect_ranked_pages(&engine, &store, &req, &generation);
+    assert_eq!(items.len(), 2);
+    // huge-mtime.exe was opened (future timestamp clamped to now) so sits in USED_APP band.
+    assert_eq!(items[0].title, "huge-mtime.exe");
+    assert_eq!(items[1].title, "negative-history.txt");
 }
 
 #[test]

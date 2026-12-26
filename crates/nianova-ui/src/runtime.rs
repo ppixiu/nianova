@@ -16,7 +16,8 @@ use gpui_kit::{
 use nianova_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
     CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus, ExtensionManager,
-    MAX_FONT_SIZE, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding,
+    MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE,
+    MIN_UI_SCALE_PERCENT, RootVolumeBinding,
     ThemeId,
 };
 use nianova_ext_sdk::{
@@ -1511,6 +1512,24 @@ impl UiController {
             return Err(err);
         }
         self.services.events.publish(&CoreEvent::SettingsChanged);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    /// Persists the hidden-window search auto-clear delay (`None` disables auto-clear).
+    pub fn set_search_auto_clear(&self, secs: Option<u32>, cx: &mut App) -> Result<()> {
+        let clamped = secs.map(|s| s.min(MAX_SEARCH_AUTO_CLEAR_SECS));
+        self.persist_settings(|s| s.search_auto_clear_secs = clamped)?;
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+        if let Some((win_handle, view)) = self.inner.borrow().search_window.clone() {
+            let _ = win_handle.update(cx, |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    if !this.is_visible() {
+                        this.reschedule_hidden_auto_clear(cx);
+                    }
+                });
+            });
+        }
         cx.refresh_windows();
         Ok(())
     }

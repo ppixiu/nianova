@@ -102,6 +102,28 @@ pub(crate) fn compute_result_row_height(font_size_px: f32) -> f32 {
     (RESULT_ROW_HEIGHT * (font_size_px / 14.0).max(1.0)).round()
 }
 
+pub(crate) fn effective_category(mode: SearchMode, full_category: FileCategory) -> FileCategory {
+    match mode {
+        SearchMode::Quick => FileCategory::All,
+        SearchMode::Full => full_category,
+    }
+}
+
+pub(crate) fn should_auto_clear_query(
+    hidden_elapsed: Option<Duration>,
+    configured_secs: Option<u32>,
+    has_state_to_clear: bool,
+) -> bool {
+    if !has_state_to_clear {
+        return false;
+    }
+    match (hidden_elapsed, configured_secs) {
+        (Some(_), Some(0)) => true,
+        (Some(elapsed), Some(secs)) => elapsed >= Duration::from_secs(u64::from(secs)),
+        _ => false,
+    }
+}
+
 pub(crate) fn should_extract_shell_icon(entry: &FileEntry) -> bool {
     if entry.is_dir {
         return false;
@@ -114,7 +136,22 @@ pub(crate) fn should_extract_shell_icon(entry: &FileEntry) -> bool {
         .trim()
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "exe" | "lnk" | "url" | "msi")
+    matches!(
+        ext.as_str(),
+        "exe" | "lnk" | "url" | "msi" | "cpl" | "msc" | "appref-ms"
+    )
+}
+
+pub(crate) fn shell_app_aumid_from_item(
+    item: &nianova_ext_sdk::SearchResultItem,
+) -> Option<&str> {
+    if item.file_entry.is_some() || item.command_id.is_some() {
+        return None;
+    }
+    item.id
+        .strip_prefix("shell-app:")
+        .map(str::trim)
+        .filter(|aumid| !aumid.is_empty())
 }
 
 /// Groups resolved context actions by owning plugin while preserving encounter order.
@@ -324,6 +361,10 @@ pub struct SearchView {
     visible: bool,
     shown_at: Instant,
     scan_poll_scheduled: bool,
+    window_handle: AnyWindowHandle,
+    hidden_at: Option<Instant>,
+    auto_clear_gen: u64,
+    suppress_input_change_search: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -398,6 +439,10 @@ impl SearchView {
 
         let input_sub = cx.subscribe_in(&input_state, window, |this, entity, ev, _, cx| match ev {
             InputEvent::Change => {
+                if this.suppress_input_change_search {
+                    this.query_text = entity.read(cx).value().to_string();
+                    return;
+                }
                 this.query_text = entity.read(cx).value().to_string();
                 this.rename_target = None;
                 this.status_message = None;
@@ -488,6 +533,10 @@ impl SearchView {
             visible: true,
             shown_at,
             scan_poll_scheduled: false,
+            window_handle: window.window_handle(),
+            hidden_at: None,
+            auto_clear_gen: 0,
+            suppress_input_change_search: false,
             _subscriptions: vec![input_sub, rename_sub, activation_sub],
         };
         cx.on_release(|this, cx| {
@@ -515,6 +564,22 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.auto_clear_gen = self.auto_clear_gen.wrapping_add(1);
+        let hidden_elapsed = self.hidden_at.take().map(|t| t.elapsed());
+        let configured_secs = self
+            .controller
+            .services()
+            .settings
+            .read()
+            .search_auto_clear_secs;
+        if should_auto_clear_query(
+            hidden_elapsed,
+            configured_secs,
+            self.has_clearable_search_state(),
+        ) || (self.query_text.is_empty() && !self.input_state.read(cx).value().is_empty())
+        {
+            self.clear_search_state(window, cx);
+        }
         let t0 = Instant::now();
         self.visible = true;
         self.shown_at = t0;
@@ -581,6 +646,7 @@ impl SearchView {
 
     pub fn hide(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.visible = false;
+        self.hidden_at = Some(Instant::now());
         self.browse = FullSearchSession::default();
         self.controller.services().index_engine.next_query_gen();
         self.invalidate_preview(cx);
@@ -600,6 +666,83 @@ impl SearchView {
             .detach();
         }
         tracing::debug!(reason, "SearchWindow hidden (kept warm)");
+        self.reschedule_hidden_auto_clear(cx);
+    }
+
+    fn has_clearable_search_state(&self) -> bool {
+        !self.query_text.is_empty() || self.selected_category != FileCategory::All
+    }
+
+    fn clear_search_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_text.clear();
+        self.selected_category = FileCategory::All;
+        self.selected_idx = 0;
+        self.hovered_idx = None;
+        self.rename_target = None;
+        self.browse = FullSearchSession::default();
+        self.results.clear();
+        self.result_item_sizes = Rc::new(Vec::new());
+        self.result_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.suppress_input_change_search = true;
+        self.input_state
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.suppress_input_change_search = false;
+    }
+
+    pub fn reschedule_hidden_auto_clear(&mut self, cx: &mut Context<Self>) {
+        self.auto_clear_gen = self.auto_clear_gen.wrapping_add(1);
+        if self.visible || self.hidden_at.is_none() {
+            return;
+        }
+        let hidden_at = self.hidden_at.unwrap();
+        let configured = self
+            .controller
+            .services()
+            .settings
+            .read()
+            .search_auto_clear_secs;
+        if let Some(secs) = configured
+            && self.has_clearable_search_state()
+        {
+            let remaining = Duration::from_secs(u64::from(secs))
+                .saturating_sub(hidden_at.elapsed());
+            let my_gen = self.auto_clear_gen;
+            let win_handle = self.window_handle;
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                if !remaining.is_zero() {
+                    cx.background_executor().timer(remaining).await;
+                }
+                let should_clear = weak
+                    .read_with(cx, |this, _| {
+                        !this.visible
+                            && this.auto_clear_gen == my_gen
+                            && should_auto_clear_query(
+                                this.hidden_at.map(|t| t.elapsed()),
+                                this.controller
+                                    .services()
+                                    .settings
+                                    .read()
+                                    .search_auto_clear_secs,
+                                this.has_clearable_search_state(),
+                            )
+                    })
+                    .unwrap_or(false);
+                if !should_clear {
+                    return;
+                }
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if !this.visible && this.auto_clear_gen == my_gen {
+                            this.clear_search_state(window, cx);
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
     }
 
     fn invalidate_preview(&mut self, cx: &mut App) {
@@ -835,7 +978,7 @@ impl SearchView {
         self.hovered_idx = None;
 
         let query = self.query_text.clone();
-        let category = self.selected_category;
+        let category = effective_category(self.mode, self.selected_category);
         let limit = QUICK_RESULT_LIMIT;
         let providers = services.ext_manager.read().search_providers();
         self.preview_active = read_preview_active(&services);
@@ -980,7 +1123,7 @@ impl SearchView {
             self.preview_active = read_preview_active(&services);
         }
         let session_id = self.browse.session_id;
-        let category = self.selected_category;
+        let category = effective_category(self.mode, self.selected_category);
         let query = self.query_text.trim().to_owned();
         let context = self.browse.context.clone();
         let storage = services.storage.clone();
@@ -1943,6 +2086,41 @@ impl SearchView {
         .detach();
     }
 
+    fn queue_shell_app_icon_fetch(
+        &mut self,
+        cache_key: String,
+        aumid: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_icon_inflight.len() >= 16
+            || self.app_icon_cache.contains_key(&cache_key)
+            || !self.app_icon_inflight.insert(cache_key.clone())
+        {
+            return;
+        }
+        let thumbnails = Arc::clone(&self.controller.services().thumbnails);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let bg = cx.background_executor().spawn(async move {
+                thumbnails.shell_app_icon_png(&aumid, APP_ICON_SIZE_PX)
+            });
+            let loaded = match bg.await {
+                Ok(Some(bytes)) if !bytes.is_empty() => Some(image_source_from_png_bytes(&bytes)),
+                Ok(_) => None,
+                Err(err) => {
+                    tracing::debug!(error = %err, "failed to extract shell app icon");
+                    None
+                }
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.app_icon_inflight.remove(&cache_key);
+                this.insert_app_icon_cache(cache_key, loaded, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_result_row(
         &mut self,
         idx: usize,
@@ -1992,6 +2170,23 @@ impl SearchView {
                 &entry.extension,
                 entry.is_dir,
                 is_app,
+                image_src,
+                tile_px,
+                cx,
+            )
+        } else if let Some(aumid) = shell_app_aumid_from_item(&item) {
+            let image_src = match self.app_icon_cache.get(&item.id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    self.queue_shell_app_icon_fetch(item.id.clone(), aumid.to_owned(), cx);
+                    None
+                }
+            };
+            file_icon_tile(
+                ("result-icon", idx),
+                "",
+                false,
+                true,
                 image_src,
                 tile_px,
                 cx,

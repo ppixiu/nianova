@@ -14,7 +14,9 @@ use rayon::prelude::*;
 
 use crate::arena::{CategoryCounts, FLAG_HAS_CJK, FLAG_IS_DIR, IndexStore, NO_PARENT, has_cjk};
 use crate::exclusion::normalize_dir_key;
-use crate::ranking::{RankingContext, context_bonus, rank_score};
+use crate::ranking::{
+    RankingContext, app_priority_bonus, frequency_bonus, opened_bonus, rank_score, recency_bonus,
+};
 
 const SCORE_EXACT_NAME: i64 = 10_000;
 const SCORE_EXACT_STEM: i64 = 9_500;
@@ -23,8 +25,8 @@ const SCORE_PINYIN_EXACT_START: i64 = 8_300;
 const SCORE_PINYIN_START: i64 = 8_000;
 const SCORE_PINYIN_FULL: i64 = 7_200;
 const SCORE_SUBSTRING_NAME: i64 = 6_500;
-const SCORE_PINYIN_PARTIAL: i64 = 6_000;
-const SCORE_FUZZY_BASE: i64 = 2_000;
+pub(crate) const SCORE_PINYIN_PARTIAL: i64 = 6_000;
+pub(crate) const SCORE_FUZZY_BASE: i64 = 2_000;
 const SCORE_PATH_MATCH: i64 = 1_000;
 const APP_BONUS: i64 = 150;
 
@@ -329,8 +331,9 @@ impl SearchEngine {
             .iter()
             .map(|(path, stats)| {
                 (
-                    path.clone(),
-                    context_bonus(false, Some(stats), None, context.now_ms),
+                    normalize_dir_key(path),
+                    frequency_bonus(stats.open_count)
+                        + opened_bonus(stats.last_opened_at_ms, context.now_ms),
                 )
             })
             .collect();
@@ -509,7 +512,13 @@ impl SearchEngine {
                         final_score = if let Some(now) = now_ms {
                             rank_score(
                                 final_score,
-                                boost + context_bonus(is_app, None, store.created_ts(idx), now),
+                                boost
+                                    + app_priority_bonus(is_app, final_score)
+                                    + recency_bonus(
+                                        store.created_ts(idx),
+                                        Some(node.modified_ts),
+                                        now,
+                                    ),
                             )
                         } else {
                             final_score.saturating_add(boost).saturating_add(if is_app {
@@ -591,8 +600,13 @@ impl SearchEngine {
                 continue;
             };
             let boost = lookup_boost(mru_boost, &boost_norm, &app.key());
-            final_score = if now_ms.is_some() {
-                rank_score(final_score, boost + 100)
+            final_score = if let Some(now) = now_ms {
+                rank_score(
+                    final_score,
+                    boost
+                        + app_priority_bonus(true, final_score)
+                        + recency_bonus(None, Some(app.activity_ts().max(app.modified_ts())), now),
+                )
             } else {
                 final_score.saturating_add(APP_BONUS).saturating_add(boost)
             };

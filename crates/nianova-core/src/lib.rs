@@ -15,9 +15,9 @@ pub use events::{CoreEvent, EventBus, SubscriptionId};
 pub use host::{ExtensionManager, ExtensionStatus};
 pub use hotkeys::{HotkeyBinding, HotkeyManager};
 pub use settings::{
-    AppSettings, DEFAULT_FONT_SIZE, DEFAULT_UI_SCALE_PERCENT, ExclusionRuleSetting, MAX_FONT_SIZE,
-    MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding, ThemeId,
-    UpdateSettings,
+    AppSettings, DEFAULT_FONT_SIZE, DEFAULT_SEARCH_AUTO_CLEAR_SECS, DEFAULT_UI_SCALE_PERCENT,
+    ExclusionRuleSetting, MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT,
+    MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding, ThemeId, UpdateSettings,
 };
 
 #[cfg(test)]

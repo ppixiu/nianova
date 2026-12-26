@@ -223,30 +223,44 @@ pub(crate) fn empty_ranked_page(
     catalog_paths: &HashSet<String>,
     cancelled: &impl Fn() -> bool,
 ) -> Option<RankedPageCandidates> {
-    // Use the existing 30-day window for both recently used apps and recent file activity.
-    const RECENT_MS: i64 = 30 * DAY_MS;
-    // Reserve a separate score range above all possible file timestamps.
-    const USED_APP_BASE: i64 = 1 << 60;
+    const USED_WINDOW_MS: i64 = 30 * DAY_MS;
+    const RECENT_WINDOW_SEC: i64 = 14 * 86_400;
+    // Larger than USED_WINDOW_MS so usage weight dominates the open-time tiebreak.
+    const OPENED_SCORE_SCALE: i64 = 1i64 << 32;
+    // Every intra-band offset stays far below the 1<<56 band stride.
+    const MAX_TS_OFFSET: i64 = 1i64 << 50;
+
+    const BAND_USED_APP: i64 = 4i64 << 56;
+    const BAND_USED_FILE: i64 = 3i64 << 56;
+    const BAND_RECENT: i64 = 2i64 << 56;
+    const BAND_OTHER_APP: i64 = 1i64 << 56;
+    const BAND_OLD_FILE: i64 = 0;
+
     let now = request.context.now_ms.max(0);
-    let opened_since = now.saturating_sub(RECENT_MS);
-    let recent_since = opened_since / 1000;
-    let latest_timestamp = if now > 0 {
-        now / 1000
+    let now_sec = now / 1000;
+    let ts_cap = if now > 0 {
+        now_sec.min(MAX_TS_OFFSET)
     } else {
-        USED_APP_BASE - 1
+        MAX_TS_OFFSET
     };
+    let opened_since = now.saturating_sub(USED_WINDOW_MS);
+    let recent_since_sec = now_sec.saturating_sub(RECENT_WINDOW_SEC);
     let usage: HashMap<_, _> = request
         .context
         .usage
         .iter()
         .filter_map(|(path, stats)| {
-            let opened = stats.last_opened_at_ms?.min(now);
-            if stats.open_count == 0 || opened <= 0 || opened < opened_since {
+            if now == 0 || stats.open_count == 0 {
                 return None;
             }
-            let bonus = frequency_bonus(stats.open_count) + opened_bonus(Some(opened), now);
-            let score = USED_APP_BASE + bonus * (RECENT_MS + 1) + (opened - opened_since);
-            Some((path.clone(), score))
+            let opened = stats.last_opened_at_ms?.min(now).max(0);
+            if opened <= 0 || opened < opened_since {
+                return None;
+            }
+            let weight = frequency_bonus(stats.open_count) + opened_bonus(Some(opened), now);
+            let offset =
+                weight * OPENED_SCORE_SCALE + (opened - opened_since).clamp(0, USED_WINDOW_MS);
+            Some((normalize_dir_key(path), offset))
         })
         .collect();
     let file_usage = indexed_boosts(store, &usage);
@@ -258,15 +272,6 @@ pub(crate) fn empty_ranked_page(
         .cursor
         .as_ref()
         .map(|cursor| (Reverse(cursor.last_score), cursor.last_key.as_str()));
-    let recent_score = |modified: i64, activity: i64| {
-        let recent = activity.clamp(0, latest_timestamp);
-        let modified = modified.clamp(0, latest_timestamp);
-        if now > 0 && recent > 0 && recent >= recent_since {
-            modified.max(recent)
-        } else {
-            modified
-        }
-    };
     let mut consider = |score: i64, row: Candidate, key: &dyn Fn() -> String| {
         if heap.len() > limit && heap.peek().is_some_and(|last| score < last.score) {
             return;
@@ -292,17 +297,30 @@ pub(crate) fn empty_ranked_page(
         {
             continue;
         }
-        let activity = store
-            .created_ts(idx)
-            .and_then(|ts| i64::try_from(ts).ok())
-            .unwrap_or_default();
-        let score = if file.category == FileCategory::App {
-            file_usage
-                .get(&idx)
-                .copied()
-                .unwrap_or_else(|| recent_score(file.modified_ts, activity))
+        let is_app = file.category == FileCategory::App;
+        let created_sec = store.created_ts(idx).and_then(|ts| i64::try_from(ts).ok());
+        let latest_sec = created_sec
+            .unwrap_or(0)
+            .max(file.modified_ts.max(0))
+            .min(ts_cap)
+            .clamp(0, MAX_TS_OFFSET);
+        let score = if let Some(offset) = file_usage.get(&idx).copied() {
+            (if is_app {
+                BAND_USED_APP
+            } else {
+                BAND_USED_FILE
+            }) + offset
+        } else if now > 0 && latest_sec > 0 && latest_sec >= recent_since_sec {
+            let created_offset = if created_sec.is_some_and(|ts| ts >= recent_since_sec) {
+                3_600
+            } else {
+                0
+            };
+            BAND_RECENT + latest_sec + created_offset
+        } else if is_app {
+            BAND_OTHER_APP + latest_sec
         } else {
-            recent_score(file.modified_ts, activity)
+            BAND_OLD_FILE + file.modified_ts.clamp(0, MAX_TS_OFFSET)
         };
         consider(score, Candidate::File(0, idx), &|| {
             normalize_dir_key(
@@ -319,10 +337,22 @@ pub(crate) fn empty_ranked_page(
             continue;
         }
         let key = app.key();
-        let score = usage
-            .get(&key)
-            .copied()
-            .unwrap_or_else(|| recent_score(app.modified_ts(), app.activity_ts()));
+        let activity_sec = app
+            .activity_ts()
+            .max(app.modified_ts())
+            .clamp(0, ts_cap)
+            .clamp(0, MAX_TS_OFFSET);
+        let score = if let Some(offset) = usage.get(&key).copied() {
+            (if app.category() == FileCategory::App {
+                BAND_USED_APP
+            } else {
+                BAND_USED_FILE
+            }) + offset
+        } else if now > 0 && activity_sec > 0 && activity_sec >= recent_since_sec {
+            BAND_RECENT + activity_sec
+        } else {
+            BAND_OTHER_APP + activity_sec
+        };
         consider(score, Candidate::App(0, idx), &|| key.clone());
     }
     if cancelled() {

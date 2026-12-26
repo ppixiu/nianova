@@ -355,6 +355,12 @@ pub trait ThumbnailProvider: Send + Sync {
     fn file_icon_png(&self, _path: &Path, _size_px: u32) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+
+    /// Extracts the OS shell icon for a platform application identifier (e.g. Windows AUMID)
+    /// as PNG bytes capped at `size_px`, or `Ok(None)` if unavailable.
+    fn shell_app_icon_png(&self, _aumid: &str, _size_px: u32) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// Cross-platform clipboard content representation.

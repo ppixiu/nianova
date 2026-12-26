@@ -297,6 +297,17 @@ fn thumbnail_cache_key(path: &Path, size_bytes: u64, modified_ts: u128, size_px:
     format!("{h1:016x}-{h2:016x}.png")
 }
 
+fn shell_app_icon_cache_key(aumid: &str, size_px: u32) -> String {
+    let normalized = aumid.trim().to_ascii_lowercase();
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0xaf63_dc4c_8601_ec8cu64;
+    for chunk in [normalized.as_bytes(), &[0], &size_px.to_le_bytes()] {
+        h1 = fnv1a_64_update(h1, chunk);
+        h2 = fnv1a_64_update(h2.rotate_left(13) ^ 0x9e37_79b9_7f4a_7c15, chunk);
+    }
+    format!("shell-app-{h1:016x}-{h2:016x}.png")
+}
+
 struct CachingHostThumbnailProvider {
     inner: PlatformThumbnails,
     cache: Option<Arc<dyn BlobStore>>,
@@ -305,7 +316,10 @@ struct CachingHostThumbnailProvider {
 
 impl CachingHostThumbnailProvider {
     fn metadata_cache_key(path: &Path, size_px: u32) -> Option<String> {
-        fs::metadata(path).ok().and_then(|meta| {
+        fs::metadata(path)
+            .or_else(|_| fs::symlink_metadata(path))
+            .ok()
+            .and_then(|meta| {
             meta.is_file().then(|| {
                 let modified_ts = meta
                     .modified()
@@ -386,6 +400,32 @@ impl ThumbnailProvider for CachingHostThumbnailProvider {
         }
 
         let generated = self.inner.file_icon_png(path, size_px)?;
+        Self::store_cached_png(
+            self.app_icon_cache.as_ref(),
+            cache_key.as_deref(),
+            generated.as_deref(),
+        );
+        Ok(generated)
+    }
+
+    fn shell_app_icon_png(
+        &self,
+        aumid: &str,
+        size_px: u32,
+    ) -> nianova_ext_sdk::Result<Option<Vec<u8>>> {
+        let trimmed = aumid.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let cache_key = Some(shell_app_icon_cache_key(trimmed, size_px));
+        if let Some(cached) = Self::cached_png(
+            self.app_icon_cache.as_ref(),
+            APP_ICON_CACHE_NAMESPACE,
+            cache_key.as_deref(),
+        ) {
+            return Ok(Some(cached));
+        }
+        let generated = self.inner.shell_app_icon_png(trimmed, size_px)?;
         Self::store_cached_png(
             self.app_icon_cache.as_ref(),
             cache_key.as_deref(),

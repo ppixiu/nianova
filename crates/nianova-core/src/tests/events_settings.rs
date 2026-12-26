@@ -188,3 +188,28 @@ fn discovery_legacy_scope_preserves_user_settings() {
             .is_none()
     );
 }
+
+#[test]
+fn search_auto_clear_secs_serde_defaults_and_round_trip() {
+    let legacy: AppSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+    assert_eq!(legacy.search_auto_clear_secs, Some(60));
+    assert_eq!(AppSettings::default().search_auto_clear_secs, Some(60));
+
+    let explicit_null: AppSettings =
+        serde_json::from_str(r#"{"search_auto_clear_secs":null}"#).unwrap();
+    assert_eq!(explicit_null.search_auto_clear_secs, None);
+
+    for secs in [0u32, 300] {
+        let mut settings = AppSettings {
+            search_auto_clear_secs: Some(secs),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.search_auto_clear_secs, Some(secs));
+        settings.search_auto_clear_secs = None;
+        let null_json = serde_json::to_string(&settings).unwrap();
+        let null_back: AppSettings = serde_json::from_str(&null_json).unwrap();
+        assert_eq!(null_back.search_auto_clear_secs, None);
+    }
+}

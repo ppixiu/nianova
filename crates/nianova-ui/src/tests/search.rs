@@ -2,6 +2,88 @@ use crate::*;
 use nianova_ext_sdk::FileCategory;
 
 #[test]
+fn effective_category_respects_quick_mode_and_preserves_full_mode() {
+    use runtime::SearchMode;
+    use search_window::effective_category;
+
+    for category in [
+        FileCategory::All,
+        FileCategory::App,
+        FileCategory::Document,
+        FileCategory::Code,
+        FileCategory::Image,
+        FileCategory::Other,
+    ] {
+        assert_eq!(
+            effective_category(SearchMode::Quick, category),
+            FileCategory::All
+        );
+        assert_eq!(effective_category(SearchMode::Full, category), category);
+    }
+}
+
+#[test]
+fn should_auto_clear_query_handles_boundaries() {
+    use search_window::should_auto_clear_query;
+    use std::time::Duration;
+
+    assert!(!should_auto_clear_query(None, None, false));
+    assert!(!should_auto_clear_query(
+        Some(Duration::from_secs(100)),
+        Some(0),
+        false
+    ));
+    assert!(!should_auto_clear_query(None, Some(0), true));
+    assert!(!should_auto_clear_query(
+        None,
+        Some(60),
+        true
+    ));
+    assert!(!should_auto_clear_query(
+        Some(Duration::from_secs(3600)),
+        None,
+        true
+    ));
+    assert!(should_auto_clear_query(
+        Some(Duration::ZERO),
+        Some(0),
+        true
+    ));
+    assert!(should_auto_clear_query(
+        Some(Duration::from_millis(1)),
+        Some(0),
+        true
+    ));
+    assert!(!should_auto_clear_query(
+        Some(Duration::from_millis(59_999)),
+        Some(60),
+        true
+    ));
+    assert!(should_auto_clear_query(
+        Some(Duration::from_secs(60)),
+        Some(60),
+        true
+    ));
+    assert!(should_auto_clear_query(
+        Some(Duration::from_secs(61)),
+        Some(60),
+        true
+    ));
+}
+
+#[test]
+fn parse_auto_clear_secs_validates_range_and_format() {
+    use settings_window::parse_auto_clear_secs;
+
+    assert_eq!(parse_auto_clear_secs("0"), Ok(0));
+    assert_eq!(parse_auto_clear_secs(" 60 "), Ok(60));
+    assert_eq!(parse_auto_clear_secs("86400"), Ok(86400));
+    for invalid in ["", "   ", "-1", "86401", "abc", "1.5", "4294967296"] {
+        assert!(parse_auto_clear_secs(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
 fn compute_result_row_height_scales_monotonically_with_floor() {
     use search_window::compute_result_row_height;
 
@@ -196,6 +278,21 @@ fn should_extract_shell_icon_matches_apps_and_executables_only() {
         FileCategory::Archive,
         false
     )));
+    assert!(should_extract_shell_icon(&make(
+        "cpl",
+        FileCategory::Other,
+        false
+    )));
+    assert!(should_extract_shell_icon(&make(
+        "msc",
+        FileCategory::Other,
+        false
+    )));
+    assert!(should_extract_shell_icon(&make(
+        "appref-ms",
+        FileCategory::Other,
+        false
+    )));
     assert!(!should_extract_shell_icon(&make(
         "exe",
         FileCategory::App,
@@ -216,6 +313,68 @@ fn should_extract_shell_icon_matches_apps_and_executables_only() {
         FileCategory::Image,
         false
     )));
+}
+
+#[test]
+fn shell_app_aumid_from_item_matches_only_shell_launcher_rows() {
+    use nianova_ext_sdk::{FileEntry, SearchResultItem};
+    use search_window::shell_app_aumid_from_item;
+
+    let entry = FileEntry {
+        id: 1,
+        name: "sample.exe".into(),
+        path: r"C:\sample.exe".into(),
+        parent_dir: r"C:\".into(),
+        extension: "exe".into(),
+        category: FileCategory::App,
+        size_bytes: 0,
+        modified_ts: 0,
+        is_dir: false,
+        is_hidden: false,
+        is_system: false,
+    };
+    let make = |id: &str, file_entry: Option<FileEntry>, command_id: Option<&str>| SearchResultItem {
+        id: id.into(),
+        title: String::new(),
+        subtitle: String::new(),
+        kind_label: String::new(),
+        icon_key: None,
+        file_entry,
+        command_id: command_id.map(str::to_owned),
+        payload: None,
+        score: 0,
+        is_top_row: false,
+        source_name: String::new(),
+    };
+
+    assert_eq!(
+        shell_app_aumid_from_item(&make("shell-app: Microsoft.WindowsCalculator_8wekyb3d8bbwe!App ", None, None)),
+        Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("shell-app:   ", None, None)),
+        None
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("shell-app:", None, None)),
+        None
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("shell-app:Calc!App", Some(entry), None)),
+        None
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("shell-app:Calc!App", None, Some("cmd.open"))),
+        None
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("provider:shell-app:Calc", None, None)),
+        None
+    );
+    assert_eq!(
+        shell_app_aumid_from_item(&make("file:shell-app:Calc", None, None)),
+        None
+    );
 }
 
 #[cfg(windows)]
