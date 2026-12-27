@@ -19,7 +19,6 @@ const THEME_DARK_JSON: &str = include_str!("../../../assets/themes/dark.json");
 const THEME_LIGHT_JSON: &str = include_str!("../../../assets/themes/light.json");
 
 static ICON_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
-static MASCOT_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 static THEME_PREVIEW_COLORS: [OnceLock<(Hsla, Hsla, Hsla)>; 6] = [
     OnceLock::new(),
     OnceLock::new(),
@@ -72,15 +71,12 @@ pub fn nianova_icon_source() -> ImageSource {
     ImageSource::Image(Arc::clone(img))
 }
 
-/// Returns a cached GPUI [`ImageSource`] for the static mascot image.
+/// Builds a fresh GPUI [`ImageSource`] for the mascot image on demand.
+///
+/// Callers own the returned handle and should pair `claim_image` / `release_image`
+/// so decoded bitmaps do not stay pinned in GPUI's asset cache after their window closes.
 pub fn nianova_mascot_source() -> ImageSource {
-    let img = MASCOT_IMAGE.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            NIANOVA_MASCOT_PNG.to_vec(),
-        ))
-    });
-    ImageSource::Image(Arc::clone(img))
+    image_source_from_png_bytes(NIANOVA_MASCOT_PNG)
 }
 
 /// Returns the embedded standalone `ThemeConfig` JSON text for `theme_id`.

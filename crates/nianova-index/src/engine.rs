@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -22,8 +23,8 @@ use crate::exclusion::{
 use crate::root_delta::{RootChangeOutcome, ScanRegion, plan_root_change};
 use crate::search::SearchEngine;
 use crate::snapshot::{
-    DecodeOutcome, SnapshotLoadStatus, decode_snapshot, encode_snapshot, exclusion_config_hash,
-    normalize_root_set,
+    SnapshotLoadStatus, exclusion_config_hash, normalize_root_set, read_snapshot_stream,
+    write_snapshot_stream,
 };
 
 #[cfg(windows)]
@@ -95,9 +96,28 @@ enum PathSyncPlan {
     Noop,
 }
 
+/// Bounded, shared rayon pool for directory traversal and parallel search so high-core
+/// machines do not spawn excessive threads and per-thread matcher buffers.
+pub(crate) static INDEX_RAYON_POOL: std::sync::LazyLock<rayon::ThreadPool> =
+    std::sync::LazyLock::new(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("nianova-index-pool-{idx}"))
+            .build()
+            .expect("failed to build shared index rayon thread pool")
+    });
+
+const SCAN_BATCH_MAX_DIRS: usize = 256;
+const SCAN_BATCH_MAX_FILES: usize = 4096;
+const SCAN_BATCH_CHANNEL_CAP: usize = 64;
+
 /// Scans `roots` in parallel using `rayon::scope` + `std::fs::read_dir` into `store`.
 ///
 /// Excluded directories are pruned immediately without descending into their subtrees.
+/// Entries are streamed in bounded batches to avoid buffering the whole volume in memory.
 pub fn sync_scan_into_store(roots: &[PathBuf], matcher: &ExclusionMatcher, store: &mut IndexStore) {
     for root in dedup_roots(roots.to_vec()) {
         store.add_explicit_root(&root);
@@ -105,7 +125,7 @@ pub fn sync_scan_into_store(roots: &[PathBuf], matcher: &ExclusionMatcher, store
     let dummy_stop = AtomicBool::new(false);
     let dummy_paused = AtomicBool::new(false);
     let dummy_gen = AtomicU64::new(0);
-    let scanned = parallel_walk(
+    stream_walk_into(
         roots,
         matcher,
         &dummy_stop,
@@ -113,8 +133,14 @@ pub fn sync_scan_into_store(roots: &[PathBuf], matcher: &ExclusionMatcher, store
         &dummy_gen,
         0,
         None,
+        &HashSet::new(),
+        None,
+        |batch| {
+            merge_scanned_dirs(store, batch);
+            true
+        },
     );
-    insert_scanned_dirs(store, scanned);
+    store.shrink_to_fit();
 }
 
 /// Fallback directory indexing engine with live filesystem watching and incremental rule diffs.
@@ -227,28 +253,24 @@ impl FallbackIndexEngine {
     }
 
     fn capture_snapshot(&self) -> Result<(u64, Option<Vec<u8>>)> {
-        let (generation, saved_at_ts, roots, hash, snapshot, volume_keys) = {
-            let store = self.store.read();
-            let generation = self.data_gen.load(Ordering::Acquire);
-            let roots = self.roots.read().clone();
-            // A relaxed rule may allow entries absent from this generation. Never
-            // publish a partial index with the new configuration's fingerprint.
-            if self.pending_rescan.load(Ordering::Acquire) || roots.is_empty() || store.is_empty() {
-                return Ok((generation, None));
-            }
-            (
-                generation,
-                self.last_updated_ts.load(Ordering::Acquire),
-                roots,
-                exclusion_config_hash(&self.config.read()),
-                store.export_snapshot()?,
-                self.snapshot_volume_keys.read().clone(),
-            )
-        };
-        Ok((
-            generation,
-            encode_snapshot(saved_at_ts, &roots, hash, snapshot, volume_keys)?,
-        ))
+        let store = self.store.read();
+        let generation = self.data_gen.load(Ordering::Acquire);
+        let roots = self.roots.read().clone();
+        // A relaxed rule may allow entries absent from this generation. Never
+        // publish a partial index with the new configuration's fingerprint.
+        if self.pending_rescan.load(Ordering::Acquire) || roots.is_empty() || store.is_empty() {
+            return Ok((generation, None));
+        }
+        let mut out = Vec::new();
+        let wrote = write_snapshot_stream(
+            &mut out,
+            &store,
+            self.last_updated_ts.load(Ordering::Acquire),
+            &roots,
+            exclusion_config_hash(&self.config.read()),
+            &self.snapshot_volume_keys.read(),
+        )?;
+        Ok((generation, if wrote { Some(out) } else { None }))
     }
 
     /// Serializes writes, acknowledging only the captured generation on success.
@@ -261,6 +283,75 @@ impl FallbackIndexEngine {
         let (generation, bytes) = self.capture_snapshot()?;
         write(bytes.as_deref())?;
         self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Streams a dirty local generation directly into `write` without building a
+    /// full snapshot `Vec<u8>` or intermediate `IndexStoreSnapshot` in memory.
+    ///
+    /// `write` receives a producer closure (`write_fn`) returning `Ok(true)` once
+    /// the whole snapshot has been written within bounds, or `Ok(false)` on size
+    /// overflow (in which case the consumer should abort without committing).
+    /// Empty index / pending rescan / size overflow triggers `delete_stale`.
+    pub fn persist_snapshot_stream(
+        &self,
+        write: impl FnOnce(&mut dyn FnMut(&mut dyn Write) -> Result<bool>) -> Result<()>,
+        delete_stale: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use std::cell::Cell;
+
+        let _writer = self.persist_lock.lock();
+        if !self.is_snapshot_dirty() {
+            return Ok(());
+        }
+        let generation = self.data_gen.load(Ordering::Acquire);
+        let is_empty_or_partial = {
+            let store = self.store.read();
+            self.pending_rescan.load(Ordering::Acquire)
+                || self.roots.read().is_empty()
+                || store.is_empty()
+        };
+        if is_empty_or_partial {
+            delete_stale()?;
+            self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+            return Ok(());
+        }
+
+        let aborted = Cell::new(false);
+        let completed = Cell::new(false);
+        let mut write_fn = |w: &mut dyn Write| -> Result<bool> {
+            let store = self.store.read();
+            let roots = self.roots.read().clone();
+            if self.pending_rescan.load(Ordering::Acquire) || roots.is_empty() || store.is_empty() {
+                aborted.set(true);
+                return Ok(false);
+            }
+            let wrote = write_snapshot_stream(
+                w,
+                &store,
+                self.last_updated_ts.load(Ordering::Acquire),
+                &roots,
+                exclusion_config_hash(&self.config.read()),
+                &self.snapshot_volume_keys.read(),
+            )?;
+            if wrote {
+                completed.set(true);
+            } else {
+                aborted.set(true);
+            }
+            Ok(wrote)
+        };
+
+        write(&mut write_fn)?;
+
+        if aborted.get() {
+            // Oversize or became unpersistable: remove stale cache and ack this
+            // generation so an un-cacheable index does not spin the writer loop.
+            delete_stale()?;
+            self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+        } else if completed.get() {
+            self.saved_gen.fetch_max(generation, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -277,31 +368,34 @@ impl FallbackIndexEngine {
         bytes: &[u8],
         expected_roots: &[PathBuf],
     ) -> Result<SnapshotLoadStatus> {
+        self.load_snapshot_reader(bytes, expected_roots)
+    }
+
+    /// Streams and hydrates a snapshot from `reader` without reading the whole
+    /// file into a `Vec<u8>`.
+    pub fn load_snapshot_reader<R: Read>(
+        &self,
+        reader: R,
+        expected_roots: &[PathBuf],
+    ) -> Result<SnapshotLoadStatus> {
         let life = self.lifecycle.lock();
         let writer = self.persist_lock.lock();
         let (file_count, dir_count, saved_at_ts) = {
             let mut store = self.store.write();
-            let payload = match decode_snapshot(
-                bytes,
+            let status = read_snapshot_stream(
+                reader,
+                &mut store,
                 expected_roots,
                 &self.config.read(),
                 &self.snapshot_volume_keys.read(),
-            ) {
-                DecodeOutcome::Payload(p) => p,
-                DecodeOutcome::MismatchedConfig => {
-                    return Ok(SnapshotLoadStatus::MismatchedConfig);
-                }
-                DecodeOutcome::InvalidOrCorrupt => {
-                    return Ok(SnapshotLoadStatus::InvalidOrCorrupt);
-                }
-            };
-            let saved_at_ts = payload.saved_at_ts;
-            let (_, dir_count) = match store.load_snapshot(payload.store) {
-                Ok(counts) => counts,
-                Err(err) => {
-                    warn!("rejected corrupt index snapshot: {err}");
-                    return Ok(SnapshotLoadStatus::InvalidOrCorrupt);
-                }
+            );
+            let SnapshotLoadStatus::Loaded {
+                file_count,
+                dir_count,
+                saved_at_ts,
+            } = status
+            else {
+                return Ok(status);
             };
             self.scan_gen.fetch_add(1, Ordering::AcqRel);
             self.watcher.lock().take();
@@ -313,7 +407,7 @@ impl FallbackIndexEngine {
             let cur_gen = self.data_gen.fetch_add(1, Ordering::AcqRel) + 1;
             self.saved_gen.store(cur_gen, Ordering::Release);
             self.last_updated_ts.store(saved_at_ts, Ordering::Release);
-            (store.file_count(), dir_count, saved_at_ts)
+            (file_count, dir_count, saved_at_ts)
         };
 
         drop(writer);
@@ -916,6 +1010,7 @@ impl ScanWorker {
     ) {
         let mut complete = true;
         let matcher = self.matcher.read().clone();
+        let mut merged_any = false;
         for region in regions {
             if self.cancelled() {
                 return;
@@ -926,8 +1021,8 @@ impl ScanWorker {
                 .map(|p| normalize_root_key(p))
                 .collect();
             let failed = AtomicBool::new(false);
-            let scanned = parallel_walk_with_options(
-                &[region.root],
+            stream_walk_into(
+                std::slice::from_ref(&region.root),
                 &matcher,
                 &self.stop_flag,
                 &self.paused,
@@ -936,19 +1031,34 @@ impl ScanWorker {
                 Some(&self.keys),
                 &skip,
                 Some(&failed),
+                |batch| {
+                    if self.cancelled() {
+                        return false;
+                    }
+                    let mut store = self.store.write();
+                    if self.cancelled() {
+                        return false;
+                    }
+                    merge_scanned_dirs(&mut store, batch);
+                    merged_any = true;
+                    true
+                },
             );
             complete &= !failed.load(Ordering::Relaxed);
-            for dir in scanned {
+            if self.cancelled() {
+                return;
+            }
+            if merged_any {
                 let mut store = self.store.write();
                 if self.cancelled() {
                     return;
                 }
-                merge_scanned_dirs(&mut store, vec![dir]);
                 let current = self.matcher.read().clone();
                 if !Arc::ptr_eq(&matcher, &current) {
                     store.prune(&current);
                 }
                 self.mark_changed();
+                merged_any = false;
             }
         }
         if let Some(previous) = previous {
@@ -957,10 +1067,12 @@ impl ScanWorker {
         let queued = std::mem::take(&mut *queue.lock());
         self.process(queued);
         {
-            let _store = self.store.write();
+            let mut store = self.store.write();
             if self.cancelled() {
                 return;
             }
+            store.maybe_compact();
+            store.shrink_to_fit();
             if complete {
                 *self.complete_roots.write() = self.roots.clone();
             }
@@ -981,29 +1093,63 @@ impl ScanWorker {
             dirs.retain(|p| self.ancestors_allowed(p, &matcher));
             dirs
         });
-        let scanned = parallel_walk(
-            scoped.as_ref().unwrap_or(&self.roots),
-            &matcher,
-            &self.stop_flag,
-            &self.paused,
-            &self.scan_gen,
-            self.generation,
-            Some(&self.keys),
-        );
-        if self.cancelled() {
-            return;
-        }
-        let mut target = if scoped.is_some() {
+        let mut target = if let Some(dirs) = scoped {
+            stream_walk_into(
+                &dirs,
+                &matcher,
+                &self.stop_flag,
+                &self.paused,
+                &self.scan_gen,
+                self.generation,
+                Some(&self.keys),
+                &HashSet::new(),
+                None,
+                |batch| {
+                    if self.cancelled() {
+                        return false;
+                    }
+                    let mut target = self.store.write();
+                    if self.cancelled() {
+                        return false;
+                    }
+                    merge_scanned_dirs(&mut target, batch);
+                    true
+                },
+            );
+            if self.cancelled() {
+                return;
+            }
             let mut target = self.store.write();
             if self.cancelled() {
                 return;
             }
-            merge_scanned_dirs(&mut target, scanned);
+            target.maybe_compact();
             target
         } else {
             let mut fresh = IndexStore::new();
             fresh.set_explicit_roots(&self.roots);
-            insert_scanned_dirs(&mut fresh, scanned);
+            stream_walk_into(
+                &self.roots,
+                &matcher,
+                &self.stop_flag,
+                &self.paused,
+                &self.scan_gen,
+                self.generation,
+                Some(&self.keys),
+                &HashSet::new(),
+                None,
+                |batch| {
+                    if self.cancelled() {
+                        return false;
+                    }
+                    merge_scanned_dirs(&mut fresh, batch);
+                    true
+                },
+            );
+            if self.cancelled() {
+                return;
+            }
+            fresh.shrink_to_fit();
             let mut target = self.store.write();
             if self.cancelled() {
                 return;
@@ -1274,7 +1420,8 @@ fn parallel_walk(
     expected_gen: u64,
     explicit_root_keys: Option<&[String]>,
 ) -> Vec<ScannedDir> {
-    parallel_walk_with_options(
+    let mut out = Vec::new();
+    stream_walk_into(
         roots,
         matcher,
         stop_flag,
@@ -1284,11 +1431,89 @@ fn parallel_walk(
         explicit_root_keys,
         &HashSet::new(),
         None,
-    )
+        |batch| {
+            out.extend(batch);
+            true
+        },
+    );
+    out
 }
 
+struct ScanBatchBuffer {
+    dirs: Vec<ScannedDir>,
+    files: usize,
+}
+
+struct BatchEmitter<'a> {
+    pending: Mutex<ScanBatchBuffer>,
+    tx: SyncSender<Vec<ScannedDir>>,
+    stop_flag: &'a AtomicBool,
+    paused: &'a AtomicBool,
+    scan_gen: &'a AtomicU64,
+    expected_gen: u64,
+    receiver_dropped: AtomicBool,
+}
+
+impl BatchEmitter<'_> {
+    fn cancelled(&self) -> bool {
+        self.receiver_dropped.load(Ordering::Relaxed)
+            || stop_or_stale(
+                self.stop_flag,
+                self.paused,
+                self.scan_gen,
+                self.expected_gen,
+            )
+    }
+
+    fn push(&self, dir: ScannedDir) {
+        let ready = {
+            let mut pending = self.pending.lock();
+            pending.files += dir.files.len();
+            pending.dirs.push(dir);
+            if pending.dirs.len() >= SCAN_BATCH_MAX_DIRS || pending.files >= SCAN_BATCH_MAX_FILES {
+                let dirs = std::mem::take(&mut pending.dirs);
+                pending.files = 0;
+                Some(dirs)
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = ready
+            && self.tx.send(batch).is_err()
+        {
+            self.receiver_dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self) {
+        let batch = {
+            let mut pending = self.pending.lock();
+            if pending.dirs.is_empty() {
+                return;
+            }
+            pending.files = 0;
+            std::mem::take(&mut pending.dirs)
+        };
+        let _ = self.tx.send(batch);
+    }
+}
+
+#[inline]
+fn stop_or_stale(
+    stop_flag: &AtomicBool,
+    paused: &AtomicBool,
+    scan_gen: &AtomicU64,
+    expected_gen: u64,
+) -> bool {
+    stop_flag.load(Ordering::Relaxed)
+        || paused.load(Ordering::Relaxed)
+        || scan_gen.load(Ordering::Relaxed) != expected_gen
+}
+
+/// Streams `ScannedDir` batches over a bounded channel while producer threads walk
+/// on [`INDEX_RAYON_POOL`]. `on_batch` returns `false` to abort consumption early.
 #[allow(clippy::too_many_arguments)]
-fn parallel_walk_with_options(
+fn stream_walk_into<F>(
     roots: &[PathBuf],
     matcher: &ExclusionMatcher,
     stop_flag: &AtomicBool,
@@ -1298,16 +1523,68 @@ fn parallel_walk_with_options(
     explicit_root_keys: Option<&[String]>,
     skip: &HashSet<String>,
     failed: Option<&AtomicBool>,
-) -> Vec<ScannedDir> {
-    let deduped = dedup_roots(roots.to_vec());
-    let collected = Mutex::new(Vec::<ScannedDir>::new());
+    mut on_batch: F,
+) where
+    F: FnMut(Vec<ScannedDir>) -> bool,
+{
+    let (tx, rx) = mpsc::sync_channel(SCAN_BATCH_CHANNEL_CAP);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            run_parallel_walk_batches(
+                roots,
+                matcher,
+                stop_flag,
+                paused,
+                scan_gen,
+                expected_gen,
+                explicit_root_keys,
+                skip,
+                failed,
+                tx,
+            );
+        });
 
-    rayon::scope(|scope| {
+        for batch in rx.iter() {
+            if !on_batch(batch) {
+                break;
+            }
+        }
+        // Close the receiver before scope joins the producer so a full channel
+        // never blocks producer senders after early cancellation.
+        drop(rx);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_walk_batches(
+    roots: &[PathBuf],
+    matcher: &ExclusionMatcher,
+    stop_flag: &AtomicBool,
+    paused: &AtomicBool,
+    scan_gen: &AtomicU64,
+    expected_gen: u64,
+    explicit_root_keys: Option<&[String]>,
+    skip: &HashSet<String>,
+    failed: Option<&AtomicBool>,
+    tx: SyncSender<Vec<ScannedDir>>,
+) {
+    let deduped = dedup_roots(roots.to_vec());
+    let emitter = BatchEmitter {
+        pending: Mutex::new(ScanBatchBuffer {
+            dirs: Vec::new(),
+            files: 0,
+        }),
+        tx,
+        stop_flag,
+        paused,
+        scan_gen,
+        expected_gen,
+        receiver_dropped: AtomicBool::new(false),
+    };
+
+    INDEX_RAYON_POOL.scope(|scope| {
         for root in &deduped {
-            if stop_flag.load(Ordering::Relaxed)
-                || paused.load(Ordering::Relaxed)
-                || scan_gen.load(Ordering::Relaxed) != expected_gen
-            {
+            if emitter.cancelled() {
                 break;
             }
             let meta = match fs::symlink_metadata(root) {
@@ -1334,7 +1611,7 @@ fn parallel_walk_with_options(
             }
             let modified_ts = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
             let root_clone = root.clone();
-            let collected_ref = &collected;
+            let emitter_ref = &emitter;
             scope.spawn(move |s| {
                 walk_dir(
                     s,
@@ -1344,11 +1621,7 @@ fn parallel_walk_with_options(
                     is_hidden,
                     is_system,
                     matcher,
-                    collected_ref,
-                    stop_flag,
-                    paused,
-                    scan_gen,
-                    expected_gen,
+                    emitter_ref,
                     skip,
                     failed,
                 );
@@ -1356,10 +1629,7 @@ fn parallel_walk_with_options(
         }
     });
 
-    let mut dirs = collected.into_inner();
-    // Comparing Path components guarantees every parent directory appears strictly before its descendants.
-    dirs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    dirs
+    emitter.flush();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1371,18 +1641,11 @@ fn walk_dir<'scope>(
     is_hidden: bool,
     is_system: bool,
     matcher: &'scope ExclusionMatcher,
-    collected: &'scope Mutex<Vec<ScannedDir>>,
-    stop_flag: &'scope AtomicBool,
-    paused: &'scope AtomicBool,
-    scan_gen: &'scope AtomicU64,
-    expected_gen: u64,
+    emitter: &'scope BatchEmitter<'_>,
     skip: &'scope HashSet<String>,
     failed: Option<&'scope AtomicBool>,
 ) {
-    if stop_flag.load(Ordering::Relaxed)
-        || paused.load(Ordering::Relaxed)
-        || scan_gen.load(Ordering::Relaxed) != expected_gen
-    {
+    if emitter.cancelled() {
         return;
     }
 
@@ -1401,10 +1664,7 @@ fn walk_dir<'scope>(
     let mut subdirs = Vec::new();
 
     for entry_res in read_dir {
-        if stop_flag.load(Ordering::Relaxed)
-            || paused.load(Ordering::Relaxed)
-            || scan_gen.load(Ordering::Relaxed) != expected_gen
-        {
+        if emitter.cancelled() {
             return;
         }
         let Ok(entry) = entry_res else {
@@ -1457,7 +1717,7 @@ fn walk_dir<'scope>(
         }
     }
 
-    collected.lock().push(ScannedDir {
+    emitter.push(ScannedDir {
         path: dir_path,
         name: dir_name,
         modified_ts,
@@ -1469,62 +1729,10 @@ fn walk_dir<'scope>(
     for (sub_path, sub_name, sub_mtime, sub_hidden, sub_system) in subdirs {
         scope.spawn(move |s| {
             walk_dir(
-                s,
-                sub_path,
-                sub_name,
-                sub_mtime,
-                sub_hidden,
-                sub_system,
-                matcher,
-                collected,
-                stop_flag,
-                paused,
-                scan_gen,
-                expected_gen,
-                skip,
+                s, sub_path, sub_name, sub_mtime, sub_hidden, sub_system, matcher, emitter, skip,
                 failed,
             );
         });
-    }
-}
-
-fn insert_scanned_dirs(store: &mut IndexStore, scanned: Vec<ScannedDir>) {
-    if scanned.is_empty() {
-        return;
-    }
-    if !store.is_empty() {
-        merge_scanned_dirs(store, scanned);
-        return;
-    }
-    for dir in scanned {
-        let parent_id = match dir.path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => store.ensure_dir_chain(parent),
-            _ => crate::arena::NO_PARENT,
-        };
-        let dir_id = store.insert_dir(parent_id, &dir.name, dir.is_hidden, dir.is_system);
-        store.insert_file(
-            parent_id,
-            &dir.name,
-            "",
-            FileCategory::Folder,
-            0,
-            dir.modified_ts,
-            dir.is_hidden,
-            dir.is_system,
-        );
-        for file in dir.files {
-            store.insert_file(
-                dir_id,
-                &file.name,
-                &file.ext,
-                file.category,
-                file.size_bytes,
-                file.modified_ts,
-                file.is_hidden,
-                file.is_system,
-            );
-            store.set_last_created_ts(file.created_ts);
-        }
     }
 }
 
@@ -2034,4 +2242,309 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+#[cfg(test)]
+mod phase_m1_stream_tests {
+    use super::*;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    fn test_matcher() -> ExclusionMatcher {
+        ExclusionMatcher::compile(&ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn streaming_scan_counts_timestamps_root_folder_and_idempotency() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let mut expected_files = 0usize;
+        for d1 in 0..4 {
+            let l1 = root.join(format!("层级_{d1}"));
+            for d2 in 0..3 {
+                let l2 = l1.join(format!("sub_{d2}"));
+                fs::create_dir_all(&l2).unwrap();
+                for f in 0..8 {
+                    let ext = if f % 2 == 0 { "txt" } else { "rs" };
+                    fs::write(l2.join(format!("file_{d1}_{d2}_{f}.{ext}")), b"content").unwrap();
+                    expected_files += 1;
+                }
+            }
+        }
+        for r in 0..5 {
+            fs::write(root.join(format!("Root_File_{r}.md")), b"root").unwrap();
+            expected_files += 1;
+        }
+
+        let matcher = test_matcher();
+        let mut store = IndexStore::new();
+        sync_scan_into_store(std::slice::from_ref(&root), &matcher, &mut store);
+
+        assert_eq!(store.file_count(), expected_files);
+        assert!(store.dir_count() >= 17, "dir_count={}", store.dir_count());
+
+        let root_meta = fs::metadata(&root).unwrap();
+        let expected_root_mtime = system_time_to_unix_secs(root_meta.modified().unwrap());
+        let root_folder: Vec<(usize, FileNode)> = store
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.is_alive()
+                    && n.is_dir()
+                    && store
+                        .materialize_path(n.parent, store.pool_str(n.name_off, n.name_len))
+                        .eq_ignore_ascii_case(&root.to_string_lossy())
+            })
+            .map(|(i, n)| (i, *n))
+            .collect();
+        assert_eq!(
+            root_folder.len(),
+            1,
+            "expected exactly one root Folder FileNode"
+        );
+        assert_eq!(root_folder[0].1.category(), FileCategory::Folder);
+        assert_eq!(store.modified_ts(root_folder[0].0), expected_root_mtime);
+        assert!(store.modified_ts(root_folder[0].0) > 0);
+
+        let mut created_checked = 0;
+        for (idx, node) in store.files().iter().enumerate() {
+            if node.is_alive() && !node.is_dir() {
+                let path = store
+                    .materialize_path(node.parent, store.pool_str(node.name_off, node.name_len));
+                let meta = fs::metadata(&path).unwrap();
+                assert_eq!(
+                    store.modified_ts(idx),
+                    system_time_to_unix_secs(meta.modified().unwrap())
+                );
+                assert!(store.created_ts(idx).is_some_and(|ts| ts > 0));
+                created_checked += 1;
+            }
+        }
+        assert_eq!(created_checked, expected_files);
+
+        // Re-running into the same store must not duplicate entries.
+        sync_scan_into_store(std::slice::from_ref(&root), &matcher, &mut store);
+        assert_eq!(store.file_count(), expected_files);
+        assert_eq!(store.dirs().len(), store.dir_count());
+    }
+
+    #[test]
+    fn stream_walk_out_of_order_batches_produce_identical_store() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        for d in 0..320u32 {
+            let dir = root
+                .join(format!("d_{d:04}"))
+                .join(format!("leaf_{}", d % 5));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..3 {
+                fs::write(dir.join(format!("f_{d}_{f}.txt")), b"x").unwrap();
+            }
+        }
+        let matcher = test_matcher();
+        let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let gen_flag = AtomicU64::new(0);
+
+        let mut batches: Vec<Vec<ScannedDir>> = Vec::new();
+        stream_walk_into(
+            std::slice::from_ref(&root),
+            &matcher,
+            &stop,
+            &paused,
+            &gen_flag,
+            0,
+            None,
+            &HashSet::new(),
+            None,
+            |batch| {
+                batches.push(batch);
+                true
+            },
+        );
+        assert!(
+            batches.len() >= 2,
+            "expected multiple streamed batches, got {}",
+            batches.len()
+        );
+
+        let mut store_a = IndexStore::new();
+        store_a.add_explicit_root(&root);
+        for batch in batches {
+            merge_scanned_dirs(&mut store_a, batch);
+        }
+        store_a.shrink_to_fit();
+
+        // Collect a second walk and merge in reverse batch and reversed per-batch order.
+        let mut batches_b: Vec<Vec<ScannedDir>> = Vec::new();
+        stream_walk_into(
+            std::slice::from_ref(&root),
+            &matcher,
+            &stop,
+            &paused,
+            &gen_flag,
+            0,
+            None,
+            &HashSet::new(),
+            None,
+            |mut batch| {
+                batch.reverse();
+                batches_b.push(batch);
+                true
+            },
+        );
+        batches_b.reverse();
+        let mut store_b = IndexStore::new();
+        store_b.add_explicit_root(&root);
+        for batch in batches_b {
+            merge_scanned_dirs(&mut store_b, batch);
+        }
+        store_b.shrink_to_fit();
+
+        let alive_paths = |s: &IndexStore| {
+            let mut paths: Vec<String> = s
+                .files()
+                .iter()
+                .filter(|n| n.is_alive())
+                .map(|n| store_path_lower(s, n.parent, s.pool_str(n.name_off, n.name_len)))
+                .collect();
+            paths.sort();
+            paths
+        };
+        assert_eq!(store_a.file_count(), store_b.file_count());
+        assert_eq!(store_a.dir_count(), store_b.dir_count());
+        assert_eq!(
+            alive_paths(&store_a),
+            alive_paths(&store_b),
+            "out-of-order merge diverged"
+        );
+    }
+
+    fn store_path_lower(store: &IndexStore, parent: u32, name: &str) -> String {
+        store.materialize_path(parent, name).to_lowercase()
+    }
+
+    #[test]
+    fn batch_emitter_blocked_on_full_channel_unblocks_when_receiver_drops() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = AtomicBool::new(false);
+        let paused = AtomicBool::new(false);
+        let gen_flag = AtomicU64::new(0);
+        let emitter = BatchEmitter {
+            pending: Mutex::new(ScanBatchBuffer {
+                dirs: Vec::new(),
+                files: 0,
+            }),
+            tx,
+            stop_flag: &stop,
+            paused: &paused,
+            scan_gen: &gen_flag,
+            expected_gen: 0,
+            receiver_dropped: AtomicBool::new(false),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let emitter_ref = &emitter;
+            s.spawn(move || {
+                for i in 0..600u32 {
+                    emitter_ref.push(ScannedDir {
+                        path: PathBuf::from(format!("p_{i}")),
+                        name: format!("p_{i}"),
+                        modified_ts: 0,
+                        is_hidden: false,
+                        is_system: false,
+                        files: Vec::new(),
+                    });
+                }
+                emitter_ref.flush();
+                done_tx.send(()).unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(rx);
+            let joined = done_rx.recv_timeout(Duration::from_secs(5));
+            assert!(
+                joined.is_ok(),
+                "producer remained blocked after receiver drop"
+            );
+        });
+        assert!(emitter.receiver_dropped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fallback_engine_pause_and_root_change_during_gated_scan_no_deadlock() {
+        let tmp = TempDir::new().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join("alpha_only.txt"), b"a").unwrap();
+        fs::write(root_b.join("beta_only.txt"), b"b").unwrap();
+
+        let cfg = ExclusionConfig {
+            rules: Vec::new(),
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        };
+        let engine = FallbackIndexEngine::new(cfg).unwrap();
+        let gate = engine.gate_next_scan_test();
+        engine.start_full_scan(vec![root_a.clone()]);
+        gate.entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Pause while scan is gated, release gate, then switch roots and resume.
+        engine.set_paused(true);
+        gate.release.send(()).unwrap();
+        engine.apply_roots(vec![root_b.clone()]);
+        engine.set_paused(false);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mru = HashMap::new();
+        loop {
+            let stats = engine.stats();
+            let found_beta = engine
+                .search(
+                    "beta_only.txt",
+                    FileCategory::All,
+                    10,
+                    &mru,
+                    engine.next_query_gen(),
+                )
+                .unwrap_or_default()
+                .0
+                .iter()
+                .any(|h| h.title == "beta_only.txt");
+            if !stats.is_paused && !stats.is_scanning && found_beta {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "engine did not settle after mid-scan pause/root change: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            engine
+                .search(
+                    "alpha_only.txt",
+                    FileCategory::All,
+                    10,
+                    &mru,
+                    engine.next_query_gen()
+                )
+                .unwrap()
+                .0
+                .is_empty(),
+            "removed root A file remained after root change"
+        );
+        engine.stop();
+    }
+
+    use crate::arena::FileNode;
 }

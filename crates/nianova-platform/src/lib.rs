@@ -41,7 +41,7 @@ pub use types::{
 };
 pub use usn::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-    USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent, UsnSnapshot,
+    USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnSnapshotRecord,
     UsnUnavailableReason, UsnVolumeEntry, parse_usn_record_v2_buffer, read_ntfs_usn_changes,
     snapshot_ntfs_volume, usn_record_to_event,
 };

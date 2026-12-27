@@ -39,6 +39,11 @@ pub const MIN_MAX_TEXT_KB: usize = 32;
 pub const MAX_MAX_TEXT_KB: usize = 2048;
 pub const DEFAULT_MAX_TEXT_KB: usize = 512;
 
+/// Text payloads larger than this threshold are stored in an external blob rather than inline.
+pub const INLINE_TEXT_MAX_BYTES: usize = 4 * 1024;
+/// Maximum byte length of the inline preview stored for externalized text records.
+pub(crate) const TEXT_PREVIEW_MAX_BYTES: usize = 512;
+
 /// Filter tab shown in the clipboard popup panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ClipboardFilter {
@@ -80,9 +85,13 @@ impl ClipboardFilter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardRecordKind {
     Text {
+        /// 短文本（<= 4 KiB）存完整原文；大文本（> 4 KiB）存截断摘要/预览（<= 512 B UTF-8 安全边界）。
         text: String,
         char_count: usize,
         truncated: bool,
+        /// 大文本（> 4 KiB）外置的逻辑 BlobRef；短文本或旧版内联记录为 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_blob: Option<BlobRef>,
     },
     Image {
         width: u32,

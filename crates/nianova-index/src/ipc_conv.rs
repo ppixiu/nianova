@@ -236,13 +236,9 @@ use crate::browse::{BrowseCursor, SearchRevision};
 use crate::ranking::{RankingContext, UsageStats};
 use nianova_ipc::protocol::{BrowseCursorDto, BrowseRevisionDto, SearchContextDto, UsageDto};
 
-pub fn ranking_context_to_dto(
-    context: &RankingContext,
-    app_paths: Vec<String>,
-) -> SearchContextDto {
+pub fn ranking_context_to_dto(context: &RankingContext) -> SearchContextDto {
     SearchContextDto {
         now_ms: context.now_ms,
-        app_paths,
         usage: context
             .usage
             .iter()

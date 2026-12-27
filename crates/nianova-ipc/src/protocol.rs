@@ -4,7 +4,7 @@ use nianova_ext_sdk::{FileCategory, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
 /// Default platform pipe identifier for the Nianova index daemon.
-pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianova.indexd.v5";
+pub const DEFAULT_PIPE_NAME: &str = "nookloom.nianova.indexd.v6";
 
 /// High-level operating mode reported by the index subsystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -120,7 +120,6 @@ pub struct UsageDto {
 pub struct SearchContextDto {
     pub now_ms: i64,
     pub usage: Vec<UsageDto>,
-    pub app_paths: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +198,6 @@ pub enum IndexRequest {
         category: FileCategory,
         page_size: u16,
         cursor: Option<BrowseCursorDto>,
-        app_paths: Vec<String>,
     },
     RankedPage {
         request_id: u64,
@@ -209,6 +207,9 @@ pub enum IndexRequest {
         page_size: u16,
         cursor: Option<RankedPageCursorDto>,
         context: SearchContextDto,
+    },
+    SetAppCatalogPaths {
+        paths: Vec<String>,
     },
 }
 

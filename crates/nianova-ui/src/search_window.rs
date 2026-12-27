@@ -44,7 +44,9 @@ use crate::design::{
     primary_button, progress_bar, separator, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
-use crate::runtime::{AppServices, HOTKEY_OCCUPIED_STATUS_MSG, SearchMode, UiController};
+use crate::runtime::{
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, MruUsageCache, SearchMode, UiController,
+};
 
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Ignore transient deactivation bounces immediately after showing a popup window.
@@ -54,12 +56,11 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(60);
 fn ranking_context(
     storage: &dyn nianova_store::AppStorage,
     engine: &HybridIndexEngine,
+    mru_cache: &MruUsageCache,
 ) -> RankingContext {
-    let usage = storage
-        .db()
-        .list_usage_candidates(5000)
-        .unwrap_or_default()
-        .into_iter()
+    let usage = mru_cache
+        .candidates(storage)
+        .iter()
         .filter_map(|row| {
             let path = if let Some(volume) = &row.volume_key {
                 engine
@@ -70,7 +71,7 @@ fn ranking_context(
                 if engine.volume_path_key(Path::new(&row.path)).is_some() {
                     return None;
                 }
-                row.path
+                row.path.clone()
             };
             let key = path.replace('\\', "/");
             #[cfg(windows)]
@@ -95,7 +96,8 @@ const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
 pub(crate) const STREAM_CHUNK_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_RESIDENT_CHUNKS: usize = 4;
 const RESULT_ROW_HEIGHT: f32 = 58.0;
-const APP_ICON_CACHE_MAX_ENTRIES: usize = 512;
+const APP_ICON_CACHE_MAX_ENTRIES: usize = 96;
+const APP_ICON_CACHE_HIDDEN_LIMIT: usize = 32;
 const APP_ICON_SIZE_PX: u32 = 64;
 
 pub(crate) fn compute_result_row_height(font_size_px: f32) -> f32 {
@@ -650,6 +652,11 @@ impl SearchView {
         self.invalidate_preview(cx);
         self.query_gen.published = None;
         self.latest_query_gen.fetch_add(1, Ordering::Relaxed);
+        self.trim_app_icon_cache(APP_ICON_CACHE_HIDDEN_LIMIT, cx);
+        self.results.clear();
+        self.results.shrink_to_fit();
+        self.result_item_sizes = Rc::new(Vec::new());
+        self.app_icon_inflight.shrink_to_fit();
         self.anim = None;
         self.anim_gen = self.anim_gen.wrapping_add(1);
         self.rename_target = None;
@@ -983,6 +990,7 @@ impl SearchView {
         let weak = cx.entity().downgrade();
         let index_engine = services.index_engine.clone();
         let storage = services.storage.clone();
+        let mru_cache = services.mru_cache.clone();
         let latest_query_gen = Arc::clone(&self.latest_query_gen);
 
         cx.spawn(async move |_, cx| {
@@ -996,7 +1004,7 @@ impl SearchView {
                 if latest_query_gen.load(Ordering::Relaxed) != my_gen {
                     return None;
                 }
-                let context = Arc::new(ranking_context(storage.as_ref(), &index_engine));
+                let context = Arc::new(ranking_context(storage.as_ref(), &index_engine, &mru_cache));
                 let (index_items, counts) = if query.trim().is_empty() {
                     let page = index_engine
                         .search_ranked_page(
@@ -1124,6 +1132,7 @@ impl SearchView {
         let query = self.query_text.trim().to_owned();
         let context = self.browse.context.clone();
         let storage = services.storage.clone();
+        let mru_cache = services.mru_cache.clone();
         let latest = self.latest_query_gen.clone();
         let providers = if reset && !query.is_empty() {
             services.ext_manager.read().search_providers()
@@ -1141,7 +1150,7 @@ impl SearchView {
                 .background_executor()
                 .spawn(async move {
                     let context = context
-                        .unwrap_or_else(|| Arc::new(ranking_context(storage.as_ref(), &engine)));
+                        .unwrap_or_else(|| Arc::new(ranking_context(storage.as_ref(), &engine, &mru_cache)));
                     let result = engine
                         .search_ranked_page(
                             &RankedPageRequest {
@@ -2026,6 +2035,26 @@ impl Render for SearchView {
 }
 
 impl SearchView {
+    fn trim_app_icon_cache(&mut self, max_entries: usize, cx: &mut App) {
+        while self.app_icon_cache.len() > max_entries {
+            let Some(oldest) = self.app_icon_order.pop_front() else {
+                for (_, slot) in self.app_icon_cache.drain() {
+                    if let Some(source) = slot {
+                        release_image(&source, cx);
+                    }
+                }
+                break;
+            };
+            if let Some(Some(source)) = self.app_icon_cache.remove(&oldest) {
+                release_image(&source, cx);
+            }
+        }
+        self.app_icon_order
+            .retain(|key| self.app_icon_cache.contains_key(key));
+        self.app_icon_cache.shrink_to_fit();
+        self.app_icon_order.shrink_to_fit();
+    }
+
     fn insert_app_icon_cache(&mut self, path: String, source: Option<ImageSource>, cx: &mut App) {
         if let Some(source) = &source {
             claim_image(source, cx);
@@ -2953,5 +2982,46 @@ mod tests {
         assert!(query.accepts(11));
         assert!(!query.publish(10));
         assert!(query.accepts(11));
+    }
+}
+
+#[cfg(test)]
+mod phase_m3_search_window_tests {
+    use super::{
+        APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn app_icon_cache_budget_constants_match_spec() {
+        assert_eq!(APP_ICON_CACHE_MAX_ENTRIES, 96);
+        assert_eq!(APP_ICON_CACHE_HIDDEN_LIMIT, 32);
+    }
+
+    #[test]
+    fn hidden_auto_clear_still_respects_search_auto_clear_secs_semantics() {
+        // hide() keeps query_text and selected_category until auto-clear timer elapses;
+        // disabled auto-clear (None) never clears, and Some(secs) only clears after elapsed >= secs.
+        assert!(!should_auto_clear_query(
+            Some(Duration::from_secs(600)),
+            None,
+            true
+        ));
+        assert!(!should_auto_clear_query(
+            Some(Duration::from_secs(10)),
+            Some(30),
+            true
+        ));
+        assert!(should_auto_clear_query(
+            Some(Duration::from_secs(30)),
+            Some(30),
+            true
+        ));
+        // If the query state was already cleared (not clearable), auto-clear must not fire again.
+        assert!(!should_auto_clear_query(
+            Some(Duration::from_secs(60)),
+            Some(30),
+            false
+        ));
     }
 }

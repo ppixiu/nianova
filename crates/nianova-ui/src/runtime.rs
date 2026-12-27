@@ -120,6 +120,42 @@ pub struct AppServices {
     pub hotkeys: Option<Rc<GlobalHotkeyBackend>>,
     pub events: EventBus,
     pub updater: Option<Arc<dyn crate::settings_about::UpdateService>>,
+    pub mru_cache: MruUsageCache,
+}
+
+/// Thread-safe in-memory cache of MRU candidates shared by search ranking queries.
+#[derive(Clone, Default)]
+pub struct MruUsageCache {
+    inner: Arc<RwLock<Option<Arc<Vec<nianova_store::MruEntry>>>>>,
+}
+
+impl MruUsageCache {
+    /// Returns cached MRU records, querying SQLite at most once per invalidation.
+    pub fn candidates(&self, storage: &dyn AppStorage) -> Arc<Vec<nianova_store::MruEntry>> {
+        if let Some(cached) = self.inner.read().as_ref() {
+            return Arc::clone(cached);
+        }
+        let entries = Arc::new(storage.db().list_usage_candidates(5000).unwrap_or_default());
+        *self.inner.write() = Some(Arc::clone(&entries));
+        entries
+    }
+
+    /// Marks the cached MRU snapshot stale after a usage write.
+    pub fn invalidate(&self) {
+        *self.inner.write() = None;
+    }
+}
+
+impl AppServices {
+    /// Returns shared MRU usage candidates for ranking context construction.
+    pub fn mru_candidates(&self) -> Arc<Vec<nianova_store::MruEntry>> {
+        self.mru_cache.candidates(self.storage.as_ref())
+    }
+
+    /// Invalidates the cached MRU snapshot after MRU writes.
+    pub fn invalidate_mru_cache(&self) {
+        self.mru_cache.invalidate();
+    }
 }
 
 fn exclusion_rules_to_records(rules: &[ExclusionRule]) -> Vec<ExclusionRuleRecord> {
@@ -1004,6 +1040,7 @@ impl UiController {
         };
         let file_ops = self.services.file_ops.clone();
         let storage = self.services.storage.clone();
+        let mru_cache = self.services.mru_cache.clone();
         let controller = self.clone();
         let key = key.to_owned();
         cx.spawn(async move |cx| {
@@ -1013,13 +1050,19 @@ impl UiController {
                     launch_and_record(
                         || file_ops.launch_shell_app(&aumid),
                         || {
-                            let _ = storage.db().record_mru_with_volume(
-                                &key,
-                                &name,
-                                nianova_ext_sdk::FileCategory::App.label(),
-                                None,
-                                &key,
-                            );
+                            if storage
+                                .db()
+                                .record_mru_with_volume(
+                                    &key,
+                                    &name,
+                                    nianova_ext_sdk::FileCategory::App.label(),
+                                    None,
+                                    &key,
+                                )
+                                .is_ok()
+                            {
+                                mru_cache.invalidate();
+                            }
                         },
                     )
                 })
@@ -2183,6 +2226,7 @@ impl UiController {
             CMD_FILE_OPEN => {
                 let file_ops = Arc::clone(&self.services.file_ops);
                 let storage = Arc::clone(&self.services.storage);
+                let mru_cache = self.services.mru_cache.clone();
                 let index = self.services.index_engine.clone();
                 let path = PathBuf::from(&entry.path);
                 let identity = index.expected_volume_key(&path);
@@ -2196,8 +2240,9 @@ impl UiController {
                         match file_ops.open_path(&path) {
                             Ok(()) if index.verify_expected_volume(&path, identity.as_ref()) => {
                                 let (volume, key) = identity.as_ref().map_or((None, path_str.as_str()), |(volume, key)| (Some(volume.as_str()), key.as_str()));
-                                if let Err(err) = storage.db().record_mru_with_volume(&path_str, &name, category_label, volume, key) {
-                                    tracing::warn!(error = %err, "failed to record MRU open");
+                                match storage.db().record_mru_with_volume(&path_str, &name, category_label, volume, key) {
+                                    Ok(()) => mru_cache.invalidate(),
+                                    Err(err) => tracing::warn!(error = %err, "failed to record MRU open"),
                                 }
                             }
                             Err(err) => tracing::error!(path = %path_str, error = %err, "failed to open path"),
@@ -2883,5 +2928,55 @@ mod launcher_tests {
         assert_eq!(recorded.get(), 0);
         launch_and_record(|| Ok(()), record).unwrap();
         assert_eq!(recorded.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod phase_m3_mru_tests {
+    use super::MruUsageCache;
+    use nianova_store::{AppDataPaths, AppStorage, RunMode, SqliteAppStorage, StorageScope};
+    use std::sync::Arc;
+
+    #[test]
+    fn mru_usage_cache_reads_sqlite_once_until_invalidated() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: dir.path().to_path_buf(),
+        })
+        .unwrap();
+
+        let cache = MruUsageCache::default();
+        storage
+            .db()
+            .record_mru_open(r"C:\alpha.exe", "alpha", "app")
+            .unwrap();
+
+        let first = cache.candidates(&storage);
+        assert!(first.iter().any(|row| row.path == r"C:\alpha.exe"));
+
+        // Second read hits memory cache and returns the exact same Arc snapshot.
+        let second = cache.candidates(&storage);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Direct SQLite write (bypassing cache invalidation) is not visible before invalidate().
+        storage
+            .db()
+            .record_mru_open(r"C:\beta.exe", "beta", "app")
+            .unwrap();
+        let still_cached = cache.candidates(&storage);
+        assert!(Arc::ptr_eq(&first, &still_cached));
+        assert!(!still_cached.iter().any(|row| row.path == r"C:\beta.exe"));
+
+        // After invalidate(), a fresh query picks up the new MRU record immediately.
+        cache.invalidate();
+        let refreshed = cache.candidates(&storage);
+        assert!(refreshed.iter().any(|row| row.path == r"C:\beta.exe"));
+        assert!(refreshed.iter().any(|row| row.path == r"C:\alpha.exe"));
+        assert!(Arc::ptr_eq(
+            &refreshed,
+            &cache.candidates(&storage as &dyn AppStorage)
+        ));
     }
 }

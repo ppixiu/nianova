@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use nianova_ext_sdk::{FileCategory, FileEntry, SearchResultItem};
 use serde::{Deserialize, Serialize};
 
-use crate::arena::{CategoryCounts, FLAG_IS_DIR, IndexStore};
+use crate::arena::{CategoryCounts, IndexStore};
 use crate::exclusion::normalize_dir_key;
 use crate::ranked_page::{RankedPageCandidates, RankedPageRequest};
 use crate::ranking::{DAY_MS, RankingContext, frequency_bonus, opened_bonus};
@@ -147,11 +147,11 @@ pub fn browse_stores_filtered(
             if idx % 1024 == 0 && cancelled() {
                 return Err(BrowseError::Cancelled);
             }
-            if !file.alive {
+            if !file.is_alive() {
                 continue;
             }
-            let score = file.modified_ts.max(0);
-            let kind = file.category;
+            let score = store.modified_ts(idx).max(0);
+            let kind = file.category();
             let key =
                 || {
                     normalize_dir_key(&store.materialize_path(
@@ -172,9 +172,7 @@ pub fn browse_stores_filtered(
                 continue;
             }
             counts.inc(kind);
-            if req.category == kind
-                || (req.category == FileCategory::All && file.flags & FLAG_IS_DIR == 0)
-            {
+            if req.category == kind || (req.category == FileCategory::All && !file.is_dir()) {
                 consider(score, &key, Candidate::File(source, idx));
             }
         }
@@ -288,20 +286,20 @@ pub(crate) fn empty_ranked_page(
         if idx % 1024 == 0 && cancelled() {
             return None;
         }
-        if !file.alive || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
+        if !file.is_alive() || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
             continue;
         }
-        counts.inc(file.category);
-        if file.category != request.category
-            && (request.category != FileCategory::All || file.flags & FLAG_IS_DIR != 0)
-        {
+        let cat = file.category();
+        counts.inc(cat);
+        if cat != request.category && (request.category != FileCategory::All || file.is_dir()) {
             continue;
         }
-        let is_app = file.category == FileCategory::App;
+        let is_app = cat == FileCategory::App;
+        let modified_ts = store.modified_ts(idx);
         let created_sec = store.created_ts(idx).and_then(|ts| i64::try_from(ts).ok());
         let latest_sec = created_sec
             .unwrap_or(0)
-            .max(file.modified_ts.max(0))
+            .max(modified_ts.max(0))
             .min(ts_cap)
             .clamp(0, MAX_TS_OFFSET);
         let score = if let Some(offset) = file_usage.get(&idx).copied() {
@@ -320,7 +318,7 @@ pub(crate) fn empty_ranked_page(
         } else if is_app {
             BAND_OTHER_APP + latest_sec
         } else {
-            BAND_OLD_FILE + file.modified_ts.clamp(0, MAX_TS_OFFSET)
+            BAND_OLD_FILE + modified_ts.clamp(0, MAX_TS_OFFSET)
         };
         consider(score, Candidate::File(0, idx), &|| {
             normalize_dir_key(
@@ -483,9 +481,10 @@ pub fn recommendation_candidates(
             if idx % 1024 == 0 && cancelled() {
                 return None;
             }
-            if !file.alive
-                || file.flags & FLAG_IS_DIR != 0
-                || (category != FileCategory::All && category != file.category)
+            let cat = file.category();
+            if !file.is_alive()
+                || file.is_dir()
+                || (category != FileCategory::All && category != cat)
             {
                 continue;
             }
@@ -499,9 +498,9 @@ pub fn recommendation_candidates(
             select(
                 Candidate::File(source, idx),
                 &path,
-                file.category,
+                cat,
                 store.created_ts(idx),
-                file.modified_ts,
+                store.modified_ts(idx),
                 file_boosts.get(&idx).copied().unwrap_or(0),
             );
         }

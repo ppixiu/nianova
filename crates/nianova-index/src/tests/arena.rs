@@ -52,7 +52,7 @@ fn incremental_file_count_excludes_directories() {
     assert_eq!(store.file_count(), 2);
     store.retain_roots(std::slice::from_ref(&kept));
     assert_eq!(store.file_count(), 1);
-    assert!(!store.files().iter().filter(|f| f.alive).any(|f| {
+    assert!(!store.files().iter().filter(|f| f.is_alive()).any(|f| {
         store
             .materialize_path(f.parent, store.pool_str(f.name_off, f.name_len))
             .contains("gone")

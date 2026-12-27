@@ -236,6 +236,7 @@ fn file_action_routes_window_command_with_file_path() {
             autolaunch: None,
             hotkeys: None,
             updater: None,
+            mru_cache: Default::default(),
         }),
         true,
     );

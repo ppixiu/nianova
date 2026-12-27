@@ -41,6 +41,34 @@ struct WindowState {
     session: Option<Arc<OverlaySession>>,
     windows: Vec<AnyWindowHandle>,
     next_export: u64,
+    active_renders: usize,
+}
+
+/// Tracks background rasterization work (preview or export) that may touch `FONTS`.
+pub(crate) struct FontRenderGuard {
+    owner: Arc<CaptureWindows>,
+}
+
+impl FontRenderGuard {
+    pub(crate) fn new(owner: &Arc<CaptureWindows>) -> Self {
+        owner.state.lock().active_renders += 1;
+        Self {
+            owner: Arc::clone(owner),
+        }
+    }
+}
+
+impl Drop for FontRenderGuard {
+    fn drop(&mut self) {
+        let idle = {
+            let mut state = self.owner.state.lock();
+            state.active_renders = state.active_renders.saturating_sub(1);
+            state.active_renders == 0 && state.session.is_none()
+        };
+        if idle {
+            crate::compose::release_font_cache();
+        }
+    }
 }
 
 struct PinState<T> {
@@ -368,6 +396,18 @@ impl CaptureWindows {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         });
+        self.release_fonts_if_idle();
+    }
+
+    /// Frees cached fonts when neither an overlay session nor a background render uses them.
+    pub(crate) fn release_fonts_if_idle(&self) {
+        let idle = {
+            let state = self.state.lock();
+            state.session.is_none() && state.active_renders == 0
+        };
+        if idle {
+            crate::compose::release_font_cache();
+        }
     }
 
     pub fn begin_selection_export(&self) -> Option<SelectionExport> {
@@ -414,6 +454,7 @@ impl CaptureWindows {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
         });
+        self.release_fonts_if_idle();
     }
 
     pub(crate) fn forget_pin(&self, id: u64) {
@@ -490,6 +531,7 @@ impl CaptureWindows {
         let Some(snapshot) = self.begin_selection_export() else {
             return;
         };
+        let guard = FontRenderGuard::new(self);
         let Some(session) = self.state.lock().session.clone() else {
             return;
         };
@@ -511,6 +553,7 @@ impl CaptureWindows {
         let export_id = snapshot.request_id;
         let pin_request = self.pins.lock().start();
         cx.spawn(async move |cx| {
+            let _guard = guard;
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -554,6 +597,7 @@ impl CaptureWindows {
         let Some(snapshot) = self.begin_selection_export() else {
             return;
         };
+        let guard = FontRenderGuard::new(self);
         let Some(session) = self.state.lock().session.clone() else {
             return;
         };
@@ -562,6 +606,7 @@ impl CaptureWindows {
         let id = snapshot.request_id;
         cx.refresh_windows();
         cx.spawn(async move |cx| {
+            let _guard = guard;
             let image = cx
                 .background_executor()
                 .spawn(async move { compose_png(&snapshot.desktop, &snapshot.editor) })
@@ -660,6 +705,7 @@ impl WindowSlotFactory for CaptureWindowFactory {
             CMD_CAPTURE_PIN | CMD_CAPTURE_PIN_IMAGE => self.windows.close_pins(cx),
             _ => {}
         }
+        self.windows.release_fonts_if_idle();
     }
 }
 
@@ -914,5 +960,105 @@ mod tests {
         assert!(
             matches!(edit.editor().unwrap().annotations(), [crate::Annotation::Text { origin, value, .. }] if *origin == ScreenPoint { x: 7, y: 9 } && value == "标注 ABC")
         );
+    }
+}
+
+#[cfg(test)]
+mod phase_m3_font_guard_tests {
+    use super::{CaptureWindows, FontRenderGuard};
+    use crate::compose;
+    use crate::{Annotation, Editor};
+    use nianova_ext_sdk::{ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot};
+    use std::sync::{Arc, Barrier};
+
+    fn warm_font_cache() {
+        let bounds = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 60,
+        };
+        let snapshot = ScreenSnapshot::new(
+            vec![ScreenFrame::new(
+                ScreenMonitor {
+                    id: 1,
+                    bounds,
+                    dpi: 96,
+                },
+                [255u8, 255, 255, 255].repeat(200 * 60),
+            )
+            .unwrap()],
+            ScreenPoint { x: 0, y: 0 },
+        )
+        .unwrap();
+        let mut editor = Editor::new(bounds);
+        editor.push(Annotation::Text {
+            origin: ScreenPoint { x: 4, y: 6 },
+            value: "Guard 守卫测试".into(),
+            color: [10, 20, 30],
+            font_size: 20,
+        });
+        compose::compose_png(&snapshot, &editor).unwrap();
+        assert!(compose::fonts_cache_loaded());
+    }
+
+    #[test]
+    fn m3_font_render_guard_only_releases_when_last_guard_drops_and_idle() {
+        let _serial = compose::fonts_test_guard();
+        compose::release_font_cache();
+        warm_font_cache();
+
+        let windows = CaptureWindows::new(Arc::new(crate::CaptureService::default()));
+
+        let g1 = FontRenderGuard::new(&windows);
+        assert_eq!(windows.state.lock().active_renders, 1);
+        let g2 = FontRenderGuard::new(&windows);
+        assert_eq!(windows.state.lock().active_renders, 2);
+
+        windows.release_fonts_if_idle();
+        assert!(
+            compose::fonts_cache_loaded(),
+            "must not release fonts while render guards are active"
+        );
+
+        drop(g1);
+        assert_eq!(windows.state.lock().active_renders, 1);
+        assert!(compose::fonts_cache_loaded());
+
+        drop(g2);
+        assert_eq!(windows.state.lock().active_renders, 0);
+        assert!(
+            !compose::fonts_cache_loaded(),
+            "last guard drop with no session must auto-release font cache"
+        );
+    }
+
+    #[test]
+    fn m3_font_render_guard_cross_thread_release_waits_for_last_guard() {
+        let _serial = compose::fonts_test_guard();
+        compose::release_font_cache();
+        warm_font_cache();
+
+        let windows = CaptureWindows::new(Arc::new(crate::CaptureService::default()));
+
+        let held_by_thread = FontRenderGuard::new(&windows);
+        let barrier = Arc::new(Barrier::new(2));
+        let b = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            let _inner_guard = held_by_thread;
+            b.wait();
+            // Keep _inner_guard alive until main thread finishes its check.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+
+        barrier.wait();
+        windows.release_fonts_if_idle();
+        assert!(
+            compose::fonts_cache_loaded(),
+            "fonts must stay loaded while another thread holds a render guard"
+        );
+        handle.join().unwrap();
+        assert_eq!(windows.state.lock().active_renders, 0);
+        assert!(!compose::fonts_cache_loaded());
     }
 }

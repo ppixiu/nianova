@@ -10,7 +10,7 @@ use thiserror::Error;
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"NVIX";
 
 /// Current IPC wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Hard upper bound on serialized frame payload size (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;

@@ -220,16 +220,20 @@ fn snapshot_ref() -> BlobRef {
 }
 
 fn save_index_snapshot_once(engine: &HybridIndexEngine, store: &dyn BlobStore) {
-    if let Err(err) = engine.persist_snapshot(|snapshot| {
-        match snapshot {
-            Some(bytes) => {
-                store.put(INDEX_SNAPSHOT_KEY, bytes)?;
-                tracing::info!(bytes = bytes.len(), "saved fallback index snapshot");
+    if let Err(err) = engine.persist_snapshot_stream(
+        |write_fn| {
+            match store.put_streaming(INDEX_SNAPSHOT_KEY, write_fn)? {
+                Some(_) => {
+                    tracing::info!("saved fallback index snapshot");
+                }
+                None => {
+                    tracing::warn!("fallback index snapshot skipped (exceeded size limit)");
+                }
             }
-            None => store.delete(&snapshot_ref())?,
-        }
-        Ok(())
-    }) {
+            Ok(())
+        },
+        || store.delete(&snapshot_ref()),
+    ) {
         // A failed write remains dirty. Retry only on another change or clean exit.
         tracing::warn!(error = %err, "failed to persist fallback index snapshot");
     }
@@ -1029,54 +1033,67 @@ fn run(cli: CliArgs) -> Result<()> {
         (None, None)
     };
     if !cli.smoke_test {
+        // Probe nianova-indexd first with a short timeout so startup avoids reading and
+        // deserializing the (up to 128 MiB) local fallback snapshot when the service is live.
         #[cfg(windows)]
-        let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
+        let connected_to_service =
+            index_engine.try_connect_initial_bound_roots(bound_roots.clone(), &observed_volumes);
         #[cfg(not(windows))]
-        let roots: Vec<PathBuf> = bound_roots
-            .iter()
-            .map(|root| root.configured_path.clone())
-            .collect();
-        if !roots.is_empty()
-            && let Some(ref cache_store) = index_cache_store
-        {
-            match cache_store.get(&snapshot_ref()) {
-                Ok(Some(bytes)) => match index_engine.load_snapshot_bytes(&bytes, &roots) {
-                    Ok(SnapshotLoadStatus::Loaded {
-                        file_count,
-                        dir_count,
-                        saved_at_ts,
-                    }) => {
-                        tracing::info!(
+        let connected_to_service = false;
+
+        if connected_to_service {
+            tracing::info!(
+                "connected to nianova-indexd during startup probe; skipping local fallback snapshot load and initial directory scan"
+            );
+        } else {
+            #[cfg(windows)]
+            let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
+            #[cfg(not(windows))]
+            let roots: Vec<PathBuf> = bound_roots
+                .iter()
+                .map(|root| root.configured_path.clone())
+                .collect();
+            if !roots.is_empty()
+                && let Some(ref cache_store) = index_cache_store
+            {
+                match cache_store.open_read(&snapshot_ref()) {
+                    Ok(Some(reader)) => match index_engine.load_snapshot_reader(reader, &roots) {
+                        Ok(SnapshotLoadStatus::Loaded {
                             file_count,
                             dir_count,
                             saved_at_ts,
-                            bytes = bytes.len(),
-                            "hydrated fallback index snapshot"
-                        );
-                    }
-                    Ok(SnapshotLoadStatus::MismatchedConfig) => {
-                        tracing::info!(
-                            "fallback index snapshot skipped: roots or exclusions changed"
-                        );
-                    }
-                    Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
-                        tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
-                    }
+                        }) => {
+                            tracing::info!(
+                                file_count,
+                                dir_count,
+                                saved_at_ts,
+                                "hydrated fallback index snapshot"
+                            );
+                        }
+                        Ok(SnapshotLoadStatus::MismatchedConfig) => {
+                            tracing::info!(
+                                "fallback index snapshot skipped: roots or exclusions changed"
+                            );
+                        }
+                        Ok(SnapshotLoadStatus::InvalidOrCorrupt) => {
+                            tracing::warn!("fallback index snapshot skipped: invalid or corrupt");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to load fallback index snapshot");
+                        }
+                    },
+                    Ok(None) => {}
                     Err(err) => {
-                        tracing::warn!(error = %err, "failed to load fallback index snapshot");
+                        tracing::warn!(error = %err, "failed to read fallback index snapshot");
                     }
-                },
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to read fallback index snapshot");
                 }
             }
+            tracing::info!(roots = ?roots, "configuring initial directory scan");
+            #[cfg(windows)]
+            index_engine.apply_bound_roots(bound_roots);
+            #[cfg(not(windows))]
+            index_engine.start_full_scan(roots);
         }
-        tracing::info!(roots = ?roots, "configuring initial directory scan");
-        #[cfg(windows)]
-        index_engine.apply_bound_roots(bound_roots);
-        #[cfg(not(windows))]
-        index_engine.start_full_scan(roots);
     } else {
         tracing::info!("smoke-test mode: skipping full directory scan");
     }
@@ -1163,6 +1180,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 hotkeys,
                 events: events_ui,
                 updater: Some(update_service),
+                mru_cache: Default::default(),
             });
 
             let controller = UiController::new(services, smoke_mode);

@@ -297,6 +297,8 @@ pub struct ClipboardView {
     selected_idx: usize,
     scroll: ScrollHandle,
     expanded_id: Option<String>,
+    expanded_text_cache: Option<(String, String)>,
+    expanded_text_loading: Option<String>,
     image_cache: HashMap<String, Option<Arc<Image>>>,
     image_loading: HashSet<String>,
     closing: bool,
@@ -412,6 +414,8 @@ impl ClipboardView {
             selected_idx: 0,
             scroll: ScrollHandle::new(),
             expanded_id: None,
+            expanded_text_cache: None,
+            expanded_text_loading: None,
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             closing: false,
@@ -432,6 +436,8 @@ impl ClipboardView {
             return;
         }
         self.closing = true;
+        self.expanded_text_cache = None;
+        self.expanded_text_loading = None;
         let _ = self.window_slot.lock().take();
         window.remove_window();
     }
@@ -439,6 +445,8 @@ impl ClipboardView {
     fn reset_selection(&mut self) {
         self.selected_idx = 0;
         self.expanded_id = None;
+        self.expanded_text_cache = None;
+        self.expanded_text_loading = None;
         self.scroll.set_offset(Default::default());
     }
 
@@ -457,7 +465,62 @@ impl ClipboardView {
             }
         }
         self.prefetch_visible_images(cx);
+        self.refresh_expanded_text(cx);
         cx.notify();
+    }
+
+    /// Loads full text for the expanded externalized-text record only; the cache never holds
+    /// more than the single currently expanded record and is dropped on collapse or close.
+    fn refresh_expanded_text(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.expanded_id.as_ref().and_then(|id| {
+            self.records
+                .iter()
+                .find(|rec| &rec.id == id)
+                .and_then(|rec| match &rec.kind {
+                    ClipboardRecordKind::Text {
+                        text_blob: Some(_), ..
+                    } => Some((rec.id.clone(), rec.clone())),
+                    _ => None,
+                })
+        });
+
+        let Some((rec_id, rec)) = wanted else {
+            self.expanded_text_cache = None;
+            self.expanded_text_loading = None;
+            return;
+        };
+        if self
+            .expanded_text_cache
+            .as_ref()
+            .is_some_and(|(id, _)| id == &rec_id)
+        {
+            return;
+        }
+        self.expanded_text_cache = None;
+        if self.expanded_text_loading.as_deref() == Some(rec_id.as_str()) {
+            return;
+        }
+        self.expanded_text_loading = Some(rec_id.clone());
+        let svc = Arc::clone(&self.service);
+        cx.spawn(async move |this, cx| {
+            let full_text = cx
+                .background_executor()
+                .spawn(async move { svc.read_full_text(&rec) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.expanded_text_loading.as_deref() == Some(rec_id.as_str()) {
+                    view.expanded_text_loading = None;
+                }
+                if !view.closing
+                    && view.expanded_id.as_deref() == Some(rec_id.as_str())
+                    && let Some(text) = full_text
+                {
+                    view.expanded_text_cache = Some((rec_id, text));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn prefetch_visible_images(&mut self, cx: &mut Context<Self>) {
@@ -759,31 +822,72 @@ impl Render for ClipboardView {
                 if is_expanded {
                     body = body.child(separator());
                     match &rec.kind {
-                        ClipboardRecordKind::Text { text, .. } => {
-                            let preview_text = if text.chars().count() > 2000 {
-                                let head: String = text.chars().take(2000).collect();
-                                format!("{head}\n…")
+                        ClipboardRecordKind::Text {
+                            text, text_blob, ..
+                        } => {
+                            let loaded_text = if text_blob.is_some() {
+                                self.expanded_text_cache.as_ref().and_then(|(id, full)| {
+                                    if id == &rec.id {
+                                        Some(full.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
                             } else {
-                                text.clone()
+                                Some(text.as_str())
                             };
-                            body = body.child(
-                                div()
-                                    .w_full()
-                                    .max_h(px(180.0))
-                                    .overflow_hidden()
-                                    .p_2()
-                                    .rounded(px(8.0))
-                                    .bg(surface)
-                                    .child(
-                                        Label::new(preview_text)
-                                            .id(SharedString::from(format!(
-                                                "clip-fulltext-{rec_id}"
-                                            )))
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .whitespace_normal(),
-                                    ),
-                            );
+                            if let Some(full) = loaded_text {
+                                let preview_text = if full.chars().count() > 2000 {
+                                    let head: String = full.chars().take(2000).collect();
+                                    format!("{head}\n…")
+                                } else {
+                                    full.to_owned()
+                                };
+                                body = body.child(
+                                    div()
+                                        .w_full()
+                                        .max_h(px(180.0))
+                                        .overflow_hidden()
+                                        .p_2()
+                                        .rounded(px(8.0))
+                                        .bg(surface)
+                                        .child(
+                                            Label::new(preview_text)
+                                                .id(SharedString::from(format!(
+                                                    "clip-fulltext-{rec_id}"
+                                                )))
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .whitespace_normal(),
+                                        ),
+                                );
+                            } else {
+                                let is_loading =
+                                    self.expanded_text_loading.as_deref() == Some(rec_id.as_str());
+                                let placeholder = if is_loading {
+                                    "正在加载完整文本…".to_owned()
+                                } else {
+                                    format!("{text}\n…（完整文本读取失败，仅显示预览）")
+                                };
+                                body = body.child(
+                                    div()
+                                        .w_full()
+                                        .max_h(px(180.0))
+                                        .overflow_hidden()
+                                        .p_2()
+                                        .rounded(px(8.0))
+                                        .bg(surface)
+                                        .child(
+                                            Label::new(placeholder)
+                                                .id(SharedString::from(format!(
+                                                    "clip-fulltext-{rec_id}"
+                                                )))
+                                                .text_xs()
+                                                .text_color(if is_loading { muted } else { fg })
+                                                .whitespace_normal(),
+                                        ),
+                                );
+                            }
                         }
                         ClipboardRecordKind::Image { .. } => {
                             if let Some(src) = cached_img {
@@ -947,6 +1051,7 @@ impl Render for ClipboardView {
                                 this.expanded_id = Some(rec_id_click.clone());
                                 this.prefetch_visible_images(cx);
                             }
+                            this.refresh_expanded_text(cx);
                             cx.notify();
                         }))
                         .child(card.child(body)),
@@ -996,6 +1101,7 @@ impl Render for ClipboardView {
                     "escape" => {
                         if this.expanded_id.is_some() {
                             this.expanded_id = None;
+                            this.refresh_expanded_text(cx);
                             cx.notify();
                         } else if !this.query.is_empty() {
                             this.query.clear();

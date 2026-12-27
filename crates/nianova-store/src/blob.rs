@@ -1,14 +1,14 @@
 //! Filesystem-backed binary blob store with namespace and key boundary checks.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nianova_ext_sdk::{
     BlobRef, NianovaError, Result, StorageBucket, validate_namespaced_id, validate_safe_segment,
 };
 
-use crate::atomic::write_atomic;
+use crate::atomic::{write_atomic, write_atomic_stream};
 
 /// Binary blob storage scoped to a single logical bucket and namespace.
 pub trait BlobStore: Send + Sync {
@@ -16,6 +16,28 @@ pub trait BlobStore: Send + Sync {
     fn get(&self, blob: &BlobRef) -> Result<Option<Vec<u8>>>;
     fn delete(&self, blob: &BlobRef) -> Result<()>;
     fn clear(&self) -> Result<u64>;
+
+    /// Streams bytes produced by `write_fn` under `key`. Returning `Ok(None)`
+    /// from this method mirrors `write_fn` returning `Ok(false)` (no blob committed).
+    fn put_streaming(
+        &self,
+        key: &str,
+        write_fn: &mut dyn FnMut(&mut dyn Write) -> Result<bool>,
+    ) -> Result<Option<BlobRef>> {
+        let mut buf = Vec::new();
+        if write_fn(&mut buf)? {
+            self.put(key, &buf).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Opens a streaming reader for `blob`, returning `Ok(None)` when it is absent.
+    fn open_read(&self, blob: &BlobRef) -> Result<Option<Box<dyn std::io::Read + Send>>> {
+        Ok(self
+            .get(blob)?
+            .map(|bytes| Box::new(std::io::Cursor::new(bytes)) as Box<dyn std::io::Read + Send>))
+    }
 }
 
 /// Filesystem implementation of [`BlobStore`] backed by atomic writes.
@@ -93,6 +115,33 @@ impl BlobStore for FsBlobStore {
 
     fn clear(&self) -> Result<u64> {
         clear_dir_contents(&self.root_dir)
+    }
+
+    fn put_streaming(
+        &self,
+        key: &str,
+        write_fn: &mut dyn FnMut(&mut dyn Write) -> Result<bool>,
+    ) -> Result<Option<BlobRef>> {
+        validate_safe_segment(key)?;
+        let path = self.root_dir.join(key);
+        if write_atomic_stream(&path, write_fn)? {
+            Ok(Some(BlobRef {
+                bucket: self.bucket,
+                namespace: self.namespace.clone(),
+                key: key.to_string(),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn open_read(&self, blob: &BlobRef) -> Result<Option<Box<dyn std::io::Read + Send>>> {
+        let path = self.resolve_ref(blob)?;
+        match fs::File::open(&path) {
+            Ok(file) => Ok(Some(Box::new(BufReader::with_capacity(64 * 1024, file)))),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(NianovaError::Io(err)),
+        }
     }
 }
 

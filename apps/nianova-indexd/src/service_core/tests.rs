@@ -709,13 +709,13 @@ fn moving_an_untracked_tree_into_scope_refreshes_only_that_volume() {
         is_hidden: false,
         is_system: false,
     };
-    let snapshot = UsnSnapshot {
-        volume_root: volume.into(),
-        cursor: UsnJournalCursor {
+    let snapshot = UsnSnapshot::from_entries(
+        volume.into(),
+        UsnJournalCursor {
             journal_id: 1,
             next_usn: 9,
         },
-        entries: vec![
+        vec![
             dir.clone(),
             UsnVolumeEntry {
                 frn: 20,
@@ -730,8 +730,8 @@ fn moving_an_untracked_tree_into_scope_refreshes_only_that_volume() {
                 ..dir
             },
         ],
-    };
-    let mut index = UsnVolumeIndex::from_snapshot(
+    );
+    let index = UsnVolumeIndex::from_snapshot(
         snapshot,
         &[PathBuf::from(r"D:\root")],
         &state.exclusion.read().1,
@@ -762,7 +762,8 @@ fn moving_an_untracked_tree_into_scope_refreshes_only_that_volume() {
     }];
     {
         let _life = state.lifecycle_lock.lock();
-        assert!(state.apply_usn_batch(&mut index, &events, generation));
+        let index = Mutex::new(index);
+        assert!(state.apply_usn_batch(&index, &events, generation));
     }
     wait_until("moved subtree refresh", || {
         !state.status_snapshot().is_scanning
@@ -1084,10 +1085,357 @@ fn ranked_ipc_rejects_old_revision_and_invalid_page() {
         context: nianova_ipc::protocol::SearchContextDto {
             now_ms: 0,
             usage: vec![],
-            app_paths: vec![],
         },
     };
     assert!(
         matches!(state.handle_request(request), IndexResponse::Error { code, .. } if code == "invalid_ranked_page")
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn m1b_off_lock_rebuild_concurrent_queries_no_deadlock_and_volume_isolation() {
+    let state = incremental_service_fixture();
+
+    // Readers hammer GetStatus/execute_query while main thread drives full and USN rebuilds.
+    let readers: Vec<_> = (0..3)
+        .map(|i| {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                for round in 0..80 {
+                    let status = state.status_snapshot();
+                    assert!(status.file_count <= 100_000);
+                    let query = if i % 2 == 0 { "alpha.txt" } else { "beta.txt" };
+                    let _ = state.execute_query(query, FileCategory::Document, 20, vec![]);
+                    if round % 10 == 0 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let gen_num = state.rebuild_gen.load(Ordering::Acquire);
+    state.run_usn_volume_rebuild(vec![r"R:\".to_owned()], gen_num);
+    for r in readers {
+        r.join().unwrap();
+    }
+    state.stop_all();
+
+    // Reset fixture state so partial rebuild of R: tests volume isolation against S:.
+    let state2 = incremental_service_fixture();
+    *state2.pending_groups.lock() = Some(HashSet::from([Some(r"R:\".to_owned())]));
+    let gen2 = state2.rebuild_gen.load(Ordering::Acquire);
+    let state2_bg = Arc::clone(&state2);
+    let (reader_tx, reader_rx) = mpsc::channel();
+    let r2 = std::thread::spawn(move || {
+        for _ in 0..50 {
+            let _ = state2_bg.status_snapshot();
+            let _ = state2_bg.execute_query("beta.txt", FileCategory::Document, 10, vec![]);
+        }
+        let _ = reader_tx.send(());
+    });
+    state2.run_full_rebuild(gen2);
+    r2.join().unwrap();
+    reader_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // S: volume entry must not be removed by R:-only partial rebuild; R: became fallback.
+    let (_, beta_hits) = state2.execute_query("beta.txt", FileCategory::Document, 10, vec![]);
+    assert_eq!(beta_hits.all, 1, "R:-only rebuild removed S: file beta.txt");
+    let (_, alpha_hits) = state2.execute_query("alpha.txt", FileCategory::Document, 10, vec![]);
+    assert_eq!(alpha_hits.all, 0, "R: stale alpha.txt survived R: rebuild");
+    {
+        let layout = state2.volumes.read();
+        assert!(layout.usn_volumes.contains_key(r"S:\"));
+        assert!(!layout.usn_volumes.contains_key(r"R:\"));
+    }
+    state2.stop_all();
+}
+
+#[test]
+fn m1b_ipc_server_rebuilds_with_concurrent_queries_pause_and_exclusions() {
+    let (name, _server) = fixture();
+    let state = Arc::clone(&_server.server.state);
+    let tmp_a = TempDir::new().unwrap();
+    let tmp_b = TempDir::new().unwrap();
+    std::fs::write(tmp_a.path().join("alpha_doc.txt"), b"a").unwrap();
+    std::fs::write(tmp_b.path().join("beta_doc.txt"), b"b").unwrap();
+    let roots = vec![
+        tmp_a.path().to_string_lossy().into_owned(),
+        tmp_b.path().to_string_lossy().into_owned(),
+    ];
+
+    let mut main_client = connect(&name);
+    assert_eq!(
+        request(&mut main_client, IndexRequest::SetRoots { roots }),
+        IndexResponse::Ack
+    );
+
+    // In-process worker hammers direct handlers concurrently with the IPC client's requests
+    // (single client connection over the pipe so restricted-SDDL single-instance pipes don't block accept).
+    let stop_worker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_worker);
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(Ordering::Acquire) {
+            assert!(matches!(
+                state.handle_request(IndexRequest::GetStatus),
+                IndexResponse::Status(_)
+            ));
+            let _ = state.execute_query("doc", FileCategory::All, 10, vec![]);
+        }
+    });
+
+    for i in 0..40 {
+        assert!(matches!(
+            request(&mut main_client, IndexRequest::GetStatus),
+            IndexResponse::Status(_)
+        ));
+        assert!(matches!(
+            request(
+                &mut main_client,
+                IndexRequest::Query {
+                    request_id: i as u64,
+                    query: "doc".into(),
+                    category: FileCategory::All,
+                    limit: 10,
+                    mru_boost: vec![],
+                },
+            ),
+            IndexResponse::QueryResult { .. }
+        ));
+        if i % 5 == 0 {
+            assert_eq!(
+                request(
+                    &mut main_client,
+                    IndexRequest::SetPaused {
+                        paused: i % 10 == 0,
+                    },
+                ),
+                IndexResponse::Ack
+            );
+            assert!(matches!(
+                request(&mut main_client, IndexRequest::TriggerRescan),
+                IndexResponse::Ack
+            ));
+            let mut cfg = config();
+            cfg.exclude_system = i % 2 == 0;
+            assert!(matches!(
+                request(
+                    &mut main_client,
+                    IndexRequest::SetExclusions {
+                        config: exclusion_config_to_dto(&cfg),
+                    }
+                ),
+                IndexResponse::ExclusionsApplied(_) | IndexResponse::Error { .. }
+            ));
+        }
+    }
+    assert_eq!(
+        request(&mut main_client, IndexRequest::SetPaused { paused: false }),
+        IndexResponse::Ack
+    );
+    stop_worker.store(true, Ordering::Release);
+    worker.join().unwrap();
+
+    assert!(matches!(
+        request(&mut main_client, IndexRequest::Ping),
+        IndexResponse::Pong { .. }
+    ));
+}
+
+#[test]
+fn m2_4_set_app_catalog_paths_validation_limits_and_atomicity() {
+    use nianova_ipc::protocol::SearchContextDto;
+    let state = Arc::new(IndexdState::new().unwrap());
+    let valid_one = vec![r"D:\Apps\Tool.exe".to_owned()];
+    assert_eq!(
+        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: valid_one.clone() }),
+        IndexResponse::Ack
+    );
+    let gen_after_valid = state.view_gen.load(Ordering::Acquire);
+    assert_eq!(state.app_catalog_paths.read().len(), 1);
+
+    let over_50k: Vec<String> = (0..50_001).map(|i| format!(r"D:\Apps\app_{i}.exe")).collect();
+    let exact_50k: Vec<String> = (0..50_000).map(|i| format!(r"D:\Apps\app_{i}.exe")).collect();
+
+    let bad_cases = vec![
+        over_50k,
+        vec![r"D:\Apps\bad\0path.exe".replace("\\0", "\0")],
+        vec!["x".repeat(32_769)],
+        vec![String::new()],
+    ];
+    for bad in bad_cases {
+        match state.handle_request(IndexRequest::SetAppCatalogPaths { paths: bad }) {
+            IndexResponse::Error { code, .. } => {
+                assert_eq!(code, "invalid_app_catalog_paths")
+            }
+            other => panic!("expected Error for invalid SetAppCatalogPaths, got {other:?}"),
+        }
+    }
+    // Rejected requests must not mutate cached catalog or bump view_gen.
+    assert_eq!(state.view_gen.load(Ordering::Acquire), gen_after_valid);
+    assert_eq!(state.app_catalog_paths.read().len(), 1);
+
+    assert_eq!(
+        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: vec!["a".repeat(32_768)] }),
+        IndexResponse::Ack
+    );
+    assert_eq!(
+        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: exact_50k }),
+        IndexResponse::Ack
+    );
+    assert_eq!(state.app_catalog_paths.read().len(), 50_000);
+    let _ = SearchContextDto { now_ms: 0, usage: vec![] };
+    state.stop_all();
+}
+
+#[test]
+fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
+    use nianova_index::ranked_page::result_key;
+    use nianova_ipc::protocol::{RankedPageCursorDto, SearchContextDto};
+
+    let state = Arc::new(IndexdState::new().unwrap());
+    let ctx = || SearchContextDto { now_ms: 1_800_000_000_000, usage: vec![] };
+    {
+        let mut store = state.usn_store.write();
+        let dir = store.insert_dir(nianova_index::NO_PARENT, r"D:\Apps", false, false);
+        let doc_dir = store.insert_dir(nianova_index::NO_PARENT, r"D:\Docs", false, false);
+        store.insert_file(dir, "Tool.exe", "exe", FileCategory::App, 0, 1_700_000_000, false, false);
+        store.insert_file(dir, "Other.exe", "exe", FileCategory::App, 0, 1_700_000_000, false, false);
+        store.insert_file(doc_dir, "SpecialDoc.txt", "txt", FileCategory::Document, 0, 1_700_000_000, false, false);
+        store.insert_file(doc_dir, "SecondDoc.txt", "txt", FileCategory::Document, 0, 1_700_000_000, false, false);
+        state.store_usn_counts(store.file_count(), store.dir_count());
+    }
+    {
+        let mut layout = state.volumes.write();
+        layout.usn_volumes.insert("D:\\".to_owned(), vec![PathBuf::from(r"D:\")]);
+        layout.statuses.push(VolumeBackendStatusDto::UsnMft { volume: "D:\\".to_owned() });
+    }
+
+    let catalog = vec![
+        normalize_match_key(r"D:\Apps\Tool.exe"),
+        normalize_match_key(r"D:\Docs\SpecialDoc.txt"),
+    ];
+
+    // Before: both files visible.
+    let r_before = state.handle_request(IndexRequest::RankedPage {
+        request_id: 1,
+        session_id: 9,
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 1,
+        cursor: None,
+        context: ctx(),
+    });
+    let (rev_before, ranked_cursor_before, has_r_before_tool) = match &r_before {
+        IndexResponse::RankedPage { hits, has_more, revision, .. } => {
+            let has_tool = hits.iter().any(|h| h.item.title.contains("Tool") || h.item.title.contains("SpecialDoc"));
+            let last = hits.last().unwrap();
+            let cursor = RankedPageCursorDto {
+                query: String::new(),
+                category: FileCategory::All,
+                session_id: 9,
+                revision: *revision,
+                last_score: last.score,
+                last_key: result_key(&last.item),
+            };
+            (revision, cursor, has_tool || *has_more)
+        }
+        other => panic!("unexpected RankedPage response: {other:?}"),
+    };
+    assert!(has_r_before_tool);
+
+    let b_before = state.handle_request(IndexRequest::Browse {
+        category: FileCategory::App,
+        page_size: 1,
+        cursor: None,
+    });
+    let browse_cursor_before = match &b_before {
+        IndexResponse::BrowsePage { items, next, .. } => {
+            assert_eq!(items.len(), 1, "expected two App items before dedup");
+            next.clone()
+        }
+        other => panic!("unexpected Browse response: {other:?}"),
+    };
+    assert!(browse_cursor_before.is_some(), "Browse must produce next cursor before update");
+
+    // Valid cursor works before SetAppCatalogPaths.
+    let same_cursor_browse = state.handle_request(IndexRequest::Browse {
+        category: FileCategory::App,
+        page_size: 1,
+        cursor: browse_cursor_before.clone(),
+    });
+    assert!(matches!(same_cursor_browse, IndexResponse::BrowsePage { .. }), "cursor must be valid before update: {same_cursor_browse:?}");
+
+    let gen_before = state.view_gen.load(Ordering::Acquire);
+    assert_eq!(
+        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: catalog }),
+        IndexResponse::Ack
+    );
+    assert!(state.view_gen.load(Ordering::Acquire) > gen_before, "SetAppCatalogPaths must bump view_gen");
+
+    // Old cursors now rejected with cursor_invalid.
+    match state.handle_request(IndexRequest::Browse {
+        category: FileCategory::App,
+        page_size: 1,
+        cursor: browse_cursor_before,
+    }) {
+        IndexResponse::Error { code, .. } => assert_eq!(code, "cursor_invalid"),
+        other => panic!("expected cursor_invalid for stale Browse cursor, got {other:?}"),
+    }
+    match state.handle_request(IndexRequest::RankedPage {
+        request_id: 2,
+        session_id: 9,
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 1,
+        cursor: Some(ranked_cursor_before),
+        context: ctx(),
+    }) {
+        IndexResponse::Error { code, .. } => assert_eq!(code, "cursor_invalid"),
+        other => panic!("expected cursor_invalid for stale RankedPage cursor, got {other:?}"),
+    }
+    let _ = rev_before;
+
+    // New queries immediately dedup Tool.exe and SpecialDoc.txt.
+    for q in ["", "Tool", "SpecialDoc"] {
+        match state.handle_request(IndexRequest::RankedPage {
+            request_id: 3,
+            session_id: 9,
+            query: q.to_owned(),
+            category: FileCategory::All,
+            page_size: 50,
+            cursor: None,
+            context: ctx(),
+        }) {
+            IndexResponse::RankedPage { hits, .. } => {
+                for h in &hits {
+                    let path = h.item.file_entry.as_ref().map(|e| e.path.as_str()).unwrap_or("");
+                    assert!(!path.ends_with("Tool.exe"), "Tool.exe leaked into RankedPage({q})");
+                    assert!(!path.ends_with("SpecialDoc.txt"), "SpecialDoc.txt leaked into RankedPage({q})");
+                }
+            }
+            other => panic!("unexpected RankedPage({q}): {other:?}"),
+        }
+    }
+
+    match state.handle_request(IndexRequest::Browse { category: FileCategory::App, page_size: 10, cursor: None }) {
+        IndexResponse::BrowsePage { items, .. } => {
+            assert!(items.iter().all(|i| !i.title.contains("Tool.exe")), "Browse App did not dedup Tool.exe: {items:?}");
+            assert!(items.iter().any(|i| i.title.contains("Other.exe")), "Other.exe should remain in Browse App");
+        }
+        other => panic!("unexpected Browse: {other:?}"),
+    }
+
+    // QuickRecommendations also honors cached app_catalog_paths for files.
+    match state.handle_request(IndexRequest::QuickRecommendations { category: FileCategory::All, context: ctx() }) {
+        IndexResponse::Recommendations(rows) => {
+            for r in &rows {
+                let path = r.item.file_entry.as_ref().map(|e| e.path.as_str()).unwrap_or("");
+                assert!(!path.ends_with("SpecialDoc.txt"), "SpecialDoc.txt leaked into QuickRecommendations");
+            }
+        }
+        other => panic!("unexpected Recommendations: {other:?}"),
+    }
+    state.stop_all();
 }

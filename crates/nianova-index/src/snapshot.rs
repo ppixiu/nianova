@@ -1,24 +1,50 @@
 //! Compact binary snapshot serialization and validation for [`crate::IndexStore`].
+//!
+//! Schema v4 is a pure little-endian streaming layout with no intermediate serde
+//! or arena-snapshot structures:
+//! 1. 12-byte header: `NVIDX001` + `version: u32` (= 4).
+//! 2. Metadata header: `saved_at_ts: i64`, `exclusion_hash: u64`, `roots`,
+//!    `volume_keys`, `explicit_root_keys` (each `u32` count + `u32` byte-len UTF-8
+//!    strings, count <= 1024), `next_id: u64`, `has_meta: u8`, `pool_len: u32`,
+//!    `dir_count: u32`, `file_count: u32`.
+//! 3. UTF-8 string pool (`pool_len` raw bytes).
+//! 4. `dir_count` 11-byte dir records (`parent: u32`, `name_off: u32`,
+//!    `name_len: u16`, `flags: u8`).
+//! 5. `file_count` file records: 12-byte fixed part (`parent: u32`, `name_off: u32`,
+//!    `name_len: u16`, `category: u8`, `flags: u8`) plus 24-byte metadata
+//!    (`size_bytes: u64`, `modified_ts: i64`, `created_ts: u64`) when `has_meta == 1`.
+//! 6. Sparse `created_ts` section only when `has_meta == 0`: `sparse_count: u32`
+//!    followed by `sparse_count` 12-byte records (`file_idx: u32`, `created_ts: u64`).
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use nianova_ext_sdk::{FileCategory, NianovaError, Result};
-use serde::{Deserialize, Serialize};
 
+use crate::arena::IndexStore;
 use crate::exclusion::{
     ExclusionConfig, ExclusionRuleKind, glob_rule_key, normalize_dir_key, normalize_extension,
 };
 
 /// Magic bytes identifying a Nianova compact binary index snapshot.
-const SNAPSHOT_MAGIC: &[u8; 8] = b"NVIDX001";
+pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"NVIDX001";
 /// Current binary snapshot schema version.
-const SNAPSHOT_VERSION: u32 = 3;
+pub(crate) const SNAPSHOT_VERSION: u32 = 4;
 /// Fixed header size: 8-byte magic + 4-byte little-endian version.
+#[cfg(test)]
 const HEADER_LEN: usize = SNAPSHOT_MAGIC.len() + std::mem::size_of::<u32>();
 
 /// Hard upper bound enforced before decoding or accepting encoded snapshot bytes (128 MiB).
 pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
+
+/// Upper bound on path/root/volume string list entries in the metadata header.
+pub(crate) const MAX_HEADER_LIST_ITEMS: u32 = 1024;
+pub(crate) const DIR_RECORD_BYTES: u64 = 11;
+pub(crate) const FILE_FIXED_BYTES: u64 = 12;
+pub(crate) const FILE_META_BYTES: u64 = 24;
+pub(crate) const SPARSE_RECORD_BYTES: u64 = 12;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -38,168 +64,318 @@ pub enum SnapshotLoadStatus {
     InvalidOrCorrupt,
 }
 
-/// Compact serialized directory node referencing [`IndexStoreSnapshot::pool`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct DirNodeSnap {
-    pub parent: u32,
-    pub name_off: u32,
-    pub name_len: u16,
-    pub flags: u8,
+#[derive(Debug)]
+pub(crate) struct SnapshotLimitExceeded;
+
+impl fmt::Display for SnapshotLimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("snapshot size limit exceeded")
+    }
 }
 
-/// Compact serialized file or folder node referencing [`IndexStoreSnapshot::pool`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct FileNodeSnap {
-    pub id: u64,
-    pub parent: u32,
-    pub name_off: u32,
-    pub name_len: u16,
-    pub ext_off: u32,
-    pub ext_len: u16,
-    pub category: u8,
-    pub size_bytes: u64,
-    pub modified_ts: i64,
-    pub created_ts: u64,
-    pub flags: u8,
+impl std::error::Error for SnapshotLimitExceeded {}
+
+pub(crate) fn limit_exceeded_io_error() -> io::Error {
+    io::Error::other(SnapshotLimitExceeded)
 }
 
-/// Compacted, tombstone-free snapshot of an [`crate::IndexStore`] (excluding launcher apps).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct IndexStoreSnapshot {
-    pub pool: String,
-    pub dirs: Vec<DirNodeSnap>,
-    pub files: Vec<FileNodeSnap>,
-    pub explicit_root_keys: Vec<String>,
-    pub next_id: u64,
+pub(crate) fn invalid_data_io_error(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct SnapshotPayload {
-    pub version: u32,
-    pub saved_at_ts: i64,
-    pub roots: Vec<String>,
-    pub volume_keys: Vec<String>,
-    pub exclusion_hash: u64,
-    pub store: IndexStoreSnapshot,
+fn is_limit_exceeded(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<SnapshotLimitExceeded>())
 }
 
-/// Encode directly into the final buffer, stopping at the cap instead of
-/// allocating an unbounded payload followed by another full-size copy.
-struct SnapshotBuffer<const LIMIT: usize>(Vec<u8>);
+/// `Write` adapter that aborts with [`SnapshotLimitExceeded`] as soon as more
+/// than `LIMIT` bytes would be written to the underlying stream.
+pub(crate) struct LimitedWriter<W, const LIMIT: usize> {
+    inner: W,
+    written: usize,
+}
 
-impl<const LIMIT: usize> postcard::ser_flavors::Flavor for SnapshotBuffer<LIMIT> {
-    type Output = Vec<u8>;
+impl<W, const LIMIT: usize> LimitedWriter<W, LIMIT> {
+    pub fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+}
 
-    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
-        if self.0.len() >= LIMIT {
-            return Err(postcard::Error::SerializeBufferFull);
+impl<W: Write, const LIMIT: usize> Write for LimitedWriter<W, LIMIT> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let remaining = LIMIT.saturating_sub(self.written);
+        if buf.len() > remaining {
+            return Err(limit_exceeded_io_error());
         }
-        self.0.push(byte);
-        Ok(())
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
     }
 
-    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
-        if bytes.len() > LIMIT.saturating_sub(self.0.len()) {
-            return Err(postcard::Error::SerializeBufferFull);
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn finalize(self) -> postcard::Result<Self::Output> {
-        Ok(self.0)
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
-/// Encodes a validated snapshot payload with magic header and version tag.
-pub(crate) fn encode_snapshot(
+/// `Read` adapter that never reads more than `LIMIT` bytes from the inner reader.
+pub(crate) struct LimitedReader<R, const LIMIT: usize> {
+    inner: R,
+    remaining: usize,
+}
+
+impl<R, const LIMIT: usize> LimitedReader<R, LIMIT> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: LIMIT,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+}
+
+impl<R: Read, const LIMIT: usize> Read for LimitedReader<R, LIMIT> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let cap = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+pub(crate) fn write_string_list<W: Write + ?Sized>(w: &mut W, items: &[String]) -> io::Result<()> {
+    if items.len() > MAX_HEADER_LIST_ITEMS as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot string list exceeds item limit",
+        ));
+    }
+    w.write_all(&(items.len() as u32).to_le_bytes())?;
+    for item in items {
+        let bytes = item.as_bytes();
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot header string too large",
+            ));
+        }
+        w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        w.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+fn read_string_list<R: Read>(
+    r: &mut LimitedReader<R, MAX_SNAPSHOT_BYTES>,
+) -> io::Result<Vec<String>> {
+    let count = u32::from_le_bytes(read_arr::<4, _>(r)?);
+    if count > MAX_HEADER_LIST_ITEMS {
+        return Err(invalid_data_io_error(
+            "snapshot string list count exceeds limit",
+        ));
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let len = u32::from_le_bytes(read_arr::<4, _>(r)?) as usize;
+        if len > r.remaining() {
+            return Err(invalid_data_io_error(
+                "snapshot header string length exceeds byte budget",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+        let s = String::from_utf8(buf)
+            .map_err(|_| invalid_data_io_error("snapshot header string is not valid UTF-8"))?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+#[inline]
+pub(crate) fn read_arr<const N: usize, R: Read + ?Sized>(r: &mut R) -> io::Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Streams an `IndexStore` snapshot in schema v4 directly into `writer`.
+///
+/// Returns `Ok(true)` when the complete snapshot fit within `MAX_SNAPSHOT_BYTES`,
+/// and `Ok(false)` when it exceeded the cap (the writer may already contain a
+/// prefix; atomic persistence layers discard their temporary target on `false`).
+pub(crate) fn write_snapshot_stream<W: Write + ?Sized>(
+    writer: &mut W,
+    store: &IndexStore,
     saved_at_ts: i64,
     roots: &[PathBuf],
     exclusion_hash: u64,
-    store: IndexStoreSnapshot,
-    volume_keys: Vec<String>,
-) -> Result<Option<Vec<u8>>> {
+    volume_keys: &[String],
+) -> Result<bool> {
     let norm_roots = normalize_root_set(roots);
     if norm_roots.is_empty() {
         return Err(NianovaError::InvalidInput(
             "cannot encode snapshot with empty roots".into(),
         ));
     }
-    let payload = SnapshotPayload {
-        version: SNAPSHOT_VERSION,
+    let mut limited = LimitedWriter::<_, MAX_SNAPSHOT_BYTES>::new(writer);
+    match store.write_v4_stream(
+        &mut limited,
         saved_at_ts,
-        roots: norm_roots,
-        volume_keys,
         exclusion_hash,
-        store,
-    };
-    let mut out = Vec::with_capacity(4096);
-    out.extend_from_slice(SNAPSHOT_MAGIC);
-    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-    match postcard::serialize_with_flavor(&payload, SnapshotBuffer::<MAX_SNAPSHOT_BYTES>(out)) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(postcard::Error::SerializeBufferFull) => {
+        &norm_roots,
+        volume_keys,
+    ) {
+        Ok(()) => Ok(true),
+        Err(err) if is_limit_exceeded(&err) => {
             tracing::warn!(max_bytes = MAX_SNAPSHOT_BYTES, "index too large to cache");
-            Ok(None)
+            Ok(false)
         }
-        Err(err) => Err(NianovaError::InvalidInput(format!(
-            "failed to encode index snapshot: {err}"
-        ))),
+        Err(err) => Err(NianovaError::Io(err)),
     }
 }
 
-/// Decodes and checks header, size cap, root set, and exclusion hash.
-pub(crate) fn decode_snapshot(
-    bytes: &[u8],
+enum StreamLoadError {
+    Mismatch,
+    Corrupt,
+}
+
+impl From<io::Error> for StreamLoadError {
+    fn from(_: io::Error) -> Self {
+        Self::Corrupt
+    }
+}
+
+/// Reads and validates a schema v4 snapshot from `reader` into `store`.
+///
+/// Metadata header (magic, version, roots, volume keys, exclusion hash) is
+/// verified before allocating or reading any arena body data. Corrupt bodies
+/// never partially mutate `store`.
+pub(crate) fn read_snapshot_stream<R: Read>(
+    reader: R,
+    store: &mut IndexStore,
     expected_roots: &[PathBuf],
     expected_config: &ExclusionConfig,
-    volume_keys: &[String],
-) -> DecodeOutcome {
-    if bytes.len() < HEADER_LEN || bytes.len() > MAX_SNAPSHOT_BYTES {
-        return DecodeOutcome::InvalidOrCorrupt;
-    }
-    if &bytes[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
-        return DecodeOutcome::InvalidOrCorrupt;
-    }
-    let header_ver = u32::from_le_bytes([
-        bytes[SNAPSHOT_MAGIC.len()],
-        bytes[SNAPSHOT_MAGIC.len() + 1],
-        bytes[SNAPSHOT_MAGIC.len() + 2],
-        bytes[SNAPSHOT_MAGIC.len() + 3],
-    ]);
-    if header_ver != SNAPSHOT_VERSION {
-        return DecodeOutcome::InvalidOrCorrupt;
-    }
+    expected_volume_keys: &[String],
+) -> SnapshotLoadStatus {
+    let mut limited = LimitedReader::<_, MAX_SNAPSHOT_BYTES>::new(reader);
+    let result = (|()| -> std::result::Result<(usize, usize, i64), StreamLoadError> {
+        let magic = read_arr::<8, _>(&mut limited)?;
+        if &magic != SNAPSHOT_MAGIC || read_u32(&mut limited)? != SNAPSHOT_VERSION {
+            return Err(StreamLoadError::Corrupt);
+        }
+        let saved_at_ts = read_i64(&mut limited)?;
+        let exclusion_hash = read_u64(&mut limited)?;
+        let roots = read_string_list(&mut limited)?;
+        let volume_keys = read_string_list(&mut limited)?;
+        let explicit_root_keys = read_string_list(&mut limited)?;
 
-    let Ok((payload, remainder)) =
-        postcard::take_from_bytes::<SnapshotPayload>(&bytes[HEADER_LEN..])
-    else {
-        return DecodeOutcome::InvalidOrCorrupt;
-    };
-    if !remainder.is_empty() || payload.version != SNAPSHOT_VERSION {
-        return DecodeOutcome::InvalidOrCorrupt;
-    }
+        if roots.is_empty() {
+            return Err(StreamLoadError::Corrupt);
+        }
+        if roots != normalize_root_set(expected_roots)
+            || volume_keys != expected_volume_keys
+            || exclusion_hash != exclusion_config_hash(expected_config)
+        {
+            return Err(StreamLoadError::Mismatch);
+        }
 
-    let payload_roots = &payload.roots;
-    if payload_roots.is_empty() {
-        return DecodeOutcome::InvalidOrCorrupt;
-    }
-    let expected_root_set = normalize_root_set(expected_roots);
-    if *payload_roots != expected_root_set || payload.volume_keys != volume_keys {
-        return DecodeOutcome::MismatchedConfig;
-    }
-    let expected_hash = exclusion_config_hash(expected_config);
-    if payload.exclusion_hash != expected_hash {
-        return DecodeOutcome::MismatchedConfig;
-    }
+        let next_id = read_u64(&mut limited)?;
+        let has_meta = match read_u8(&mut limited)? {
+            0 => false,
+            1 => true,
+            _ => return Err(StreamLoadError::Corrupt),
+        };
+        let pool_len = read_u32(&mut limited)?;
+        let dir_count = read_u32(&mut limited)?;
+        let file_count = read_u32(&mut limited)?;
 
-    DecodeOutcome::Payload(payload)
+        let file_rec_bytes = if has_meta {
+            FILE_FIXED_BYTES + FILE_META_BYTES
+        } else {
+            FILE_FIXED_BYTES
+        };
+        let declared_body_bytes = u64::from(pool_len)
+            + u64::from(dir_count) * DIR_RECORD_BYTES
+            + u64::from(file_count) * file_rec_bytes
+            + if has_meta { 0 } else { 4 };
+        if declared_body_bytes > MAX_SNAPSHOT_BYTES as u64 {
+            return Err(StreamLoadError::Corrupt);
+        }
+
+        let (loaded_files, loaded_dirs) = store.read_v4_body(
+            &mut limited,
+            pool_len,
+            dir_count,
+            file_count,
+            has_meta,
+            next_id,
+            explicit_root_keys,
+        )?;
+        Ok((loaded_files, loaded_dirs, saved_at_ts))
+    })(());
+
+    match result {
+        Ok((file_count, dir_count, saved_at_ts)) => SnapshotLoadStatus::Loaded {
+            file_count,
+            dir_count,
+            saved_at_ts,
+        },
+        Err(StreamLoadError::Mismatch) => SnapshotLoadStatus::MismatchedConfig,
+        Err(StreamLoadError::Corrupt) => SnapshotLoadStatus::InvalidOrCorrupt,
+    }
 }
 
-pub(crate) enum DecodeOutcome {
-    Payload(SnapshotPayload),
-    MismatchedConfig,
-    InvalidOrCorrupt,
+fn read_u8(r: &mut LimitedReader<impl Read, MAX_SNAPSHOT_BYTES>) -> io::Result<u8> {
+    Ok(read_arr::<1, _>(r)?[0])
+}
+
+fn read_u32(r: &mut LimitedReader<impl Read, MAX_SNAPSHOT_BYTES>) -> io::Result<u32> {
+    Ok(u32::from_le_bytes(read_arr::<4, _>(r)?))
+}
+
+fn read_u64(r: &mut LimitedReader<impl Read, MAX_SNAPSHOT_BYTES>) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(read_arr::<8, _>(r)?))
+}
+
+fn read_i64(r: &mut LimitedReader<impl Read, MAX_SNAPSHOT_BYTES>) -> io::Result<i64> {
+    Ok(i64::from_le_bytes(read_arr::<8, _>(r)?))
+}
+
+pub(crate) struct V4HeaderInfo<'a> {
+    pub saved_at_ts: i64,
+    pub exclusion_hash: u64,
+    pub roots: &'a [String],
+    pub volume_keys: &'a [String],
+    pub explicit_root_keys: &'a [String],
+    pub next_id: u64,
+    pub has_meta: bool,
+    pub pool_len: u32,
+    pub dir_count: u32,
+    pub file_count: u32,
+}
+
+pub(crate) fn write_v4_header<W: Write + ?Sized>(
+    w: &mut W,
+    info: &V4HeaderInfo<'_>,
+) -> io::Result<()> {
+    w.write_all(SNAPSHOT_MAGIC)?;
+    w.write_all(&SNAPSHOT_VERSION.to_le_bytes())?;
+    w.write_all(&info.saved_at_ts.to_le_bytes())?;
+    w.write_all(&info.exclusion_hash.to_le_bytes())?;
+    write_string_list(w, info.roots)?;
+    write_string_list(w, info.volume_keys)?;
+    write_string_list(w, info.explicit_root_keys)?;
+    w.write_all(&info.next_id.to_le_bytes())?;
+    w.write_all(&[u8::from(info.has_meta)])?;
+    w.write_all(&info.pool_len.to_le_bytes())?;
+    w.write_all(&info.dir_count.to_le_bytes())?;
+    w.write_all(&info.file_count.to_le_bytes())?;
+    Ok(())
 }
 
 /// Computes a deterministic 64-bit FNV-1a hash over canonicalized [`ExclusionConfig`] fields.
@@ -373,12 +549,74 @@ mod tests {
         panic!("timed out waiting for index scan to finish");
     }
 
-    fn encode_raw_payload(payload: &SnapshotPayload) -> Vec<u8> {
-        let body = postcard::to_allocvec(payload).unwrap();
-        let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-        out.extend_from_slice(SNAPSHOT_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-        out.extend_from_slice(&body);
+    #[derive(Clone)]
+    struct RawTestDir {
+        parent: u32,
+        name_off: u32,
+        name_len: u16,
+        flags: u8,
+    }
+
+    #[derive(Clone)]
+    struct RawTestFile {
+        parent: u32,
+        name_off: u32,
+        name_len: u16,
+        category: u8,
+        size_bytes: u64,
+        modified_ts: i64,
+        created_ts: u64,
+        flags: u8,
+    }
+
+    #[derive(Clone)]
+    struct RawTestPayload {
+        saved_at_ts: i64,
+        roots: Vec<String>,
+        volume_keys: Vec<String>,
+        exclusion_hash: u64,
+        next_id: u64,
+        pool: String,
+        explicit_root_keys: Vec<String>,
+        dirs: Vec<RawTestDir>,
+        files: Vec<RawTestFile>,
+    }
+
+    fn encode_raw_payload(payload: &RawTestPayload) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN + 512);
+        write_v4_header(
+            &mut out,
+            &V4HeaderInfo {
+                saved_at_ts: payload.saved_at_ts,
+                exclusion_hash: payload.exclusion_hash,
+                roots: &payload.roots,
+                volume_keys: &payload.volume_keys,
+                explicit_root_keys: &payload.explicit_root_keys,
+                next_id: payload.next_id,
+                has_meta: true,
+                pool_len: payload.pool.len() as u32,
+                dir_count: payload.dirs.len() as u32,
+                file_count: payload.files.len() as u32,
+            },
+        )
+        .unwrap();
+        out.extend_from_slice(payload.pool.as_bytes());
+        for d in &payload.dirs {
+            out.extend_from_slice(&d.parent.to_le_bytes());
+            out.extend_from_slice(&d.name_off.to_le_bytes());
+            out.extend_from_slice(&d.name_len.to_le_bytes());
+            out.push(d.flags);
+        }
+        for f in &payload.files {
+            out.extend_from_slice(&f.parent.to_le_bytes());
+            out.extend_from_slice(&f.name_off.to_le_bytes());
+            out.extend_from_slice(&f.name_len.to_le_bytes());
+            out.push(f.category);
+            out.push(f.flags);
+            out.extend_from_slice(&f.size_bytes.to_le_bytes());
+            out.extend_from_slice(&f.modified_ts.to_le_bytes());
+            out.extend_from_slice(&f.created_ts.to_le_bytes());
+        }
         out
     }
 
@@ -447,10 +685,9 @@ mod tests {
         );
         store.remove_path(std::path::Path::new(r"D:\Work\废弃目录"));
         let compact = store.export_snapshot().unwrap();
-        assert_eq!(compact.dirs.len(), 2);
-        assert_eq!(compact.files.len(), 2);
-        assert!(!compact.pool.contains("废弃目录"));
-        assert!(!compact.pool.contains("已删除文件"));
+        let compact_text = String::from_utf8_lossy(&compact);
+        assert!(!compact_text.contains("废弃目录"));
+        assert!(!compact_text.contains("已删除文件"));
         let mut restored = IndexStore::new();
         restored.replace_apps(vec![make_app(r"D:\Apps\FreshApp.exe", "FreshApp.exe")]);
         let (files_n, dirs_n) = restored.load_snapshot(compact).unwrap();
@@ -606,13 +843,10 @@ mod tests {
 
         // Oversized buffer rejected before decoding.
         assert_eq!(
-            decode_snapshot(
-                &vec![0u8; MAX_SNAPSHOT_BYTES + 1],
-                &[root.to_path_buf()],
-                &base_cfg,
-                &[],
-            )
-            .status_for_test(),
+            FallbackIndexEngine::new(base_cfg.clone())
+                .unwrap()
+                .load_snapshot_bytes(&vec![0u8; MAX_SNAPSHOT_BYTES + 1], &[root.to_path_buf()])
+                .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
 
@@ -676,41 +910,35 @@ mod tests {
             exclusion_config_hash(&equivalent)
         );
 
-        let base_payload = SnapshotPayload {
-            version: SNAPSHOT_VERSION,
+        let base_payload = RawTestPayload {
             saved_at_ts: 1_700_000_000,
-            roots: vec![normalize_dir_key(&root.to_string_lossy())],
+            roots: normalize_root_set(&[root.to_path_buf()]),
             volume_keys: Vec::new(),
             exclusion_hash: exclusion_config_hash(&base_cfg),
-            store: IndexStoreSnapshot {
-                pool: "你好.txt".into(),
-                dirs: vec![DirNodeSnap {
-                    parent: NO_PARENT,
-                    name_off: 0,
-                    name_len: 6,
-                    flags: 0,
-                }],
-                files: vec![FileNodeSnap {
-                    id: 1,
-                    parent: 0,
-                    name_off: 0,
-                    name_len: 10,
-                    ext_off: 7,
-                    ext_len: 3,
-                    category: category_to_u8(FileCategory::Document),
-                    size_bytes: 1,
-                    modified_ts: 1,
-                    created_ts: 0,
-                    flags: 0,
-                }],
-                explicit_root_keys: Vec::new(),
-                next_id: 2,
-            },
+            next_id: 2,
+            pool: "你好.txt".into(),
+            explicit_root_keys: Vec::new(),
+            dirs: vec![RawTestDir {
+                parent: NO_PARENT,
+                name_off: 0,
+                name_len: 6,
+                flags: 0,
+            }],
+            files: vec![RawTestFile {
+                parent: 0,
+                name_off: 0,
+                name_len: 10,
+                category: category_to_u8(FileCategory::Document),
+                size_bytes: 1,
+                modified_ts: 1,
+                created_ts: 0,
+                flags: 0,
+            }],
         };
 
         // Out-of-bounds pool offset.
         let mut oob = base_payload.clone();
-        oob.store.files[0].name_len = 50;
+        oob.files[0].name_len = 50;
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
@@ -721,8 +949,8 @@ mod tests {
 
         // Invalid UTF-8 char boundary (inside 3-byte '你').
         let mut bad_utf8 = base_payload.clone();
-        bad_utf8.store.files[0].name_off = 1;
-        bad_utf8.store.files[0].name_len = 2;
+        bad_utf8.files[0].name_off = 1;
+        bad_utf8.files[0].name_len = 2;
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
@@ -733,14 +961,14 @@ mod tests {
 
         // Cyclic directory parent pointers.
         let mut cyclic = base_payload.clone();
-        cyclic.store.dirs = vec![
-            DirNodeSnap {
+        cyclic.dirs = vec![
+            RawTestDir {
                 parent: 1,
                 name_off: 0,
                 name_len: 3,
                 flags: 0,
             },
-            DirNodeSnap {
+            RawTestDir {
                 parent: 0,
                 name_off: 3,
                 name_len: 3,
@@ -757,7 +985,7 @@ mod tests {
 
         // Out-of-bounds parent pointer and invalid category tag.
         let mut bad_parent = base_payload.clone();
-        bad_parent.store.files[0].parent = 5;
+        bad_parent.files[0].parent = 5;
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
@@ -767,7 +995,7 @@ mod tests {
         );
 
         let mut bad_cat = base_payload;
-        bad_cat.store.files[0].category = 99;
+        bad_cat.files[0].category = 99;
         assert_eq!(
             FallbackIndexEngine::new(base_cfg)
                 .unwrap()
@@ -956,32 +1184,14 @@ mod tests {
 
     #[test]
     fn snapshot_writer_stops_before_exceeding_limit() {
-        use postcard::ser_flavors::Flavor;
-        let mut buffer = SnapshotBuffer::<4>(Vec::new());
-        buffer.try_extend(b"abc").unwrap();
-        assert_eq!(
-            buffer.try_extend(b"de"),
-            Err(postcard::Error::SerializeBufferFull)
-        );
-        buffer.try_push(b'd').unwrap();
-        assert_eq!(
-            buffer.try_push(b'e'),
-            Err(postcard::Error::SerializeBufferFull)
-        );
-        assert_eq!(buffer.finalize().unwrap(), b"abcd");
-    }
-
-    impl DecodeOutcome {
-        fn status_for_test(self) -> SnapshotLoadStatus {
-            match self {
-                Self::Payload(_) => SnapshotLoadStatus::Loaded {
-                    file_count: 0,
-                    dir_count: 0,
-                    saved_at_ts: 0,
-                },
-                Self::MismatchedConfig => SnapshotLoadStatus::MismatchedConfig,
-                Self::InvalidOrCorrupt => SnapshotLoadStatus::InvalidOrCorrupt,
-            }
+        let mut out = Vec::new();
+        {
+            let mut buffer = LimitedWriter::<_, 4>::new(&mut out);
+            buffer.write_all(b"abc").unwrap();
+            assert!(buffer.write_all(b"de").is_err());
+            buffer.write_all(b"d").unwrap();
+            assert!(buffer.write_all(b"e").is_err());
         }
+        assert_eq!(out, b"abcd");
     }
 }

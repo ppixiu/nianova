@@ -7,7 +7,7 @@ pub mod kv;
 pub mod paths;
 pub mod service;
 
-pub use atomic::write_atomic;
+pub use atomic::{write_atomic, write_atomic_stream};
 pub use blob::{BlobStore, FsBlobStore};
 pub use db::{DbHandle, ExclusionRuleRecord, MruEntry};
 pub use kv::{FileKeyValueStore, KeyValueStore};

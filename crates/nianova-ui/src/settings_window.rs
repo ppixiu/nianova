@@ -24,7 +24,8 @@ use nianova_index::{
 use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
 
 use crate::assets::{
-    image_source_from_png_bytes, nianova_icon_source, nianova_mascot_source, theme_preview_colors,
+    claim_image, image_source_from_png_bytes, nianova_icon_source, nianova_mascot_source,
+    release_image, theme_preview_colors,
 };
 use crate::design::{
     chip, design_tokens, empty_state, ghost_button, nav_item, primary_button, scroll_area,
@@ -116,6 +117,7 @@ pub struct SettingsView {
     pub(crate) active_feature_page: Option<FeatureSubPage>,
     pub(crate) active_plugin_id: Option<String>,
     pub(crate) plugin_icon_cache: HashMap<String, Option<ImageSource>>,
+    mascot_image: ImageSource,
     window_focus: FocusHandle,
     // General typography state
     font_select: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -276,12 +278,20 @@ impl SettingsView {
                 .collect()
         };
 
+        let mascot_image = nianova_mascot_source();
+        claim_image(&mascot_image, cx);
+        cx.on_release(|view: &mut Self, cx| {
+            release_image(&view.mascot_image, cx);
+        })
+        .detach();
+
         Self {
             controller,
             active_tab: initial_tab,
             active_feature_page: None,
             active_plugin_id: None,
             plugin_icon_cache,
+            mascot_image,
             window_focus,
             font_select,
             auto_clear_secs_input,
@@ -2146,7 +2156,7 @@ impl SettingsView {
                                     .object_fit(ObjectFit::Contain),
                             )
                             .child(
-                                img(nianova_mascot_source())
+                                img(self.mascot_image.clone())
                                     .w(px(64.0))
                                     .h(px(64.0))
                                     .object_fit(ObjectFit::Contain),

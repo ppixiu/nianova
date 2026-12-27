@@ -1,6 +1,7 @@
 //! Hybrid IPC client state machine connecting to `nianova-indexd` with automatic local fallback.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -60,6 +61,7 @@ struct ClientShared {
     state_version: AtomicU64,
     connection_epoch: AtomicU64,
     lifecycle_lock: Mutex<()>,
+    connect_lock: Mutex<()>,
     current_config: RwLock<ExclusionConfig>,
     volume_backend: Arc<dyn VolumeBackend>,
     volumes: RwLock<Vec<VolumeDescriptor>>,
@@ -139,6 +141,7 @@ impl HybridIndexEngine {
             state_version: AtomicU64::new(0),
             connection_epoch: AtomicU64::new(0),
             lifecycle_lock: Mutex::new(()),
+            connect_lock: Mutex::new(()),
             current_config: RwLock::new(config),
             volume_backend,
             volumes: RwLock::new(Vec::new()),
@@ -219,6 +222,20 @@ impl HybridIndexEngine {
         self.shared.local_fallback.persist_snapshot(write)
     }
 
+    /// Streams a dirty local fallback snapshot into `write` (no-op in service mode).
+    pub fn persist_snapshot_stream(
+        &self,
+        write: impl FnOnce(&mut dyn FnMut(&mut dyn Write) -> Result<bool>) -> Result<()>,
+        delete_stale: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.shared.connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.shared
+            .local_fallback
+            .persist_snapshot_stream(write, delete_stale)
+    }
+
     /// Returns `true` when the local fallback index has unsaved changes (always `false` in service mode).
     pub fn is_snapshot_dirty(&self) -> bool {
         if self.shared.connected.load(Ordering::Acquire) {
@@ -241,6 +258,15 @@ impl HybridIndexEngine {
         bytes: &[u8],
         expected_roots: &[PathBuf],
     ) -> Result<SnapshotLoadStatus> {
+        self.load_snapshot_reader(bytes, expected_roots)
+    }
+
+    /// Streams and hydrates a snapshot from `reader` when disconnected from `nianova-indexd`.
+    pub fn load_snapshot_reader<R: Read>(
+        &self,
+        reader: R,
+        expected_roots: &[PathBuf],
+    ) -> Result<SnapshotLoadStatus> {
         let status = {
             let _life = self.shared.lifecycle_lock.lock();
             let _suppress = TransitionGuard::enter(&self.shared.in_lifecycle_transition);
@@ -252,7 +278,7 @@ impl HybridIndexEngine {
             let status = self
                 .shared
                 .local_fallback
-                .load_snapshot_bytes(bytes, expected_roots)?;
+                .load_snapshot_reader(reader, expected_roots)?;
             if matches!(status, SnapshotLoadStatus::Loaded { .. }) {
                 *self.shared.last_roots.write() = dedup_roots(expected_roots.to_vec());
                 self.shared.state_version.fetch_add(1, Ordering::AcqRel);
@@ -366,6 +392,66 @@ impl HybridIndexEngine {
         let (paths, keys) = resolved_roots_and_keys(roots, observed);
         self.shared.local_fallback.set_snapshot_volume_keys(keys);
         paths
+    }
+
+    /// Probes `nianova-indexd` synchronously using the configured short connect timeout during
+    /// startup. On success (`true`), bound roots, resolved exclusions, and pause state are synced
+    /// to the service and local fallback stays empty so callers can skip loading the fallback
+    /// snapshot.
+    ///
+    /// Returns `false` without committing initial root state when no pipe is configured, the engine
+    /// is stopped, or the service cannot be reached / handshaken: if roots were not initialized
+    /// before this call, the tentative `bound_roots` / `last_roots` / `roots_initialized` writes are
+    /// rolled back and `health_loop` is not woken, leaving the caller's subsequent fallback
+    /// initialization (`prepare_bound_snapshot` -> `load_snapshot_bytes` -> `apply_bound_roots`)
+    /// to run with `first == true` so watchers, refresh scans, and `wake_health` start normally.
+    pub fn try_connect_initial_bound_roots(
+        &self,
+        bound_roots: Vec<BoundRoot>,
+        observed: &[VolumeDescriptor],
+    ) -> bool {
+        let shared = &self.shared;
+        if shared.pipe_name.is_none() || shared.stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        // Serialize with background health-loop connection attempts across both root
+        // publication and handshake so concurrent probes cannot open duplicate connections.
+        let _connect = shared.connect_lock.lock();
+        if shared.connected.load(Ordering::Acquire) {
+            return true;
+        }
+        let roots_initialized_before = shared.roots_initialized.load(Ordering::Acquire);
+        let initialized = self.transition(|shared| {
+            *shared.volumes.write() = observed.to_vec();
+            let (online_roots, keys) = {
+                let mut guard = shared.bound_roots.lock();
+                let registry = guard.get_or_insert_with(VolumeRegistry::default);
+                registry.replace(bound_roots);
+                let volumes = shared.volumes.read();
+                let delta = registry.reconcile(&volumes);
+                let (_, keys) = resolved_roots_and_keys(registry.roots(), &volumes);
+                (delta.online_roots, keys)
+            };
+            *shared.last_roots.write() = dedup_roots(online_roots);
+            shared.roots_initialized.store(true, Ordering::Release);
+            shared.local_fallback.set_snapshot_volume_keys(keys);
+        });
+        if initialized.is_some()
+            && !shared.stop_flag.load(Ordering::Acquire)
+            && try_connect_and_sync_serialized(shared, Some(shared.connect_timeout))
+        {
+            return true;
+        }
+        if !roots_initialized_before && !shared.connected.load(Ordering::Acquire) {
+            let _life = shared.lifecycle_lock.lock();
+            let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
+            if !shared.connected.load(Ordering::Acquire) {
+                shared.roots_initialized.store(false, Ordering::Release);
+                *shared.bound_roots.lock() = None;
+                shared.last_roots.write().clear();
+            }
+        }
+        false
     }
 
     pub fn volume_path_key(&self, path: &Path) -> Option<(String, String)> {
@@ -511,8 +597,24 @@ impl HybridIndexEngine {
             .write()
             .replace_launcher_apps(apps.clone());
         self.shared.apps_revision.fetch_add(1, Ordering::AcqRel);
-        self.shared.local_fallback.set_launcher_apps(apps);
+        if !self.shared.connected.load(Ordering::Acquire) {
+            self.shared.local_fallback.set_launcher_apps(apps);
+        }
         if self.shared.connected.load(Ordering::Acquire) {
+            let epoch = self.shared.connection_epoch.load(Ordering::Acquire);
+            let paths = self.catalog_paths();
+            let ok = paths.len() <= 50_000
+                && matches!(
+                    send_on_remote(
+                        &self.shared.remote,
+                        &IndexRequest::SetAppCatalogPaths { paths }
+                    ),
+                    Ok(IndexResponse::Ack)
+                );
+            if !ok {
+                handle_disconnect(&self.shared, epoch);
+                return;
+            }
             notify_status(&self.shared.status_callback);
         }
     }
@@ -666,14 +768,6 @@ impl HybridIndexEngine {
             }
             return Ok(finish_ranked_page(items, request, revision));
         }
-        let app_paths = self.catalog_paths();
-        if app_paths.len() > 50_000 {
-            handle_disconnect(
-                &self.shared,
-                self.shared.connection_epoch.load(Ordering::Acquire),
-            );
-            return Err(BrowseError::CursorInvalid);
-        }
         let apps = rank(&self.shared.apps_store.read()).ok_or(BrowseError::Cancelled)?;
         let cursor =
             request
@@ -696,7 +790,7 @@ impl HybridIndexEngine {
             category: request.category,
             page_size: request.page_size,
             cursor,
-            context: ranking_context_to_dto(&request.context, app_paths),
+            context: ranking_context_to_dto(&request.context),
         };
         let IndexResponse::RankedPage {
             request_id,
@@ -765,14 +859,6 @@ impl HybridIndexEngine {
                 .with_store(ranked)
                 .map(|(rows, counts)| (rows.into_iter().map(|(item, _)| item).collect(), counts));
         }
-        let apps = self.catalog_paths();
-        if apps.len() > 50_000 {
-            handle_disconnect(
-                &self.shared,
-                self.shared.connection_epoch.load(Ordering::Acquire),
-            );
-            return None;
-        }
         let (app_rows, app_counts) = ranked(&self.shared.apps_store.read())?;
         match self.request_search(
             IndexRequest::RankedQuery {
@@ -780,7 +866,7 @@ impl HybridIndexEngine {
                 query: request.query.clone(),
                 category: request.category,
                 limit: request.limit,
-                context: ranking_context_to_dto(&request.context, apps),
+                context: ranking_context_to_dto(&request.context),
             },
             generation,
         ) {
@@ -827,14 +913,6 @@ impl HybridIndexEngine {
                 .map(browse::select_recommendations);
         }
         let rev = self.search_revision();
-        let paths = self.catalog_paths();
-        if paths.len() > 50_000 {
-            handle_disconnect(
-                &self.shared,
-                self.shared.connection_epoch.load(Ordering::Acquire),
-            );
-            return None;
-        }
         let mut rows = browse::recommendation_candidates(
             &[&self.shared.apps_store.read()],
             category,
@@ -845,7 +923,7 @@ impl HybridIndexEngine {
         let Ok(IndexResponse::Recommendations(others)) = self.request_search(
             IndexRequest::QuickRecommendations {
                 category,
-                context: ranking_context_to_dto(context, paths),
+                context: ranking_context_to_dto(context),
             },
             generation,
         ) else {
@@ -888,18 +966,6 @@ impl HybridIndexEngine {
         }) {
             return Err(BrowseError::CursorInvalid);
         }
-        let paths = if request.category == FileCategory::App {
-            self.catalog_paths()
-        } else {
-            Vec::new()
-        };
-        if paths.len() > 50_000 {
-            handle_disconnect(
-                &self.shared,
-                self.shared.connection_epoch.load(Ordering::Acquire),
-            );
-            return Err(BrowseError::Unavailable("目录索引正在准备".into()));
-        }
         let cursor = request.cursor.as_ref().map(|cursor| {
             let mut cursor = cursor.clone();
             cursor.revision.session = 0;
@@ -912,7 +978,6 @@ impl HybridIndexEngine {
                 category: request.category,
                 page_size: request.page_size,
                 cursor,
-                app_paths: paths,
             },
             generation,
         )?;
@@ -1360,6 +1425,17 @@ fn reconcile_volumes_locked(shared: &ClientShared, force: bool) -> crate::RootCh
 }
 
 fn try_connect_and_sync(shared: &ClientShared) -> bool {
+    let _connect = shared.connect_lock.lock();
+    try_connect_and_sync_serialized(shared, None)
+}
+
+fn try_connect_and_sync_serialized(
+    shared: &ClientShared,
+    handshake_io_timeout: Option<Duration>,
+) -> bool {
+    if shared.connected.load(Ordering::Acquire) {
+        return true;
+    }
     // Only an explicit empty list means “clear the service”. Startup has no list yet.
     if !shared.roots_initialized.load(Ordering::Acquire)
         || shared.stop_flag.load(Ordering::Acquire)
@@ -1378,6 +1454,9 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             return false;
         }
     };
+    if let Some(timeout) = handshake_io_timeout {
+        let _ = stream.set_io_timeout(Some(timeout));
+    }
 
     let service_version = match send_round_trip(&mut stream, &IndexRequest::Ping) {
         Ok(IndexResponse::Pong {
@@ -1410,6 +1489,7 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             return false;
         }
         let ver = shared.state_version.load(Ordering::Acquire);
+        let apps_rev = shared.apps_revision.load(Ordering::Acquire);
         let cfg = resolved_exclusions(shared, shared.current_config.read().clone());
         let paused = shared.paused.load(Ordering::Acquire);
         let roots = shared.last_roots.read().clone();
@@ -1431,6 +1511,26 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             return false;
         }
 
+        let app_paths: Vec<String> = {
+            let apps = shared.apps_store.read();
+            if apps.apps_slice().len() > 50_000 {
+                return false;
+            }
+            apps.apps_slice()
+                .iter()
+                .filter_map(|app| app.file().map(|entry| normalize_dir_key(&entry.path)))
+                .collect()
+        };
+        if !matches!(
+            send_round_trip(
+                &mut stream,
+                &IndexRequest::SetAppCatalogPaths { paths: app_paths }
+            ),
+            Ok(IndexResponse::Ack)
+        ) {
+            return false;
+        }
+
         // Always send SetRoots (even when empty) so stale roots on indexd are cleared on reconnect.
         let request = roots_request(shared, &roots);
         if !matches!(
@@ -1445,13 +1545,15 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             _ => return false,
         };
 
-        if shared.state_version.load(Ordering::Acquire) == ver {
-            synced = Some((ver, status));
+        if shared.state_version.load(Ordering::Acquire) == ver
+            && shared.apps_revision.load(Ordering::Acquire) == apps_rev
+        {
+            synced = Some((ver, apps_rev, status));
             break;
         }
     }
 
-    let Some((committed_ver, status)) = synced else {
+    let Some((committed_ver, committed_apps_rev, status)) = synced else {
         return false;
     };
 
@@ -1464,6 +1566,7 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
         let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
         if shared.stop_flag.load(Ordering::Acquire)
             || shared.state_version.load(Ordering::Acquire) != committed_ver
+            || shared.apps_revision.load(Ordering::Acquire) != committed_apps_rev
         {
             false
         } else {
@@ -1471,6 +1574,10 @@ fn try_connect_and_sync(shared: &ClientShared) -> bool {
             // disconnect cannot have its newly started fallback scan cancelled, and unused
             // fallback arena heap allocations are reclaimed immediately.
             shared.local_fallback.stop_and_clear_files();
+            shared.local_fallback.set_launcher_apps(Vec::new());
+            if handshake_io_timeout.is_some() {
+                let _ = stream.set_io_timeout(Some(nianova_platform::ipc::DEFAULT_IPC_IO_TIMEOUT));
+            }
             *shared.remote.lock() = Some(stream);
             *shared.remote_status.write() = Some(status);
             *shared.service_version.write() = Some(service_version);
@@ -1521,6 +1628,8 @@ fn disconnect_locked(shared: &ClientShared) {
         return;
     }
     let fallback = &shared.local_fallback;
+    // Service mode keeps launcher apps solely in `apps_store`; restore them for local queries.
+    fallback.set_launcher_apps(shared.apps_store.read().apps_slice().to_vec());
     if let Err(err) = fallback.sync_config_only(resolved_exclusions(
         shared,
         shared.current_config.read().clone(),
@@ -1748,5 +1857,621 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod phase_m1_client_tests {
+    use super::*;
+    use crate::exclusion::{ExclusionRule, ExclusionRuleKind};
+    use nianova_ipc::{BoundRootDto, ExclusionConfigDto, IndexModeDto, IpcFrameError, RuleDiffDto};
+    use nianova_platform::PlatformIpcListener;
+    use std::io::ErrorKind;
+    use std::sync::atomic::AtomicUsize;
+    use tempfile::TempDir;
+
+    struct MockState {
+        exclusions: Mutex<Vec<ExclusionConfigDto>>,
+        paused: Mutex<Vec<bool>>,
+        bound_roots: Mutex<Vec<Vec<BoundRootDto>>>,
+        paused_now: AtomicBool,
+        app_catalogs: Mutex<Vec<Vec<String>>>,
+        reject_catalog: AtomicBool,
+    }
+
+    struct MockServer {
+        pipe_name: String,
+        stop: Arc<AtomicBool>,
+        drop_clients: Arc<AtomicBool>,
+        state: Arc<MockState>,
+        accept_thread: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    fn unique_pipe(tag: &str) -> String {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        format!(
+            "nianova.m1a.test.{}.{}.{}",
+            std::process::id(),
+            tag,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    impl MockServer {
+        fn start(tag: &str) -> Self {
+            let pipe_name = unique_pipe(tag);
+            let listener = PlatformIpcListener::bind(&pipe_name, None).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let drop_clients = Arc::new(AtomicBool::new(false));
+            let state = Arc::new(MockState {
+                exclusions: Mutex::new(Vec::new()),
+                paused: Mutex::new(Vec::new()),
+                bound_roots: Mutex::new(Vec::new()),
+                paused_now: AtomicBool::new(false),
+                app_catalogs: Mutex::new(Vec::new()),
+                reject_catalog: AtomicBool::new(false),
+            });
+            let thread_stop = Arc::clone(&stop);
+            let thread_drop = Arc::clone(&drop_clients);
+            let thread_state = Arc::clone(&state);
+            let handle = std::thread::Builder::new()
+                .name("m1a-mock-accept".into())
+                .spawn(move || {
+                    while !thread_stop.load(Ordering::Acquire) {
+                        let Ok(stream) = listener.accept() else {
+                            if thread_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        };
+                        if thread_stop.load(Ordering::Acquire)
+                            || thread_drop.load(Ordering::Acquire)
+                        {
+                            drop(stream);
+                            break;
+                        }
+                        let h_stop = Arc::clone(&thread_stop);
+                        let h_drop = Arc::clone(&thread_drop);
+                        let h_state = Arc::clone(&thread_state);
+                        std::thread::spawn(move || {
+                            Self::serve_client(stream, h_stop, h_drop, h_state);
+                        });
+                    }
+                })
+                .unwrap();
+            Self {
+                pipe_name,
+                stop,
+                drop_clients,
+                state,
+                accept_thread: Mutex::new(Some(handle)),
+            }
+        }
+
+        fn serve_client(
+            mut stream: PlatformIpcStream,
+            stop: Arc<AtomicBool>,
+            drop_clients: Arc<AtomicBool>,
+            state: Arc<MockState>,
+        ) {
+            let _ = stream.set_io_timeout(Some(Duration::from_millis(150)));
+            loop {
+                if stop.load(Ordering::Acquire) || drop_clients.load(Ordering::Acquire) {
+                    return;
+                }
+                let req: IndexRequest = match read_frame(&mut stream) {
+                    Ok(req) => req,
+                    Err(IpcFrameError::Io(ref e))
+                        if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock =>
+                    {
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                if stop.load(Ordering::Acquire) || drop_clients.load(Ordering::Acquire) {
+                    return;
+                }
+                let resp = match req {
+                    IndexRequest::Ping => IndexResponse::Pong {
+                        protocol_version: PROTOCOL_VERSION,
+                        service_version: "m1a-mock".into(),
+                    },
+                    IndexRequest::SetExclusions { config } => {
+                        state.exclusions.lock().push(config);
+                        IndexResponse::ExclusionsApplied(RuleDiffDto {
+                            has_additions: false,
+                            has_removals: false,
+                            needs_full_rescan: false,
+                            removed_dirs: Vec::new(),
+                            newly_excluded_count: 0,
+                        })
+                    }
+                    IndexRequest::SetPaused { paused } => {
+                        state.paused_now.store(paused, Ordering::Release);
+                        state.paused.lock().push(paused);
+                        IndexResponse::Ack
+                    }
+                    IndexRequest::SetBoundRoots { roots } => {
+                        state.bound_roots.lock().push(roots);
+                        IndexResponse::Ack
+                    }
+                    IndexRequest::SetRoots { .. } => IndexResponse::Ack,
+                    IndexRequest::SetAppCatalogPaths { paths } => {
+                        if state.reject_catalog.load(Ordering::Acquire) {
+                            IndexResponse::Error {
+                                code: "invalid_app_catalog_paths".into(),
+                                message: "mock catalog rejection".into(),
+                            }
+                        } else {
+                            state.app_catalogs.lock().push(paths);
+                            IndexResponse::Ack
+                        }
+                    }
+                    _ => {
+                        let paused = state.paused_now.load(Ordering::Acquire);
+                        IndexResponse::Status(IndexStatusDto {
+                            mode: if paused {
+                                IndexModeDto::Paused
+                            } else {
+                                IndexModeDto::ServiceConnected
+                            },
+                            file_count: 0,
+                            dir_count: 0,
+                            last_updated_ts: 0,
+                            is_paused: paused,
+                            is_scanning: false,
+                            volumes: Vec::new(),
+                            service_version: "m1a-mock".into(),
+                            offline_roots: 0,
+                            volume_epoch: 1,
+                        })
+                    }
+                };
+                if write_frame(&mut stream, &resp).is_err() {
+                    return;
+                }
+            }
+        }
+
+        fn kill(&self) {
+            self.drop_clients.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            let _ = PlatformIpcStream::connect(&self.pipe_name, 300);
+            if let Some(handle) = self.accept_thread.lock().take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    struct StaticVolumes(Vec<VolumeDescriptor>);
+
+    impl VolumeBackend for StaticVolumes {
+        fn volumes(&self) -> std::io::Result<Vec<VolumeDescriptor>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn custom_config() -> ExclusionConfig {
+        ExclusionConfig {
+            rules: vec![ExclusionRule {
+                id: "m1a-excl".into(),
+                kind: ExclusionRuleKind::Extension,
+                pattern: "log".into(),
+                enabled: true,
+                source_pack: None,
+            }],
+            exclude_hidden: false,
+            exclude_system: false,
+            max_file_size_bytes: None,
+        }
+    }
+
+    fn make_engine(
+        cfg: ExclusionConfig,
+        pipe: Option<String>,
+        volumes: Vec<VolumeDescriptor>,
+    ) -> HybridIndexEngine {
+        HybridIndexEngine::with_volume_backend(
+            cfg,
+            pipe,
+            Duration::from_millis(80),
+            Duration::from_millis(60),
+            Duration::from_millis(200),
+            Arc::new(StaticVolumes(volumes)),
+        )
+        .unwrap()
+    }
+
+    fn fallback_has_file(engine: &HybridIndexEngine, title: &str) -> bool {
+        engine
+            .shared
+            .local_fallback
+            .search(
+                title,
+                FileCategory::All,
+                20,
+                &HashMap::new(),
+                engine.shared.local_fallback.next_query_gen(),
+            )
+            .is_some_and(|(hits, _)| hits.iter().any(|h| h.title == title))
+    }
+
+    #[test]
+    fn m1a_online_probe_syncs_roots_exclusions_pause_and_keeps_fallback_empty() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root_path.join("sub")).unwrap();
+        std::fs::write(root_path.join("should_not_be_scanned.txt"), b"x").unwrap();
+        std::fs::write(root_path.join("sub/nested.txt"), b"x").unwrap();
+
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let bound_roots = vec![BoundRoot::bind(root_path.clone(), &volumes)];
+        assert!(bound_roots[0].resolve(&volumes).is_some());
+
+        let server = MockServer::start("online");
+        let engine = make_engine(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            volumes.clone(),
+        );
+        engine.set_paused(true);
+        assert!(engine.try_connect_initial_bound_roots(bound_roots.clone(), &volumes));
+
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+        assert_eq!(engine.shared.local_fallback.stats().file_count, 0);
+        assert_eq!(engine.shared.local_fallback.stats().dir_count, 0);
+        assert!(engine.shared.roots_initialized.load(Ordering::Acquire));
+        assert!(engine.shared.last_roots.read().contains(&root_path));
+
+        let excl = server.state.exclusions.lock().last().cloned();
+        assert!(
+            excl.as_ref()
+                .is_some_and(|c| c.rules.iter().any(|r| r.pattern == "log"))
+        );
+        assert_eq!(server.state.paused.lock().last().copied(), Some(true));
+        let seen_roots = server.state.bound_roots.lock().last().cloned();
+        let expected_resolved = root_path.to_string_lossy().into_owned();
+        assert!(seen_roots.as_ref().is_some_and(|roots| {
+            roots.len() == 1
+                && roots[0].resolved_path.as_deref() == Some(expected_resolved.as_str())
+        }));
+
+        engine.stop();
+        drop(engine);
+        server.kill();
+    }
+
+    #[test]
+    fn m1a_offline_probe_rollback_then_snapshot_and_watcher_updates() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().to_path_buf();
+        std::fs::write(root_path.join("preexisting_snapshot.txt"), b"hello").unwrap();
+        std::fs::write(root_path.join("second_existing.md"), b"world").unwrap();
+
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let bound_roots = vec![BoundRoot::bind(root_path.clone(), &volumes)];
+        let offline_pipe = unique_pipe("offline_absent");
+        let engine = make_engine(custom_config(), Some(offline_pipe), volumes.clone());
+
+        assert!(!engine.try_connect_initial_bound_roots(bound_roots.clone(), &volumes));
+        assert!(!engine.shared.roots_initialized.load(Ordering::Acquire));
+        assert!(engine.shared.bound_roots.lock().is_none());
+        assert!(engine.shared.last_roots.read().is_empty());
+        assert_eq!(engine.shared.local_fallback.stats().file_count, 0);
+
+        // Produce a valid matching snapshot via an isolated donor local fallback engine.
+        let (roots_expected, keys) = resolved_roots_and_keys(&bound_roots, &volumes);
+        let roots = engine.prepare_bound_snapshot(&bound_roots, &volumes);
+        assert_eq!(roots, roots_expected);
+        let donor = FallbackIndexEngine::new(custom_config()).unwrap();
+        donor.set_snapshot_volume_keys(keys);
+        donor.start_full_scan(roots.clone());
+        let donor_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while donor.stats().is_scanning || donor.stats().file_count < 2 {
+            assert!(
+                std::time::Instant::now() < donor_deadline,
+                "donor scan timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let bytes = donor
+            .export_snapshot_bytes()
+            .unwrap()
+            .expect("snapshot bytes");
+        donor.stop();
+
+        let loaded = engine.load_snapshot_bytes(&bytes, &roots).unwrap();
+        assert!(
+            matches!(loaded, SnapshotLoadStatus::Loaded { file_count: 2, .. }),
+            "expected Loaded snapshot after clean rollback, got {loaded:?}"
+        );
+        engine.apply_bound_roots(bound_roots);
+
+        // Wait for initial watcher setup / follow-up scan to settle.
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while engine.shared.local_fallback.stats().is_scanning {
+            assert!(
+                std::time::Instant::now() < settle_deadline,
+                "local fallback scan did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Watcher must capture brand-new file creation after the rollback path.
+        std::fs::write(root_path.join("watcher_new_after_rollback.txt"), b"new").unwrap();
+        let sub = root_path.join("watch_new_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("watcher_nested_created.txt"), b"nested").unwrap();
+
+        let watch_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let got_root = fallback_has_file(&engine, "watcher_new_after_rollback.txt");
+            let got_nested = fallback_has_file(&engine, "watcher_nested_created.txt");
+            if got_root && got_nested {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < watch_deadline,
+                "watcher failed to capture files after offline probe rollback: root={got_root}, nested={got_nested}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        engine.stop();
+        drop(engine);
+    }
+
+    #[test]
+    fn m1a_connected_probe_then_server_drop_falls_back_to_local_scan() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().to_path_buf();
+        std::fs::write(root_path.join("present_at_disconnect.txt"), b"disk").unwrap();
+
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let bound_roots = vec![BoundRoot::bind(root_path.clone(), &volumes)];
+        let server = MockServer::start("drop");
+        let engine = make_engine(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            volumes.clone(),
+        );
+        assert!(engine.try_connect_initial_bound_roots(bound_roots, &volumes));
+        assert_eq!(engine.shared.local_fallback.stats().file_count, 0);
+
+        // Kill the mock service entirely: existing connections drop and pipe disappears.
+        server.kill();
+
+        // Client must auto-disconnect and start local scan (watcher active).
+        std::fs::write(root_path.join("created_after_server_drop.txt"), b"after").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let stats = engine.stats();
+            if stats.mode == IndexMode::FallbackDirIndex
+                && fallback_has_file(&engine, "present_at_disconnect.txt")
+                && fallback_has_file(&engine, "created_after_server_drop.txt")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "did not fall back to local scan after server drop: mode={:?}, file_count={}",
+                stats.mode,
+                stats.file_count
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        engine.stop();
+        drop(engine);
+    }
+
+    fn m2_app_entry(path: &str, name: &str) -> FileEntry {
+        FileEntry {
+            id: 0,
+            name: name.to_owned(),
+            path: path.to_owned(),
+            parent_dir: Path::new(path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            extension: "exe".into(),
+            category: FileCategory::App,
+            size_bytes: 0,
+            modified_ts: 1_700_000_000,
+            is_dir: false,
+            is_hidden: false,
+            is_system: false,
+        }
+    }
+
+    #[test]
+    fn m2_4_client_handshake_and_live_push_set_app_catalog_paths() {
+        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(nianova_ipc::DEFAULT_PIPE_NAME, "nookloom.nianova.indexd.v6");
+
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().to_path_buf();
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let bound_roots = vec![BoundRoot::bind(root_path, &volumes)];
+        let server = MockServer::start("m2_catalog_sync");
+        let engine = make_engine(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            volumes.clone(),
+        );
+
+        let e1 = m2_app_entry(r"D:\Apps\AlphaTool.exe", "AlphaTool.exe");
+        let e2 = m2_app_entry(r"D:\Apps\BetaTool.exe", "BetaTool.exe");
+        engine.set_apps(vec![e1.clone()]);
+        assert!(
+            server.state.app_catalogs.lock().is_empty(),
+            "offline set_apps must not push to service"
+        );
+
+        assert!(engine.try_connect_initial_bound_roots(bound_roots.clone(), &volumes));
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+        {
+            let sent = server.state.app_catalogs.lock();
+            let last = sent.last().expect("handshake must sync SetAppCatalogPaths");
+            let expected1 = crate::exclusion::normalize_dir_key(r"D:\Apps\AlphaTool.exe");
+            assert!(
+                last.contains(&expected1),
+                "handshake catalog missing {expected1}: {last:?}"
+            );
+        }
+
+        // Online update pushes immediately over the existing connection.
+        engine.set_apps(vec![e1.clone(), e2.clone()]);
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+        {
+            let sent = server.state.app_catalogs.lock();
+            let last = sent.last().expect("live push expected");
+            let expected1 = crate::exclusion::normalize_dir_key(r"D:\Apps\AlphaTool.exe");
+            let expected2 = crate::exclusion::normalize_dir_key(r"D:\Apps\BetaTool.exe");
+            assert!(
+                last.contains(&expected1) && last.contains(&expected2),
+                "live push catalog mismatch: {last:?}"
+            );
+        }
+
+        engine.stop();
+        drop(engine);
+        server.kill();
+    }
+
+    #[test]
+    fn m2_4_client_catalog_push_failure_disconnects_to_local_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let root_path = tmp.path().to_path_buf();
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let bound_roots = vec![BoundRoot::bind(root_path, &volumes)];
+        let server = MockServer::start("m2_catalog_fail");
+        let engine = make_engine(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            volumes.clone(),
+        );
+
+        let e1 = m2_app_entry(r"D:\Apps\AlphaTool.exe", "AlphaTool.exe");
+        let e2 = m2_app_entry(r"D:\Apps\FallbackTool.exe", "FallbackTool.exe");
+        assert!(engine.try_connect_initial_bound_roots(bound_roots, &volumes));
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+
+        engine.set_apps(vec![e1.clone()]);
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+
+        // Simulate server-side failure on SetAppCatalogPaths push -> client must drop remote and keep local.
+        server.state.reject_catalog.store(true, Ordering::Release);
+        engine.set_apps(vec![e2.clone()]);
+        assert!(
+            !engine.shared.connected.load(Ordering::Acquire),
+            "failed SetAppCatalogPaths push must trigger disconnect"
+        );
+        let fallback_has_e2 = engine.shared.local_fallback.with_store(|s| {
+            s.apps_slice()
+                .iter()
+                .any(|a| a.file().is_some_and(|f| f.path == e2.path))
+        });
+        assert!(
+            fallback_has_e2,
+            "fallback store must retain launcher apps after disconnect"
+        );
+        assert_eq!(engine.shared.apps_store.read().apps().len(), 1);
+
+        engine.stop();
+        drop(engine);
+        server.kill();
+    }
+
+    fn m3_launcher_app(name: &str, path: &str) -> crate::LauncherApp {
+        crate::LauncherApp::from(nianova_ext_sdk::FileEntry {
+            id: 0,
+            name: name.to_owned(),
+            path: path.to_owned(),
+            parent_dir: r"C:\Tools".into(),
+            extension: "exe".into(),
+            category: FileCategory::App,
+            size_bytes: 1024,
+            modified_ts: 0,
+            is_dir: false,
+            is_hidden: false,
+            is_system: false,
+        })
+    }
+
+    #[test]
+    fn m3_service_mode_keeps_fallback_apps_empty_and_restores_on_disconnect() {
+        let tmp = TempDir::new().unwrap();
+        let volumes = PlatformVolumes.volumes().unwrap();
+        let server = MockServer::start("m3apps");
+        let engine = make_engine(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            volumes.clone(),
+        );
+        engine.set_paused(true);
+
+        let apps1 = vec![
+            m3_launcher_app("m3alpha", r"C:\Tools\m3alpha.exe"),
+            m3_launcher_app("m3beta", r"C:\Tools\m3beta.exe"),
+        ];
+        // Disconnected: launcher apps are mirrored into local_fallback and searchable.
+        engine.set_launcher_apps(apps1.clone());
+        assert_eq!(engine.shared.local_fallback.stats().app_count, 2);
+        assert!(!engine.shared.connected.load(Ordering::Acquire));
+
+        // Connect to live mock service: local_fallback launcher apps are cleared to 0.
+        let bound_roots = vec![BoundRoot::bind(tmp.path().to_path_buf(), &volumes)];
+        assert!(engine.try_connect_initial_bound_roots(bound_roots, &volumes));
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+        assert_eq!(
+            engine.shared.local_fallback.stats().app_count,
+            0,
+            "local_fallback must not hold launcher apps while connected to nianova-indexd"
+        );
+
+        // set_launcher_apps while connected updates apps_store only, never local_fallback.
+        let apps2 = vec![
+            m3_launcher_app("m3alpha", r"C:\Tools\m3alpha.exe"),
+            m3_launcher_app("m3gamma", r"C:\Tools\m3gamma.exe"),
+            m3_launcher_app("m3delta", r"C:\Tools\m3delta.exe"),
+        ];
+        engine.set_launcher_apps(apps2);
+        assert!(engine.shared.connected.load(Ordering::Acquire));
+        assert_eq!(engine.shared.apps_store.read().apps_slice().len(), 3);
+        assert_eq!(
+            engine.shared.local_fallback.stats().app_count,
+            0,
+            "set_launcher_apps must not copy into local_fallback while connected"
+        );
+
+        // Disconnect: stop mock service and wait for the real health/IO path to disconnect.
+        server.kill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while engine.shared.connected.load(Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.shared.connected.load(Ordering::Acquire));
+        assert_eq!(engine.shared.local_fallback.stats().app_count, 3);
+        for name in ["m3alpha", "m3gamma", "m3delta"] {
+            let query_gen = engine.shared.query_gen.load(Ordering::Relaxed);
+            let found = engine.search(name, FileCategory::App, 20, &HashMap::new(), query_gen);
+            assert!(
+                found.is_some_and(|(hits, _)| hits.iter().any(|h| h.title.contains(name))),
+                "expected '{name}' searchable from restored local_fallback after disconnect"
+            );
+        }
+
+        engine.stop();
+        drop(engine);
+        server.kill();
     }
 }

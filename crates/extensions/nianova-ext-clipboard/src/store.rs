@@ -81,6 +81,34 @@ pub fn put_image_blobs(
     Ok((image_blob, thumb_blob))
 }
 
+/// Stores full text content in the `Data` bucket under a deterministic logical key.
+pub fn put_text_blob(
+    storage: &dyn ExtensionStorage,
+    hash_prefix: &str,
+    text: &str,
+) -> Result<BlobRef> {
+    let key = format!("txt-{hash_prefix}.txt");
+    storage.put_blob(ExtBlobBucket::Data, &key, text.as_bytes())
+}
+
+/// Reads an externalized text blob back as UTF-8 text.
+pub fn read_text_blob(storage: &dyn ExtensionStorage, blob: &BlobRef) -> Option<String> {
+    match storage.get_blob(blob) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(err) => {
+                tracing::warn!(key = %blob.key, error = %err, "clipboard text blob is not valid UTF-8");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(err) => {
+            tracing::warn!(key = %blob.key, error = %err, "failed to read clipboard text blob");
+            None
+        }
+    }
+}
+
 /// Reads the thumbnail for an image record, falling back to the original image and best-effort
 /// rebuilding the cache thumbnail if evicted.
 pub fn read_preview_image(
@@ -136,34 +164,48 @@ pub fn delete_record_blobs(
     record: &ClipboardRecord,
     remaining: &[ClipboardRecord],
 ) {
-    let ClipboardRecordKind::Image {
-        image_blob,
-        thumb_blob,
-        ..
-    } = &record.kind
-    else {
-        return;
-    };
+    match &record.kind {
+        ClipboardRecordKind::Image {
+            image_blob,
+            thumb_blob,
+            ..
+        } => {
+            let image_still_used = remaining.iter().any(|r| {
+                matches!(
+                    &r.kind,
+                    ClipboardRecordKind::Image { image_blob: other, .. } if other == image_blob
+                )
+            });
+            if !image_still_used && let Err(err) = storage.delete_blob(image_blob) {
+                tracing::debug!(key = %image_blob.key, error = %err, "failed to delete clipboard image blob");
+            }
 
-    let image_still_used = remaining.iter().any(|r| {
-        matches!(
-            &r.kind,
-            ClipboardRecordKind::Image { image_blob: other, .. } if other == image_blob
-        )
-    });
-    if !image_still_used && let Err(err) = storage.delete_blob(image_blob) {
-        tracing::debug!(key = %image_blob.key, error = %err, "failed to delete clipboard image blob");
-    }
-
-    if let Some(tb) = thumb_blob {
-        let thumb_still_used = remaining.iter().any(|r| {
-            matches!(
-                &r.kind,
-                ClipboardRecordKind::Image { thumb_blob: Some(other), .. } if other == tb
-            )
-        });
-        if !thumb_still_used && let Err(err) = storage.delete_blob(tb) {
-            tracing::debug!(key = %tb.key, error = %err, "failed to delete clipboard thumbnail blob");
+            if let Some(tb) = thumb_blob {
+                let thumb_still_used = remaining.iter().any(|r| {
+                    matches!(
+                        &r.kind,
+                        ClipboardRecordKind::Image { thumb_blob: Some(other), .. } if other == tb
+                    )
+                });
+                if !thumb_still_used && let Err(err) = storage.delete_blob(tb) {
+                    tracing::debug!(key = %tb.key, error = %err, "failed to delete clipboard thumbnail blob");
+                }
+            }
         }
+        ClipboardRecordKind::Text {
+            text_blob: Some(tb),
+            ..
+        } => {
+            let text_still_used = remaining.iter().any(|r| {
+                matches!(
+                    &r.kind,
+                    ClipboardRecordKind::Text { text_blob: Some(other), .. } if other == tb
+                )
+            });
+            if !text_still_used && let Err(err) = storage.delete_blob(tb) {
+                tracing::debug!(key = %tb.key, error = %err, "failed to delete clipboard text blob");
+            }
+        }
+        _ => {}
     }
 }

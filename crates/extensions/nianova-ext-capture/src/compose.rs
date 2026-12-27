@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use cosmic_text::{Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache};
 use image::metadata::Orientation;
@@ -521,6 +521,30 @@ fn average_frozen(desktop: &ScreenSnapshot, block: ScreenRect) -> Option<Premult
     PremultipliedColorU8::from_rgba(r, g, b, 255)
 }
 
+// Shared lazily created font database and glyph cache across background worker threads
+// while a session or export is active; release_font_cache frees it once idle.
+static FONTS: Mutex<Option<(FontSystem, SwashCache)>> = Mutex::new(None);
+
+/// Releases the process-wide font database and glyph cache so system fonts are not kept resident.
+pub(crate) fn release_font_cache() {
+    *FONTS.lock() = None;
+}
+
+#[cfg(test)]
+pub(crate) fn fonts_cache_loaded() -> bool {
+    FONTS.lock().is_some()
+}
+
+#[cfg(test)]
+static FONTS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn fonts_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    FONTS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn text_layer(
     clip: ScreenRect,
     origin: ScreenPoint,
@@ -536,13 +560,8 @@ fn text_layer(
     }
     let font_size = f32::from(font_size.clamp(10, 96));
     let line_height = (font_size * 1.23).round().max(font_size + 2.0);
-    // Share one process-wide font database and glyph cache across background worker threads
-    // so system fonts are scanned once instead of once per executor thread.
-    static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
-    let mut guard = FONTS
-        .get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
-        .lock();
-    let (fonts, cache) = &mut *guard;
+    let mut guard = FONTS.lock();
+    let (fonts, cache) = guard.get_or_insert_with(|| (FontSystem::new(), SwashCache::new()));
     let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
     buffer.set_size(
         Some((right_edge(clip) - i64::from(origin.x)) as f32),
@@ -602,4 +621,152 @@ fn text_layer(
         bounds,
         pixmap: bitmap,
     }))
+}
+
+#[cfg(test)]
+mod phase_m3_font_tests {
+    use super::*;
+    use nianova_ext_sdk::{ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect};
+
+    fn sample_snapshot() -> ScreenSnapshot {
+        let bounds = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 80,
+        };
+        let pixels = [240u8, 240, 240, 255].repeat(320 * 80);
+        ScreenSnapshot::new(
+            vec![ScreenFrame::new(
+                ScreenMonitor {
+                    id: 1,
+                    bounds,
+                    dpi: 96,
+                },
+                pixels,
+            )
+            .unwrap()],
+            ScreenPoint { x: 0, y: 0 },
+        )
+        .unwrap()
+    }
+
+    fn sample_editor() -> Editor {
+        let mut editor = Editor::new(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 80,
+        });
+        editor.push(Annotation::Text {
+            origin: ScreenPoint { x: 6, y: 8 },
+            value: "中文标注 Hello M3 0123".into(),
+            color: [210, 25, 35],
+            font_size: 24,
+        });
+        editor.push(Annotation::Text {
+            origin: ScreenPoint { x: 6, y: 42 },
+            value: "Second line 文字".into(),
+            color: [20, 90, 210],
+            font_size: 18,
+        });
+        editor
+    }
+
+    #[test]
+    fn m3_font_cache_release_cycles_produce_identical_pixels() {
+        let _serial = super::fonts_test_guard();
+        let snapshot = sample_snapshot();
+        let editor = sample_editor();
+        let plain_editor = Editor::new(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 80,
+        });
+        let plain_png = compose_png(&snapshot, &plain_editor).unwrap().png_bytes.to_vec();
+
+        let mut baseline_png: Option<Vec<u8>> = None;
+        let mut baseline_layer_rgba: Option<Vec<u8>> = None;
+        for round in 0..4 {
+            release_font_cache();
+            assert!(!fonts_cache_loaded(), "round {round}: cache must be cleared");
+
+            let png = compose_png(&snapshot, &editor).unwrap().png_bytes.to_vec();
+            assert_ne!(
+                png, plain_png,
+                "round {round}: text annotations must render non-trivial pixels"
+            );
+            assert!(
+                fonts_cache_loaded(),
+                "round {round}: compose_png must populate font cache"
+            );
+
+            let layer = render_annotations(&snapshot, &editor)
+                .unwrap()
+                .expect("text annotations produce an annotation layer");
+
+            if let Some(ref expected) = baseline_png {
+                assert_eq!(&png, expected, "round {round}: PNG bytes changed after cache release");
+            } else {
+                baseline_png = Some(png);
+            }
+            if let Some(ref expected) = baseline_layer_rgba {
+                assert_eq!(
+                    &layer.rgba, expected,
+                    "round {round}: render_annotations pixels changed after cache release"
+                );
+            } else {
+                baseline_layer_rgba = Some(layer.rgba);
+            }
+        }
+        release_font_cache();
+    }
+
+    #[test]
+    fn m3_concurrent_text_render_and_cache_release_is_safe() {
+        let _serial = super::fonts_test_guard();
+        let snapshot = sample_snapshot();
+        let editor = sample_editor();
+        let expected = compose_png(&snapshot, &editor).unwrap().png_bytes.to_vec();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let snap = snapshot.clone();
+            let ed = editor.clone();
+            let exp = expected.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..8 {
+                    let out = compose_png(&snap, &ed).unwrap().png_bytes.to_vec();
+                    assert_eq!(out, exp, "worker {worker} iter {i}: pixel output diverged");
+                }
+            }));
+        }
+        let releaser_snap = snapshot.clone();
+        let releaser_ed = editor.clone();
+        let rb = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            rb.wait();
+            for _ in 0..10 {
+                release_font_cache();
+                let _ = compose_png(&releaser_snap, &releaser_ed).unwrap();
+            }
+        }));
+        for h in handles {
+            h.join().expect("font worker thread panicked or deadlocked");
+        }
+        release_font_cache();
+    }
+
+    #[test]
+    fn m3_release_font_cache_idempotent_when_empty() {
+        let _serial = super::fonts_test_guard();
+        release_font_cache();
+        assert!(!fonts_cache_loaded());
+        release_font_cache();
+        assert!(!fonts_cache_loaded());
+    }
 }

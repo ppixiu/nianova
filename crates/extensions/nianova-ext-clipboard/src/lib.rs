@@ -23,11 +23,11 @@ pub use model::{
     ACTION_CLIPBOARD_COPY_FILE, CMD_CLIPBOARD_COPY_FILE, CMD_CLIPBOARD_TOGGLE, ClipboardFilter,
     ClipboardRecord, ClipboardRecordKind, ClipboardSettings, DEFAULT_MAX_IMAGE_MB,
     DEFAULT_MAX_ITEMS, DEFAULT_MAX_STORAGE_MB, DEFAULT_MAX_TEXT_KB, EXT_CLIPBOARD_ID,
-    HOTKEY_CLIPBOARD_TOGGLE, MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS, MAX_MAX_IMAGE_MB,
-    MAX_MAX_ITEMS, MAX_MAX_STORAGE_MB, MAX_MAX_TEXT_KB, MAX_STORAGE_MB_PRESETS, MIN_MAX_IMAGE_MB,
-    MIN_MAX_ITEMS, MIN_MAX_STORAGE_MB, MIN_MAX_TEXT_KB, compute_payload_hash, filter_records,
-    format_bytes, format_short_time, make_thumbnail_png, select_eviction_ids, single_line_preview,
-    truncate_utf8_bytes,
+    HOTKEY_CLIPBOARD_TOGGLE, INLINE_TEXT_MAX_BYTES, MAX_IMAGE_MB_PRESETS, MAX_ITEMS_PRESETS,
+    MAX_MAX_IMAGE_MB, MAX_MAX_ITEMS, MAX_MAX_STORAGE_MB, MAX_MAX_TEXT_KB, MAX_STORAGE_MB_PRESETS,
+    MIN_MAX_IMAGE_MB, MIN_MAX_ITEMS, MIN_MAX_STORAGE_MB, MIN_MAX_TEXT_KB, compute_payload_hash,
+    filter_records, format_bytes, format_short_time, make_thumbnail_png, select_eviction_ids,
+    single_line_preview, truncate_utf8_bytes,
 };
 
 pub const TRAY_CLIPBOARD_ENTRY: &str = "official.clipboard.tray";
@@ -213,6 +213,23 @@ impl ClipboardService {
         store::read_preview_image(storage.as_ref(), record)
     }
 
+    /// Reads the full text of a text record on demand (externalized blobs are loaded from storage).
+    pub fn read_full_text(&self, record: &ClipboardRecord) -> Option<String> {
+        let ClipboardRecordKind::Text {
+            text, text_blob, ..
+        } = &record.kind
+        else {
+            return None;
+        };
+        match text_blob {
+            Some(blob) => {
+                let storage = self.state.read().storage.clone()?;
+                store::read_text_blob(storage.as_ref(), blob)
+            }
+            None => Some(text.clone()),
+        }
+    }
+
     /// Schedules a coalesced off-callback clipboard read so Win32 listeners never block.
     fn schedule_background_read(
         self: &Arc<Self>,
@@ -282,18 +299,43 @@ impl ClipboardService {
         }
     }
 
+    fn extract_indexed(
+        records: &mut Vec<ClipboardRecord>,
+        mut should_remove: impl FnMut(&ClipboardRecord) -> bool,
+    ) -> Vec<(usize, ClipboardRecord)> {
+        let old = std::mem::take(records);
+        let mut kept = Vec::with_capacity(old.len());
+        let mut removed = Vec::new();
+        for (idx, rec) in old.into_iter().enumerate() {
+            if should_remove(&rec) {
+                removed.push((idx, rec));
+            } else {
+                kept.push(rec);
+            }
+        }
+        *records = kept;
+        removed
+    }
+
+    /// Re-inserts extracted `(original_index, record)` pairs in ascending index order so the
+    /// resulting vector matches the pre-extraction order exactly.
+    fn restore_indexed(records: &mut Vec<ClipboardRecord>, removed: Vec<(usize, ClipboardRecord)>) {
+        for (idx, rec) in removed {
+            let pos = idx.min(records.len());
+            records.insert(pos, rec);
+        }
+    }
+
     fn prune_records(
         records: &mut Vec<ClipboardRecord>,
         settings: &ClipboardSettings,
-    ) -> Vec<ClipboardRecord> {
+    ) -> Vec<(usize, ClipboardRecord)> {
         let evict_ids = select_eviction_ids(records, settings);
         if evict_ids.is_empty() {
             return Vec::new();
         }
         let ids: std::collections::HashSet<_> = evict_ids.into_iter().collect();
-        records
-            .extract_if(.., |rec| ids.contains(&rec.id))
-            .collect()
+        Self::extract_indexed(records, |rec| ids.contains(&rec.id))
     }
 
     /// Commit the replacement index before unlinking any image it used to reference.
@@ -304,6 +346,19 @@ impl ClipboardService {
     ) -> Result<()> {
         store::save_index(storage, records)?;
         for rec in evicted {
+            store::delete_record_blobs(storage, rec, records);
+        }
+        Ok(())
+    }
+
+    /// Same commit-before-unlink semantics as `persist_records` for indexed eviction lists.
+    fn persist_indexed_records(
+        storage: &dyn ExtensionStorage,
+        records: &[ClipboardRecord],
+        evicted: &[(usize, ClipboardRecord)],
+    ) -> Result<()> {
+        store::save_index(storage, records)?;
+        for (_, rec) in evicted {
             store::delete_record_blobs(storage, rec, records);
         }
         Ok(())
@@ -366,36 +421,59 @@ impl ClipboardService {
         hash: String,
         now_ms: i64,
     ) -> Result<bool> {
-        let mut records = self.state.read().records.clone();
-        if let Some(existing) = records.iter_mut().find(|r| r.hash == hash) {
-            if !settings.dedup_update_time {
-                return Ok(false);
-            }
-            existing.updated_at = now_ms;
-            store::save_index(storage, &records)?;
+        // Fast path for dedup updates: mutate only the timestamp under a short write lock and
+        // roll it back if index persistence fails.
+        {
             let mut st = self.state.write();
             if !st.active_flag.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            st.records = records;
-            st.version = st.version.wrapping_add(1);
-            return Ok(true);
+            if let Some(pos) = st.records.iter().position(|r| r.hash == hash) {
+                if !settings.dedup_update_time {
+                    return Ok(false);
+                }
+                let prev_updated = st.records[pos].updated_at;
+                st.records[pos].updated_at = now_ms;
+                if let Err(err) = store::save_index(storage, &st.records) {
+                    st.records[pos].updated_at = prev_updated;
+                    return Err(err);
+                }
+                st.version = st.version.wrapping_add(1);
+                return Ok(true);
+            }
         }
 
         let hash_prefix = &hash[..16];
+        // Blob writes run outside the state lock; only record metadata enters `st.records`.
         let (kind, approx_bytes) = match normalized_payload {
             ClipboardPayload::Text(raw) => {
-                let (text, truncated) = truncate_utf8_bytes(&raw, settings.max_text_bytes());
-                let char_count = text.chars().count();
-                let bytes = text.len() as u64;
-                (
-                    ClipboardRecordKind::Text {
-                        text,
-                        char_count,
-                        truncated,
-                    },
-                    bytes,
-                )
+                let (full_text, truncated) = truncate_utf8_bytes(&raw, settings.max_text_bytes());
+                let char_count = full_text.chars().count();
+                let bytes = full_text.len() as u64;
+                if full_text.len() <= INLINE_TEXT_MAX_BYTES {
+                    (
+                        ClipboardRecordKind::Text {
+                            text: full_text,
+                            char_count,
+                            truncated,
+                            text_blob: None,
+                        },
+                        bytes,
+                    )
+                } else {
+                    let text_blob = store::put_text_blob(storage, hash_prefix, &full_text)?;
+                    let (preview, _) =
+                        truncate_utf8_bytes(&full_text, model::TEXT_PREVIEW_MAX_BYTES);
+                    (
+                        ClipboardRecordKind::Text {
+                            text: preview,
+                            char_count,
+                            truncated,
+                            text_blob: Some(text_blob),
+                        },
+                        bytes,
+                    )
+                }
             }
             ClipboardPayload::ImagePng {
                 png_bytes,
@@ -431,15 +509,35 @@ impl ClipboardService {
             updated_at: now_ms,
             approx_bytes,
         };
-        records.push(record);
-        let evicted = Self::prune_records(&mut records, settings);
-        Self::persist_records(storage, &records, &evicted)?;
+        let new_id = record.id.clone();
 
         let mut st = self.state.write();
         if !st.active_flag.load(Ordering::Acquire) {
+            store::delete_record_blobs(storage, &record, &st.records);
             return Ok(false);
         }
-        st.records = records;
+        st.records.push(record);
+        let mut evicted = Self::prune_records(&mut st.records, settings);
+        if let Err(err) = Self::persist_indexed_records(storage, &st.records, &evicted) {
+            // Roll back in-memory state to the exact pre-transaction order before cleaning up
+            // blobs written by this uncommitted transaction.
+            let new_record = st
+                .records
+                .iter()
+                .position(|r| r.id == new_id)
+                .map(|pos| st.records.remove(pos))
+                .or_else(|| {
+                    evicted
+                        .iter()
+                        .position(|(_, r)| r.id == new_id)
+                        .map(|p| evicted.remove(p).1)
+                });
+            Self::restore_indexed(&mut st.records, evicted);
+            if let Some(new_record) = new_record {
+                store::delete_record_blobs(storage, &new_record, &st.records);
+            }
+            return Err(err);
+        }
         st.version = st.version.wrapping_add(1);
         Ok(true)
     }
@@ -628,7 +726,22 @@ impl ClipboardService {
             ));
         };
         let payload = match record.kind {
-            ClipboardRecordKind::Text { text, .. } => ClipboardPayload::Text(text),
+            ClipboardRecordKind::Text {
+                text, text_blob, ..
+            } => {
+                if let Some(blob) = text_blob {
+                    let Some(storage) = storage else {
+                        return Err(NianovaError::Platform(
+                            "clipboard storage unavailable".into(),
+                        ));
+                    };
+                    let full_text = store::read_text_blob(storage.as_ref(), &blob)
+                        .ok_or_else(|| NianovaError::NotFound("文本内容已丢失或被清理".into()))?;
+                    ClipboardPayload::Text(full_text)
+                } else {
+                    ClipboardPayload::Text(text)
+                }
+            }
             ClipboardRecordKind::Files { paths } => ClipboardPayload::Files(paths),
             ClipboardRecordKind::Image {
                 width,
@@ -696,23 +809,23 @@ impl ClipboardService {
             ));
         };
 
-        let mut records = self.state.read().records.clone();
-        let Some(rec) = records.iter_mut().find(|r| r.id == record_id) else {
+        let mut st = self.state.write();
+        let Some(pos) = st.records.iter().position(|r| r.id == record_id) else {
             return Err(NianovaError::NotFound(format!(
                 "clipboard item {record_id}"
             )));
         };
-        rec.pinned = !rec.pinned;
-        let next_pinned = rec.pinned;
-        store::save_index(storage.as_ref(), &records)?;
-
-        let mut st = self.state.write();
-        st.records = records;
+        let prev_pinned = st.records[pos].pinned;
+        st.records[pos].pinned = !prev_pinned;
+        if let Err(err) = store::save_index(storage.as_ref(), &st.records) {
+            st.records[pos].pinned = prev_pinned;
+            return Err(err);
+        }
         st.version = st.version.wrapping_add(1);
-        Ok(next_pinned)
+        Ok(!prev_pinned)
     }
 
-    /// Deletes a single clipboard record and cleans up unreferenced image blobs.
+    /// Deletes a single clipboard record and cleans up unreferenced image and text blobs.
     pub fn delete_record(&self, record_id: &str) -> Result<bool> {
         let _guard = self.mutation_lock.lock();
         let storage = {
@@ -730,15 +843,19 @@ impl ClipboardService {
             ));
         };
 
-        let mut records = self.state.read().records.clone();
-        let Some(pos) = records.iter().position(|r| r.id == record_id) else {
+        let mut st = self.state.write();
+        let Some(pos) = st.records.iter().position(|r| r.id == record_id) else {
             return Ok(false);
         };
-        let removed = records.remove(pos);
-        Self::persist_records(storage.as_ref(), &records, &[removed])?;
-
-        let mut st = self.state.write();
-        st.records = records;
+        let removed = st.records.remove(pos);
+        if let Err(err) = Self::persist_records(
+            storage.as_ref(),
+            &st.records,
+            std::slice::from_ref(&removed),
+        ) {
+            st.records.insert(pos, removed);
+            return Err(err);
+        }
         st.version = st.version.wrapping_add(1);
         Ok(true)
     }
@@ -761,16 +878,16 @@ impl ClipboardService {
             ));
         };
 
-        let mut records = self.state.read().records.clone();
-        let removed: Vec<_> = records.extract_if(.., |rec| !rec.pinned).collect();
+        let mut st = self.state.write();
+        let removed = Self::extract_indexed(&mut st.records, |rec| !rec.pinned);
         if removed.is_empty() {
             return Ok(0);
         }
-        Self::persist_records(storage.as_ref(), &records, &removed)?;
-
         let count = removed.len();
-        let mut st = self.state.write();
-        st.records = records;
+        if let Err(err) = Self::persist_indexed_records(storage.as_ref(), &st.records, &removed) {
+            Self::restore_indexed(&mut st.records, removed);
+            return Err(err);
+        }
         st.version = st.version.wrapping_add(1);
         Ok(count)
     }
@@ -808,18 +925,17 @@ impl ClipboardService {
         storage: &dyn ExtensionStorage,
         next_settings: ClipboardSettings,
     ) -> Result<usize> {
-        let mut records = self.state.read().records.clone();
-        let evicted = Self::prune_records(&mut records, &next_settings);
+        let mut st = self.state.write();
+        let evicted = Self::prune_records(&mut st.records, &next_settings);
         let pruned = evicted.len();
-        if pruned > 0 {
-            Self::persist_records(storage, &records, &evicted)?;
+        if pruned > 0
+            && let Err(err) = Self::persist_indexed_records(storage, &st.records, &evicted)
+        {
+            Self::restore_indexed(&mut st.records, evicted);
+            return Err(err);
         }
 
-        let mut st = self.state.write();
         st.settings = next_settings;
-        if pruned > 0 {
-            st.records = records;
-        }
         st.version = st.version.wrapping_add(1);
         Ok(pruned)
     }
@@ -954,7 +1070,33 @@ impl NianovaExtension for ClipboardExtension {
         // Registration or loading may fail. Publish the runtime only once both succeed.
         let _guard = self.service.mutation_lock.lock();
         let settings = store::load_settings(storage.as_ref())?;
-        let records = store::load_index(storage.as_ref())?;
+        let mut records = store::load_index(storage.as_ref())?;
+        let mut migrated_text = false;
+        for rec in &mut records {
+            if let ClipboardRecordKind::Text {
+                text,
+                text_blob: text_blob_slot @ None,
+                ..
+            } = &mut rec.kind
+                && text.len() > INLINE_TEXT_MAX_BYTES
+            {
+                let hash_prefix = rec.hash.get(..16).unwrap_or(rec.hash.as_str());
+                match store::put_text_blob(storage.as_ref(), hash_prefix, text) {
+                    Ok(blob) => {
+                        let (preview, _) = truncate_utf8_bytes(text, model::TEXT_PREVIEW_MAX_BYTES);
+                        *text = preview;
+                        *text_blob_slot = Some(blob);
+                        migrated_text = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(key = %rec.hash, error = %err, "failed to externalize legacy inline clipboard text");
+                    }
+                }
+            }
+        }
+        if migrated_text {
+            store::save_index(storage.as_ref(), &records)?;
+        }
         let active_flag = Arc::new(AtomicBool::new(true));
 
         self.service.attach_runtime(RuntimeHandles {
@@ -1931,6 +2073,1021 @@ mod tests {
                 .filter(|e| e.id == TRAY_CLIPBOARD_ENTRY)
                 .count(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase_m3_clipboard_tests {
+    use super::*;
+    use nianova_ext_sdk::{
+        BlobRef, ExtBlobBucket, HostCapability, HostFileReader, HostThumbnailProvider,
+        PreviewProvider, SearchProvider, SettingField, StorageBucket,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    struct MemStorage {
+        blobs: StdMutex<HashMap<(ExtBlobBucket, String), Vec<u8>>>,
+        settings: StdMutex<HashMap<String, serde_json::Value>>,
+        fail_index_write: AtomicBool,
+        fail_text_blob_write: AtomicBool,
+    }
+
+    impl MemStorage {
+        fn new() -> Self {
+            Self {
+                blobs: StdMutex::new(HashMap::new()),
+                settings: StdMutex::new(HashMap::new()),
+                fail_index_write: AtomicBool::new(false),
+                fail_text_blob_write: AtomicBool::new(false),
+            }
+        }
+
+        fn has_blob(&self, bucket: ExtBlobBucket, key: &str) -> bool {
+            self.blobs
+                .lock()
+                .unwrap()
+                .contains_key(&(bucket, key.to_owned()))
+        }
+
+        fn blob_bytes(&self, blob: &BlobRef) -> Option<Vec<u8>> {
+            let bucket = match blob.bucket {
+                StorageBucket::Data => ExtBlobBucket::Data,
+                StorageBucket::Cache => ExtBlobBucket::Cache,
+                _ => ExtBlobBucket::Data,
+            };
+            self.blobs
+                .lock()
+                .unwrap()
+                .get(&(bucket, blob.key.clone()))
+                .cloned()
+        }
+    }
+
+    impl ExtensionStorage for MemStorage {
+        fn get_setting_json(&self, key: &str) -> Result<Option<serde_json::Value>> {
+            Ok(self.settings.lock().unwrap().get(key).cloned())
+        }
+
+        fn set_setting_json(&self, key: &str, value: serde_json::Value) -> Result<()> {
+            self.settings.lock().unwrap().insert(key.to_owned(), value);
+            Ok(())
+        }
+
+        fn remove_setting(&self, key: &str) -> Result<()> {
+            self.settings.lock().unwrap().remove(key);
+            Ok(())
+        }
+
+        fn put_blob(&self, bucket: ExtBlobBucket, key: &str, bytes: &[u8]) -> Result<BlobRef> {
+            if key == model::HISTORY_INDEX_KEY && self.fail_index_write.load(Ordering::SeqCst) {
+                return Err(NianovaError::Storage("forced index write failure".into()));
+            }
+            if key.starts_with("txt-") && self.fail_text_blob_write.load(Ordering::SeqCst) {
+                return Err(NianovaError::Storage(
+                    "forced text blob write failure".into(),
+                ));
+            }
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert((bucket, key.to_owned()), bytes.to_vec());
+            let storage_bucket = match bucket {
+                ExtBlobBucket::Data => StorageBucket::Data,
+                ExtBlobBucket::Cache => StorageBucket::Cache,
+            };
+            Ok(BlobRef {
+                bucket: storage_bucket,
+                namespace: EXT_CLIPBOARD_ID.to_owned(),
+                key: key.to_owned(),
+            })
+        }
+
+        fn get_blob(&self, blob: &BlobRef) -> Result<Option<Vec<u8>>> {
+            Ok(self.blob_bytes(blob))
+        }
+
+        fn delete_blob(&self, blob: &BlobRef) -> Result<()> {
+            let bucket = match blob.bucket {
+                StorageBucket::Data => ExtBlobBucket::Data,
+                StorageBucket::Cache => ExtBlobBucket::Cache,
+                _ => ExtBlobBucket::Data,
+            };
+            self.blobs
+                .lock()
+                .unwrap()
+                .remove(&(bucket, blob.key.clone()));
+            Ok(())
+        }
+    }
+
+    struct RecordingClipboard {
+        writes: StdMutex<Vec<ClipboardPayload>>,
+        next_seq: AtomicU64,
+        paste_calls: AtomicU64,
+    }
+
+    impl RecordingClipboard {
+        fn new() -> Self {
+            Self {
+                writes: StdMutex::new(Vec::new()),
+                next_seq: AtomicU64::new(1000),
+                paste_calls: AtomicU64::new(0),
+            }
+        }
+
+        fn written_texts(&self) -> Vec<String> {
+            self.writes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|p| match p {
+                    ClipboardPayload::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl HostClipboard for RecordingClipboard {
+        fn write_text(&self, text: &str) -> Result<()> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(ClipboardPayload::Text(text.to_owned()));
+            Ok(())
+        }
+
+        fn write_payload(&self, payload: &ClipboardPayload) -> Result<u32> {
+            self.writes.lock().unwrap().push(payload.clone());
+            Ok(self.next_seq.fetch_add(1, Ordering::SeqCst) as u32)
+        }
+
+        fn read_current(&self) -> Result<ClipboardReadResult> {
+            Ok(ClipboardReadResult::Empty)
+        }
+
+        fn sequence_number(&self) -> u32 {
+            self.next_seq.load(Ordering::SeqCst) as u32
+        }
+
+        fn paste_to_target(&self, _target_hwnd: Option<isize>) -> Result<bool> {
+            self.paste_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    struct NullNotifier;
+
+    impl HostNotifier for NullNotifier {
+        fn notify(&self, _message: &str) {}
+    }
+
+    struct TestHost {
+        storage: Arc<MemStorage>,
+        clipboard: Arc<RecordingClipboard>,
+        notifier: Arc<dyn HostNotifier>,
+    }
+
+    impl TestHost {
+        fn new(storage: Arc<MemStorage>, clipboard: Arc<RecordingClipboard>) -> Self {
+            Self {
+                storage,
+                clipboard,
+                notifier: Arc::new(NullNotifier),
+            }
+        }
+    }
+
+    impl ExtensionHost for TestHost {
+        fn extension_id(&self) -> &str {
+            EXT_CLIPBOARD_ID
+        }
+        fn register_command(&mut self, _c: CommandContribution) -> Result<()> {
+            Ok(())
+        }
+        fn register_hotkey(&mut self, _h: HotkeyContribution) -> Result<()> {
+            Ok(())
+        }
+        fn register_search_provider(&mut self, _p: Arc<dyn SearchProvider>) -> Result<()> {
+            Ok(())
+        }
+        fn register_context_action(&mut self, _c: ContextActionContribution) -> Result<()> {
+            Ok(())
+        }
+        fn register_preview_provider(&mut self, _p: Arc<dyn PreviewProvider>) -> Result<()> {
+            Ok(())
+        }
+        fn register_tray_entry(&mut self, _t: TrayEntryContribution) -> Result<()> {
+            Ok(())
+        }
+        fn register_settings_schema(&mut self, _f: Vec<SettingField>) -> Result<()> {
+            Ok(())
+        }
+        fn claim_capability(&mut self, _c: HostCapability) -> Result<()> {
+            Ok(())
+        }
+        fn storage(&self) -> &dyn ExtensionStorage {
+            self.storage.as_ref()
+        }
+        fn clipboard(&self) -> Result<Arc<dyn HostClipboard>> {
+            Ok(self.clipboard.clone())
+        }
+        fn clipboard_reader(&self) -> Result<Arc<dyn HostClipboard>> {
+            Ok(self.clipboard.clone())
+        }
+        fn storage_handle(&self) -> Result<Arc<dyn ExtensionStorage>> {
+            Ok(self.storage.clone())
+        }
+        fn file_reader(&self) -> Result<Arc<dyn HostFileReader>> {
+            Err(NianovaError::PermissionDenied("not needed".into()))
+        }
+        fn thumbnail_provider(&self) -> Result<Arc<dyn HostThumbnailProvider>> {
+            Err(NianovaError::PermissionDenied("not needed".into()))
+        }
+        fn notifier(&self) -> Arc<dyn HostNotifier> {
+            self.notifier.clone()
+        }
+        fn emit_command(&self, _id: &str, _p: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn activated_service(
+        storage: Arc<MemStorage>,
+        clipboard: Arc<RecordingClipboard>,
+    ) -> Arc<ClipboardService> {
+        let ext = ClipboardExtension::new();
+        let mut host = TestHost::new(storage, clipboard);
+        ext.activate(&mut host)
+            .expect("clipboard activation failed");
+        ext.service()
+    }
+
+    fn records_of(svc: &ClipboardService) -> Vec<ClipboardRecord> {
+        svc.state.read().records.clone()
+    }
+
+    fn ingest_text(svc: &ClipboardService, text: &str, now_ms: i64) -> bool {
+        svc.state.write().last_self_write = None;
+        svc.ingest_outcome(
+            ClipboardReadResult::Content {
+                payload: ClipboardPayload::Text(text.to_owned()),
+                sequence: 0,
+            },
+            now_ms,
+        )
+        .expect("ingest_text failed")
+    }
+
+    fn text_parts(kind: &ClipboardRecordKind) -> (&str, Option<&BlobRef>, usize, bool) {
+        match kind {
+            ClipboardRecordKind::Text {
+                text,
+                text_blob,
+                char_count,
+                truncated,
+            } => (text.as_str(), text_blob.as_ref(), *char_count, *truncated),
+            _ => panic!("expected text record"),
+        }
+    }
+
+    fn assert_logical_blob_ref(blob: &BlobRef) {
+        assert_eq!(blob.bucket, StorageBucket::Data);
+        assert_eq!(blob.namespace, EXT_CLIPBOARD_ID);
+        assert!(blob.key.starts_with("txt-") && blob.key.ends_with(".txt"));
+        assert!(!blob.key.contains('/') && !blob.key.contains('\\') && !blob.key.contains(':'));
+    }
+
+    #[test]
+    fn m3_inline_threshold_4096_vs_4097_and_multibyte_boundaries() {
+        assert_eq!(INLINE_TEXT_MAX_BYTES, 4096);
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip);
+
+        // Exactly 4096 B stays inline.
+        let s4096 = "a".repeat(4096);
+        assert!(ingest_text(&svc, &s4096, 100));
+        let rec4096 = records_of(&svc)
+            .into_iter()
+            .find(|r| r.approx_bytes == 4096)
+            .unwrap();
+        let (text, blob, chars, _) = text_parts(&rec4096.kind);
+        assert!(blob.is_none(), "4096 B must remain inline");
+        assert_eq!(text.len(), 4096);
+        assert_eq!(chars, 4096);
+
+        // 4097 B goes to external Data blob.
+        let s4097 = "b".repeat(4097);
+        assert!(ingest_text(&svc, &s4097, 200));
+        let rec4097 = records_of(&svc)
+            .into_iter()
+            .find(|r| r.approx_bytes == 4097)
+            .unwrap();
+        let (preview, blob, chars, _) = text_parts(&rec4097.kind);
+        let blob = blob.expect("4097 B must be externalized");
+        assert_logical_blob_ref(blob);
+        assert!(preview.len() <= 512);
+        assert_eq!(preview, &s4097[..preview.len()]);
+        assert_eq!(chars, 4097);
+        assert_eq!(rec4097.approx_bytes, 4097);
+
+        // Multi-byte UTF-8: 4093 ASCII + 3-byte char = exactly 4096 B stays inline.
+        let mb4096 = format!("{}{}", "c".repeat(4093), "汉");
+        assert_eq!(mb4096.len(), 4096);
+        assert!(ingest_text(&svc, &mb4096, 300));
+        let r_mb4096 = records_of(&svc)
+            .into_iter()
+            .find(|r| matches!(&r.kind, ClipboardRecordKind::Text { text, .. } if text.as_str() == mb4096.as_str()))
+            .unwrap();
+        assert!(text_parts(&r_mb4096.kind).1.is_none());
+        assert_eq!(text_parts(&r_mb4096.kind).0.len(), 4096);
+
+        // 4094 ASCII + 3-byte char = 4097 B externalized, full text exact.
+        let mb4097 = format!("{}{}", "d".repeat(4094), "汉");
+        assert_eq!(mb4097.len(), 4097);
+        assert!(ingest_text(&svc, &mb4097, 400));
+        let r_mb4097 = records_of(&svc)
+            .into_iter()
+            .find(|r| r.approx_bytes == 4097 && r.id != rec4097.id)
+            .unwrap();
+        let (mb_preview, mb_blob, _, _) = text_parts(&r_mb4097.kind);
+        assert!(mb_preview.len() <= 512);
+        assert!(mb_blob.is_some());
+        assert_eq!(r_mb4097.approx_bytes, 4097);
+        assert_eq!(
+            svc.read_full_text(&r_mb4097).as_deref(),
+            Some(mb4097.as_str())
+        );
+
+        // Byte 512 lands inside a multi-byte char (511 ASCII + 3-byte char) in an externalized text.
+        let straddle = format!("{}{}", "e".repeat(511), "汉".repeat(1500));
+        assert!(straddle.len() > INLINE_TEXT_MAX_BYTES);
+        assert!(ingest_text(&svc, &straddle, 500));
+        let r_straddle = records_of(&svc)
+            .into_iter()
+            .find(|r| r.approx_bytes == straddle.len() as u64)
+            .unwrap();
+        assert!(text_parts(&r_straddle.kind).1.is_some());
+        let (sp, _, _, _) = text_parts(&r_straddle.kind);
+        assert!(sp.len() <= 512);
+        assert_eq!(sp, "e".repeat(511));
+        assert_eq!(
+            svc.read_full_text(&r_straddle).as_deref(),
+            Some(straddle.as_str())
+        );
+    }
+
+    #[test]
+    fn m3_copy_and_read_full_text_restore_externalized_content() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage, clip.clone());
+
+        let body = format!("前缀中文标注 {}/混排", "0123456789abcdef".repeat(400)); // > 4097 B
+        assert!(ingest_text(&svc, &body, 1000));
+        let rec = records_of(&svc).into_iter().next().unwrap();
+        assert!(text_parts(&rec.kind).1.is_some());
+
+        assert_eq!(svc.read_full_text(&rec).as_deref(), Some(body.as_str()));
+
+        // Copy (no paste)
+        svc.copy_or_paste_record(&rec.id, false, None).unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(body.as_str())
+        );
+        assert_eq!(clip.paste_calls.load(Ordering::SeqCst), 0);
+
+        // Paste (writes + pastes to target)
+        svc.copy_or_paste_record(&rec.id, true, Some(12345))
+            .unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(body.as_str())
+        );
+        assert_eq!(clip.paste_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn m3_missing_text_blob_copy_errors_without_writing_preview() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip.clone());
+
+        let body = "Z".repeat(6000);
+        assert!(ingest_text(&svc, &body, 1000));
+        let rec = records_of(&svc).into_iter().next().unwrap();
+        let (_, blob, _, _) = text_parts(&rec.kind);
+        let blob = blob.unwrap().clone();
+        assert!(storage.has_blob(ExtBlobBucket::Data, &blob.key));
+
+        // Manually delete external text blob from storage.
+        storage.delete_blob(&blob).unwrap();
+        assert!(!storage.has_blob(ExtBlobBucket::Data, &blob.key));
+
+        assert_eq!(svc.read_full_text(&rec), None);
+        assert!(svc.copy_or_paste_record(&rec.id, false, None).is_err());
+        assert!(svc.copy_or_paste_record(&rec.id, true, None).is_err());
+        assert!(
+            clip.writes.lock().unwrap().is_empty(),
+            "clipboard must NOT be written with truncated preview when blob is missing"
+        );
+        assert_eq!(clip.paste_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn m3_shared_text_blob_reference_counted_deletion() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip.clone());
+
+        let body = "S".repeat(5000);
+        assert!(ingest_text(&svc, &body, 1000));
+        let rec1 = records_of(&svc).into_iter().next().unwrap();
+        let blob = text_parts(&rec1.kind).1.unwrap().clone();
+
+        // Insert a second distinct record sharing the exact same text_blob ref.
+        let mut rec2 = rec1.clone();
+        rec2.id = "shared-second".to_owned();
+        rec2.hash = "e".repeat(64);
+        rec2.updated_at = 2000;
+        {
+            let mut st = svc.state.write();
+            st.records.push(rec2.clone());
+            let records = st.records.clone();
+            store::save_index(storage.as_ref(), &records).unwrap();
+        }
+
+        // Deleting first record must NOT delete the still-referenced blob.
+        assert!(svc.delete_record(&rec1.id).unwrap());
+        assert!(storage.has_blob(ExtBlobBucket::Data, &blob.key));
+        svc.copy_or_paste_record(&rec2.id, false, None).unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(body.as_str())
+        );
+
+        // Deleting the second (last referencing) record cleans up the blob.
+        assert!(svc.delete_record(&rec2.id).unwrap());
+        assert!(!storage.has_blob(ExtBlobBucket::Data, &blob.key));
+    }
+
+    #[test]
+    fn m3_pinned_external_text_survives_clear_and_lru_with_blob_intact() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip.clone());
+
+        let pinned_body = format!("pinned-{}", "P".repeat(6000));
+        let unpinned1 = format!("u1-{}", "U".repeat(6000));
+        let unpinned2 = format!("u2-{}", "V".repeat(6000));
+        assert!(ingest_text(&svc, &unpinned1, 1000));
+        assert!(ingest_text(&svc, &pinned_body, 2000));
+        assert!(ingest_text(&svc, &unpinned2, 3000));
+
+        let all = records_of(&svc);
+        let pinned_rec = all
+            .iter()
+            .find(|r| matches!(&r.kind, ClipboardRecordKind::Text { text, .. } if text.starts_with("pinned-")))
+            .unwrap()
+            .clone();
+        assert!(svc.toggle_pin(&pinned_rec.id).unwrap());
+        let pinned_blob = text_parts(&pinned_rec.kind).1.unwrap().clone();
+
+        // clear_unpinned removes both unpinned externalized records and their blobs, keeps pinned.
+        assert_eq!(svc.clear_unpinned().unwrap(), 2);
+        assert_eq!(records_of(&svc).len(), 1);
+        assert!(storage.has_blob(ExtBlobBucket::Data, &pinned_blob.key));
+        assert_eq!(
+            svc.read_full_text(&pinned_rec).as_deref(),
+            Some(pinned_body.as_str())
+        );
+        for rec in &all {
+            if rec.id != pinned_rec.id {
+                let ub = text_parts(&rec.kind).1.unwrap();
+                assert!(
+                    !storage.has_blob(ExtBlobBucket::Data, &ub.key),
+                    "evicted unpinned text blob should be deleted"
+                );
+            }
+        }
+
+        // Now LRU eviction via tightened max_items=1 also preserves the pinned external text & blob.
+        for i in 0..3 {
+            assert!(ingest_text(
+                &svc,
+                &format!("lru-{i}-{}", "W".repeat(5000)),
+                4000 + i
+            ));
+        }
+        assert_eq!(records_of(&svc).len(), 4);
+        let mut next_settings = svc.settings();
+        next_settings.max_items = 1;
+        let pruned = svc
+            .apply_settings(storage.as_ref(), next_settings)
+            .expect("apply_settings prune should succeed");
+        assert_eq!(pruned, 3);
+        let remaining = records_of(&svc);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, pinned_rec.id);
+        assert!(storage.has_blob(ExtBlobBucket::Data, &pinned_blob.key));
+        svc.copy_or_paste_record(&pinned_rec.id, false, None)
+            .unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(pinned_body.as_str())
+        );
+    }
+
+    fn seed_legacy_index(storage: &MemStorage, legacy_text: &str) -> ClipboardRecord {
+        let rec = ClipboardRecord {
+            id: "legacy-record-1".into(),
+            hash: compute_payload_hash(&ClipboardPayload::Text(legacy_text.to_owned())),
+            kind: ClipboardRecordKind::Text {
+                text: legacy_text.to_owned(),
+                char_count: legacy_text.chars().count(),
+                truncated: false,
+                text_blob: None,
+            },
+            pinned: false,
+            created_at: 10,
+            updated_at: 20,
+            approx_bytes: legacy_text.len() as u64,
+        };
+        let bytes = serde_json::to_vec(&vec![rec.clone()]).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("text_blob"),
+            "legacy fixture must not contain text_blob field"
+        );
+        storage
+            .put_blob(ExtBlobBucket::Data, model::HISTORY_INDEX_KEY, &bytes)
+            .unwrap();
+        rec
+    }
+
+    #[test]
+    fn m3_legacy_10kib_inline_text_migrated_on_activate() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let legacy_text = "汉".repeat(3500); // 10,500 bytes UTF-8
+        assert_eq!(legacy_text.len(), 10500);
+        seed_legacy_index(&storage, &legacy_text);
+
+        let svc = activated_service(storage.clone(), clip.clone());
+        let records = records_of(&svc);
+        assert_eq!(records.len(), 1);
+        let (preview, blob, chars, _) = text_parts(&records[0].kind);
+        assert!(preview.len() <= 512);
+        assert!(
+            blob.is_some(),
+            "legacy >4KiB inline text should be externalized"
+        );
+        assert_eq!(chars, 3500);
+        assert_eq!(records[0].approx_bytes, 10500);
+        assert_logical_blob_ref(blob.unwrap());
+
+        // Persisted index must also hold the compact preview + text_blob (not re-bloating history-index.json).
+        let saved = store::load_index(storage.as_ref()).unwrap();
+        assert_eq!(text_parts(&saved[0].kind).0.len(), preview.len());
+        assert!(text_parts(&saved[0].kind).1.is_some());
+
+        // Full copy restores original 10.5 KiB content.
+        assert_eq!(
+            svc.read_full_text(&records[0]).as_deref(),
+            Some(legacy_text.as_str())
+        );
+        svc.copy_or_paste_record(&records[0].id, false, None)
+            .unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(legacy_text.as_str())
+        );
+    }
+
+    #[test]
+    fn m3_legacy_migration_blob_write_failure_still_activates_with_inline_intact() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let legacy_text = "汉".repeat(3500);
+        seed_legacy_index(&storage, &legacy_text);
+        storage.fail_text_blob_write.store(true, Ordering::SeqCst);
+
+        let svc = activated_service(storage.clone(), clip.clone());
+        let records = records_of(&svc);
+        assert_eq!(records.len(), 1);
+        let (text, blob, _, _) = text_parts(&records[0].kind);
+        assert!(
+            blob.is_none(),
+            "failed externalization must leave text_blob None"
+        );
+        assert_eq!(
+            text,
+            legacy_text.as_str(),
+            "failed externalization must keep original inline text, not truncate it"
+        );
+
+        assert_eq!(
+            svc.read_full_text(&records[0]).as_deref(),
+            Some(legacy_text.as_str())
+        );
+        svc.copy_or_paste_record(&records[0].id, false, None)
+            .unwrap();
+        assert_eq!(
+            clip.written_texts().last().map(String::as_str),
+            Some(legacy_text.as_str())
+        );
+    }
+
+    struct RollbackFixture {
+        svc: Arc<ClipboardService>,
+        storage: Arc<MemStorage>,
+        before_records: Vec<ClipboardRecord>,
+        before_version: u64,
+        existing_text_blobs: Vec<(BlobRef, Vec<u8>)>,
+    }
+
+    impl RollbackFixture {
+        fn assert_unchanged(&self, label: &str) {
+            let st = self.svc.state.read();
+            let actual_ids: Vec<&str> = st.records.iter().map(|r| r.id.as_str()).collect();
+            let expected_ids: Vec<&str> =
+                self.before_records.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(
+                actual_ids, expected_ids,
+                "{label}: record id sequence changed after failed write"
+            );
+            assert!(
+                st.records == self.before_records,
+                "{label}: record contents changed after failed write"
+            );
+            assert_eq!(
+                st.version, self.before_version,
+                "{label}: version changed after failed write"
+            );
+            drop(st);
+            for (blob, bytes) in &self.existing_text_blobs {
+                assert_eq!(
+                    self.storage.blob_bytes(blob).as_deref(),
+                    Some(bytes.as_slice()),
+                    "{label}: existing blob {} must remain intact",
+                    blob.key
+                );
+            }
+        }
+    }
+
+    fn setup_rollback_fixture() -> RollbackFixture {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip);
+
+        // Interleave unpinned (large externalized / small inline) and pinned records.
+        let specs = [
+            ("u-large-1-".to_owned(), "L".repeat(5000), 1000_i64, false),
+            ("p-large-1-".to_owned(), "M".repeat(5000), 2000, true),
+            (
+                "inline-1".to_owned(),
+                "small inline text one".to_owned(),
+                3000,
+                false,
+            ),
+            (
+                "p-small".to_owned(),
+                "small pinned text".to_owned(),
+                4000,
+                true,
+            ),
+            ("u-large-2-".to_owned(), "N".repeat(5000), 5000, false),
+        ];
+        for (idx, (prefix, tail, ts, pinned)) in specs.into_iter().enumerate() {
+            assert!(ingest_text(&svc, &(prefix + &tail), ts));
+            let _ = idx;
+            let last_id = {
+                // Find record by updated_at for deterministic targeting
+                svc.state
+                    .read()
+                    .records
+                    .iter()
+                    .find(|r| r.updated_at == ts)
+                    .unwrap()
+                    .id
+                    .clone()
+            };
+            if pinned {
+                assert!(svc.toggle_pin(&last_id).unwrap());
+            }
+        }
+
+        // Constrain max_items to current length (5) so a new ingest also triggers LRU eviction on rollback.
+        svc.state.write().settings.max_items = 5;
+
+        let st = svc.state.read();
+        let before_records = st.records.clone();
+        assert_eq!(before_records.len(), 5);
+        assert!(
+            !before_records
+                .iter()
+                .find(|r| r.updated_at == 1000)
+                .unwrap()
+                .pinned
+        );
+        let before_version = st.version;
+        drop(st);
+
+        let mut existing_text_blobs = Vec::new();
+        for rec in &before_records {
+            if let Some(blob) = text_parts(&rec.kind).1 {
+                let bytes = storage
+                    .blob_bytes(blob)
+                    .expect("blob must exist before test");
+                existing_text_blobs.push((blob.clone(), bytes));
+            }
+        }
+        assert_eq!(existing_text_blobs.len(), 3);
+
+        RollbackFixture {
+            svc,
+            storage,
+            before_records,
+            before_version,
+            existing_text_blobs,
+        }
+    }
+
+    #[test]
+    fn m3_rollback_ingest_new_with_eviction_on_index_failure() {
+        let f = setup_rollback_fixture();
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        let text = format!("brand-new-large-{}", "Q".repeat(5000));
+        let outcome = svc_ingest_result(&f.svc, &text, 9000);
+        assert!(
+            outcome.is_err(),
+            "ingest must return Err when index write fails"
+        );
+        f.assert_unchanged("ingest_new_with_eviction");
+    }
+
+    fn svc_ingest_result(svc: &ClipboardService, text: &str, now_ms: i64) -> Result<bool> {
+        svc.state.write().last_self_write = None;
+        svc.ingest_outcome(
+            ClipboardReadResult::Content {
+                payload: ClipboardPayload::Text(text.to_owned()),
+                sequence: 0,
+            },
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn m3_rollback_ingest_dedup_update_time_on_index_failure() {
+        let f = setup_rollback_fixture();
+        f.svc.state.write().settings.dedup_update_time = true;
+        let target_text = f
+            .before_records
+            .iter()
+            .find(|r| r.updated_at == 3000)
+            .and_then(|r| f.svc.read_full_text(r))
+            .unwrap();
+        // Positive control: same payload updates updated_at via dedup path (not new record insert).
+        let before_count = records_of(&f.svc).len();
+        assert!(ingest_text(&f.svc, &target_text, 55555));
+        assert_eq!(
+            records_of(&f.svc).len(),
+            before_count,
+            "dedup must not insert a new record"
+        );
+        assert_eq!(
+            f.svc
+                .state
+                .read()
+                .records
+                .iter()
+                .find(|r| r.updated_at == 55555)
+                .map(|r| r.id.as_str()),
+            f.before_records
+                .iter()
+                .find(|r| r.updated_at == 3000)
+                .map(|r| r.id.as_str())
+        );
+
+        // Now verify rollback on dedup update-time write failure against fresh snapshot.
+        let snapshot_records = records_of(&f.svc);
+        let snapshot_version = f.svc.state.read().version;
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        let res = svc_ingest_result(&f.svc, &target_text, 77777);
+        assert!(
+            res.is_err(),
+            "dedup update-time ingest must fail on index failure"
+        );
+        assert_eq!(f.svc.state.read().version, snapshot_version);
+        assert!(records_of(&f.svc) == snapshot_records);
+        for (blob, bytes) in &f.existing_text_blobs {
+            assert_eq!(
+                f.storage.blob_bytes(blob).as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn m3_rollback_toggle_pin_on_index_failure() {
+        let f = setup_rollback_fixture();
+        let target = f
+            .before_records
+            .iter()
+            .find(|r| r.updated_at == 1000)
+            .unwrap()
+            .id
+            .clone();
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        assert!(f.svc.toggle_pin(&target).is_err());
+        f.assert_unchanged("toggle_pin");
+    }
+
+    #[test]
+    fn m3_rollback_delete_record_on_index_failure_keeps_blobs() {
+        let f = setup_rollback_fixture();
+        let target = f
+            .before_records
+            .iter()
+            .find(|r| r.updated_at == 5000)
+            .unwrap()
+            .id
+            .clone();
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        assert!(f.svc.delete_record(&target).is_err());
+        f.assert_unchanged("delete_record");
+    }
+
+    #[test]
+    fn m3_rollback_clear_unpinned_on_index_failure_keeps_records_and_blobs() {
+        let f = setup_rollback_fixture();
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        assert!(f.svc.clear_unpinned().is_err());
+        f.assert_unchanged("clear_unpinned");
+    }
+
+    #[test]
+    fn m3_rollback_apply_settings_prune_on_index_failure() {
+        let f = setup_rollback_fixture();
+        let before_settings = f.svc.settings();
+        let mut next = before_settings.clone();
+        next.max_items = 2;
+        next.dedup_update_time = false;
+        f.storage.fail_index_write.store(true, Ordering::SeqCst);
+        assert!(f.svc.apply_settings(f.storage.as_ref(), next).is_err());
+        f.assert_unchanged("apply_settings");
+        assert_eq!(
+            f.svc.settings(),
+            before_settings,
+            "settings must stay unchanged when pruning persistence fails"
+        );
+    }
+
+    #[test]
+    fn m3_ingest_index_failure_leaves_no_orphan_new_text_blob() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip);
+
+        storage.fail_index_write.store(true, Ordering::SeqCst);
+        let text = format!("orphan-check-{}", "Z".repeat(5000));
+        assert!(svc_ingest_result(&svc, &text, 12345).is_err());
+
+        let txt_keys: Vec<String> = storage
+            .blobs
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(b, k)| *b == ExtBlobBucket::Data && k.starts_with("txt-"))
+            .map(|(_, k)| k.clone())
+            .collect();
+        assert!(
+            txt_keys.is_empty(),
+            "failed index commit must not orphan newly written text blobs: {txt_keys:?}"
+        );
+    }
+
+    fn tiny_png_local(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        cursor.into_inner()
+    }
+
+    fn ingest_image_result(
+        svc: &ClipboardService,
+        png: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        svc.state.write().last_self_write = None;
+        let dims = model::png_dimensions(&png).unwrap_or((8, 8));
+        svc.ingest_outcome(
+            ClipboardReadResult::Content {
+                payload: ClipboardPayload::ImagePng {
+                    png_bytes: png,
+                    width: dims.0,
+                    height: dims.1,
+                },
+                sequence: 0,
+            },
+            now_ms,
+        )
+    }
+
+    #[test]
+    fn m3_ingest_image_index_failure_leaves_no_orphan_image_blobs_and_restores_order() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip);
+
+        // Commit two initial images and one unpinned text record.
+        assert!(ingest_image_result(&svc, tiny_png_local(10, 10, [10, 20, 30, 255]), 100).unwrap());
+        assert!(ingest_text(&svc, "middle inline text", 200));
+        assert!(ingest_image_result(&svc, tiny_png_local(12, 12, [40, 50, 60, 255]), 300).unwrap());
+
+        let img_keys_of = |storage: &MemStorage| -> Vec<String> {
+            let mut keys: Vec<String> = storage
+                .blobs
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(_, k)| k.starts_with("img-") || k.starts_with("thumb-"))
+                .map(|(_, k)| k.clone())
+                .collect();
+            keys.sort();
+            keys
+        };
+
+        let before_img_keys = img_keys_of(&storage);
+        assert_eq!(before_img_keys.len(), 4, "two images + two thumbnails committed");
+        // Constrain max_items to 3 so the failed new image ingest would also evict index-0 image.
+        svc.state.write().settings.max_items = 3;
+        let before_records = records_of(&svc);
+        let before_version = svc.state.read().version;
+
+        storage.fail_index_write.store(true, Ordering::SeqCst);
+        let new_png = tiny_png_local(20, 20, [200, 100, 50, 255]);
+        assert!(ingest_image_result(&svc, new_png, 400).is_err());
+
+        let after_records = records_of(&svc);
+        assert_eq!(after_records.len(), before_records.len());
+        assert!(
+            after_records == before_records,
+            "image ingest failure must restore exact pre-ingest record vector"
+        );
+        assert_eq!(svc.state.read().version, before_version);
+        assert_eq!(
+            img_keys_of(&storage),
+            before_img_keys,
+            "failed image ingest must clean up its own new img-*/thumb-* blobs and leave pre-existing blobs intact"
+        );
+    }
+
+    #[test]
+    fn m3_ingest_rollback_blob_cleanup_respects_existing_blob_references() {
+        let storage = Arc::new(MemStorage::new());
+        let clip = Arc::new(RecordingClipboard::new());
+        let svc = activated_service(storage.clone(), clip);
+
+        let new_text = format!("shared-prefix-new-{}", "Q".repeat(5000));
+        let new_hash = compute_payload_hash(&ClipboardPayload::Text(new_text.clone()));
+        let expected_key = format!("txt-{}.txt", &new_hash[..16]);
+
+        // Existing committed record references the same BlobRef key that the new ingest will write.
+        let preexisting_blob = storage
+            .put_blob(ExtBlobBucket::Data, &expected_key, new_text.as_bytes())
+            .unwrap();
+        let existing_rec = ClipboardRecord {
+            id: "existing-holder".into(),
+            hash: "f".repeat(64),
+            kind: ClipboardRecordKind::Text {
+                text: new_text[..400].to_owned(),
+                char_count: 400,
+                truncated: false,
+                text_blob: Some(preexisting_blob.clone()),
+            },
+            pinned: false,
+            created_at: 10,
+            updated_at: 10,
+            approx_bytes: 5000,
+        };
+        {
+            let mut st = svc.state.write();
+            st.records.push(existing_rec);
+            let records = st.records.clone();
+            store::save_index(storage.as_ref(), &records).unwrap();
+        }
+
+        storage.fail_index_write.store(true, Ordering::SeqCst);
+        assert!(svc_ingest_result(&svc, &new_text, 999).is_err());
+        assert_eq!(records_of(&svc).len(), 1);
+        assert!(
+            storage.has_blob(ExtBlobBucket::Data, &expected_key),
+            "rollback blob cleanup must not delete a blob still referenced by an existing record"
         );
     }
 }

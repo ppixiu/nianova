@@ -82,6 +82,7 @@ struct UsnWorker {
     stop_flag: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    usn_index: Arc<Mutex<UsnVolumeIndex>>,
 }
 
 impl UsnWorker {
@@ -136,6 +137,7 @@ struct IndexdState {
     #[cfg(test)]
     rebuild_gate: Mutex<Option<RebuildGate>>,
     usn_workers: Mutex<HashMap<String, UsnWorker>>,
+    app_catalog_paths: RwLock<HashSet<String>>,
     volumes: RwLock<VolumeLayout>,
     fallback_engine: FallbackIndexEngine,
     search_engine: SearchEngine,
@@ -183,6 +185,7 @@ impl IndexdState {
             #[cfg(test)]
             rebuild_gate: Mutex::new(None),
             usn_workers: Mutex::new(HashMap::new()),
+            app_catalog_paths: RwLock::new(HashSet::new()),
             volumes: RwLock::new(VolumeLayout::default()),
             fallback_engine,
             search_engine: SearchEngine::new(),
@@ -346,6 +349,19 @@ impl IndexdState {
                 self.request_rebuild();
                 IndexResponse::Ack
             }
+            IndexRequest::SetAppCatalogPaths { paths } => {
+                if !valid_app_paths(&paths) {
+                    return IndexResponse::Error {
+                        code: "invalid_app_catalog_paths".to_owned(),
+                        message: "invalid app catalog paths".to_owned(),
+                    };
+                }
+                let normalized: HashSet<String> =
+                    paths.iter().map(|p| normalize_match_key(p)).collect();
+                *self.app_catalog_paths.write() = normalized;
+                self.view_gen.fetch_add(1, Ordering::AcqRel);
+                IndexResponse::Ack
+            }
             IndexRequest::RankedQuery {
                 request_id,
                 query,
@@ -356,11 +372,7 @@ impl IndexdState {
                 if !valid_search_context(&context) || query.len() > 32_768 {
                     return query_error("invalid_ranked_query");
                 }
-                let paths = context
-                    .app_paths
-                    .iter()
-                    .map(|path| normalize_match_key(path))
-                    .collect::<HashSet<_>>();
+                let paths = self.app_catalog_paths.read();
                 let context = ranking_context_from_dto(context);
                 let limit = limit.min(MAX_QUERY_LIMIT);
                 self.with_query_stores(|stores, generation, _rev| {
@@ -409,11 +421,7 @@ impl IndexdState {
                 if !valid_search_context(&context) {
                     return query_error("invalid_ranked_page");
                 }
-                let paths = context
-                    .app_paths
-                    .iter()
-                    .map(|p| normalize_match_key(p))
-                    .collect::<HashSet<_>>();
+                let paths = self.app_catalog_paths.read();
                 self.with_query_stores(|stores, generation, view| {
                     let revision = RankedPageRevision {
                         client: view,
@@ -480,11 +488,7 @@ impl IndexdState {
                 if !valid_search_context(&context) {
                     return query_error("invalid_recommendations");
                 }
-                let paths = context
-                    .app_paths
-                    .iter()
-                    .map(|path| normalize_match_key(path))
-                    .collect::<HashSet<_>>();
+                let paths = self.app_catalog_paths.read();
                 let context = ranking_context_from_dto(context);
                 self.with_query_stores(|stores, generation, _rev| {
                     browse::recommendation_candidates(stores, category, &context, &paths, &|| {
@@ -509,13 +513,10 @@ impl IndexdState {
                 category,
                 page_size,
                 cursor,
-                app_paths,
             } => {
-                if !valid_app_paths(&app_paths)
-                    || cursor.as_ref().is_some_and(|c| {
-                        c.last_path_key.contains('\0') || c.last_path_key.len() > 32_768
-                    })
-                {
+                if cursor.as_ref().is_some_and(|c| {
+                    c.last_path_key.contains('\0') || c.last_path_key.len() > 32_768
+                }) {
                     return query_error("invalid_browse_request");
                 }
                 let req = BrowseRequest {
@@ -523,10 +524,7 @@ impl IndexdState {
                     page_size,
                     cursor: cursor.map(browse_cursor_from_dto),
                 };
-                let app_paths = app_paths
-                    .iter()
-                    .map(|path| normalize_match_key(path))
-                    .collect();
+                let app_paths = self.app_catalog_paths.read();
                 self.with_query_stores(|stores, generation, revision| {
                     match browse::browse_stores_filtered(
                         stores,
@@ -683,11 +681,18 @@ impl IndexdState {
             .collect::<Vec<_>>();
         drop(layout);
         self.fallback_engine.apply_roots(fallback);
-        let mut store = self.usn_store.write();
-        store.retain_roots(&usn_roots);
-        store.prune(&self.exclusion.read().1);
-        self.store_usn_counts(store.file_count(), store.dir_count());
-        drop(store);
+        let usn_indexes = self.active_usn_indices();
+        {
+            let mut store = self.usn_store.write();
+            store.retain_roots_no_compact(&usn_roots);
+            store.prune_no_compact(&self.exclusion.read().1);
+            self.store_usn_counts(store.file_count(), store.dir_count());
+            if let Some(remap) = store.maybe_compact_with_remap() {
+                Self::remap_usn_indices_locked(&store, &usn_indexes, &remap);
+            } else {
+                Self::sweep_usn_indices_locked(&store, &usn_indexes);
+            }
+        }
         let scheduled = pending.as_ref().map_or(groups.len(), HashSet::len);
         drop(pending);
         if scheduled > 0 || self.active_rebuilds.load(Ordering::Acquire) > 0 {
@@ -748,9 +753,15 @@ impl IndexdState {
                 self.store_usn_counts(0, 0);
                 self.usn_last_updated_ts.store(0, Ordering::Release);
             } else if diff.has_additions {
+                let usn_indexes = self.active_usn_indices();
                 let (pruned, fc, dc) = {
                     let mut store = self.usn_store.write();
-                    let pruned = store.prune(&new_matcher);
+                    let pruned = store.prune_no_compact(&new_matcher);
+                    if let Some(remap) = store.maybe_compact_with_remap() {
+                        Self::remap_usn_indices_locked(&store, &usn_indexes, &remap);
+                    } else {
+                        Self::sweep_usn_indices_locked(&store, &usn_indexes);
+                    }
                     (pruned, store.len(), store.dir_count())
                 };
                 self.store_usn_counts(fc, dc);
@@ -1045,110 +1056,278 @@ impl IndexdState {
             )
         };
         let selected = self.pending_groups.lock().clone();
-        for (key, vol_roots) in groups {
-            if selected.as_ref().is_some_and(|s| !s.contains(&key)) {
-                continue;
+        let todo: Vec<(Option<String>, Vec<PathBuf>)> = groups
+            .into_iter()
+            .filter(|(key, _)| selected.as_ref().is_none_or(|s| s.contains(key)))
+            .collect();
+
+        if selected.is_none() {
+            // Full rebuild of every group: construct fresh_store entirely off-lock, then swap atomically.
+            let mut fresh_store = IndexStore::new();
+            let mut usn_built: Vec<(String, Vec<PathBuf>, UsnVolumeIndex, UsnJournalCursor)> =
+                Vec::new();
+            let mut fallback_statuses = Vec::new();
+            let mut fallback_roots_add = Vec::new();
+
+            for (key, vol_roots) in &todo {
+                if !self.rebuild_is_current(my_gen) {
+                    return;
+                }
+                let snapshot = match &key {
+                    Some(volume) if !needs_size => self.capture_ntfs_snapshot(volume, my_gen),
+                    _ => Err(UsnUnavailableReason::Io(if needs_size {
+                        "file size limit requires directory metadata".into()
+                    } else {
+                        "unsupported volume path for NTFS USN".into()
+                    })),
+                };
+                if !self.rebuild_is_current(my_gen) {
+                    return;
+                }
+                match (key, snapshot) {
+                    (Some(volume), Ok(snapshot)) => {
+                        let cursor = snapshot.cursor.clone();
+                        let index = UsnVolumeIndex::from_snapshot(
+                            snapshot,
+                            vol_roots,
+                            &matcher,
+                            &mut fresh_store,
+                        );
+                        usn_built.push((volume.clone(), vol_roots.clone(), index, cursor));
+                    }
+                    (key, snapshot) => {
+                        let reason = snapshot
+                            .err()
+                            .map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                        push_group_fallback_statuses(
+                            &mut fallback_statuses,
+                            key,
+                            vol_roots,
+                            &reason,
+                        );
+                        fallback_roots_add.extend(vol_roots.iter().cloned());
+                    }
+                }
             }
-            if !self.rebuild_is_current(my_gen) {
-                return;
+            for (_, vol_roots) in &todo {
+                for root in vol_roots {
+                    fresh_store.add_explicit_root(root);
+                }
             }
-            let snapshot = match &key {
-                Some(volume) if !needs_size => self.capture_ntfs_snapshot(volume, my_gen),
-                _ => Err(UsnUnavailableReason::Io(if needs_size {
-                    "file size limit requires directory metadata".into()
-                } else {
-                    "unsupported volume path for NTFS USN".into()
-                })),
-            };
-            let old_worker = {
+            if let Some(remap) = fresh_store.maybe_compact_with_remap() {
+                for (_, _, index, _) in &mut usn_built {
+                    index.remap_store_indices(&remap);
+                }
+            }
+            fresh_store.shrink_to_fit();
+
+            let mut old_workers = Vec::new();
+            let had_usn = !usn_built.is_empty();
+            {
                 let _life = self.lifecycle_lock.lock();
                 if !self.rebuild_is_current(my_gen) {
                     return;
                 }
                 self.cancel_queries();
-                let mut layout = self.volumes.write();
-                let mut store = self.usn_store.write();
-                let worker = key
-                    .as_ref()
-                    .and_then(|volume| self.usn_workers.lock().remove(volume));
-                if let Some(worker) = &worker {
-                    worker.signal_stop();
-                }
-                if let Some(volume) = &key
-                    && let Some(old) = layout.usn_volumes.remove(volume)
                 {
-                    for root in old {
-                        store.remove_path(&root);
+                    let mut workers = self.usn_workers.lock();
+                    for (key, _) in &todo {
+                        if let Some(volume) = key
+                            && let Some(worker) = workers.remove(volume)
+                        {
+                            worker.signal_stop();
+                            old_workers.push(worker);
+                        }
                     }
                 }
-                layout.fallback_roots.retain(|root| {
-                    let group = if cfg!(windows) {
-                        extract_windows_drive_root(&root.to_string_lossy())
-                    } else {
-                        None
-                    };
-                    group != key
-                });
-                layout
-                    .statuses
-                    .retain(|status| extract_windows_drive_root(status_sort_key(status)) != key);
-                match (key.as_ref(), snapshot) {
-                    (Some(volume), Ok(snapshot)) => {
-                        let cursor = snapshot.cursor.clone();
-                        let index = UsnVolumeIndex::from_snapshot(
-                            snapshot, &vol_roots, &matcher, &mut store,
-                        );
-                        if let Some(worker) = self.spawn_usn_worker(
-                            volume.clone(),
-                            vol_roots.clone(),
-                            index,
-                            cursor,
-                            my_gen,
-                        ) {
-                            self.usn_workers.lock().insert(volume.clone(), worker);
-                        }
-                        layout.usn_volumes.insert(volume.clone(), vol_roots.clone());
-                        layout.statuses.push(VolumeBackendStatusDto::UsnMft {
-                            volume: volume.clone(),
-                        });
-                        self.usn_last_updated_ts
-                            .store(now_unix_ts(), Ordering::Release);
+
+                let mut layout = self.volumes.write();
+                for (key, _) in &todo {
+                    if let Some(volume) = key {
+                        layout.usn_volumes.remove(volume);
                     }
-                    (volume, snapshot) => {
-                        let reason = snapshot
-                            .err()
-                            .map_or_else(|| "unsupported volume".into(), |e| e.to_string());
-                        if let Some(volume) = volume {
-                            layout.statuses.push(VolumeBackendStatusDto::DirFallback {
-                                volume: volume.clone(),
-                                reason,
-                            });
+                    layout.fallback_roots.retain(|root| {
+                        let group = if cfg!(windows) {
+                            extract_windows_drive_root(&root.to_string_lossy())
                         } else {
-                            for root in &vol_roots {
-                                layout.statuses.push(VolumeBackendStatusDto::DirFallback {
-                                    volume: root.to_string_lossy().into_owned(),
-                                    reason: reason.clone(),
-                                });
-                            }
-                        }
-                        layout.fallback_roots.extend(vol_roots);
+                            None
+                        };
+                        group.as_ref() != key.as_ref()
+                    });
+                    layout.statuses.retain(|status| {
+                        extract_windows_drive_root(status_sort_key(status)).as_ref() != key.as_ref()
+                    });
+                }
+                for (volume, vol_roots, _, _) in &usn_built {
+                    layout.usn_volumes.insert(volume.clone(), vol_roots.clone());
+                    layout.statuses.push(VolumeBackendStatusDto::UsnMft {
+                        volume: volume.clone(),
+                    });
+                }
+                layout.statuses.extend(fallback_statuses);
+                layout.fallback_roots.extend(fallback_roots_add);
+                layout.fallback_roots = dedup_roots(std::mem::take(&mut layout.fallback_roots));
+
+                let (fc, dc) = {
+                    let mut store = self.usn_store.write();
+                    store.replace_preserving_apps(fresh_store);
+                    store.shrink_to_fit();
+                    (store.file_count(), store.dir_count())
+                };
+                self.store_usn_counts(fc, dc);
+
+                for (volume, vol_roots, index, cursor) in usn_built {
+                    if let Some(worker) =
+                        self.spawn_usn_worker(volume.clone(), vol_roots, index, cursor, my_gen)
+                    {
+                        self.usn_workers.lock().insert(volume, worker);
                     }
                 }
-                self.store_usn_counts(store.file_count(), store.dir_count());
+                if had_usn {
+                    self.usn_last_updated_ts
+                        .store(now_unix_ts(), Ordering::Release);
+                }
                 layout
                     .statuses
                     .sort_by(|a, b| status_sort_key(a).cmp(status_sort_key(b)));
                 let fallback = layout.fallback_roots.clone();
-                drop(store);
                 drop(layout);
                 self.fallback_engine.sync_paused_only(false);
                 self.fallback_engine.apply_roots(fallback);
-                worker
-            };
-            if let Some(mut worker) = old_worker {
+            }
+            for mut worker in old_workers {
                 worker.join();
             }
+        } else {
+            for (key, vol_roots) in todo {
+                if !self.rebuild_is_current(my_gen) {
+                    return;
+                }
+                let snapshot = match &key {
+                    Some(volume) if !needs_size => self.capture_ntfs_snapshot(volume, my_gen),
+                    _ => Err(UsnUnavailableReason::Io(if needs_size {
+                        "file size limit requires directory metadata".into()
+                    } else {
+                        "unsupported volume path for NTFS USN".into()
+                    })),
+                };
+
+                // Build UsnVolumeIndex off-lock into a per-volume IndexStore.
+                let mut built = None;
+                let mut snapshot_err = None;
+                match snapshot {
+                    Ok(snapshot) => {
+                        if !self.rebuild_is_current(my_gen) {
+                            return;
+                        }
+                        let cursor = snapshot.cursor.clone();
+                        let mut vol_store = IndexStore::new();
+                        let index = UsnVolumeIndex::from_snapshot(
+                            snapshot,
+                            &vol_roots,
+                            &matcher,
+                            &mut vol_store,
+                        );
+                        vol_store.shrink_to_fit();
+                        built = Some((index, cursor, vol_store));
+                    }
+                    Err(reason) => snapshot_err = Some(reason),
+                }
+
+                let old_worker = {
+                    let _life = self.lifecycle_lock.lock();
+                    if !self.rebuild_is_current(my_gen) {
+                        return;
+                    }
+                    self.cancel_queries();
+                    let mut layout = self.volumes.write();
+                    let mut store = self.usn_store.write();
+                    let worker = key
+                        .as_ref()
+                        .and_then(|volume| self.usn_workers.lock().remove(volume));
+                    if let Some(worker) = &worker {
+                        worker.signal_stop();
+                    }
+                    let other_usn_indexes = self.active_usn_indices();
+                    if let Some(volume) = &key
+                        && let Some(old) = layout.usn_volumes.remove(volume)
+                    {
+                        for root in old {
+                            store.remove_path(&root);
+                        }
+                    }
+                    layout.fallback_roots.retain(|root| {
+                        let group = if cfg!(windows) {
+                            extract_windows_drive_root(&root.to_string_lossy())
+                        } else {
+                            None
+                        };
+                        group != key
+                    });
+                    layout.statuses.retain(|status| {
+                        extract_windows_drive_root(status_sort_key(status)) != key
+                    });
+                    match (key.clone(), built) {
+                        (Some(volume), Some((mut index, cursor, vol_store))) => {
+                            let absorb_remap = store.absorb_from_with_remap(&vol_store);
+                            index.remap_store_indices(&absorb_remap);
+                            if let Some(compact_remap) = store.maybe_compact_with_remap() {
+                                index.remap_store_indices(&compact_remap);
+                                Self::remap_usn_indices_locked(
+                                    &store,
+                                    &other_usn_indexes,
+                                    &compact_remap,
+                                );
+                            } else {
+                                Self::sweep_usn_indices_locked(&store, &other_usn_indexes);
+                                index.prune_dead_store_refs(&store);
+                            }
+                            store.shrink_to_fit();
+                            if let Some(new_worker) = self.spawn_usn_worker(
+                                volume.clone(),
+                                vol_roots.clone(),
+                                index,
+                                cursor,
+                                my_gen,
+                            ) {
+                                self.usn_workers.lock().insert(volume.clone(), new_worker);
+                            }
+                            layout.usn_volumes.insert(volume.clone(), vol_roots.clone());
+                            layout.statuses.push(VolumeBackendStatusDto::UsnMft {
+                                volume: volume.clone(),
+                            });
+                            self.usn_last_updated_ts
+                                .store(now_unix_ts(), Ordering::Release);
+                        }
+                        _ => {
+                            let reason = snapshot_err
+                                .map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                            push_group_fallback_statuses(
+                                &mut layout.statuses,
+                                &key,
+                                &vol_roots,
+                                &reason,
+                            );
+                            layout.fallback_roots.extend(vol_roots);
+                        }
+                    }
+                    self.store_usn_counts(store.file_count(), store.dir_count());
+                    layout
+                        .statuses
+                        .sort_by(|a, b| status_sort_key(a).cmp(status_sort_key(b)));
+                    let fallback = layout.fallback_roots.clone();
+                    drop(store);
+                    drop(layout);
+                    self.fallback_engine.sync_paused_only(false);
+                    self.fallback_engine.apply_roots(fallback);
+                    worker
+                };
+                if let Some(mut worker) = old_worker {
+                    worker.join();
+                }
+            }
         }
+
         let _life = self.lifecycle_lock.lock();
         if self.rebuild_is_current(my_gen) {
             *self.pending_groups.lock() = Some(HashSet::new());
@@ -1207,6 +1386,30 @@ impl IndexdState {
             if !self.rebuild_is_current(expected_gen) {
                 return;
             }
+
+            // Build UsnVolumeIndex outside usn_store write lock so queries and GetStatus stay responsive.
+            let matcher = Arc::clone(&self.exclusion.read().1);
+            let mut built = None;
+            let mut snapshot_err = None;
+            match snapshot {
+                Ok(snapshot) => {
+                    let cursor = snapshot.cursor.clone();
+                    let mut vol_store = IndexStore::new();
+                    let index = UsnVolumeIndex::from_snapshot(
+                        snapshot,
+                        &vol_roots,
+                        &matcher,
+                        &mut vol_store,
+                    );
+                    vol_store.shrink_to_fit();
+                    built = Some((index, cursor, vol_store));
+                }
+                Err(reason) => snapshot_err = Some(reason),
+            }
+            if !self.rebuild_is_current(expected_gen) {
+                return;
+            }
+
             // Worker joins must be outside lifecycle_lock. A superseding rebuild
             // always replaces all workers, including the one stopped here.
             self.stop_specific_usn_workers(std::slice::from_ref(&volume_root));
@@ -1215,23 +1418,34 @@ impl IndexdState {
                 return;
             }
             self.cancel_queries();
-            let matcher = Arc::clone(&self.exclusion.read().1);
-            let mut store = self.usn_store.write();
-            for root in &vol_roots {
-                store.remove_path(root);
+            let other_usn_indexes = self.active_usn_indices();
+            {
+                let mut store = self.usn_store.write();
+                for root in &vol_roots {
+                    store.remove_path(root);
+                }
+                if let Some((index, _, vol_store)) = built.as_mut() {
+                    let absorb_remap = store.absorb_from_with_remap(vol_store);
+                    index.remap_store_indices(&absorb_remap);
+                }
+                if let Some(compact_remap) = store.maybe_compact_with_remap() {
+                    if let Some((index, _, _)) = built.as_mut() {
+                        index.remap_store_indices(&compact_remap);
+                    }
+                    Self::remap_usn_indices_locked(&store, &other_usn_indexes, &compact_remap);
+                } else {
+                    Self::sweep_usn_indices_locked(&store, &other_usn_indexes);
+                    if let Some((index, _, _)) = built.as_mut() {
+                        index.prune_dead_store_refs(&store);
+                    }
+                }
+                store.shrink_to_fit();
+                self.store_usn_counts(store.file_count(), store.dir_count());
             }
-            let result = snapshot.map(|snapshot| {
-                let cursor = snapshot.cursor.clone();
-                let index =
-                    UsnVolumeIndex::from_snapshot(snapshot, &vol_roots, &matcher, &mut store);
-                (index, cursor)
-            });
-            self.store_usn_counts(store.file_count(), store.dir_count());
-            drop(store);
             self.usn_last_updated_ts
                 .store(now_unix_ts(), Ordering::Release);
-            match result {
-                Ok((index, cursor)) => {
+            match (built, snapshot_err) {
+                (Some((index, cursor, _)), _) => {
                     if let Some(worker) = self.spawn_usn_worker(
                         volume_root.clone(),
                         vol_roots,
@@ -1242,8 +1456,10 @@ impl IndexdState {
                         self.usn_workers.lock().insert(volume_root, worker);
                     }
                 }
-                Err(reason) => {
-                    self.move_to_fallback(&volume_root, &vol_roots, reason.to_string());
+                (None, reason) => {
+                    let reason =
+                        reason.map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                    self.move_to_fallback(&volume_root, &vol_roots, reason);
                 }
             }
         }
@@ -1253,28 +1469,29 @@ impl IndexdState {
     /// the replacement snapshot supplies both a complete subtree and a new cursor.
     fn apply_usn_batch(
         self: &Arc<Self>,
-        index: &mut UsnVolumeIndex,
+        index: &Mutex<UsnVolumeIndex>,
         events: &[UsnRecordEvent],
         generation: u64,
     ) -> bool {
         let matcher = Arc::clone(&self.exclusion.read().1);
-        {
+        let (needs_refresh, volume_root) = {
             let mut store = self.usn_store.write();
-            if index.apply_events(events, &matcher, &mut store) {
+            let mut idx = index.lock();
+            if idx.apply_events(events, &matcher, &mut store) {
                 self.store_usn_counts(store.file_count(), store.dir_count());
                 self.usn_last_updated_ts
                     .store(now_unix_ts(), Ordering::Release);
             }
-        }
-        index.needs_refresh()
-            && self.spawn_usn_volume_rebuild(vec![index.volume_root().to_owned()], generation)
+            (idx.needs_refresh(), idx.volume_root().to_owned())
+        };
+        needs_refresh && self.spawn_usn_volume_rebuild(vec![volume_root], generation)
     }
 
     fn spawn_usn_worker(
         self: &Arc<Self>,
         volume_root: String,
         vol_roots: Vec<PathBuf>,
-        mut usn_index: UsnVolumeIndex,
+        usn_index: UsnVolumeIndex,
         mut cursor: UsnJournalCursor,
         _my_gen: u64,
     ) -> Option<UsnWorker> {
@@ -1283,6 +1500,8 @@ impl IndexdState {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_wake = Arc::clone(&wake);
         let state = Arc::clone(self);
+        let shared_usn_index = Arc::new(Mutex::new(usn_index));
+        let thread_usn_index = Arc::clone(&shared_usn_index);
         let thread_name = format!(
             "nianova-indexd-usn-{}",
             volume_root
@@ -1310,7 +1529,7 @@ impl IndexdState {
 
                     match read_ntfs_usn_changes(&volume_root, &cursor, USN_REASON_MASK) {
                         Ok((next_cursor, events)) => {
-                            if !events.is_empty() || usn_index.needs_refresh() {
+                            if !events.is_empty() || thread_usn_index.lock().needs_refresh() {
                                 let _life = state.lifecycle_lock.lock();
                                 let generation = state.rebuild_gen.load(Ordering::Acquire);
                                 if worker_stop.load(Ordering::Acquire) || !state.rebuild_is_current(generation) {
@@ -1318,9 +1537,9 @@ impl IndexdState {
                                     continue;
                                 }
                                 if let Some(roots) = state.volumes.read().usn_volumes.get(&volume_root) {
-                                    usn_index.update_roots(roots);
+                                    thread_usn_index.lock().update_roots(roots);
                                 }
-                                if state.apply_usn_batch(&mut usn_index, &events, generation) {
+                                if state.apply_usn_batch(&thread_usn_index, &events, generation) {
                                     break;
                                 }
                             }
@@ -1352,6 +1571,7 @@ impl IndexdState {
                 stop_flag,
                 wake,
                 handle: Some(handle),
+                usn_index: shared_usn_index,
             }),
             Err(err) => {
                 warn!("failed to spawn USN poll thread: {err}");
@@ -1448,6 +1668,36 @@ impl IndexdState {
             worker.signal_stop();
         }
         workers.into_values().collect()
+    }
+
+    /// Collects shared `UsnVolumeIndex` handles and drops the `usn_workers` lock
+    /// immediately so callers never hold `usn_workers` while locking store/index.
+    fn active_usn_indices(&self) -> Vec<Arc<Mutex<UsnVolumeIndex>>> {
+        self.usn_workers
+            .lock()
+            .values()
+            .map(|w| Arc::clone(&w.usn_index))
+            .collect()
+    }
+
+    /// Caller holds `usn_store` write guard (and `lifecycle_lock`); lock order `usn_store -> usn_index`.
+    fn remap_usn_indices_locked(
+        store: &IndexStore,
+        indexes: &[Arc<Mutex<UsnVolumeIndex>>],
+        remap: &[u32],
+    ) {
+        for handle in indexes {
+            let mut idx = handle.lock();
+            idx.remap_store_indices(remap);
+            idx.prune_dead_store_refs(store);
+        }
+    }
+
+    /// Caller holds `usn_store` write guard; cleans dead leaf refs when compaction did not run.
+    fn sweep_usn_indices_locked(store: &IndexStore, indexes: &[Arc<Mutex<UsnVolumeIndex>>]) {
+        for handle in indexes {
+            handle.lock().prune_dead_store_refs(store);
+        }
     }
 
     fn stop_specific_usn_workers(&self, volume_names: &[String]) {
@@ -1722,6 +1972,27 @@ fn status_sort_key(status: &VolumeBackendStatusDto) -> &str {
     }
 }
 
+fn push_group_fallback_statuses(
+    statuses: &mut Vec<VolumeBackendStatusDto>,
+    key: &Option<String>,
+    vol_roots: &[PathBuf],
+    reason: &str,
+) {
+    if let Some(volume) = key {
+        statuses.push(VolumeBackendStatusDto::DirFallback {
+            volume: volume.clone(),
+            reason: reason.to_owned(),
+        });
+    } else {
+        for root in vol_roots {
+            statuses.push(VolumeBackendStatusDto::DirFallback {
+                volume: root.to_string_lossy().into_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+    }
+}
+
 fn set_volume_status_fallback(
     statuses: &mut Vec<VolumeBackendStatusDto>,
     volume_root: &str,
@@ -1860,7 +2131,6 @@ fn valid_app_paths(paths: &[String]) -> bool {
 fn valid_search_context(context: &SearchContextDto) -> bool {
     context.now_ms >= 0
         && context.usage.len() <= MAX_MRU_BOOST
-        && valid_app_paths(&context.app_paths)
         && context
             .usage
             .iter()

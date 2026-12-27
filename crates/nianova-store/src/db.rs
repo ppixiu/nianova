@@ -88,7 +88,9 @@ impl DbHandle {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -1024;
+             PRAGMA temp_store = FILE;",
         )
         .map_err(db_err)?;
         apply_migrations(&mut conn)?;
@@ -459,4 +461,40 @@ fn now_millis() -> i64 {
 
 fn db_err(err: rusqlite::Error) -> NianovaError {
     NianovaError::Storage(format!("sqlite error: {err}"))
+}
+
+#[cfg(test)]
+mod phase_m3_pragma_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn db_open_sets_bounded_cache_size_and_file_temp_store() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("phase_m3_pragmas.sqlite3");
+        let handle = DbHandle::open(&db_path).unwrap();
+        {
+            let conn = handle.conn.lock();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |row| row.get(0))
+                .unwrap();
+            let temp_store: i64 = conn
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cache_size, -1024, "cache_size must be -1024 (1 MiB)");
+            assert_eq!(temp_store, 1, "temp_store must be FILE (1)");
+        }
+        drop(handle);
+
+        let reopened = DbHandle::open(&db_path).unwrap();
+        let conn = reopened.conn.lock();
+        let cache_size: i64 = conn
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .unwrap();
+        let temp_store: i64 = conn
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -1024);
+        assert_eq!(temp_store, 1);
+    }
 }

@@ -1192,3 +1192,48 @@ fn updating_selection_shifts_annotations_and_redo_stack() {
     assert_eq!(editor.selection(), third);
     assert!(!editor.redo());
 }
+
+#[test]
+fn m3_capture_deactivate_releases_fonts_and_reactivate_renders_identically() {
+    let _serial = compose::fonts_test_guard();
+    let dir = TempDir::new().unwrap();
+    let mut manager = manager(&dir);
+    let extension = CaptureExtension::new();
+    let service = extension.service();
+    manager.register(Box::new(extension)).unwrap();
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(service.runtime().is_some_and(|rt| rt.is_active()));
+
+    let selection = rect(0, 0, 280, 70);
+    let snapshot = desktop(vec![solid_frame(1, selection, 96, [250, 250, 250, 255])]);
+    let mut editor = Editor::new(selection);
+    editor.push(Annotation::Text {
+        origin: point(8, 12),
+        value: "停用释放 字体缓存".into(),
+        color: [40, 80, 180],
+        font_size: 24,
+    });
+
+    compose::release_font_cache();
+    let baseline = compose_png(&snapshot, &editor).unwrap().png_bytes.to_vec();
+    assert!(compose::fonts_cache_loaded());
+
+    // Deactivate must free the process-wide font cache even without going through session close.
+    manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    assert!(service.runtime().is_none());
+    assert!(
+        !compose::fonts_cache_loaded(),
+        "deactivate must release the font cache"
+    );
+
+    // Reactivate and verify text rendering is identical (cache re-populates cleanly).
+    manager.set_enabled(EXT_CAPTURE_ID, true).unwrap();
+    assert!(service.runtime().is_some_and(|rt| rt.is_active()));
+    assert!(!compose::fonts_cache_loaded());
+    let after_reactivate = compose_png(&snapshot, &editor).unwrap().png_bytes.to_vec();
+    assert_eq!(after_reactivate, baseline);
+    assert!(compose::fonts_cache_loaded());
+
+    manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    assert!(!compose::fonts_cache_loaded());
+}

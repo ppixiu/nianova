@@ -109,7 +109,7 @@ impl OverlaySession {
         }
     }
 
-    fn rebuild_preview(self: &Arc<Self>, cx: &mut App) {
+    fn rebuild_preview(self: &Arc<Self>, owner: &Arc<CaptureWindows>, cx: &mut App) {
         let mut edit = self.edit.lock();
         if edit.preview_running || edit.closed {
             return;
@@ -117,7 +117,9 @@ impl OverlaySession {
         edit.preview_running = true;
         drop(edit);
         let session = Arc::clone(self);
+        let guard = crate::ui::FontRenderGuard::new(owner);
         cx.spawn(async move |cx| {
+            let _guard = guard;
             loop {
                 let (revision, editor) = {
                     let edit = session.edit.lock();
@@ -880,7 +882,7 @@ impl OverlayView {
         self.hover_cursor = cursor;
         drop(edit);
         if changed {
-            self.session.rebuild_preview(cx);
+            self.session.rebuild_preview(&self.owner, cx);
         }
         cx.refresh_windows();
     }
@@ -894,7 +896,7 @@ impl OverlayView {
         drop(edit);
         self.focus.focus(window, cx);
         if changed {
-            self.session.rebuild_preview(cx);
+            self.session.rebuild_preview(&self.owner, cx);
         }
         cx.refresh_windows();
     }
@@ -919,7 +921,7 @@ impl OverlayView {
     fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
         let changed = self.session.edit.lock().history(redo);
         if changed {
-            self.session.rebuild_preview(cx);
+            self.session.rebuild_preview(&self.owner, cx);
         }
         cx.refresh_windows();
     }

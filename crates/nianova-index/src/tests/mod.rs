@@ -38,6 +38,8 @@ fn make_entry(path: &str, name: &str, parent_dir: &str, ext: &str, is_dir: bool)
 mod arena;
 mod engine;
 mod incremental;
+mod phase_m2;
+mod phase_m4;
 mod ipc;
 mod rules;
 mod search;

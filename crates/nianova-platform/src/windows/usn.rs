@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Ioctl::{
 
 use crate::usn::{
     UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnUnavailableReason,
-    parse_usn_record_v2_buffer, parse_usn_records, usn_record_to_event,
+    append_usn_buffer_to_snapshot, parse_usn_records, usn_record_to_event,
 };
 use crate::windows::{OwnedHandle, to_wide_null};
 
@@ -165,7 +165,12 @@ pub fn snapshot_ntfs_volume(
     // Back the 64 KiB output buffer with `u64` words so the leading USN/FRN cursor is 8-byte aligned.
     let mut buf = vec![0u64; USN_BUFFER_U64_LEN];
     let out_len = (buf.len() * size_of::<u64>()) as u32;
-    let mut entries = Vec::new();
+    let cursor = UsnJournalCursor {
+        journal_id: journal.UsnJournalID,
+        next_usn: journal.NextUsn,
+    };
+    let mut snapshot = UsnSnapshot::new(root_path, cursor);
+    let mut utf16_buf: Vec<u16> = Vec::with_capacity(256);
 
     loop {
         check_cancelled(cancel)?;
@@ -202,8 +207,7 @@ pub fn snapshot_ntfs_volume(
         // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked above.
         let byte_slice =
             unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize) };
-        let (next_cursor, batch) = parse_usn_record_v2_buffer(byte_slice);
-        entries.extend(batch.into_iter().map(|(_, entry)| entry));
+        let next_cursor = append_usn_buffer_to_snapshot(byte_slice, &mut snapshot, &mut utf16_buf);
 
         let Some(next_frn) = next_cursor else {
             break;
@@ -216,14 +220,8 @@ pub fn snapshot_ntfs_volume(
         enum_data.StartFileReferenceNumber = next_start;
     }
 
-    Ok(UsnSnapshot {
-        volume_root: root_path,
-        cursor: UsnJournalCursor {
-            journal_id: journal.UsnJournalID,
-            next_usn: journal.NextUsn,
-        },
-        entries,
-    })
+    snapshot.shrink_to_fit();
+    Ok(snapshot)
 }
 
 /// Performs a single non-blocking `FSCTL_READ_USN_JOURNAL` poll starting at `cursor`.

@@ -41,7 +41,6 @@ mod tests {
             context: protocol::SearchContextDto {
                 now_ms: 0,
                 usage: vec![],
-                app_paths: vec![],
             },
         };
         let mut buf = Vec::new();
@@ -55,7 +54,7 @@ mod tests {
             read_frame::<_, IndexRequest>(&mut Cursor::new(&buf)),
             Err(IpcFrameError::UnsupportedVersion { actual: 4, .. })
         ));
-        assert!(DEFAULT_PIPE_NAME.ends_with(".v5"));
+        assert!(DEFAULT_PIPE_NAME.ends_with(".v6"));
     }
 
     use super::*;

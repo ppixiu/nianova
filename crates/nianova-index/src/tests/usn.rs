@@ -14,13 +14,13 @@ use super::*;
 #[test]
 fn usn_store_resolves_chains_filters_roots_guards_cycles_and_applies_events() {
     let root_frn_with_seq = 0x0005_0000_0000_0005u64;
-    let snapshot = UsnSnapshot {
-        volume_root: r"D:\".into(),
-        cursor: UsnJournalCursor {
+    let snapshot = UsnSnapshot::from_entries(
+        r"D:\".into(),
+        UsnJournalCursor {
             journal_id: 1,
             next_usn: 100,
         },
-        entries: vec![
+        vec![
             // Explicit root dir (hidden + system to confirm should_exclude_root_dir applies).
             UsnVolumeEntry {
                 frn: 10,
@@ -53,7 +53,7 @@ fn usn_store_resolves_chains_filters_roots_guards_cycles_and_applies_events() {
             entry(50, 51, "loop_a", true),
             entry(51, 50, "loop_b", true),
         ],
-    };
+    );
 
     let cfg = ExclusionConfig {
         rules: vec![rule(
@@ -164,13 +164,13 @@ fn usn_store_resolves_chains_filters_roots_guards_cycles_and_applies_events() {
 #[test]
 fn usn_explicit_non_drive_root_survives_prune_and_dir_delete_cleans_children() {
     let root_frn = 0x0001_0000_0000_0005u64;
-    let snapshot = UsnSnapshot {
-        volume_root: r"D:\".into(),
-        cursor: UsnJournalCursor {
+    let snapshot = UsnSnapshot::from_entries(
+        r"D:\".into(),
+        UsnJournalCursor {
             journal_id: 7,
             next_usn: 50,
         },
-        entries: vec![
+        vec![
             // Hidden + system explicit non-drive root D:\Work.
             UsnVolumeEntry {
                 frn: 100,
@@ -195,7 +195,7 @@ fn usn_explicit_non_drive_root_survives_prune_and_dir_delete_cleans_children() {
             entry(112, 111, "deep.rs", false),
             entry(113, 110, "top.txt", false),
         ],
-    };
+    );
 
     let cfg = ExclusionConfig {
         rules: Vec::new(),
@@ -272,14 +272,14 @@ fn usn_bfs_skips_excluded_subtrees_and_does_not_retain_them() {
         });
     }
 
-    let snapshot = UsnSnapshot {
-        volume_root: r"D:\".into(),
-        cursor: UsnJournalCursor {
+    let snapshot = UsnSnapshot::from_entries(
+        r"D:\".into(),
+        UsnJournalCursor {
             journal_id: 9,
             next_usn: 200,
         },
         entries,
-    };
+    );
     let cfg = ExclusionConfig {
         rules: vec![rule(
             "g_nm",
@@ -321,20 +321,20 @@ fn usn_bfs_skips_excluded_subtrees_and_does_not_retain_them() {
 
 #[test]
 fn usn_explicit_root_below_dev_preset_accepts_nested_changes_and_pruning() {
-    let snapshot = UsnSnapshot {
-        volume_root: r"D:\".into(),
-        cursor: UsnJournalCursor {
+    let snapshot = UsnSnapshot::from_entries(
+        r"D:\".into(),
+        UsnJournalCursor {
             journal_id: 7,
             next_usn: 50,
         },
-        entries: vec![
+        vec![
             entry(10, 5, "node_modules", true),
             entry(11, 10, "tool", true),
             entry(12, 11, "src", true),
             entry(13, 12, "lib.rs", false),
             entry(14, 11, ".git", true),
         ],
-    };
+    );
     let roots = [PathBuf::from(r"D:\node_modules\tool")];
     let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
     let mut store = IndexStore::new();
@@ -355,14 +355,14 @@ fn created_time_survives_usn_file_rename() {
     let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
     let mut store = IndexStore::new();
     let mut index = UsnVolumeIndex::from_snapshot(
-        UsnSnapshot {
-            volume_root: r"C:\".into(),
-            cursor: UsnJournalCursor {
+        UsnSnapshot::from_entries(
+            r"C:\".into(),
+            UsnJournalCursor {
                 journal_id: 1,
                 next_usn: 1,
             },
-            entries: vec![entry(10, 5, "work", true)],
-        },
+            vec![entry(10, 5, "work", true)],
+        ),
         &[root],
         &matcher,
         &mut store,
@@ -391,7 +391,7 @@ fn created_time_survives_usn_file_rename() {
         .files()
         .iter()
         .position(|file| {
-            file.alive && store.pool_str(file.name_off, file.name_len) == "renamed.txt"
+            file.is_alive() && store.pool_str(file.name_off, file.name_len) == "renamed.txt"
         })
         .unwrap();
     assert_eq!(store.created_ts(idx), Some(1_700_000_000));

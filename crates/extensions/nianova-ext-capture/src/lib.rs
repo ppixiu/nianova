@@ -248,6 +248,8 @@ impl NianovaExtension for CaptureExtension {
             active.active.store(false, Ordering::Release);
         }
         *runtime = None;
+        drop(runtime);
+        compose::release_font_cache();
     }
 
     fn on_settings_changed(&self, host: &dyn ExtensionHost) {

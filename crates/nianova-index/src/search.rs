@@ -12,7 +12,7 @@ use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
 
-use crate::arena::{CategoryCounts, FLAG_HAS_CJK, FLAG_IS_DIR, IndexStore, NO_PARENT, has_cjk};
+use crate::arena::{CategoryCounts, FLAG_HAS_CJK, IndexStore, NO_PARENT, has_cjk};
 use crate::exclusion::normalize_dir_key;
 use crate::ranking::{
     RankingContext, app_priority_bonus, frequency_bonus, opened_bonus, rank_score, recency_bonus,
@@ -413,15 +413,25 @@ impl SearchEngine {
             let (prefix, leaf) = split.unwrap_or((q, ""));
             let mut complete = vec![false; store.dirs().len()];
             let mut partial = vec![false; complete.len()];
-            for (i, (key, dir)) in store.directory_keys().enumerate() {
-                if i % CANCEL_CHECK_INTERVAL == 0
+            let mut seen = 0usize;
+            let mut walk_cancelled = false;
+            store.visit_directory_keys(|key, dir| {
+                if seen.is_multiple_of(CANCEL_CHECK_INTERVAL)
                     && latest_gen.load(AtomicOrdering::Relaxed) != my_gen
                 {
-                    return None;
+                    walk_cancelled = true;
+                    return false;
                 }
-                complete[dir as usize] = key.contains(q);
-                partial[dir as usize] =
-                    split.is_some() && key.trim_end_matches('/').ends_with(prefix);
+                seen += 1;
+                let du = dir as usize;
+                if du < complete.len() {
+                    complete[du] = key.contains(q);
+                    partial[du] = split.is_some() && key.trim_end_matches('/').ends_with(prefix);
+                }
+                true
+            });
+            if walk_cancelled || latest_gen.load(AtomicOrdering::Relaxed) != my_gen {
+                return None;
             }
             (complete, partial, Some(leaf))
         } else {
@@ -445,121 +455,130 @@ impl SearchEngine {
         let cancelled = AtomicBool::new(false);
         let files = store.files();
 
-        let mut acc = files
-            .par_chunks(CANCEL_CHECK_INTERVAL)
-            .enumerate()
-            .fold(
-                || {
-                    (
-                        ChunkAcc::new(limit),
-                        Matcher::new(Config::DEFAULT.match_paths()),
-                        Vec::<char>::new(),
-                    )
-                },
-                |(mut local, mut nucleo, mut char_buf), (chunk_idx, chunk)| {
-                    if cancelled.load(AtomicOrdering::Relaxed)
-                        || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
-                    {
-                        cancelled.store(true, AtomicOrdering::Relaxed);
-                        return (local, nucleo, char_buf);
-                    }
-
-                    let base_idx = chunk_idx * CANCEL_CHECK_INTERVAL;
-
-                    for (offset, node) in chunk.iter().enumerate() {
-                        let idx = base_idx + offset;
-                        if !node.alive || (!app_files.is_empty() && app_files.contains(&idx)) {
-                            continue;
-                        }
-                        let name = store.pool_str(node.name_off, node.name_len);
-                        let is_dir = (node.flags & FLAG_IS_DIR) != 0;
-                        let has_cjk_flag = (node.flags & FLAG_HAS_CJK) != 0;
-                        let dir_hit = node.parent != NO_PARENT && dir_matches[node.parent as usize];
-
-                        let score = if node.search_letters & required_letters != required_letters {
-                            dir_hit.then_some(SCORE_PATH_MATCH)
-                        } else if let Some(leaf) = leaf_prefix {
-                            (dir_hit
-                                || (node.parent == NO_PARENT
-                                    && normalize_dir_key(name)
-                                        .contains(query_sep_norm.as_deref().unwrap_or_default()))
-                                || (node.parent != NO_PARENT
-                                    && prefix_matches[node.parent as usize]
-                                    && name_starts_with_key(name, leaf)))
-                            .then_some(SCORE_PATH_MATCH)
-                        } else {
-                            score_name(
-                                name,
-                                is_dir,
-                                has_cjk_flag,
-                                &query_lower,
-                                query_is_ascii,
-                                query_has_cjk,
-                                pinyin_matcher.as_ref(),
-                                fuzzy_atom.as_ref(),
-                                &mut nucleo,
-                                &mut char_buf,
-                            )
-                            .or_else(|| dir_hit.then_some(SCORE_PATH_MATCH))
-                        };
-
-                        let Some(mut final_score) = score else {
-                            continue;
-                        };
-
-                        let boost = file_boosts.get(&idx).copied().unwrap_or(0);
-                        let is_app = node.category == FileCategory::App;
-                        final_score = if let Some(now) = now_ms {
-                            rank_score(
-                                final_score,
-                                boost
-                                    + app_priority_bonus(is_app, final_score)
-                                    + recency_bonus(
-                                        store.created_ts(idx),
-                                        Some(node.modified_ts),
-                                        now,
-                                    ),
-                            )
-                        } else {
-                            final_score.saturating_add(boost).saturating_add(if is_app {
-                                APP_BONUS
-                            } else {
-                                0
-                            })
-                        };
-
-                        local.counts.inc(node.category);
-
-                        if (category == FileCategory::All || node.category == category)
-                            && local.top.would_accept(final_score)
-                            && after.is_none_or(|cursor| final_score <= cursor.last_score)
+        let mut acc = crate::engine::INDEX_RAYON_POOL.install(|| {
+            files
+                .par_chunks(CANCEL_CHECK_INTERVAL)
+                .enumerate()
+                .fold(
+                    || {
+                        (
+                            ChunkAcc::new(limit),
+                            Matcher::new(Config::DEFAULT.match_paths()),
+                            Vec::<char>::new(),
+                        )
+                    },
+                    |(mut local, mut nucleo, mut char_buf), (chunk_idx, chunk)| {
+                        if cancelled.load(AtomicOrdering::Relaxed)
+                            || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
                         {
-                            let path_key = now_ms.map(|_| {
-                                normalize_dir_key(&store.materialize_path(node.parent, name))
-                            });
-                            if after.is_some_and(|cursor| {
-                                final_score == cursor.last_score
-                                    && path_key
-                                        .as_deref()
-                                        .is_some_and(|key| key <= cursor.last_key.as_str())
-                            }) {
+                            cancelled.store(true, AtomicOrdering::Relaxed);
+                            return (local, nucleo, char_buf);
+                        }
+
+                        let base_idx = chunk_idx * CANCEL_CHECK_INTERVAL;
+
+                        for (offset, node) in chunk.iter().enumerate() {
+                            let idx = base_idx + offset;
+                            if !node.is_alive()
+                                || (!app_files.is_empty() && app_files.contains(&idx))
+                            {
                                 continue;
                             }
-                            local.top.push(Ranked {
-                                score: final_score,
-                                name_len: name.chars().count(),
-                                name,
-                                source: CandidateRef::File(idx),
-                                path_key,
-                            });
-                        }
-                    }
+                            let name = store.pool_str(node.name_off, node.name_len);
+                            let is_dir = node.is_dir();
+                            let has_cjk_flag = node.has_cjk();
+                            let dir_hit =
+                                node.parent != NO_PARENT && dir_matches[node.parent as usize];
 
-                    (local, nucleo, char_buf)
-                },
-            )
-            .map(|(local, _, _)| local)
-            .reduce(|| ChunkAcc::new(limit), ChunkAcc::merge);
+                            let score =
+                                if node.search_letters & required_letters != required_letters {
+                                    dir_hit.then_some(SCORE_PATH_MATCH)
+                                } else if let Some(leaf) = leaf_prefix {
+                                    (dir_hit
+                                        || (node.parent == NO_PARENT
+                                            && normalize_dir_key(name).contains(
+                                                query_sep_norm.as_deref().unwrap_or_default(),
+                                            ))
+                                        || (node.parent != NO_PARENT
+                                            && prefix_matches[node.parent as usize]
+                                            && name_starts_with_key(name, leaf)))
+                                    .then_some(SCORE_PATH_MATCH)
+                                } else {
+                                    score_name(
+                                        name,
+                                        is_dir,
+                                        has_cjk_flag,
+                                        &query_lower,
+                                        query_is_ascii,
+                                        query_has_cjk,
+                                        pinyin_matcher.as_ref(),
+                                        fuzzy_atom.as_ref(),
+                                        &mut nucleo,
+                                        &mut char_buf,
+                                    )
+                                    .or_else(|| dir_hit.then_some(SCORE_PATH_MATCH))
+                                };
+
+                            let Some(mut final_score) = score else {
+                                continue;
+                            };
+
+                            let boost = file_boosts.get(&idx).copied().unwrap_or(0);
+                            let cat = node.category();
+                            let is_app = cat == FileCategory::App;
+                            let modified_ts = store.modified_ts(idx);
+                            final_score = if let Some(now) = now_ms {
+                                rank_score(
+                                    final_score,
+                                    boost
+                                        + app_priority_bonus(is_app, final_score)
+                                        + recency_bonus(
+                                            store.created_ts(idx),
+                                            Some(modified_ts),
+                                            now,
+                                        ),
+                                )
+                            } else {
+                                final_score.saturating_add(boost).saturating_add(if is_app {
+                                    APP_BONUS
+                                } else {
+                                    0
+                                })
+                            };
+
+                            local.counts.inc(cat);
+
+                            if (category == FileCategory::All || cat == category)
+                                && local.top.would_accept(final_score)
+                                && after.is_none_or(|cursor| final_score <= cursor.last_score)
+                            {
+                                let path_key = now_ms.map(|_| {
+                                    normalize_dir_key(&store.materialize_path(node.parent, name))
+                                });
+                                if after.is_some_and(|cursor| {
+                                    final_score == cursor.last_score
+                                        && path_key
+                                            .as_deref()
+                                            .is_some_and(|key| key <= cursor.last_key.as_str())
+                                }) {
+                                    continue;
+                                }
+                                local.top.push(Ranked {
+                                    score: final_score,
+                                    name_len: name.chars().count(),
+                                    name,
+                                    source: CandidateRef::File(idx),
+                                    path_key,
+                                });
+                            }
+                        }
+
+                        (local, nucleo, char_buf)
+                    },
+                )
+                .map(|(local, _, _)| local)
+                .reduce(|| ChunkAcc::new(limit), ChunkAcc::merge)
+        });
 
         if cancelled.load(AtomicOrdering::Relaxed)
             || latest_gen.load(AtomicOrdering::Relaxed) != my_gen
@@ -675,20 +694,19 @@ impl SearchEngine {
             }
             let node = &store.files()[idx];
             let name = store.pool_str(node.name_off, node.name_len);
-            if node.category == FileCategory::App {
+            let cat = node.category();
+            if cat == FileCategory::App {
                 let full = store.materialize_path(node.parent, name);
                 if app_keys.contains(&normalize_dir_key(&full)) {
                     continue;
                 }
             }
             let mut score = boost;
-            if node.category == FileCategory::App {
+            if cat == FileCategory::App {
                 score = score.saturating_add(APP_BONUS);
             }
-            counts.inc(node.category);
-            if (category == FileCategory::All || node.category == category)
-                && top.would_accept(score)
-            {
+            counts.inc(cat);
+            if (category == FileCategory::All || cat == category) && top.would_accept(score) {
                 top.push(Ranked {
                     score,
                     name_len: name.chars().count(),
