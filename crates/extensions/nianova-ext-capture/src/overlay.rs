@@ -11,19 +11,19 @@ use gpui_kit::component::{
     toolbar::{Toolbar, ToolbarGroup},
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AssetSource as _, BorderStyle, Bounds, ContentMask, Context,
-    CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, PathBuilder, Pixels, Point, Render, RenderImage, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, outline,
-    point, px, rgb, size,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, AssetSource as _, BorderStyle,
+    Bounds, ContentMask, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render,
+    RenderImage, Role, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas,
+    div, ease_out_quint, fill, outline, point, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use nianova_ext_sdk::{
     NianovaError, Result, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
 };
 use nianova_ui_sdk::WindowSlotContext;
-use nianova_ui_sdk::design::design_tokens;
+use nianova_ui_sdk::design::{MOTION_FAST, MOTION_INSTANT, design_tokens};
 use parking_lot::Mutex;
 
 use crate::compose::{arrow_head_size, render_annotations};
@@ -720,6 +720,12 @@ pub(crate) struct OverlayView {
     focus: FocusHandle,
     input: Entity<InputState>,
     hover_cursor: CursorStyle,
+    toolbar_appear_gen: u64,
+    toolbar_was_shown: bool,
+    context_bar_anim_gen: u64,
+    typing_anim_gen: u64,
+    size_badge_anim_gen: u64,
+    badge_was_visible: bool,
     _input_events: Subscription,
 }
 
@@ -762,6 +768,12 @@ impl OverlayView {
             focus,
             input,
             hover_cursor: CursorStyle::Crosshair,
+            toolbar_appear_gen: 0,
+            toolbar_was_shown: false,
+            context_bar_anim_gen: 0,
+            typing_anim_gen: 0,
+            size_badge_anim_gen: 0,
+            badge_was_visible: false,
             _input_events: input_events,
         }
     }
@@ -781,6 +793,7 @@ impl OverlayView {
         if tool == Tool::Text {
             if let Some(selection) = selection.filter(|bounds| contains(*bounds, pos)) {
                 edit.text_at = Some((self.monitor.id, relative(pos, selection)));
+                self.typing_anim_gen = self.typing_anim_gen.wrapping_add(1);
                 edit.toolbar_monitor = self.monitor.id;
                 drop(edit);
                 self.input.update(cx, |input, cx| {
@@ -992,11 +1005,15 @@ impl OverlayView {
 
     fn set_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         let mut edit = self.session.edit.lock();
-        edit.tool = if edit.tool == tool {
+        let next_tool = if edit.tool == tool {
             Tool::Select
         } else {
             tool
         };
+        if next_tool != edit.tool && next_tool != Tool::Select {
+            self.context_bar_anim_gen = self.context_bar_anim_gen.wrapping_add(1);
+        }
+        edit.tool = next_tool;
         self.hover_cursor = CursorStyle::Crosshair;
         drop(edit);
         self.focus.focus(window, cx);
@@ -1124,6 +1141,23 @@ impl Render for OverlayView {
             });
         drop(edit);
 
+        // Bump reveal generations only on hidden -> visible transitions so per-frame
+        // drag updates and option tweaks never restart entrance animations.
+        let toolbar_shown = toolbar.is_some();
+        if toolbar_shown && !self.toolbar_was_shown {
+            self.toolbar_appear_gen = self.toolbar_appear_gen.wrapping_add(1);
+        }
+        self.toolbar_was_shown = toolbar_shown;
+
+        let badge_selection = visible_selection.filter(|selection| {
+            badge_monitor == Some(monitor.id) && contains_overlap(*selection, monitor.bounds)
+        });
+        let badge_shown = badge_selection.is_some();
+        if badge_shown && !self.badge_was_visible {
+            self.size_badge_anim_gen = self.size_badge_anim_gen.wrapping_add(1);
+        }
+        self.badge_was_visible = badge_shown;
+
         let images = self.images.clone();
         let view = cx.entity().downgrade();
         let accent = cx.theme().primary;
@@ -1159,11 +1193,7 @@ impl Render for OverlayView {
         )
         .size_full();
 
-        let size_badge = visible_selection
-            .filter(|selection| {
-                badge_monitor == Some(monitor.id) && contains_overlap(*selection, monitor.bounds)
-            })
-            .map(|selection| self.size_badge(selection, cx));
+        let size_badge = badge_selection.map(|selection| self.size_badge(selection, cx));
         let backdrop = div()
             .id(("capture-canvas", monitor.id))
             .absolute()
@@ -1261,6 +1291,14 @@ impl OverlayView {
             .text_color(theme.foreground)
             .text_xs()
             .child(label)
+            .with_animation(
+                format!(
+                    "capture-size-badge-anim-{}-{}",
+                    self.monitor.id, self.size_badge_anim_gen
+                ),
+                Animation::new(MOTION_INSTANT).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
     }
 
     fn toolbar(
@@ -1435,6 +1473,14 @@ impl OverlayView {
                 )
                 .child(confirm)
                 .child(cancel_text)
+                .with_animation(
+                    format!(
+                        "capture-input-row-anim-{}-{}",
+                        self.monitor.id, self.typing_anim_gen
+                    ),
+                    Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
                 .into_any_element()
         });
         let feedback_row = state.feedback.map(|message| {
@@ -1445,6 +1491,11 @@ impl OverlayView {
                 .text_xs()
                 .text_color(muted_fg)
                 .child(message)
+                .with_animation(
+                    format!("capture-feedback-row-anim-{}", self.monitor.id),
+                    Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
                 .into_any_element()
         });
 
@@ -1481,6 +1532,7 @@ impl OverlayView {
             }
         }
 
+        let above_selection = placement.above_selection;
         div()
             .id(("capture-toolbar", monitor.id))
             .role(Role::Group)
@@ -1501,6 +1553,21 @@ impl OverlayView {
             .text_color(fg)
             .shadow_lg()
             .children(children)
+            .with_animation(
+                format!(
+                    "capture-toolbar-appear-{}-{}",
+                    self.monitor.id, self.toolbar_appear_gen
+                ),
+                Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let mt = if above_selection {
+                        (delta - 1.0) * 4.0
+                    } else {
+                        (1.0 - delta) * 4.0
+                    };
+                    el.mt(px(mt)).opacity(delta)
+                },
+            )
             .into_any_element()
     }
 
@@ -1686,6 +1753,14 @@ impl OverlayView {
                 .px(px(6.0 * rem_scale))
                 .pt(px(4.0 * rem_scale))
                 .children(items)
+                .with_animation(
+                    format!(
+                        "capture-context-bar-anim-{}-{}",
+                        self.monitor.id, self.context_bar_anim_gen
+                    ),
+                    Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
                 .into_any_element(),
         )
     }

@@ -32,7 +32,7 @@ pub use traits::{
     AppLaunchTarget, BuiltinAppScope, ClipboardBackend, ClipboardListenerGuard, ClipboardPayload,
     ClipboardReadOutcome, DefaultSearchLocations, DiscoveredApp, DiscoveredAppTarget,
     FileOpsBackend, InstalledAppInfo, InstalledScope, PlatformWindowShim, SingleInstanceGuard,
-    ThumbnailProvider, merge_app_discovery,
+    ThumbnailProvider, WindowCornerStyle, merge_app_discovery,
 };
 pub use tray::TrayBackend;
 pub use types::{

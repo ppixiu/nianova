@@ -3,7 +3,31 @@
 //! Color tokens always come from `gpui_kit::component::ActiveTheme::theme(cx)` so any
 //! [`DesignPreset`] composes orthogonally with all Light and Dark color themes.
 
+use std::time::Duration;
+
 use gpui_kit::{App, Global};
+
+/// Ultra-subtle cue / badge reveal (selection size badge, inline micro-status).
+pub const MOTION_INSTANT_MS: u64 = 100;
+/// Menu pop-up, search result transition, secondary toolbar, feedback banner.
+pub const MOTION_FAST_MS: u64 = 120;
+/// Popup entrance, clipboard detail expansion, tab transition, preview update.
+pub const MOTION_NORMAL_MS: u64 = 150;
+/// Quick search ↔ full search physical window bounds expansion / collapse.
+pub const MOTION_EXPAND_MS: u64 = 280;
+/// Index scanning status dot breathing period (only runs while scanning).
+pub const MOTION_PULSE_MS: u64 = 1200;
+
+/// Duration form of [`MOTION_INSTANT_MS`].
+pub const MOTION_INSTANT: Duration = Duration::from_millis(MOTION_INSTANT_MS);
+/// Duration form of [`MOTION_FAST_MS`].
+pub const MOTION_FAST: Duration = Duration::from_millis(MOTION_FAST_MS);
+/// Duration form of [`MOTION_NORMAL_MS`].
+pub const MOTION_NORMAL: Duration = Duration::from_millis(MOTION_NORMAL_MS);
+/// Duration form of [`MOTION_EXPAND_MS`].
+pub const MOTION_EXPAND: Duration = Duration::from_millis(MOTION_EXPAND_MS);
+/// Duration form of [`MOTION_PULSE_MS`].
+pub const MOTION_PULSE: Duration = Duration::from_millis(MOTION_PULSE_MS);
 
 /// Visual surface policy for card containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +57,8 @@ pub struct DesignTokens {
     pub input_radius: f32,
     pub chip_radius: f32,
     pub nav_item_radius: f32,
+    /// Native window corner radius in logical DIP (`8.0` matches Windows 11 `DWMWCP_ROUND`).
+    pub window_radius: f32,
     pub card_variant: CardSurface,
     pub card_shadow: bool,
     pub card_padding: f32,
@@ -59,6 +85,7 @@ impl DesignTokens {
             input_radius: 12.0,
             chip_radius: 9999.0,
             nav_item_radius: 9999.0,
+            window_radius: 8.0,
             card_variant: CardSurface::Filled,
             card_shadow: false,
             card_padding: 16.0,
@@ -116,5 +143,27 @@ mod tests {
         assert_eq!(tokens.card_gap, 12.0);
         assert!(tokens.accent_tint_opacity > 0.0 && tokens.accent_tint_opacity < 1.0);
         assert!(tokens.selected_tint_opacity > 0.0 && tokens.selected_tint_opacity < 1.0);
+    }
+
+    #[test]
+    fn window_radius_and_motion_tokens_match_spec() {
+        assert_eq!(DesignTokens::default().window_radius, 8.0);
+        assert_eq!(DesignTokens::material3().window_radius, 8.0);
+        assert_eq!(
+            DesignTokens::from_preset(DesignPreset::Material3).window_radius,
+            8.0
+        );
+
+        assert_eq!(MOTION_INSTANT_MS, 100);
+        assert_eq!(MOTION_FAST_MS, 120);
+        assert_eq!(MOTION_NORMAL_MS, 150);
+        assert_eq!(MOTION_EXPAND_MS, 280);
+        assert_eq!(MOTION_PULSE_MS, 1200);
+
+        assert_eq!(MOTION_INSTANT, Duration::from_millis(MOTION_INSTANT_MS));
+        assert_eq!(MOTION_FAST, Duration::from_millis(MOTION_FAST_MS));
+        assert_eq!(MOTION_NORMAL, Duration::from_millis(MOTION_NORMAL_MS));
+        assert_eq!(MOTION_EXPAND, Duration::from_millis(MOTION_EXPAND_MS));
+        assert_eq!(MOTION_PULSE, Duration::from_millis(MOTION_PULSE_MS));
     }
 }

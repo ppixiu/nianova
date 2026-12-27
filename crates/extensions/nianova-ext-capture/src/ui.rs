@@ -17,7 +17,8 @@ use nianova_ext_sdk::{
 };
 use nianova_ui_sdk::design::setting_row;
 use nianova_ui_sdk::{
-    ExtensionUiContext, SettingsPanelFactory, WindowSlotContext, WindowSlotFactory, prompt_save_png,
+    ExtensionUiContext, SettingsPanelFactory, WindowCornerPreference, WindowSlotContext,
+    WindowSlotFactory, prompt_save_png,
 };
 use parking_lot::Mutex;
 
@@ -342,7 +343,13 @@ impl CaptureWindows {
             let focus = Some(monitor.id) == focused;
             let opened = cx
                 .update(|cx| {
+                    let window_actions = Arc::clone(&context.window_actions);
                     open_window(window_options(monitor, display), cx, move |window, cx| {
+                        window_actions.apply_window_corner_preference(
+                            window,
+                            WindowCornerPreference::DoNotRound,
+                            cx,
+                        );
                         cx.new(|cx| {
                             OverlayView::new(view_owner, view_session, monitor, images, window, cx)
                         })

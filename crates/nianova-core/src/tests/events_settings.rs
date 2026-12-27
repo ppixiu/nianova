@@ -28,6 +28,46 @@ fn event_bus_subscribe_publish_unsubscribe_and_reentrant_safety() {
 }
 
 #[test]
+fn app_settings_animations_enabled_defaults_and_round_trip() {
+    assert!(AppSettings::default().animations_enabled);
+
+    for legacy_json in [
+        "{}",
+        r#"{"theme":"Dark"}"#,
+        r#"{"theme":"Teal","font_size":18,"search_auto_clear_secs":30}"#,
+    ] {
+        let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(
+            settings.animations_enabled,
+            "legacy JSON without animations_enabled should default to true: {legacy_json}"
+        );
+    }
+
+    let dark: AppSettings = serde_json::from_str(r#"{"theme":"Dark"}"#).unwrap();
+    assert_eq!(dark.theme, ThemeId::Dark);
+
+    for enabled in [true, false] {
+        let explicit_json = format!(r#"{{"animations_enabled":{enabled}}}"#);
+        let from_explicit: AppSettings = serde_json::from_str(&explicit_json).unwrap();
+        assert_eq!(from_explicit.animations_enabled, enabled);
+
+        let settings = AppSettings {
+            animations_enabled: enabled,
+            ..AppSettings::default()
+        };
+        let encoded = serde_json::to_string(&settings).unwrap();
+        let decoded: AppSettings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.animations_enabled, enabled);
+        assert_eq!(decoded, settings);
+
+        let (_dir, storage) = open_test_storage();
+        settings.save(storage.as_ref()).unwrap();
+        let loaded = AppSettings::load(storage.as_ref()).unwrap();
+        assert_eq!(loaded.animations_enabled, enabled);
+    }
+}
+
+#[test]
 fn app_settings_round_trip_and_theme_metadata() {
     let (_dir, storage) = open_test_storage();
 

@@ -30,13 +30,15 @@ use nianova_index::{
 use nianova_platform::{
     AppDiscoveryBatch, AppDiscoverySource, AutoLaunchBackend, DiscoveredApp, FileOpsBackend,
     GlobalHotkeyBackend, PhysRect, PlatformVolumes, PlatformWindow, PlatformWindowShim as _,
-    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, compute_cursor_popup_rect,
-    compute_search_rects, compute_tray_popover_rect, dp_to_px, merge_app_discovery,
+    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, WindowCornerStyle,
+    compute_cursor_popup_rect, compute_search_rects, compute_tray_popover_rect, dp_to_px,
+    merge_app_discovery,
 };
 use nianova_store::{AppStorage, ExclusionRuleRecord};
 use nianova_ui_sdk::{
     ExtensionUiContext, HostWindowActions, PopupWindowPlacement, RestoreCaptureWindows,
-    UiContributionRegistry, WindowAnchorRect, WindowSlotContext, set_desktop_capture_window_hiding,
+    UiContributionRegistry, WindowAnchorRect, WindowCornerPreference, WindowSlotContext,
+    set_desktop_capture_window_hiding,
 };
 use parking_lot::RwLock;
 
@@ -716,6 +718,24 @@ impl HostWindowActions for PlatformHostWindowActions {
             })
             .detach();
         }
+    }
+
+    fn apply_window_corner_preference(
+        &self,
+        window: &Window,
+        style: WindowCornerPreference,
+        _cx: &App,
+    ) -> bool {
+        let Some(hwnd) = PlatformWindow::extract_hwnd(window) else {
+            return false;
+        };
+        let style = match style {
+            WindowCornerPreference::Default => WindowCornerStyle::Default,
+            WindowCornerPreference::Round => WindowCornerStyle::Round,
+            WindowCornerPreference::RoundSmall => WindowCornerStyle::RoundSmall,
+            WindowCornerPreference::DoNotRound => WindowCornerStyle::DoNotRound,
+        };
+        PlatformWindow::set_window_corner_style(hwnd, style)
     }
 
     fn display_id_for_rect(&self, rect: &WindowAnchorRect, cx: &App) -> Option<DisplayId> {
@@ -1470,6 +1490,13 @@ impl UiController {
         self.services
             .events
             .publish(&CoreEvent::ThemeChanged(theme_id));
+        Ok(())
+    }
+
+    /// Persists the global UI animation toggle and syncs GPUI's `reduce_motion` state.
+    pub fn set_animations_enabled(&self, enabled: bool, cx: &mut App) -> Result<()> {
+        self.persist_settings(|s| s.animations_enabled = enabled)?;
+        cx.set_reduce_motion(!enabled);
         Ok(())
     }
 

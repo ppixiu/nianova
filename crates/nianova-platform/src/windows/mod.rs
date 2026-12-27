@@ -20,6 +20,11 @@ use std::slice;
 use nianova_ext_sdk::FileCategory;
 use nianova_ext_sdk::{FileEntry, NianovaError, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE,
@@ -66,7 +71,7 @@ use windows_sys::core::{GUID, HRESULT};
 
 use crate::traits::{
     AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
-    validate_new_file_name,
+    WindowCornerStyle, validate_new_file_name,
 };
 use crate::types::PhysRect;
 
@@ -78,6 +83,15 @@ mod shell_apps;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
     hwnd as *mut c_void
+}
+
+pub(crate) fn dwm_corner_preference(style: WindowCornerStyle) -> DWM_WINDOW_CORNER_PREFERENCE {
+    match style {
+        WindowCornerStyle::Default => DWMWCP_DEFAULT,
+        WindowCornerStyle::Round => DWMWCP_ROUND,
+        WindowCornerStyle::RoundSmall => DWMWCP_ROUNDSMALL,
+        WindowCornerStyle::DoNotRound => DWMWCP_DONOTROUND,
+    }
 }
 
 pub(crate) fn to_wide_null(s: &str) -> Result<Vec<u16>> {
@@ -524,6 +538,25 @@ impl PlatformWindowShim for WindowsWindowShim {
         // SAFETY: SetWindowDisplayAffinity validates hwnd and only succeeds for top-level windows
         // belonging to the current process; returns 0 on unsupported OS builds (< Win10 2004).
         unsafe { SetWindowDisplayAffinity(as_hwnd(hwnd), affinity) != 0 }
+    }
+
+    fn set_window_corner_style(hwnd: isize, style: WindowCornerStyle) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let pref = dwm_corner_preference(style);
+        // SAFETY: `pref` is a valid `DWM_WINDOW_CORNER_PREFERENCE` value and DWM reads
+        // `cbattribute` bytes from `pvattribute` synchronously. Windows 10 rejects attribute 33
+        // with `E_INVALIDARG`, which surfaces as `Err` and returns `false` for graceful fallback.
+        unsafe {
+            DwmSetWindowAttribute(
+                HWND(hwnd as *mut _),
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const _,
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+            .is_ok()
+        }
     }
 
     fn dpi_for_window(hwnd: isize) -> u32 {
@@ -2032,6 +2065,36 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dwm_corner_preference_maps_all_variants_and_null_hwnd_fails() {
+        assert_eq!(
+            dwm_corner_preference(WindowCornerStyle::Default),
+            DWMWCP_DEFAULT
+        );
+        assert_eq!(
+            dwm_corner_preference(WindowCornerStyle::Round),
+            DWMWCP_ROUND
+        );
+        assert_eq!(
+            dwm_corner_preference(WindowCornerStyle::RoundSmall),
+            DWMWCP_ROUNDSMALL
+        );
+        assert_eq!(
+            dwm_corner_preference(WindowCornerStyle::DoNotRound),
+            DWMWCP_DONOTROUND
+        );
+
+        assert_eq!(dwm_corner_preference(WindowCornerStyle::Default).0, 0);
+        assert_eq!(dwm_corner_preference(WindowCornerStyle::DoNotRound).0, 1);
+        assert_eq!(dwm_corner_preference(WindowCornerStyle::Round).0, 2);
+        assert_eq!(dwm_corner_preference(WindowCornerStyle::RoundSmall).0, 3);
+
+        assert!(!WindowsWindowShim::set_window_corner_style(
+            0,
+            WindowCornerStyle::Round
+        ));
+    }
 
     #[test]
     fn client_bounds_correction_accounts_for_negative_origin_and_frame_margins() {

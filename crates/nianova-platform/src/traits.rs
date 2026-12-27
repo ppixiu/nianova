@@ -220,6 +220,15 @@ pub trait AppDirsBackend: Send + Sync {
     }
 }
 
+/// Native window corner rounding preference (Windows 11 DWM `DWM_WINDOW_CORNER_PREFERENCE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowCornerStyle {
+    Default,
+    Round,
+    RoundSmall,
+    DoNotRound,
+}
+
 /// Low-level window positioning, z-order, DPI, and process-memory hooks.
 pub trait PlatformWindowShim {
     /// Extracts a platform-native window handle integer (HWND on Windows).
@@ -263,6 +272,12 @@ pub trait PlatformWindowShim {
     /// Excludes or re-includes a top-level window from OS desktop capture without hiding it on
     /// screen (e.g. `WDA_EXCLUDEFROMCAPTURE` on Windows 10 2004+). Returns `false` when unsupported.
     fn set_window_excluded_from_capture(_hwnd: isize, _excluded: bool) -> bool {
+        false
+    }
+
+    /// Applies a native window corner preference via DWM. Returns `false` when unsupported
+    /// (e.g. Windows 10 or an invalid `hwnd`) so callers can fall back gracefully.
+    fn set_window_corner_style(_hwnd: isize, _style: WindowCornerStyle) -> bool {
         false
     }
 

@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use crate::search_session::{
     FullSearchSession, SearchRow, indexed_rows, provider_row, resolve_selected_row_index,
-    result_key, source_changed,
+    result_key, should_animate_results_transition, source_changed,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     status_bar::StatusBar,
     text::TextView,
@@ -35,13 +35,15 @@ use nianova_index::client::{HybridIndexEngine, RankedQuery};
 use nianova_index::ranked_page::RankedPageRequest;
 use nianova_index::ranking::{RankingContext, UsageStats};
 use nianova_index::{CategoryCounts, IndexStats};
-use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, compute_search_rects};
+use nianova_platform::{
+    PhysRect, PlatformWindow, PlatformWindowShim as _, WindowCornerStyle, compute_search_rects,
+};
 use nianova_ui_sdk::is_hiding_windows_for_desktop_capture;
 
 use crate::assets::{claim_image, image_source_from_png_bytes, release_image};
 use crate::design::{
-    chip, design_tokens, empty_state, file_icon_tile, ghost_button, kbd, plugin_icon_tile,
-    primary_button, progress_bar, separator, tonal_button,
+    MOTION_FAST, MOTION_NORMAL, MOTION_PULSE, chip, design_tokens, empty_state, file_icon_tile,
+    ghost_button, kbd, plugin_icon_tile, primary_button, progress_bar, separator, tonal_button,
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
 use crate::runtime::{
@@ -318,10 +320,19 @@ impl ResultGeneration {
     }
 }
 
+/// Hosted context menu owned by `SearchView` so its deferred popup layer can animate.
+struct ActiveContextMenu {
+    generation: u64,
+    position: Point<Pixels>,
+    menu: Entity<PopupMenu>,
+    _dismiss_sub: Subscription,
+}
+
 /// Dual-mode search view sharing one `Entity<SearchView>` across Quick and Full modes.
 pub struct SearchView {
     controller: UiController,
     hwnd: Option<isize>,
+    rounded_corners: bool,
     mode: SearchMode,
     input_state: Entity<InputState>,
     rename_input_state: Entity<InputState>,
@@ -352,6 +363,13 @@ pub struct SearchView {
     text_stream: Option<TextStreamState>,
     preview_error: Option<String>,
     query_gen: ResultGeneration,
+    show_loading_indicator: bool,
+    results_anim_gen: u64,
+    last_results_publish: Option<Instant>,
+    active_context_menu: Option<ActiveContextMenu>,
+    context_menu_gen: u64,
+    show_anim_gen: u64,
+    mode_anim_gen: u64,
     browse: FullSearchSession,
     latest_query_gen: Arc<AtomicU64>,
     preview_gen: u64,
@@ -380,6 +398,8 @@ impl SearchView {
         allow_blur_hide: bool,
     ) -> Self {
         let hwnd = PlatformWindow::extract_hwnd(window);
+        let rounded_corners = hwnd
+            .is_some_and(|h| PlatformWindow::set_window_corner_style(h, WindowCornerStyle::Round));
         let input_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件、应用或输入拼音…"));
         let rename_input_state =
@@ -496,6 +516,7 @@ impl SearchView {
         let mut view = Self {
             controller,
             hwnd,
+            rounded_corners,
             mode: initial_mode,
             input_state,
             rename_input_state,
@@ -526,6 +547,13 @@ impl SearchView {
             text_stream: None,
             preview_error: None,
             query_gen: ResultGeneration::default(),
+            show_loading_indicator: false,
+            results_anim_gen: 0,
+            last_results_publish: None,
+            active_context_menu: None,
+            context_menu_gen: 0,
+            show_anim_gen: 0,
+            mode_anim_gen: 0,
             browse: FullSearchSession::default(),
             latest_query_gen: Arc::new(AtomicU64::new(0)),
             preview_gen: 0,
@@ -589,6 +617,7 @@ impl SearchView {
         self.shown_at = t0;
         self.anim = None;
         self.anim_gen = self.anim_gen.wrapping_add(1);
+        self.show_anim_gen = self.show_anim_gen.wrapping_add(1);
         if let Some(mode) = force_mode {
             self.mode = mode;
         }
@@ -655,6 +684,8 @@ impl SearchView {
         self.controller.services().index_engine.next_query_gen();
         self.invalidate_preview(cx);
         self.query_gen.published = None;
+        self.show_loading_indicator = false;
+        self.active_context_menu = None;
         self.latest_query_gen.fetch_add(1, Ordering::Relaxed);
         self.trim_app_icon_cache(APP_ICON_CACHE_HIDDEN_LIMIT, cx);
         self.results.clear();
@@ -691,6 +722,8 @@ impl SearchView {
         self.selected_idx = 0;
         self.hovered_idx = None;
         self.rename_target = None;
+        self.active_context_menu = None;
+        self.show_loading_indicator = false;
         self.browse = FullSearchSession::default();
         self.results.clear();
         self.results_query.clear();
@@ -850,8 +883,49 @@ impl SearchView {
             SearchMode::Quick => quick,
             SearchMode::Full => full,
         };
-        let now = Instant::now();
         self.mode = target;
+        self.mode_anim_gen = self.mode_anim_gen.wrapping_add(1);
+        if cx.reduce_motion() {
+            // Reduced motion: jump straight to the target bounds with zero interpolation frames.
+            // Dispatch SetWindowPos outside GPUI's borrow (same as animated steps) to avoid
+            // synchronous WM_MOVE/WM_SIZE re-entrancy.
+            self.anim = None;
+            self.anim_gen = self.anim_gen.wrapping_add(1);
+            if self.rename_target.is_none() {
+                self.input_state
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            let win_handle = window.window_handle();
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let should_apply = weak
+                    .read_with(cx, |this, _| {
+                        this.visible && this.anim.is_none() && this.mode == target
+                    })
+                    .unwrap_or(false);
+                if !should_apply {
+                    return;
+                }
+                let _ = PlatformWindow::set_window_bounds_phys_exact(h, to, true);
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.visible
+                            && this.anim.is_none()
+                            && this.mode == target
+                            && this.rename_target.is_none()
+                        {
+                            this.input_state
+                                .update(cx, |state, cx| state.focus(window, cx));
+                        }
+                    });
+                });
+            })
+            .detach();
+            self.schedule_search(false, cx);
+            cx.notify();
+            return;
+        }
+        let now = Instant::now();
         self.anim_gen = self.anim_gen.wrapping_add(1);
         let anim_gen = self.anim_gen;
         self.anim = Some(AnimState {
@@ -974,6 +1048,38 @@ impl SearchView {
         Some(step)
     }
 
+    fn schedule_loading_indicator_timer(&self, generation: u64, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(MOTION_FAST).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.visible
+                    && this.query_gen.requested == generation
+                    && this.query_gen.published.is_none()
+                {
+                    this.show_loading_indicator = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn note_results_publish_for_motion(
+        &mut self,
+        next_query: &str,
+        next_category: FileCategory,
+    ) {
+        let was_empty = self.results.is_empty();
+        let context_changed =
+            self.results_query != next_query || self.results_category != next_category;
+        let elapsed_since_last = self.last_results_publish.map(|t| t.elapsed());
+        if should_animate_results_transition(was_empty, context_changed, elapsed_since_last) {
+            self.results_anim_gen = self.results_anim_gen.wrapping_add(1);
+        }
+        self.last_results_publish = Some(Instant::now());
+    }
+
     fn schedule_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
         if self.mode == SearchMode::Full {
             self.schedule_full_page(true, debounce, cx);
@@ -983,11 +1089,13 @@ impl SearchView {
         let services = self.controller.services().clone();
         let my_gen = services.index_engine.next_query_gen();
         self.query_gen.request(my_gen);
+        self.show_loading_indicator = false;
         self.latest_query_gen.store(my_gen, Ordering::Relaxed);
         self.invalidate_preview(cx);
         if !self.visible {
             return;
         }
+        self.schedule_loading_indicator_timer(my_gen, cx);
         self.hovered_idx = None;
 
         let query = self.query_text.clone();
@@ -1077,6 +1185,14 @@ impl SearchView {
             });
 
             let Some((items, counts, stats)) = bg_task.await else {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.query_gen.requested == my_gen
+                        && this.query_gen.published.is_none()
+                    {
+                        this.show_loading_indicator = false;
+                        cx.notify();
+                    }
+                });
                 return;
             };
 
@@ -1084,6 +1200,8 @@ impl SearchView {
                 if !this.visible || !this.query_gen.publish(my_gen) {
                     return;
                 }
+                this.show_loading_indicator = false;
+                this.note_results_publish_for_motion(&result_query, category);
                 this.result_item_sizes =
                     Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
                 let published_context = (!this.results.is_empty())
@@ -1148,10 +1266,12 @@ impl SearchView {
         }
         if reset {
             self.query_gen.request(generation);
+            self.show_loading_indicator = false;
             self.latest_query_gen.store(generation, Ordering::Relaxed);
             self.invalidate_preview(cx);
             self.hovered_idx = None;
             self.preview_active = read_preview_active(&services);
+            self.schedule_loading_indicator_timer(generation, cx);
         }
         let session_id = self.browse.session_id;
         let category = effective_category(self.mode, self.selected_category);
@@ -1240,6 +1360,10 @@ impl SearchView {
                         if !this.browse.accept(generation, cursor) {
                             return;
                         }
+                        if reset {
+                            this.show_loading_indicator = false;
+                            this.note_results_publish_for_motion(&result_query, category);
+                        }
                         this.browse.context = Some(context);
                         if reset {
                             let published_context = (!this.results.is_empty())
@@ -1294,6 +1418,9 @@ impl SearchView {
                         }
                     }
                     Err(error) => {
+                        if reset {
+                            this.show_loading_indicator = false;
+                        }
                         let cursor = this.browse.cursor().cloned();
                         if !this.browse.accept(generation, cursor) {
                             return;
@@ -1592,6 +1719,146 @@ impl SearchView {
         }
     }
 
+    fn open_context_menu(
+        &mut self,
+        entry: FileEntry,
+        generation: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
+            return;
+        }
+        // Drop any previous hosted menu (and its dismiss subscription) before building a new one.
+        self.active_context_menu = None;
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        let menu_gen = self.context_menu_gen;
+        let weak = cx.weak_entity();
+        let services = self.controller.services().clone();
+
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+            let (core_actions, pinned_actions, plugin_actions) = services
+                .ext_manager
+                .read()
+                .resolved_context_actions_for(&entry);
+            let mut menu = menu.min_w(px(220.0));
+            for act in core_actions {
+                let cmd = act.command_id;
+                let is_delete = cmd == CMD_FILE_DELETE;
+                let entry_c = entry.clone();
+                let weak_c = weak.clone();
+                let mut popup_item = PopupMenuItem::new(act.label).on_click(move |_, window, cx| {
+                    let _ = weak_c.update(cx, |this, cx| {
+                        this.run_context_action(generation, &cmd, &entry_c, window, cx);
+                    });
+                });
+                if is_delete {
+                    popup_item = popup_item.danger();
+                }
+                menu = menu.item(popup_item);
+            }
+            let has_pinned = !pinned_actions.is_empty();
+            let plugin_groups = group_actions_by_extension(plugin_actions);
+            let has_groups = !plugin_groups.is_empty();
+            if has_pinned || has_groups {
+                menu = menu.separator();
+            }
+            for resolved in pinned_actions {
+                let cmd = resolved.action.command_id;
+                let entry_c = entry.clone();
+                let weak_c = weak.clone();
+                let label = resolved.action.label;
+                let ext_name = resolved.extension_name;
+                let a11y_label = format!("{label}（{ext_name}）");
+                menu = menu.item(
+                    PopupMenuItem::element(move |_, cx| {
+                        let fg = cx.theme().foreground;
+                        let muted = cx.theme().muted_foreground;
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().text_sm().text_color(fg).child(label.clone()))
+                            .child(div().text_xs().text_color(muted).child(ext_name.clone()))
+                    })
+                    .accessibility_label(a11y_label)
+                    .on_click(move |_, window, cx| {
+                        let _ = weak_c.update(cx, |this, cx| {
+                            this.run_context_action(generation, &cmd, &entry_c, window, cx);
+                        });
+                    }),
+                );
+            }
+            if has_pinned && has_groups {
+                menu = menu.separator();
+            }
+            for (ext_name, actions) in plugin_groups {
+                let entry_for_sub = entry.clone();
+                let weak_for_sub = weak.clone();
+                menu = menu.submenu(ext_name, window, cx, move |mut sub, _, _| {
+                    sub = sub.min_w(px(180.0));
+                    for resolved in &actions {
+                        let cmd = resolved.action.command_id.clone();
+                        let entry_c = entry_for_sub.clone();
+                        let weak_c = weak_for_sub.clone();
+                        sub = sub.item(PopupMenuItem::new(resolved.action.label.clone()).on_click(
+                            move |_, window, cx| {
+                                let _ = weak_c.update(cx, |this, cx| {
+                                    this.run_context_action(
+                                        generation, &cmd, &entry_c, window, cx,
+                                    );
+                                });
+                            },
+                        ));
+                    }
+                    sub
+                });
+            }
+            menu
+        });
+        if menu.read(cx).is_empty() {
+            return;
+        }
+
+        let menu_focus_handle = menu.focus_handle(cx);
+        let dismiss_sub = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, _, _: &DismissEvent, window, cx| {
+                // Ignore a stale dismiss arriving after a newer menu has replaced this one.
+                if this.active_context_menu.as_ref().is_some_and(|m| m.generation == menu_gen) {
+                    this.active_context_menu = None;
+                    if this.visible && this.rename_target.is_none() {
+                        this.input_state.update(cx, |state, cx| state.focus(window, cx));
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
+        self.active_context_menu = Some(ActiveContextMenu {
+            generation: menu_gen,
+            position,
+            menu: menu.clone(),
+            _dismiss_sub: dismiss_sub,
+        });
+        menu_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, window: &mut Window, restore_focus: bool, cx: &mut Context<Self>) {
+        if self.active_context_menu.take().is_some() {
+            if restore_focus && self.visible && self.rename_target.is_none() {
+                self.input_state
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            cx.notify();
+        }
+    }
+
     fn run_context_action(
         &mut self,
         generation: u64,
@@ -1606,6 +1873,7 @@ impl SearchView {
         tracing::debug!(action_id, path = %entry.path, "executing context menu action");
         if action_id == CMD_FILE_RENAME {
             let current_name = entry.name.clone();
+            self.active_context_menu = None;
             self.rename_target = Some(entry.clone());
             self.rename_input_state.update(cx, |state, cx| {
                 state.set_value(current_name, window, cx);
@@ -1722,7 +1990,7 @@ impl Render for SearchView {
 
         let status_left = if let Some(ref msg) = self.status_message {
             msg.clone()
-        } else if self.browse.loading() || self.query_gen.published.is_none() {
+        } else if self.show_loading_indicator {
             "搜索中…".to_owned()
         } else if is_full {
             status_summary
@@ -1730,10 +1998,39 @@ impl Render for SearchView {
             format!("↑↓ 选择 · Enter 打开 · 右键 菜单 · {hotkey_hint} 展开 · Esc 隐藏")
         };
 
+        let status_dot = if self.index_stats.is_scanning {
+            Some(
+                div()
+                    .id("search-status-scan-dot")
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(accent)
+                    .with_animation(
+                        "search-status-scan-pulse",
+                        Animation::new(MOTION_PULSE)
+                            .repeat()
+                            .with_easing(pulsating_between(0.35, 1.0)),
+                        |el, delta| el.opacity(delta),
+                    ),
+            )
+        } else {
+            None
+        };
+
         let view_entity = cx.entity().clone();
         let item_sizes = self.result_item_sizes.clone();
         let pending = self.query_gen.published.is_none();
         let is_results_empty = self.results.is_empty();
+        let show_loading_indicator = self.show_loading_indicator;
+        let results_anim_gen = self.results_anim_gen;
+        let show_anim_gen = self.show_anim_gen;
+        let mode_anim_gen = self.mode_anim_gen;
+        let active_menu = self
+            .active_context_menu
+            .as_ref()
+            .map(|m| (m.generation, m.position, m.menu.clone()));
 
         div()
             .id("search-root")
@@ -1746,10 +2043,16 @@ impl Render for SearchView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
+            .when(self.rounded_corners, |el| {
+                el.rounded(px(design_tokens(cx).window_radius))
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        if this.rename_target.is_some() {
+                        if this.active_context_menu.is_some() {
+                            this.close_context_menu(window, true, cx);
+                            cx.stop_propagation();
+                        } else if this.rename_target.is_some() {
                             this.cancel_rename(window, cx);
                         } else if this.mode == SearchMode::Full {
                             this.animate_to_mode(SearchMode::Quick, window, cx);
@@ -1758,18 +2061,23 @@ impl Render for SearchView {
                             cx.notify();
                         }
                     }
-                    "up" if this.rename_target.is_none() => {
+                    "up" if this.rename_target.is_none() && this.active_context_menu.is_none() => {
                         if this.selected_idx > 0 {
                             this.select_index(this.selected_idx - 1, cx);
                         }
                     }
                     "down"
                         if this.rename_target.is_none()
+                            && this.active_context_menu.is_none()
                             && this.selected_idx + 1 < this.results.len() =>
                     {
                         this.select_index(this.selected_idx + 1, cx);
                     }
-                    "down" if this.rename_target.is_none() && this.browse.cursor().is_some() => {
+                    "down"
+                        if this.rename_target.is_none()
+                            && this.active_context_menu.is_none()
+                            && this.browse.cursor().is_some() =>
+                    {
                         this.browse.advance_from(this.selected_idx);
                         this.schedule_full_page(false, false, cx);
                     }
@@ -1906,6 +2214,11 @@ impl Render for SearchView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_rename(window, cx);
                                 })),
+                        )
+                        .with_animation(
+                            "search-rename-bar-enter",
+                            Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(delta),
                         ),
                 )
             })
@@ -1974,7 +2287,12 @@ impl Render for SearchView {
                                                 .text_xs()
                                                 .text_color(muted),
                                         )
-                                })),
+                                }))
+                                .with_animation(
+                                    ("search-sidebar-enter", mode_anim_gen),
+                                    Animation::new(MOTION_NORMAL).with_easing(ease_out_quint()),
+                                    |el, delta| el.opacity(delta),
+                                ),
                         )
                     })
                     // Center results column
@@ -1985,6 +2303,8 @@ impl Render for SearchView {
                                 .min_h_0()
                                 .w_full()
                                 .pt_1p5()
+                                .flex()
+                                .flex_col()
                                 .when(!pending && is_results_empty && is_empty_query, |el| {
                                     if is_full {
                                         el.child(empty_state(
@@ -2004,62 +2324,90 @@ impl Render for SearchView {
                                         "试试更短的关键词、拼音全拼或首字母",
                                     ))
                                 })
-                                .when((!pending || is_full) && !is_results_empty, |el| {
-                                    el.child(
-                                        v_virtual_list(
-                                            view_entity,
-                                            "search-results-vlist",
-                                            item_sizes,
-                                            move |this, range, _window, cx| {
-                                                if this.mode == SearchMode::Full
-                                                    && this.browse.should_prefetch(
-                                                        range.end,
-                                                        this.results.len(),
-                                                    )
-                                                {
-                                                    let weak = cx.entity().downgrade();
-                                                    let session_id = this.browse.session_id;
-                                                    let end = range.end;
-                                                    cx.defer(move |cx| {
-                                                        let _ = weak.update(cx, |this, cx| {
-                                                            if this.browse.session_id == session_id
-                                                                && this.browse.should_prefetch(
-                                                                    end,
-                                                                    this.results.len(),
-                                                                )
-                                                            {
-                                                                this.schedule_full_page(
-                                                                    false, false, cx,
-                                                                );
-                                                            }
-                                                        });
+                                .when(!is_results_empty, |el| {
+                                    let list = v_virtual_list(
+                                        view_entity,
+                                        "search-results-vlist",
+                                        item_sizes,
+                                        move |this, range, _window, cx| {
+                                            if this.mode == SearchMode::Full
+                                                && this.browse.should_prefetch(
+                                                    range.end,
+                                                    this.results.len(),
+                                                )
+                                            {
+                                                let weak = cx.entity().downgrade();
+                                                let session_id = this.browse.session_id;
+                                                let end = range.end;
+                                                cx.defer(move |cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        if this.browse.session_id == session_id
+                                                            && this.browse.should_prefetch(
+                                                                end,
+                                                                this.results.len(),
+                                                            )
+                                                        {
+                                                            this.schedule_full_page(
+                                                                false, false, cx,
+                                                            );
+                                                        }
                                                     });
+                                                });
+                                            }
+                                            let mut rows = Vec::with_capacity(range.len());
+                                            for idx in range {
+                                                if let Some(item) =
+                                                    this.results.get(idx).cloned()
+                                                {
+                                                    rows.push(this.render_result_row(
+                                                        idx,
+                                                        item,
+                                                        path_max_chars,
+                                                        cx,
+                                                    ));
                                                 }
-                                                let mut rows = Vec::with_capacity(range.len());
-                                                for idx in range {
-                                                    if let Some(item) =
-                                                        this.results.get(idx).cloned()
-                                                    {
-                                                        rows.push(this.render_result_row(
-                                                            idx,
-                                                            item,
-                                                            path_max_chars,
-                                                            cx,
-                                                        ));
-                                                    }
-                                                }
-                                                rows
-                                            },
-                                        )
-                                        .track_scroll(&self.result_scroll),
+                                            }
+                                            rows
+                                        },
                                     )
+                                    .track_scroll(&self.result_scroll)
+                                    .opacity(if show_loading_indicator { 0.78 } else { 1.0 });
+                                    let wrapper = div()
+                                        .id("search-results-list-container")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(list);
+                                    if results_anim_gen > 0 {
+                                        el.child(wrapper.with_animation(
+                                            ("search-results-enter", results_anim_gen),
+                                            Animation::new(MOTION_FAST)
+                                                .with_easing(ease_out_quint()),
+                                            |el, delta| {
+                                                el.opacity(0.72 + 0.28 * delta)
+                                                    .pt(px((1.0 - delta) * 4.0))
+                                            },
+                                        ))
+                                    } else {
+                                        el.child(wrapper)
+                                    }
                                 }),
                         ),
                     )
                     // Right preview panel (Full mode, auto-hidden when preview module is inactive)
                     .when(preview_visible, |el| {
                         el.child(self.render_preview_panel(selected_entry, window, cx))
-                    }),
+                    })
+                    .with_animation(
+                        ("search-body-enter", show_anim_gen),
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            el.opacity(0.88 + 0.12 * delta)
+                                .mt(px((1.0 - delta) * 4.0))
+                        },
+                    ),
             )
             .when(is_full && self.browse.failed, |el| {
                 el.child(div().px_3().py_1().child(
@@ -2071,9 +2419,50 @@ impl Render for SearchView {
                 ))
             })
             // Bottom status bar
-            .child(StatusBar::new().left(status_left).when(is_full, |bar| {
-                bar.right("↑↓ 选择 · Enter 打开 · 右键 菜单 · Esc 收起")
-            }))
+            .child(
+                StatusBar::new()
+                    .left(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when_some(status_dot, |el, dot| el.child(dot))
+                            .child(status_left),
+                    )
+                    .when(is_full, |bar| {
+                        bar.right("↑↓ 选择 · Enter 打开 · 右键 菜单 · Esc 收起")
+                    }),
+            )
+            // Hosted context menu popup layer (rendered last for top-most deferred priority)
+            .when_some(active_menu, |el, (menu_gen, pos, menu)| {
+                let scroll_blocker = div()
+                    .w(window.bounds().size.width)
+                    .h(window.bounds().size.height)
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation());
+                el.child(
+                    deferred(anchored().child(scroll_blocker.child(
+                        anchored()
+                            .position(pos)
+                            .snap_to_window_with_margin(px(8.0))
+                            .anchor(Anchor::TopLeft)
+                            .child(
+                                div()
+                                    .id(("search-ctx-menu-anim", menu_gen))
+                                    .child(menu)
+                                    .with_animation(
+                                        ("search-ctx-menu-enter", menu_gen),
+                                        Animation::new(MOTION_FAST)
+                                            .with_easing(ease_out_quint()),
+                                        |el, delta| {
+                                            el.opacity(delta).mt(px((1.0 - delta) * 6.0))
+                                        },
+                                    ),
+                            ),
+                    )))
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
+                )
+            })
     }
 }
 
@@ -2272,197 +2661,104 @@ impl SearchView {
             .into_any_element()
         };
         let subtitle = truncate_middle_path(&item.subtitle, path_max_chars);
-        let entry_for_ctx = item.file_entry.clone();
-
-        let base_row = div()
-            .id(("result-row", idx))
-            .w_full()
-            .h(px((self.result_row_height - 4.0).max(54.0)))
-            .px_3()
-            .py_2()
-            .rounded(px(12.0))
-            .bg(row_bg)
-            .flex()
-            .items_center()
-            .gap_2p5()
-            .cursor_pointer()
-            .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
-                if *is_hovered {
-                    this.hovered_idx = Some(idx);
-                } else if this.hovered_idx == Some(idx) {
-                    this.hovered_idx = None;
-                }
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                if !this.query_gen.accepts(generation) {
-                    return;
-                }
-                this.select_index(idx, cx);
-                if ev.click_count() >= 2 {
-                    this.activate_selected(cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    if !this.query_gen.accepts(generation) {
-                        return;
-                    }
-                    this.select_index(idx, cx);
-                }),
-            )
-            .child(icon_tile)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(if title_highlights.is_empty() {
-                        Label::new(item.title)
-                            .id(("result-title", idx))
-                            .text_sm()
-                            .text_color(fg)
-                            .into_any_element()
-                    } else {
-                        let title = SharedString::from(item.title);
-                        let style = HighlightStyle {
-                            color: Some(cx.theme().list_highlight_foreground),
-                            font_weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        };
-                        div()
-                            .id(("result-title", idx))
-                            .role(Role::Label)
-                            .aria_value(title.clone())
-                            .text_sm()
-                            .text_color(fg)
-                            .max_w_full()
-                            .truncate()
-                            .child(StyledText::new(title).with_highlights(
-                                title_highlights.into_iter().map(|range| (range, style)),
-                            ))
-                            .into_any_element()
-                    })
-                    .child(
-                        Label::new(subtitle)
-                            .id(("result-subtitle", idx))
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .child(
-                Label::new(item.kind_label)
-                    .id(("result-kind", idx))
-                    .text_xs()
-                    .text_color(muted),
-            );
-
-        let row_element: AnyElement = if let Some(entry) = entry_for_ctx {
-            let weak = cx.entity().downgrade();
-            let services = self.controller.services().clone();
-            base_row
-                .context_menu(move |menu, window, cx| {
-                    let (core_actions, pinned_actions, plugin_actions) = services
-                        .ext_manager
-                        .read()
-                        .resolved_context_actions_for(&entry);
-                    let mut menu = menu.min_w(px(220.0));
-                    for act in core_actions {
-                        let cmd = act.command_id;
-                        let is_delete = cmd == CMD_FILE_DELETE;
-                        let entry_c = entry.clone();
-                        let weak_c = weak.clone();
-                        let mut popup_item =
-                            PopupMenuItem::new(act.label).on_click(move |_, window, cx| {
-                                let _ = weak_c.update(cx, |this, cx| {
-                                    this.run_context_action(generation, &cmd, &entry_c, window, cx);
-                                });
-                            });
-                        if is_delete {
-                            popup_item = popup_item.danger();
-                        }
-                        menu = menu.item(popup_item);
-                    }
-                    let has_pinned = !pinned_actions.is_empty();
-                    let plugin_groups = group_actions_by_extension(plugin_actions);
-                    let has_groups = !plugin_groups.is_empty();
-                    if has_pinned || has_groups {
-                        menu = menu.separator();
-                    }
-                    for resolved in pinned_actions {
-                        let cmd = resolved.action.command_id;
-                        let entry_c = entry.clone();
-                        let weak_c = weak.clone();
-                        let label = resolved.action.label;
-                        let ext_name = resolved.extension_name;
-                        let a11y_label = format!("{label}（{ext_name}）");
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, cx| {
-                                let fg = cx.theme().foreground;
-                                let muted = cx.theme().muted_foreground;
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(div().text_sm().text_color(fg).child(label.clone()))
-                                    .child(
-                                        div().text_xs().text_color(muted).child(ext_name.clone()),
-                                    )
-                            })
-                            .accessibility_label(a11y_label)
-                            .on_click(move |_, window, cx| {
-                                let _ = weak_c.update(cx, |this, cx| {
-                                    this.run_context_action(generation, &cmd, &entry_c, window, cx);
-                                });
-                            }),
-                        );
-                    }
-                    if has_pinned && has_groups {
-                        menu = menu.separator();
-                    }
-                    for (ext_name, actions) in plugin_groups {
-                        let entry_for_sub = entry.clone();
-                        let weak_for_sub = weak.clone();
-                        menu = menu.submenu(ext_name, window, cx, move |mut sub, _, _| {
-                            sub = sub.min_w(px(180.0));
-                            for resolved in &actions {
-                                let cmd = resolved.action.command_id.clone();
-                                let entry_c = entry_for_sub.clone();
-                                let weak_c = weak_for_sub.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(resolved.action.label.clone()).on_click(
-                                        move |_, window, cx| {
-                                            let _ = weak_c.update(cx, |this, cx| {
-                                                this.run_context_action(
-                                                    generation, &cmd, &entry_c, window, cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                );
-                            }
-                            sub
-                        });
-                    }
-                    menu
-                })
-                .occlude(true)
-                .into_any_element()
-        } else {
-            base_row.into_any_element()
-        };
+        let entry_for_right_click = item.file_entry.clone();
 
         div()
             .w_full()
             .h(px(self.result_row_height))
             .px_2()
             .pb_1()
-            .child(row_element)
+            .child(
+                div()
+                    .id(("result-row", idx))
+                    .w_full()
+                    .h(px((self.result_row_height - 4.0).max(54.0)))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.0))
+                    .bg(row_bg)
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
+                        if *is_hovered {
+                            this.hovered_idx = Some(idx);
+                        } else if this.hovered_idx == Some(idx) {
+                            this.hovered_idx = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        if !this.query_gen.accepts(generation) {
+                            return;
+                        }
+                        this.select_index(idx, cx);
+                        if ev.click_count() >= 2 {
+                            this.activate_selected(cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            if !this.query_gen.accepts(generation) {
+                                return;
+                            }
+                            this.select_index(idx, cx);
+                            if let Some(entry) = entry_for_right_click.clone() {
+                                cx.stop_propagation();
+                                this.open_context_menu(entry, generation, ev.position, window, cx);
+                            }
+                        }),
+                    )
+                    .child(icon_tile)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(if title_highlights.is_empty() {
+                                Label::new(item.title)
+                                    .id(("result-title", idx))
+                                    .text_sm()
+                                    .text_color(fg)
+                                    .into_any_element()
+                            } else {
+                                let title = SharedString::from(item.title);
+                                let style = HighlightStyle {
+                                    color: Some(cx.theme().list_highlight_foreground),
+                                    font_weight: Some(FontWeight::SEMIBOLD),
+                                    ..Default::default()
+                                };
+                                div()
+                                    .id(("result-title", idx))
+                                    .role(Role::Label)
+                                    .aria_value(title.clone())
+                                    .text_sm()
+                                    .text_color(fg)
+                                    .max_w_full()
+                                    .truncate()
+                                    .child(StyledText::new(title).with_highlights(
+                                        title_highlights.into_iter().map(|range| (range, style)),
+                                    ))
+                                    .into_any_element()
+                            })
+                            .child(
+                                Label::new(subtitle)
+                                    .id(("result-subtitle", idx))
+                                    .text_xs()
+                                    .text_color(muted),
+                            ),
+                    )
+                    .child(
+                        Label::new(item.kind_label)
+                            .id(("result-kind", idx))
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2633,6 +2929,11 @@ impl SearchView {
                         .into_any_element()
                 }
             })
+            .with_animation(
+                ("search-preview-enter", preview_generation),
+                Animation::new(MOTION_NORMAL).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta),
+            )
     }
 
     fn render_preview_body(

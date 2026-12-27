@@ -222,6 +222,15 @@ pub struct PopupWindowPlacement {
     pub physical_bounds: ScreenRect,
 }
 
+/// OS-agnostic native window corner preference for standalone plugin windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowCornerPreference {
+    Default,
+    Round,
+    RoundSmall,
+    DoNotRound,
+}
+
 /// OS-agnostic host window helpers supplied to standalone plugin windows.
 pub trait HostWindowActions: Send + Sync {
     /// Returns the work-area bounds and effective DPI of the active target monitor, if available.
@@ -264,6 +273,16 @@ pub trait HostWindowActions: Send + Sync {
     /// Hides the application's visible windows. Await this before reading desktop pixels.
     fn hide_for_desktop_capture(&self, _cx: &mut App) -> Task<Result<RestoreCaptureWindows>> {
         Task::ready(Ok(Box::new(|_| Task::ready(()))))
+    }
+
+    /// Applies a native window corner preference. Returns `false` when unsupported by the OS.
+    fn apply_window_corner_preference(
+        &self,
+        _window: &Window,
+        _style: WindowCornerPreference,
+        _cx: &App,
+    ) -> bool {
+        false
     }
 
     /// Resolves the exact GPUI display for a platform snapshot monitor, without nearest-display fallback.

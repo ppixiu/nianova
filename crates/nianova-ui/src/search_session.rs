@@ -3,6 +3,24 @@ use nianova_index::browse::SearchRevision;
 use nianova_index::ranked_page::RankedPageCursor;
 use nianova_index::ranking::RankingContext;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Minimum interval between result publishes before the entrance transition may replay.
+pub(crate) const RESULTS_TRANSITION_MIN_INTERVAL: Duration = Duration::from_millis(160);
+
+/// Pure throttle decision for the search results entrance transition.
+///
+/// Replays only when the list transitions from empty to non-empty or the query/category context
+/// changes, and the time elapsed since the last publish is at least 160 ms (`None` = first publish
+/// after reset is always eligible). Rapid consecutive typing below 160 ms never replays it.
+pub(crate) fn should_animate_results_transition(
+    was_empty: bool,
+    context_changed: bool,
+    elapsed_since_last: Option<Duration>,
+) -> bool {
+    (was_empty || context_changed)
+        && elapsed_since_last.is_none_or(|elapsed| elapsed >= RESULTS_TRANSITION_MIN_INTERVAL)
+}
 
 pub(crate) fn source_changed(previous: SearchRevision, current: SearchRevision) -> bool {
     SearchRevision {
@@ -164,6 +182,75 @@ pub(crate) fn selected_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn results_transition_min_interval_is_160ms() {
+        assert_eq!(RESULTS_TRANSITION_MIN_INTERVAL, Duration::from_millis(160));
+    }
+
+    #[test]
+    fn results_transition_from_empty_respects_throttle() {
+        for context_changed in [false, true] {
+            assert!(should_animate_results_transition(true, context_changed, None));
+            for ms in [160, 161, 500, 2_000] {
+                assert!(
+                    should_animate_results_transition(
+                        true,
+                        context_changed,
+                        Some(Duration::from_millis(ms)),
+                    ),
+                    "was_empty=true context_changed={context_changed} elapsed={ms}ms must animate"
+                );
+            }
+            for ms in [0, 1, 50, 80, 159] {
+                assert!(
+                    !should_animate_results_transition(
+                        true,
+                        context_changed,
+                        Some(Duration::from_millis(ms)),
+                    ),
+                    "was_empty=true context_changed={context_changed} elapsed={ms}ms is below min interval and must throttle"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn results_transition_context_change_respects_throttle() {
+        for ms in [None, Some(Duration::from_millis(160)), Some(Duration::from_millis(161)), Some(Duration::from_millis(500))] {
+            assert!(
+                should_animate_results_transition(false, true, ms),
+                "was_empty=false context_changed=true elapsed={ms:?} must animate"
+            );
+        }
+        for elapsed_ms in [0, 1, 80, 159] {
+            assert!(
+                !should_animate_results_transition(
+                    false,
+                    true,
+                    Some(Duration::from_millis(elapsed_ms)),
+                ),
+                "was_empty=false context_changed=true elapsed={elapsed_ms}ms must throttle"
+            );
+        }
+    }
+
+    #[test]
+    fn results_transition_same_context_never_animates() {
+        for elapsed in [
+            None,
+            Some(Duration::ZERO),
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(159)),
+            Some(Duration::from_millis(160)),
+            Some(Duration::from_millis(10_000)),
+        ] {
+            assert!(
+                !should_animate_results_transition(false, false, elapsed),
+                "same-context background refresh elapsed={elapsed:?} must stay silent"
+            );
+        }
+    }
 
     #[test]
     fn full_results_refresh_on_source_changes_even_with_unchanged_counts() {

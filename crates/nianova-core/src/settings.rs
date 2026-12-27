@@ -146,6 +146,8 @@ pub struct AppSettings {
     pub update: UpdateSettings,
     #[serde(default = "default_search_auto_clear_secs")]
     pub search_auto_clear_secs: Option<u32>,
+    #[serde(default = "default_animations_enabled")]
+    pub animations_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -171,6 +173,7 @@ impl Default for AppSettings {
             preview_routes: BTreeMap::new(),
             update: UpdateSettings::default(),
             search_auto_clear_secs: DEFAULT_SEARCH_AUTO_CLEAR_SECS,
+            animations_enabled: default_animations_enabled(),
         }
     }
 }
@@ -214,6 +217,10 @@ impl AppSettings {
 
 fn default_search_auto_clear_secs() -> Option<u32> {
     DEFAULT_SEARCH_AUTO_CLEAR_SECS
+}
+
+fn default_animations_enabled() -> bool {
+    true
 }
 
 pub(crate) fn default_quick_search_hotkey() -> HotkeySpec {

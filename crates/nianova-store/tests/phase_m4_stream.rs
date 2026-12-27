@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 
 use nianova_ext_sdk::{BlobRef, NianovaError, StorageBucket};
-use nianova_store::{BlobStore, FsBlobStore, write_atomic_stream};
+use nianova_store::{BlobStore, FsBlobStore, write_atomic, write_atomic_stream};
 use tempfile::TempDir;
 
 fn dir_entries(dir: &std::path::Path) -> Vec<String> {
@@ -187,4 +187,35 @@ fn fs_blob_store_put_streaming_open_read_not_found_and_traversal() {
 
     // Confirm no stray temp files anywhere in the namespace dir.
     assert_eq!(dir_entries(&blob_dir), Vec::<String>::new());
+}
+
+#[test]
+fn persist_failure_on_existing_directory_cleans_temp_files() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("atomic_case");
+    let dir_b = tmp.path().join("stream_case");
+    fs::create_dir(&dir_a).unwrap();
+    fs::create_dir(&dir_b).unwrap();
+
+    let target_a = dir_a.join("snapshot.bin");
+    let target_b = dir_b.join("snapshot.bin");
+    fs::create_dir(&target_a).unwrap();
+    fs::create_dir(&target_b).unwrap();
+
+    // write_atomic persist onto an existing directory must fail and clean its temp file.
+    let payload = patterned_bytes(200 * 1024 + 13);
+    assert!(write_atomic(&target_a, &payload).is_err());
+    assert!(target_a.is_dir());
+    assert_eq!(dir_entries(&dir_a), vec!["snapshot.bin".to_string()]);
+
+    // write_atomic_stream (Ok(true) commit path) persist failure must also clean up.
+    assert!(
+        write_atomic_stream(&target_b, &mut |w: &mut dyn Write| {
+            w.write_all(&payload).map_err(NianovaError::Io)?;
+            Ok(true)
+        })
+        .is_err()
+    );
+    assert!(target_b.is_dir());
+    assert_eq!(dir_entries(&dir_b), vec!["snapshot.bin".to_string()]);
 }

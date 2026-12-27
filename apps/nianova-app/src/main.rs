@@ -1101,6 +1101,7 @@ fn run(cli: CliArgs) -> Result<()> {
     let initial_theme = settings.theme;
     let initial_font_family = settings.font_family.clone();
     let initial_font_size_px = settings.effective_font_size_px();
+    let initial_animations_enabled = settings.animations_enabled;
     let smoke_mode = cli.smoke_test;
 
     GlobalHotkeyBackend::set_event_handler(hotkey_tx);
@@ -1133,6 +1134,7 @@ fn run(cli: CliArgs) -> Result<()> {
             ) {
                 tracing::warn!(error = %err, ?initial_theme, "failed to apply initial theme");
             }
+            cx.set_reduce_motion(!initial_animations_enabled);
 
             let hotkeys = match GlobalHotkeyBackend::new() {
                 Ok(backend) => Some(Rc::new(backend)),

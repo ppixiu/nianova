@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use nianova_ext_sdk::{ClipboardPayload, NianovaError, Result, ScreenMonitor, ScreenRect};
 use nianova_ui_sdk::design::design_tokens;
-use nianova_ui_sdk::{WindowSlotContext, prompt_save_png};
+use nianova_ui_sdk::{WindowCornerPreference, WindowSlotContext, prompt_save_png};
 
 use crate::overlay::{PlacedImage, display_images};
 use crate::ui::{CaptureWindows, dpi_scale};
@@ -107,6 +107,7 @@ pub(crate) fn open_pin(
         )
     });
     let bounds = pin_bounds(&pin.image, work_area, origin, initial_scale);
+    let window_actions = Arc::clone(&ctx.window_actions);
     let opened = open_window(
         WindowOptions {
             kind: WindowKind::PopUp,
@@ -123,6 +124,11 @@ pub(crate) fn open_pin(
         },
         cx,
         move |window, cx| {
+            window_actions.apply_window_corner_preference(
+                window,
+                WindowCornerPreference::DoNotRound,
+                cx,
+            );
             cx.new(|cx| PinView::new(pin, initial_scale, owner, runtime, request, window, cx))
         },
     );

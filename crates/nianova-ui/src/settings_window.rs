@@ -28,8 +28,9 @@ use crate::assets::{
     release_image, theme_preview_colors,
 };
 use crate::design::{
-    chip, design_tokens, empty_state, ghost_button, nav_item, primary_button, scroll_area,
-    secondary_button, section_header, separator, status_badge, surface_card, tonal_button,
+    MOTION_FAST, MOTION_NORMAL, chip, design_tokens, empty_state, ghost_button, nav_item,
+    primary_button, scroll_area, secondary_button, section_header, separator, setting_row,
+    status_badge, surface_card, tonal_button,
 };
 use crate::format::{
     exclusion_rule_kind_label, format_bytes, is_valid_global_hotkey, keystroke_to_hotkey_spec,
@@ -138,6 +139,8 @@ pub struct SettingsView {
     pub(crate) show_update_notes: Option<bool>,
     // Feedback line (message, is_error)
     feedback: Option<(String, bool)>,
+    page_anim_gen: u64,
+    feedback_anim_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -307,6 +310,8 @@ impl SettingsView {
             capturing_hotkey_id: None,
             show_update_notes: None,
             feedback: None,
+            page_anim_gen: 0,
+            feedback_anim_gen: 0,
             _subscriptions: vec![font_sub, activation_sub],
         }
     }
@@ -369,6 +374,7 @@ impl SettingsView {
     }
 
     pub(crate) fn open_feature_overview(&mut self, cx: &mut Context<Self>) {
+        self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.active_feature_page = None;
         self.feedback = None;
         self.cancel_hotkey_capture(cx);
@@ -376,6 +382,7 @@ impl SettingsView {
     }
 
     pub(crate) fn open_feature_page(&mut self, page: FeatureSubPage, cx: &mut Context<Self>) {
+        self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.active_feature_page = Some(page);
         self.feedback = None;
         self.cancel_hotkey_capture(cx);
@@ -383,6 +390,7 @@ impl SettingsView {
     }
 
     pub(crate) fn open_plugins_list(&mut self, cx: &mut Context<Self>) {
+        self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.active_plugin_id = None;
         self.feedback = None;
         self.cancel_hotkey_capture(cx);
@@ -390,6 +398,7 @@ impl SettingsView {
     }
 
     pub(crate) fn open_plugin_detail(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.active_plugin_id = Some(plugin_id);
         self.feedback = None;
         self.cancel_hotkey_capture(cx);
@@ -442,6 +451,7 @@ impl SettingsView {
     }
 
     pub fn set_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        self.page_anim_gen = self.page_anim_gen.wrapping_add(1);
         self.active_tab = tab;
         self.active_feature_page = None;
         self.active_plugin_id = None;
@@ -462,6 +472,7 @@ impl SettingsView {
 
     pub(crate) fn set_feedback(&mut self, msg: impl Into<String>, is_error: bool) {
         self.feedback = Some((msg.into(), is_error));
+        self.feedback_anim_gen = self.feedback_anim_gen.wrapping_add(1);
     }
 
     fn header_title(&self) -> &'static str {
@@ -941,7 +952,7 @@ impl Render for SettingsView {
                                     .text_color(fg),
                             )
                             .when_some(feedback, |el, (msg, is_error)| {
-                                el.child(if is_error {
+                                let content = if is_error {
                                     div()
                                         .min_w_0()
                                         .max_w(px(520.0))
@@ -965,13 +976,38 @@ impl Render for SettingsView {
                                         .max_w(px(460.0))
                                         .child(status_badge(msg, cx))
                                         .into_any_element()
-                                })
+                                };
+                                el.child(
+                                    div()
+                                        .id("settings-feedback-banner")
+                                        .flex()
+                                        .min_w_0()
+                                        .child(content)
+                                        .with_animation(
+                                            ("settings-feedback-enter", self.feedback_anim_gen),
+                                            Animation::new(MOTION_FAST)
+                                                .with_easing(ease_out_quint()),
+                                            |el, delta| {
+                                                el.opacity(delta).mt(px((1.0 - delta) * 4.0))
+                                            },
+                                        ),
+                                )
                             }),
                     )
                     .child(
-                        scroll_area("settings-scroll-body")
-                            .p_6()
-                            .child(page_content),
+                        scroll_area("settings-scroll-body").p_6().child(
+                            div()
+                                .id("settings-page-content")
+                                .w_full()
+                                .child(page_content)
+                                .with_animation(
+                                    ("settings-page-enter", self.page_anim_gen),
+                                    Animation::new(MOTION_NORMAL).with_easing(ease_out_quint()),
+                                    |el, delta| {
+                                        el.opacity(delta).pt(px((1.0 - delta) * 6.0))
+                                    },
+                                ),
+                        ),
                     ),
             )
     }
@@ -2043,6 +2079,12 @@ impl SettingsView {
         let accent = theme.primary;
 
         let active_theme = self.controller.services().settings.read().theme;
+        let animations_enabled = self
+            .controller
+            .services()
+            .settings
+            .read()
+            .animations_enabled;
 
         div()
             .flex()
@@ -2120,6 +2162,35 @@ impl SettingsView {
                         )
                 }),
             ))
+            .child(
+                surface_card(cx)
+                    .id("appearance-animations-card")
+                    .child(setting_row(
+                        "appearance-animations-row",
+                        "启用界面动画",
+                        Some(SharedString::from(
+                            "开启窗口切换、搜索结果过渡、菜单弹出、面板展开与切页动画；关闭后界面即时响应且零动画帧开销",
+                        )),
+                        Switch::new("appearance-animations-switch")
+                            .accessibility_label("启用界面动画")
+                            .checked(animations_enabled)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                match this.controller.set_animations_enabled(*checked, cx) {
+                                    Ok(()) => this.set_feedback(
+                                        if *checked {
+                                            "已开启界面动画"
+                                        } else {
+                                            "已关闭界面动画"
+                                        },
+                                        false,
+                                    ),
+                                    Err(err) => this.set_feedback(err.to_string(), true),
+                                }
+                                cx.notify();
+                            })),
+                        cx,
+                    )),
+            )
     }
 
     fn render_about(&self, cx: &mut Context<Self>) -> impl IntoElement {

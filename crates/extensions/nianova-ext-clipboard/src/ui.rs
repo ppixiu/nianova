@@ -14,21 +14,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _,
-    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, div, img, open_window, point, px, size,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, Bounds,
+    Context, Entity, Global, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ObjectFit, ParentElement as _, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, ease_out_quint, img,
+    open_window, point, px, size,
 };
 use nianova_ext_sdk::{NianovaError, Result};
 use nianova_ui_sdk::design::{
-    chip, danger_button, design_tokens, empty_state, kbd, outlined_card, primary_button,
-    progress_bar, secondary_button, separator, setting_row, status_badge, surface_card,
-    tonal_button,
+    MOTION_FAST, MOTION_NORMAL, chip, danger_button, design_tokens, empty_state, kbd,
+    outlined_card, primary_button, progress_bar, secondary_button, separator, setting_row,
+    status_badge, surface_card, tonal_button,
 };
 use nianova_ui_sdk::{
-    ExtensionUiContext, SettingsPanelFactory, WindowAnchorRect, WindowSlotContext,
-    WindowSlotFactory, is_hiding_windows_for_desktop_capture,
+    ExtensionUiContext, SettingsPanelFactory, WindowAnchorRect, WindowCornerPreference,
+    WindowSlotContext, WindowSlotFactory, is_hiding_windows_for_desktop_capture,
 };
 use parking_lot::Mutex;
 
@@ -196,8 +197,13 @@ impl WindowSlotFactory for ClipboardWindowFactory {
                     } else {
                         actions_view.force_foreground_window(window, cx);
                     }
+                    let rounded_corners = actions_view.apply_window_corner_preference(
+                        window,
+                        WindowCornerPreference::Round,
+                        cx,
+                    );
                     cx.new(|cx| {
-                        ClipboardView::new(
+                        let mut view = ClipboardView::new(
                             svc_view,
                             slot_view,
                             target_hwnd,
@@ -205,7 +211,9 @@ impl WindowSlotFactory for ClipboardWindowFactory {
                             hint_view,
                             window,
                             cx,
-                        )
+                        );
+                        view.rounded_corners = rounded_corners;
+                        view
                     })
                 })
             });
@@ -287,6 +295,7 @@ pub struct ClipboardView {
     target_hwnd: Option<isize>,
     allow_blur_hide: bool,
     hotkey_hint: Option<String>,
+    rounded_corners: bool,
     shown_at: Instant,
     last_version: u64,
     initial_close_gen: u64,
@@ -299,6 +308,9 @@ pub struct ClipboardView {
     expanded_id: Option<String>,
     expanded_text_cache: Option<(String, String)>,
     expanded_text_loading: Option<String>,
+    expand_anim_gen: u64,
+    loaded_preview_anim_gen: u64,
+    filter_anim_gen: u64,
     image_cache: HashMap<String, Option<Arc<Image>>>,
     image_loading: HashSet<String>,
     closing: bool,
@@ -404,6 +416,7 @@ impl ClipboardView {
             target_hwnd,
             allow_blur_hide,
             hotkey_hint,
+            rounded_corners: false,
             shown_at: Instant::now(),
             last_version,
             initial_close_gen,
@@ -416,6 +429,9 @@ impl ClipboardView {
             expanded_id: None,
             expanded_text_cache: None,
             expanded_text_loading: None,
+            expand_anim_gen: 0,
+            loaded_preview_anim_gen: 0,
+            filter_anim_gen: 0,
             image_cache: HashMap::new(),
             image_loading: HashSet::new(),
             closing: false,
@@ -516,6 +532,7 @@ impl ClipboardView {
                     && let Some(text) = full_text
                 {
                     view.expanded_text_cache = Some((rec_id, text));
+                    view.loaded_preview_anim_gen += 1;
                 }
                 cx.notify();
             });
@@ -574,6 +591,10 @@ impl ClipboardView {
                             image.claim_asset(cx);
                             image
                         });
+                        if decoded.is_some() && view.expanded_id.as_deref() == Some(rec_id.as_str())
+                        {
+                            view.loaded_preview_anim_gen += 1;
+                        }
                         view.image_cache.insert(rec_id, decoded);
                         view.prefetch_visible_images(cx);
                     }
@@ -690,6 +711,9 @@ impl Render for ClipboardView {
                     )))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.filter != filter {
+                            this.filter_anim_gen += 1;
+                        }
                         this.filter = filter;
                         this.reset_selection();
                         this.refresh_records(cx);
@@ -820,7 +844,13 @@ impl Render for ClipboardView {
                     );
 
                 if is_expanded {
-                    body = body.child(separator());
+                    let mut details = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(separator());
                     match &rec.kind {
                         ClipboardRecordKind::Text {
                             text, text_blob, ..
@@ -843,7 +873,7 @@ impl Render for ClipboardView {
                                 } else {
                                     full.to_owned()
                                 };
-                                body = body.child(
+                                details = details.child(
                                     div()
                                         .w_full()
                                         .max_h(px(180.0))
@@ -859,6 +889,15 @@ impl Render for ClipboardView {
                                                 .text_xs()
                                                 .text_color(fg)
                                                 .whitespace_normal(),
+                                        )
+                                        .with_animation(
+                                            SharedString::from(format!(
+                                                "clip-loaded-text-anim-{rec_id}-{}",
+                                                self.loaded_preview_anim_gen
+                                            )),
+                                            Animation::new(MOTION_FAST)
+                                                .with_easing(ease_out_quint()),
+                                            |el, delta| el.opacity(delta),
                                         ),
                                 );
                             } else {
@@ -869,7 +908,7 @@ impl Render for ClipboardView {
                                 } else {
                                     format!("{text}\n…（完整文本读取失败，仅显示预览）")
                                 };
-                                body = body.child(
+                                details = details.child(
                                     div()
                                         .w_full()
                                         .max_h(px(180.0))
@@ -891,7 +930,7 @@ impl Render for ClipboardView {
                         }
                         ClipboardRecordKind::Image { .. } => {
                             if let Some(src) = cached_img {
-                                body = body.child(
+                                details = details.child(
                                     div()
                                         .w_full()
                                         .h(px(180.0))
@@ -919,10 +958,19 @@ impl Render for ClipboardView {
                                                             .into_any_element()
                                                     }
                                                 }),
+                                        )
+                                        .with_animation(
+                                            SharedString::from(format!(
+                                                "clip-loaded-img-anim-{rec_id}-{}",
+                                                self.loaded_preview_anim_gen
+                                            )),
+                                            Animation::new(MOTION_FAST)
+                                                .with_easing(ease_out_quint()),
+                                            |el, delta| el.opacity(delta),
                                         ),
                                 );
                             } else {
-                                body = body.child(
+                                details = details.child(
                                     Label::new(if self.image_cache.contains_key(&rec_id) {
                                         "图片预览不可用"
                                     } else {
@@ -953,12 +1001,12 @@ impl Render for ClipboardView {
                                         .text_color(muted),
                                 );
                             }
-                            body = body.child(file_list);
+                            details = details.child(file_list);
                         }
                     }
 
                     let pin_label = if rec.pinned { "取消固定" } else { "固定" };
-                    body = body.child(
+                    details = details.child(
                         div()
                             .w_full()
                             .flex()
@@ -1028,6 +1076,21 @@ impl Render for ClipboardView {
                                 )),
                             ),
                     );
+                    body = body.child(details.with_animation(
+                        SharedString::from(format!(
+                            "clip-expand-anim-{rec_id}-{}",
+                            self.expand_anim_gen
+                        )),
+                        Animation::new(MOTION_NORMAL).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            let el = el.opacity(delta).pt(px((1.0 - delta) * 4.0));
+                            if delta >= 1.0 {
+                                el
+                            } else {
+                                el.max_h(px(560.0 * delta.max(0.01)))
+                            }
+                        },
+                    ));
                 }
 
                 let card_id = SharedString::from(format!("clip-card-{rec_id}"));
@@ -1049,6 +1112,7 @@ impl Render for ClipboardView {
                                 this.expanded_id = None;
                             } else {
                                 this.expanded_id = Some(rec_id_click.clone());
+                                this.expand_anim_gen += 1;
                                 this.prefetch_visible_images(cx);
                             }
                             this.refresh_expanded_text(cx);
@@ -1076,6 +1140,9 @@ impl Render for ClipboardView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
+            .when(self.rounded_corners, |el| {
+                el.rounded(px(design_tokens(cx).window_radius))
+            })
             // GPUI dispatches Input actions before raw key handlers. Preserve text
             // editing while filtering and handle Enter only via PressEnter.
             .capture_action(
@@ -1138,85 +1205,112 @@ impl Render for ClipboardView {
             }))
             .child(
                 div()
-                    .flex_shrink_0()
                     .w_full()
-                    .px_4()
-                    .py_3()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap_2p5()
-                    .border_b_1()
-                    .border_color(border)
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w_full()
+                            .px_4()
+                            .py_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(38.0))
+                                            .px_3()
+                                            .rounded(px(tokens.input_radius))
+                                            .bg(surface)
+                                            .border_1()
+                                            .border_color(border)
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                Input::new(&self.input_state)
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .cleanable(true),
+                                            ),
+                                    )
+                                    .child(status_badge(format!("{total_count} 条"), cx)),
+                            )
+                            .child(filter_row),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                list_content
+                                    .vertical_scrollbar(&self.scroll)
+                                    .with_animation(
+                                        SharedString::from(format!(
+                                            "clipboard-filter-anim-{}",
+                                            self.filter_anim_gen
+                                        )),
+                                        Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                                        |el, delta| {
+                                            el.opacity(0.75 + 0.25 * delta)
+                                                .pt(px((1.0 - delta) * 4.0))
+                                        },
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_4()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(border)
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(38.0))
-                                    .px_3()
-                                    .rounded(px(tokens.input_radius))
-                                    .bg(surface)
-                                    .border_1()
-                                    .border_color(border)
                                     .flex()
                                     .items_center()
-                                    .child(
-                                        Input::new(&self.input_state)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .cleanable(true),
-                                    ),
+                                    .gap_2()
+                                    .child(kbd(footer_action))
+                                    .child(kbd("Ctrl+P 固定"))
+                                    .child(kbd("Esc 关闭")),
                             )
-                            .child(status_badge(format!("{total_count} 条"), cx)),
+                            .child(
+                                Label::new(
+                                    self.hotkey_hint
+                                        .clone()
+                                        .unwrap_or_else(|| "未绑定".to_owned()),
+                                )
+                                .id("clipboard-footer-hotkey")
+                                .text_xs()
+                                .text_color(muted),
+                            ),
                     )
-                    .child(filter_row),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(list_content.vertical_scrollbar(&self.scroll)),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(kbd(footer_action))
-                            .child(kbd("Ctrl+P 固定"))
-                            .child(kbd("Esc 关闭")),
-                    )
-                    .child(
-                        Label::new(
-                            self.hotkey_hint
-                                .clone()
-                                .unwrap_or_else(|| "未绑定".to_owned()),
-                        )
-                        .id("clipboard-footer-hotkey")
-                        .text_xs()
-                        .text_color(muted),
+                    .with_animation(
+                        "clipboard-popup-enter-anim",
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.88 + 0.12 * delta).mt(px((1.0 - delta) * 6.0)),
                     ),
             )
     }
@@ -1407,6 +1501,11 @@ impl SettingsPanelFactory for ClipboardSettingsPanel {
                         cx.refresh_windows();
                     },
                 ))
+                .with_animation(
+                    "clip-clear-confirm-anim",
+                    Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
                 .into_any_element()
         } else {
             let confirm_flag = Arc::clone(&self.confirm_clear);

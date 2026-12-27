@@ -8,11 +8,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianova_ext_sdk::TrayEntryContribution;
-use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
+use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, WindowCornerStyle};
 use nianova_ui_sdk::is_hiding_windows_for_desktop_capture;
 
 use crate::assets::nianova_mascot_source;
-use crate::design::{danger_button, design_tokens, plugin_icon, primary_button};
+use crate::design::{
+    MOTION_FAST, MOTION_PULSE, danger_button, design_tokens, plugin_icon, primary_button,
+};
 use crate::runtime::{SearchMode, SettingsTab, UiController};
 
 /// Matches `.tray-panel { width: 368px; }` in the custom tray panel spec.
@@ -67,6 +69,7 @@ struct TrayGridTile {
 pub struct TrayPopoverView {
     controller: UiController,
     focus_handle: FocusHandle,
+    rounded_corners: bool,
     official_entries: Vec<ResolvedTrayEntry>,
     closing_by_action: bool,
     status_error: Option<String>,
@@ -101,6 +104,8 @@ impl TrayPopoverView {
             focus_for_frame.focus(window, cx);
         });
 
+        let rounded_corners = PlatformWindow::extract_hwnd(window)
+            .is_some_and(|h| PlatformWindow::set_window_corner_style(h, WindowCornerStyle::Round));
         if let Some(hwnd) = PlatformWindow::extract_hwnd(window) {
             PlatformWindow::set_window_icon_from_exe(hwnd);
             let (topmost, toolwindow) = PlatformWindow::read_ex_style_flags(hwnd);
@@ -161,6 +166,7 @@ impl TrayPopoverView {
         Self {
             controller,
             focus_handle,
+            rounded_corners,
             official_entries,
             closing_by_action: false,
             status_error: None,
@@ -328,6 +334,28 @@ impl Render for TrayPopoverView {
             row_idx += 1;
         }
 
+        let status_dot = {
+            let dot = div()
+                .id("tray-index-status-dot")
+                .flex_shrink_0()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bg(dot_color);
+            if stats.is_scanning {
+                dot.with_animation(
+                    "tray-status-scan-pulse",
+                    Animation::new(MOTION_PULSE)
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |el, delta| el.opacity(delta),
+                )
+                .into_any_element()
+            } else {
+                dot.into_any_element()
+            }
+        };
+
         div()
             .id("tray-popover-root")
             .role(Role::Dialog)
@@ -338,239 +366,279 @@ impl Render for TrayPopoverView {
             .bg(bg)
             .border_1()
             .border_color(border)
+            .when(self.rounded_corners, |el| {
+                el.rounded(px(design_tokens(cx).window_radius))
+                    .overflow_hidden()
+            })
             .p_4()
-            .gap_3()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     this.close_without_blur(window);
                 }
             }))
-            // Header: mascot + title + live dot status
             .child(
                 div()
+                    .id("tray-popover-content")
                     .w_full()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_3()
-                    .child(
-                        img(nianova_mascot_source())
-                            .id("tray-brand-mascot")
-                            .with_fallback(|| div().w(px(56.0)).h(px(45.0)).into_any_element())
-                            .flex_shrink_0()
-                            .w(px(56.0))
-                            .h(px(45.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    // Header: mascot + title + live dot status
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .items_center()
+                            .gap_3()
                             .child(
-                                Label::new("Nianova")
-                                    .id("tray-brand-title")
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg),
+                                img(nianova_mascot_source())
+                                    .id("tray-brand-mascot")
+                                    .with_fallback(|| {
+                                        div().w(px(56.0)).h(px(45.0)).into_any_element()
+                                    })
+                                    .flex_shrink_0()
+                                    .w(px(56.0))
+                                    .h(px(45.0))
+                                    .object_fit(ObjectFit::Contain),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .gap_1p5()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Label::new("Nianova")
+                                            .id("tray-brand-title")
+                                            .truncate()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(fg),
+                                    )
                                     .child(
                                         div()
-                                            .flex_shrink_0()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded_full()
-                                            .bg(dot_color),
-                                    )
-                                    .child(
-                                        Label::new(status_text)
-                                            .id("tray-index-status")
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(muted),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(status_dot)
+                                            .child(
+                                                Label::new(status_text)
+                                                    .id("tray-index-status")
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            ),
                                     ),
                             ),
-                    ),
-            )
-            // 2-column quick action grid
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .children(grid_rows),
-            )
-            .when_some(self.status_error.clone(), |el, msg| {
-                el.child(
-                    Label::new(msg)
-                        .id("tray-status-error")
-                        .text_xs()
-                        .text_color(danger)
-                        .whitespace_normal(),
-                )
-            })
-            // Switch rows with top dividers and subtitles (matching 软件说明 图 9)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
+                    )
+                    // 2-column quick action grid
                     .child(
                         div()
                             .w_full()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(border)
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
+                            .flex_col()
+                            .gap_2p5()
+                            .children(grid_rows),
+                    )
+                    .when_some(self.status_error.clone(), |el, msg| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .child(
+                                    Label::new(msg)
+                                        .id("tray-status-error")
+                                        .text_xs()
+                                        .text_color(danger)
+                                        .whitespace_normal(),
+                                )
+                                .with_animation(
+                                    "tray-status-error-enter",
+                                    Animation::new(MOTION_FAST).with_easing(ease_out_quint()),
+                                    |el, delta| el.opacity(delta),
+                                ),
+                        )
+                    })
+                    // Switch rows with top dividers and subtitles (matching 软件说明 图 9)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .w_full()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(border)
                                     .flex()
-                                    .flex_col()
-                                    .gap_0p5()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
                                     .child(
-                                        Label::new("开机自启")
-                                            .id("tray-autolaunch-label")
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                Label::new("开机自启")
+                                                    .id("tray-autolaunch-label")
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg),
+                                            )
+                                            .child(
+                                                Label::new("登录系统后自动在托盘待命")
+                                                    .id("tray-autolaunch-desc")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            ),
                                     )
                                     .child(
-                                        Label::new("登录系统后自动在托盘待命")
-                                            .id("tray-autolaunch-desc")
-                                            .text_xs()
-                                            .text_color(muted),
+                                        Switch::new("tray-autolaunch-switch")
+                                            .large()
+                                            .accessibility_label("开机自启")
+                                            .checked(auto_launch)
+                                            .disabled(!autolaunch_available)
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    match this
+                                                        .controller
+                                                        .set_auto_launch(*checked, cx)
+                                                    {
+                                                        Ok(()) => this.status_error = None,
+                                                        Err(err) => {
+                                                            this.status_error =
+                                                                Some(err.to_string());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
                                     ),
                             )
                             .child(
-                                Switch::new("tray-autolaunch-switch")
+                                div()
+                                    .w_full()
+                                    .py_3()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                Label::new("暂停索引")
+                                                    .id("tray-pause-label")
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(fg),
+                                            )
+                                            .child(
+                                                Label::new("暂停期间不再更新文件索引")
+                                                    .id("tray-pause-desc")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("tray-pause-switch")
+                                            .large()
+                                            .accessibility_label("暂停索引")
+                                            .checked(index_paused)
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    match this
+                                                        .controller
+                                                        .set_index_paused(*checked, cx)
+                                                    {
+                                                        Ok(()) => this.status_error = None,
+                                                        Err(err) => {
+                                                            this.status_error =
+                                                                Some(err.to_string());
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // Equal-width footer buttons: Settings (primary) + Quit (danger)
+                    .child(
+                        div()
+                            .w_full()
+                            .mt_auto()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child({
+                                let has_update = crate::settings_about::has_pending_update_badge(
+                                    self.controller.services().updater.as_ref(),
+                                );
+                                let target_tab = if has_update {
+                                    SettingsTab::About
+                                } else {
+                                    SettingsTab::General
+                                };
+                                let btn = primary_button("tray-settings-btn", "设置", cx)
                                     .large()
-                                    .accessibility_label("开机自启")
-                                    .checked(auto_launch)
-                                    .disabled(!autolaunch_available)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        match this.controller.set_auto_launch(*checked, cx) {
-                                            Ok(()) => this.status_error = None,
-                                            Err(err) => {
-                                                this.status_error = Some(err.to_string());
-                                            }
-                                        }
-                                        cx.notify();
+                                    .h(px(38.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .w_full()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let ctrl = this.controller.clone();
+                                        this.close_without_blur(window);
+                                        ctrl.open_settings(target_tab, cx);
+                                    }));
+                                div().relative().flex_1().child(btn).when(
+                                    has_update,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(8.0))
+                                                .h(px(8.0))
+                                                .rounded_full()
+                                                .bg(danger)
+                                                .absolute()
+                                                .right_2()
+                                                .top_2(),
+                                        )
+                                    },
+                                )
+                            })
+                            .child(
+                                danger_button("tray-quit-btn", "退出 Nianova", cx)
+                                    .large()
+                                    .h(px(38.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.closing_by_action = true;
+                                        this.controller.quit(cx);
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Label::new("暂停索引")
-                                            .id("tray-pause-label")
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg),
-                                    )
-                                    .child(
-                                        Label::new("暂停期间不再更新文件索引")
-                                            .id("tray-pause-desc")
-                                            .text_xs()
-                                            .text_color(muted),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("tray-pause-switch")
-                                    .large()
-                                    .accessibility_label("暂停索引")
-                                    .checked(index_paused)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        match this.controller.set_index_paused(*checked, cx) {
-                                            Ok(()) => this.status_error = None,
-                                            Err(err) => {
-                                                this.status_error = Some(err.to_string());
-                                            }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            // Equal-width footer buttons: Settings (primary) + Quit (danger)
-            .child(
-                div()
-                    .w_full()
-                    .mt_auto()
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .child({
-                        let has_update = crate::settings_about::has_pending_update_badge(
-                            self.controller.services().updater.as_ref(),
-                        );
-                        let target_tab = if has_update {
-                            SettingsTab::About
-                        } else {
-                            SettingsTab::General
-                        };
-                        let btn = primary_button("tray-settings-btn", "设置", cx)
-                            .large()
-                            .h(px(38.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .w_full()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let ctrl = this.controller.clone();
-                                this.close_without_blur(window);
-                                ctrl.open_settings(target_tab, cx);
-                            }));
-                        div().relative().flex_1().child(btn).when(has_update, |el| {
-                            el.child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(danger)
-                                    .absolute()
-                                    .right_2()
-                                    .top_2(),
-                            )
-                        })
-                    })
-                    .child(
-                        danger_button("tray-quit-btn", "退出 Nianova", cx)
-                            .large()
-                            .h(px(38.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex_1()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.closing_by_action = true;
-                                this.controller.quit(cx);
-                            })),
+                    .with_animation(
+                        "tray-popover-enter",
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            el.opacity(0.88 + 0.12 * delta)
+                                .mt(px((1.0 - delta) * 6.0))
+                        },
                     ),
             )
     }
