@@ -2,12 +2,13 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Theme, ThemeConfig,
     input::{Input, InputContentType, InputEvent, InputState, Textarea, TextareaState},
     label::Label,
+    scroll::ScrollableElement as _,
     select::{Select, SelectEvent, SelectState},
     switch::Switch,
 };
@@ -20,9 +21,10 @@ use nianova_design::{
 };
 
 use crate::repo::{
-    BumpKind, DEFAULT_GITHUB_REPO_URL, GitRemote, ReleaseRequest, RepoStatus, WorkerMsg,
+    BumpKind, DEFAULT_GITHUB_REPO_URL, GitRemote, LogLevel, ReleaseRequest, RepoStatus, WorkerMsg,
     bump_version, compute_effective_min_compat, default_remote_index, derive_github_repo_url,
-    execute_release, inspect_repo, open_github_url, rollback_release_tag, validate_release_version,
+    execute_release, inspect_repo, open_github_url, rollback_release_tag, run_preflight_only,
+    validate_release_version, validate_release_version_with_mode,
 };
 
 const NIANOVA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/nianova.png");
@@ -67,6 +69,103 @@ fn build_remote_labels(remotes: &[GitRemote]) -> Vec<SharedString> {
         .collect()
 }
 
+const MAX_LOG_ENTRIES: usize = 300;
+
+struct LogEntry {
+    elapsed: String,
+    level: LogLevel,
+    text: String,
+}
+
+fn log_level_tag(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Info => "INFO",
+        LogLevel::Step => "STEP",
+        LogLevel::Success => "OK",
+        LogLevel::Warn => "WARN",
+        LogLevel::Error => "ERR",
+    }
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    format!(
+        "{:02}:{:02}.{}",
+        secs / 60,
+        secs % 60,
+        (d.subsec_millis() / 100) % 10
+    )
+}
+
+fn pill_badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg)
+        .text_xs()
+        .text_color(fg)
+        .child(label.into())
+}
+
+struct ContinuationDefaults {
+    version: String,
+    breaking_update: bool,
+    breaking_reason: String,
+    min_compat: String,
+    draft_only: bool,
+    notes: String,
+}
+
+fn continuation_defaults(status: &RepoStatus) -> ContinuationDefaults {
+    let default_min_compat = status
+        .prev_meta
+        .as_ref()
+        .and_then(|m| m.min_compatible_version.clone())
+        .unwrap_or_default();
+    if !status.current_version_tagged {
+        if let Some(meta) = status
+            .prev_meta
+            .as_ref()
+            .filter(|m| m.version == status.current_version)
+        {
+            return ContinuationDefaults {
+                version: status.current_version.clone(),
+                breaking_update: meta.breaking_update,
+                breaking_reason: meta.breaking_reason.clone().unwrap_or_default(),
+                min_compat: meta
+                    .min_compatible_version
+                    .clone()
+                    .unwrap_or(default_min_compat),
+                draft_only: meta.draft,
+                notes: if meta.notes_md.trim().is_empty() {
+                    status.commit_notes_draft.clone()
+                } else {
+                    meta.notes_md.clone()
+                },
+            };
+        }
+        return ContinuationDefaults {
+            version: status.current_version.clone(),
+            breaking_update: false,
+            breaking_reason: String::new(),
+            min_compat: default_min_compat,
+            draft_only: false,
+            notes: status.commit_notes_draft.clone(),
+        };
+    }
+    let default_next = bump_version(&status.current_version, BumpKind::Patch)
+        .unwrap_or_else(|_| status.current_version.clone());
+    ContinuationDefaults {
+        version: default_next,
+        breaking_update: false,
+        breaking_reason: String::new(),
+        min_compat: default_min_compat,
+        draft_only: false,
+        notes: status.commit_notes_draft.clone(),
+    }
+}
+
 pub struct ReleaseView {
     status: RepoStatus,
     version_input: Entity<InputState>,
@@ -80,29 +179,26 @@ pub struct ReleaseView {
     draft_only: bool,
     push_to_remote: bool,
     run_local_build_check: bool,
+    run_preflight_checks: bool,
     allow_non_main: bool,
     delete_remote_on_rollback: bool,
     confirming_release: Option<ReleaseRequest>,
     busy: bool,
     feedback: Option<(String, bool)>,
-    logs: Vec<String>,
+    logs: Vec<LogEntry>,
+    log_started_at: Option<Instant>,
+    log_scroll: ScrollHandle,
+    log_expanded: bool,
     _remote_sub: Subscription,
 }
 
 impl ReleaseView {
     pub fn new(status: RepoStatus, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let default_next = bump_version(&status.current_version, BumpKind::Patch)
-            .unwrap_or_else(|_| status.current_version.clone());
-        let prev_min_compat = status
-            .prev_meta
-            .as_ref()
-            .and_then(|m| m.min_compatible_version.clone())
-            .unwrap_or_default();
+        let defaults = continuation_defaults(&status);
         let initial_tag = status
             .latest_tag
             .clone()
             .unwrap_or_else(|| format!("v{}", status.current_version));
-        let initial_notes = status.commit_notes_draft.clone();
 
         let default_idx = default_remote_index(&status.remotes);
         let selected_remote_name = status
@@ -137,23 +233,28 @@ impl ReleaseView {
 
         let version_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("例如：0.3.0");
-            st.set_value(default_next, window, cx);
+            st.set_value(defaults.version, window, cx);
             st
         });
         let breaking_reason_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("说明为何属于破坏性更新（写入 Release Note）")
+            let mut st = InputState::new(window, cx)
+                .placeholder("说明为何属于破坏性更新（写入 Release Note）");
+            if !defaults.breaking_reason.is_empty() {
+                st.set_value(defaults.breaking_reason, window, cx);
+            }
+            st
         });
         let min_compat_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder("留空：破坏性更新自动设为新版本");
-            if !prev_min_compat.is_empty() {
-                st.set_value(prev_min_compat, window, cx);
+            if !defaults.min_compat.is_empty() {
+                st.set_value(defaults.min_compat, window, cx);
             }
             st
         });
         let notes_input = cx.new(|cx| {
             let mut st =
                 TextareaState::new(window, cx).placeholder("填写更新说明（支持 Markdown）");
-            st.set_value(initial_notes, window, cx);
+            st.set_value(defaults.notes, window, cx);
             st
         });
         let rollback_tag_input = cx.new(|cx| {
@@ -162,25 +263,44 @@ impl ReleaseView {
             st
         });
 
+        let initial_log = if !status.current_version_tagged {
+            format!(
+                "就绪：当前版本 v{} 尚未打标签，可直接续发或修改后重发。",
+                status.current_version
+            )
+        } else {
+            "就绪：确认版本号、目标远程、破坏性更新标记与更新说明后即可发布。".to_owned()
+        };
+        let log_scroll = ScrollHandle::new();
+        log_scroll.scroll_to_bottom();
+
         Self {
             status,
             version_input,
             remote_select,
             selected_remote_name,
-            breaking_update: false,
+            breaking_update: defaults.breaking_update,
             breaking_reason_input,
             min_compat_input,
             notes_input,
             rollback_tag_input,
-            draft_only: false,
+            draft_only: defaults.draft_only,
             push_to_remote: true,
             run_local_build_check: false,
+            run_preflight_checks: true,
             allow_non_main: false,
             delete_remote_on_rollback: true,
             confirming_release: None,
             busy: false,
             feedback: None,
-            logs: vec!["就绪：确认版本号、目标远程、破坏性更新标记与更新说明后即可发布。".into()],
+            logs: vec![LogEntry {
+                elapsed: "--:--.-".into(),
+                level: LogLevel::Info,
+                text: initial_log,
+            }],
+            log_started_at: None,
+            log_scroll,
+            log_expanded: false,
             _remote_sub: remote_sub,
         }
     }
@@ -194,11 +314,59 @@ impl ReleaseView {
             .unwrap_or_else(|| DEFAULT_GITHUB_REPO_URL.to_owned())
     }
 
-    fn push_log(&mut self, line: String) {
-        self.logs.push(line);
-        if self.logs.len() > 200 {
-            let drain = self.logs.len() - 200;
+    fn push_log(&mut self, level: LogLevel, text: String) {
+        let elapsed = self
+            .log_started_at
+            .map(|start| format_elapsed(start.elapsed()))
+            .unwrap_or_else(|| "--:--.-".to_owned());
+        for line in text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+        {
+            self.logs.push(LogEntry {
+                elapsed: elapsed.clone(),
+                level,
+                text: line.to_owned(),
+            });
+        }
+        if self.logs.len() > MAX_LOG_ENTRIES {
+            let drain = self.logs.len() - MAX_LOG_ENTRIES;
             self.logs.drain(0..drain);
+        }
+        self.log_scroll.scroll_to_bottom();
+    }
+
+    fn apply_untagged_continuation_fields(
+        &mut self,
+        fresh: &RepoStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.version_input.update(cx, |s, cx| {
+            s.set_value(fresh.current_version.clone(), window, cx);
+        });
+        if let Some(meta) = fresh
+            .prev_meta
+            .as_ref()
+            .filter(|m| m.version == fresh.current_version)
+        {
+            self.breaking_update = meta.breaking_update;
+            self.draft_only = meta.draft;
+            let reason = meta.breaking_reason.clone().unwrap_or_default();
+            self.breaking_reason_input.update(cx, |s, cx| {
+                s.set_value(reason, window, cx);
+            });
+            let min_compat = meta.min_compatible_version.clone().unwrap_or_default();
+            self.min_compat_input.update(cx, |s, cx| {
+                s.set_value(min_compat, window, cx);
+            });
+            if !meta.notes_md.trim().is_empty() {
+                let notes = meta.notes_md.clone();
+                self.notes_input.update(cx, |s, cx| {
+                    s.set_value(notes, window, cx);
+                });
+            }
         }
     }
 
@@ -230,16 +398,25 @@ impl ReleaseView {
     fn refresh_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match inspect_repo(&self.status.repo_root) {
             Ok(fresh) => {
-                let draft_ver = self.version_input.read(cx).value().trim().to_owned();
-                if validate_release_version(&fresh.current_version, &draft_ver).is_err()
-                    && let Ok(next) = bump_version(&fresh.current_version, BumpKind::Patch)
-                {
-                    self.version_input.update(cx, |s, cx| {
-                        s.set_value(next, window, cx);
-                    });
+                if !fresh.current_version_tagged {
+                    self.apply_untagged_continuation_fields(&fresh, window, cx);
+                } else {
+                    let draft_ver = self.version_input.read(cx).value().trim().to_owned();
+                    if validate_release_version(&fresh.current_version, &draft_ver).is_err()
+                        && let Ok(next) = bump_version(&fresh.current_version, BumpKind::Patch)
+                    {
+                        self.version_input.update(cx, |s, cx| {
+                            s.set_value(next, window, cx);
+                        });
+                    }
                 }
+                let tag_hint = if fresh.current_version_tagged {
+                    format!("当前 v{} 已打标签", fresh.current_version)
+                } else {
+                    format!("当前 v{} 未打标签（可直接续发）", fresh.current_version)
+                };
                 let summary = format!(
-                    "已刷新仓库状态：分支 {}，未提交 {} 项，上个标签 {}，新增 {} 条提交，远程 {} 个",
+                    "已刷新仓库状态：分支 {}，{tag_hint}，未提交 {} 项，上个标签 {}，新增 {} 条提交，远程 {} 个",
                     fresh.branch,
                     fresh.dirty_files.len(),
                     fresh.latest_tag.as_deref().unwrap_or("无"),
@@ -248,15 +425,16 @@ impl ReleaseView {
                 );
                 self.status = fresh;
                 self.sync_remote_select(window, cx);
-                self.push_log(summary.clone());
+                self.push_log(LogLevel::Info, summary.clone());
                 self.feedback = Some((summary, false));
             }
             Err(err) => {
                 let msg = format!("刷新仓库状态失败：{err:#}");
-                self.push_log(msg.clone());
+                self.push_log(LogLevel::Error, msg.clone());
                 self.feedback = Some((msg, true));
             }
         }
+        self.log_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -277,7 +455,12 @@ impl ReleaseView {
 
     fn prepare_confirmation(&mut self, cx: &mut Context<Self>) {
         let new_version = self.version_input.read(cx).value().trim().to_owned();
-        let next_ver = match validate_release_version(&self.status.current_version, &new_version) {
+        let allow_untagged = !self.status.current_version_tagged;
+        let next_ver = match validate_release_version_with_mode(
+            &self.status.current_version,
+            &new_version,
+            allow_untagged,
+        ) {
             Ok(v) => v,
             Err(err) => {
                 self.feedback = Some((format!("{err:#}"), true));
@@ -330,6 +513,8 @@ impl ReleaseView {
             push_to_remote: self.push_to_remote,
             run_local_build_check: self.run_local_build_check,
             allow_non_main: self.allow_non_main,
+            allow_current_untagged: allow_untagged,
+            run_preflight_checks: self.run_preflight_checks,
         });
         self.feedback = None;
         cx.notify();
@@ -343,34 +528,39 @@ impl ReleaseView {
     ) {
         self.busy = true;
         self.confirming_release = None;
-        self.push_log(start_label);
+        self.log_started_at = Some(Instant::now());
+        self.push_log(LogLevel::Step, start_label);
         cx.spawn(async move |weak, cx| {
             while let Ok(msg) = rx.recv().await {
                 let keep_going = weak
                     .update(cx, |this, cx| match msg {
-                        WorkerMsg::Log(line) => {
-                            this.push_log(line);
+                        WorkerMsg::Log(level, line) => {
+                            this.push_log(level, line);
                             cx.notify();
                             true
                         }
                         WorkerMsg::Done(done_msg) => {
                             this.busy = false;
-                            this.push_log(format!("完成：{done_msg}"));
+                            this.push_log(LogLevel::Success, format!("完成：{done_msg}"));
+                            this.log_started_at = None;
                             this.feedback = Some((done_msg, false));
                             match inspect_repo(&this.status.repo_root) {
                                 Ok(fresh) => this.status = fresh,
-                                Err(err) => this.push_log(format!("刷新仓库状态失败：{err:#}")),
+                                Err(err) => this
+                                    .push_log(LogLevel::Warn, format!("刷新仓库状态失败：{err:#}")),
                             }
                             cx.notify();
                             false
                         }
                         WorkerMsg::Failed(err_msg) => {
                             this.busy = false;
-                            this.push_log(format!("失败：{err_msg}"));
+                            this.push_log(LogLevel::Error, format!("失败：{err_msg}"));
+                            this.log_started_at = None;
                             this.feedback = Some((err_msg, true));
                             match inspect_repo(&this.status.repo_root) {
                                 Ok(fresh) => this.status = fresh,
-                                Err(err) => this.push_log(format!("刷新仓库状态失败：{err:#}")),
+                                Err(err) => this
+                                    .push_log(LogLevel::Warn, format!("刷新仓库状态失败：{err:#}")),
                             }
                             cx.notify();
                             false
@@ -388,12 +578,66 @@ impl ReleaseView {
 
     fn run_confirmed_release(&mut self, req: ReleaseRequest, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::unbounded();
-        let label = format!("开始执行发布：v{} → {}…", req.new_version, req.remote_name);
+        let label = if req.new_version == req.current_version {
+            format!(
+                "开始续发 v{}（复用当前未打标版本，目标 {}）…",
+                req.new_version, req.remote_name
+            )
+        } else {
+            format!(
+                "开始执行发布：v{} → v{}（远程 {}）…",
+                req.current_version, req.new_version, req.remote_name
+            )
+        };
         self.spawn_worker(label, rx, cx);
         std::thread::Builder::new()
             .name("nianova-release-worker".into())
             .spawn(move || execute_release(req, &tx))
             .ok();
+    }
+
+    fn run_preflight(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let root = self.status.repo_root.clone();
+        let (tx, rx) = async_channel::unbounded();
+        self.spawn_worker(
+            "手动触发门禁预检（cargo fmt --all -- --check + cargo clippy -D warnings）…".into(),
+            rx,
+            cx,
+        );
+        std::thread::Builder::new()
+            .name("nianova-release-preflight".into())
+            .spawn(move || run_preflight_only(&root, &tx))
+            .ok();
+    }
+
+    fn copy_logs(&mut self, cx: &mut Context<Self>) {
+        if self.logs.is_empty() {
+            self.feedback = Some(("暂无执行日志可复制".into(), false));
+            cx.notify();
+            return;
+        }
+        let plain_text = self
+            .logs
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} [{}] {}",
+                    entry.elapsed,
+                    log_level_tag(entry.level),
+                    entry.text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(plain_text));
+        self.feedback = Some((
+            format!("已复制 {} 条执行日志到剪贴板", self.logs.len()),
+            false,
+        ));
+        cx.notify();
     }
 
     fn run_rollback(&mut self, cx: &mut Context<Self>) {
@@ -553,110 +797,148 @@ impl Render for ReleaseView {
             .unwrap_or_else(|| "留空时：普通更新不设下限；破坏性更新自动抬升为当前新版本。".into());
 
         // Left column: primary release authoring cards
-        let target_card =
-            surface_card(cx)
-                .id("rel-target-card")
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(section_header("版本与目标远程", cx))
-                        .child(
-                            Label::new(format!(
-                                "上个标签：{} · 新增 {} 条提交",
-                                self.status.latest_tag.as_deref().unwrap_or("无"),
-                                self.status.commit_count
-                            ))
-                            .id("rel-prev-tag-meta")
+        let version_buttons = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(170.0))
+                    .child(Input::new(&self.version_input).small().disabled(self.busy)),
+            )
+            .child(
+                tonal_button("rel-bump-patch", "+Patch", cx)
+                    .small()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_bump(BumpKind::Patch, window, cx)
+                    })),
+            )
+            .child(
+                tonal_button("rel-bump-minor", "+Minor", cx)
+                    .small()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_bump(BumpKind::Minor, window, cx)
+                    })),
+            )
+            .child(
+                tonal_button("rel-bump-major", "+Major", cx)
+                    .small()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_bump(BumpKind::Major, window, cx)
+                    })),
+            )
+            .when(!self.status.current_version_tagged, |el| {
+                el.child(
+                    tonal_button("rel-bump-current", "当前版本", cx)
+                        .small()
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let cur = this.status.current_version.clone();
+                            this.version_input.update(cx, |s, cx| {
+                                s.set_value(cur, window, cx);
+                            });
+                            this.feedback = None;
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let mut version_field = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .child(
+                Label::new("新版本号（稳定版 MAJOR.MINOR.PATCH）")
+                    .id("rel-version-field-label")
+                    .text_xs()
+                    .text_color(muted),
+            )
+            .child(version_buttons);
+        if !self.status.current_version_tagged {
+            version_field = version_field.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(pill_badge(
+                        format!("v{} 未打标，可直接续发", self.status.current_version),
+                        theme.warning.opacity(0.14),
+                        theme.warning,
+                    ))
+                    .child(
+                        Label::new("若发布文件无新改动，将跳过重复提交直接基于当前 HEAD 打标")
+                            .id("rel-untagged-hint")
                             .text_xs()
-                            .text_color(muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            Label::new("新版本号（稳定版 MAJOR.MINOR.PATCH）")
-                                .id("rel-version-field-label")
-                                .text_xs()
-                                .text_color(muted),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(div().w(px(170.0)).child(
-                                    Input::new(&self.version_input).small().disabled(self.busy),
-                                ))
-                                .child(
-                                    tonal_button("rel-bump-patch", "+Patch", cx)
-                                        .small()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.apply_bump(BumpKind::Patch, window, cx)
-                                        })),
-                                )
-                                .child(
-                                    tonal_button("rel-bump-minor", "+Minor", cx)
-                                        .small()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.apply_bump(BumpKind::Minor, window, cx)
-                                        })),
-                                )
-                                .child(
-                                    tonal_button("rel-bump-major", "+Major", cx)
-                                        .small()
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.apply_bump(BumpKind::Major, window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(separator())
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Label::new("目标远程仓库")
-                                        .id("rel-remote-field-label")
-                                        .text_xs()
-                                        .text_color(muted),
-                                )
-                                .child(
-                                    Label::new(format!("共 {} 个远程", self.status.remotes.len()))
-                                        .id("rel-remote-count-label")
-                                        .text_xs()
-                                        .text_color(muted),
-                                ),
-                        )
-                        .child(
-                            div().w_full().child(
-                                Select::new(&self.remote_select)
-                                    .id("rel-remote-select")
-                                    .small()
-                                    .disabled(self.busy || self.status.remotes.is_empty()),
+                            .text_color(muted)
+                            .whitespace_normal(),
+                    ),
+            );
+        }
+
+        let target_card = surface_card(cx)
+            .id("rel-target-card")
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_header("版本与目标远程", cx))
+                    .child(
+                        Label::new(format!(
+                            "上个标签：{} · 新增 {} 条提交",
+                            self.status.latest_tag.as_deref().unwrap_or("无"),
+                            self.status.commit_count
+                        ))
+                        .id("rel-prev-tag-meta")
+                        .text_xs()
+                        .text_color(muted),
+                    ),
+            )
+            .child(version_field)
+            .child(separator())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new("目标远程仓库")
+                                    .id("rel-remote-field-label")
+                                    .text_xs()
+                                    .text_color(muted),
+                            )
+                            .child(
+                                Label::new(format!("共 {} 个远程", self.status.remotes.len()))
+                                    .id("rel-remote-count-label")
+                                    .text_xs()
+                                    .text_color(muted),
                             ),
+                    )
+                    .child(
+                        div().w_full().child(
+                            Select::new(&self.remote_select)
+                                .id("rel-remote-select")
+                                .small()
+                                .disabled(self.busy || self.status.remotes.is_empty()),
                         ),
-                );
+                    ),
+            );
 
         let breaking_card = surface_card(cx)
             .id("rel-breaking-card")
@@ -804,6 +1086,19 @@ impl Render for ReleaseView {
                     })),
                 cx,
             ))
+            .child(setting_row(
+                "rel-preflight-row",
+                "发布前门禁检查（fmt + clippy）",
+                Some("与 CI 对齐：cargo fmt --check 与 clippy -D warnings，失败零改动中止".into()),
+                Switch::new("rel-preflight-switch")
+                    .checked(self.run_preflight_checks)
+                    .disabled(self.busy)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.run_preflight_checks = *checked;
+                        cx.notify();
+                    })),
+                cx,
+            ))
             .when(!branch_ok, |el| {
                 el.child(setting_row(
                     "rel-non-main-row",
@@ -820,15 +1115,27 @@ impl Render for ReleaseView {
                 ))
             })
             .child(
+                tonal_button("rel-preflight-btn", "门禁预检（只读，不修改文件）", cx)
+                    .w_full()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_preflight(cx))),
+            )
+            .child(
                 primary_button("rel-submit-btn", cta_label, cx)
                     .w_full()
                     .disabled(self.busy || self.confirming_release.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.prepare_confirmation(cx))),
             )
             .when_some(self.confirming_release.clone(), |el, req| {
+                let version_mode = if req.new_version == req.current_version {
+                    format!("复用当前版本 v{} 续发（当前版本未打标）", req.current_version)
+                } else {
+                    format!("升级版本：v{} → v{}", req.current_version, req.new_version)
+                };
                 let summary = format!(
-                    "版本：v{}\n远程：{}\n破坏性更新：{}\n最低兼容版本：{}\n发布模式：{}\n推送远程：{}",
+                    "版本：v{}\n版本号模式：{}\n远程：{}\n破坏性更新：{}\n最低兼容版本：{}\n发布模式：{}\n门禁预检（fmt + clippy）：{}\n推送远程：{}",
                     req.new_version,
+                    version_mode,
                     if req.remote_name.is_empty() {
                         "未选择"
                     } else {
@@ -840,6 +1147,11 @@ impl Render for ReleaseView {
                         "仅 Draft"
                     } else {
                         "校验后自动 Publish"
+                    },
+                    if req.run_preflight_checks {
+                        "开启"
+                    } else {
+                        "关闭"
                     },
                     if req.push_to_remote { "是" } else { "仅本地" },
                 );
@@ -883,44 +1195,179 @@ impl Render for ReleaseView {
                 )
             });
 
-        let log_card =
-            surface_card(cx)
-                .id("rel-log-card")
+        let log_height = if self.log_expanded { 420.0 } else { 240.0 };
+        let success_color = theme.success;
+        let warning_color = theme.warning;
+        let mono_font = theme.mono_font_family.clone();
+
+        let log_body = if self.logs.is_empty() {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
                 .child(
                     div()
+                        .text_xs()
+                        .text_color(muted)
+                        .text_center()
+                        .whitespace_normal()
+                        .child("暂无执行日志。点击「门禁预检」或开始发布后将在此实时显示输出。"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("rel-log-scroll")
+                .size_full()
+                .pr_1p5()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .overflow_y_scroll()
+                .track_scroll(&self.log_scroll)
+                .vertical_scrollbar(&self.log_scroll)
+                .children(self.logs.iter().enumerate().map(|(i, entry)| {
+                    let level_color = match entry.level {
+                        LogLevel::Info => muted,
+                        LogLevel::Step => primary,
+                        LogLevel::Success => success_color,
+                        LogLevel::Warn => warning_color,
+                        LogLevel::Error => danger,
+                    };
+                    let text_color = if entry.level == LogLevel::Error {
+                        danger
+                    } else {
+                        fg
+                    };
+                    div()
+                        .id(("rel-log-entry", i))
                         .w_full()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(section_header("执行日志", cx))
-                        .child(ghost_button("rel-log-clear", "清空", cx).small().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.logs.clear();
-                                cx.notify();
+                        .items_start()
+                        .gap_1p5()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.0))
+                        .when(entry.level == LogLevel::Error, |el| {
+                            el.bg(danger.opacity(0.10))
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(50.0))
+                                .text_xs()
+                                .text_color(muted.opacity(0.8))
+                                .child(entry.elapsed.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(34.0))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(level_color)
+                                .child(log_level_tag(entry.level)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(text_color)
+                                .whitespace_normal()
+                                .child(entry.text.clone()),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        let log_card = surface_card(cx)
+            .id("rel-log-card")
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(section_header("执行日志", cx))
+                            .child(pill_badge(
+                                format!("{} 条", self.logs.len()),
+                                primary.opacity(0.12),
+                                primary,
+                            ))
+                            .when(self.busy, |el| {
+                                el.child(pill_badge(
+                                    "执行中…",
+                                    warning_color.opacity(0.16),
+                                    warning_color,
+                                ))
                             }),
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(176.0))
-                        .p_2p5()
-                        .rounded(px(8.0))
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .child(scroll_area("rel-log-scroll").size_full().child(
-                            div().flex().flex_col().gap_1().children(
-                                self.logs.iter().enumerate().map(|(i, line)| {
-                                    Label::new(line.clone())
-                                        .id(("rel-log-line", i))
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .whitespace_normal()
-                                }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                ghost_button("rel-log-copy", "复制", cx)
+                                    .small()
+                                    .disabled(self.logs.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy_logs(cx))),
+                            )
+                            .child(
+                                ghost_button(
+                                    "rel-log-toggle-height",
+                                    if self.log_expanded {
+                                        "收起"
+                                    } else {
+                                        "展开"
+                                    },
+                                    cx,
+                                )
+                                .small()
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.log_expanded = !this.log_expanded;
+                                        this.log_scroll.scroll_to_bottom();
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ghost_button("rel-log-clear", "清空", cx)
+                                    .small()
+                                    .disabled(self.logs.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.logs.clear();
+                                        this.log_started_at = None;
+                                        cx.notify();
+                                    })),
                             ),
-                        )),
-                );
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(log_height))
+                    .p_2p5()
+                    .rounded(px(8.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .overflow_hidden()
+                    .font_family(mono_font)
+                    .child(div().relative().size_full().child(log_body)),
+            );
 
         let rollback_card = surface_card(cx)
             .id("rel-rollback-card")
@@ -1024,7 +1471,7 @@ impl Render for ReleaseView {
                         ),
                     )
                     .child(
-                        div().w(px(330.0)).flex_shrink_0().h_full().child(
+                        div().w(px(400.0)).flex_shrink_0().h_full().child(
                             scroll_area("rel-right-scroll").size_full().child(
                                 div()
                                     .flex()
@@ -1258,11 +1705,11 @@ pub fn run_askpass_gui(prompt: String, can_remember: bool, is_retry: bool) -> Op
 pub fn run_release_gui(status: RepoStatus, smoke_test: bool) {
     gpui_kit::application().run(move |cx| {
         init_theme(cx);
-        let bounds = Bounds::centered(None, size(px(980.0), px(720.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1060.0), px(780.0)), cx);
         let handle = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.0), px(620.0))),
+                window_min_size: Some(size(px(920.0), px(640.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Nianova 发布工具".into()),
                     ..Default::default()

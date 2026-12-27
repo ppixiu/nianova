@@ -145,6 +145,7 @@ pub struct RepoStatus {
     pub commit_notes_draft: String,
     pub commit_count: usize,
     pub prev_meta: Option<ReleaseMeta>,
+    pub current_version_tagged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -161,11 +162,22 @@ pub struct ReleaseRequest {
     pub push_to_remote: bool,
     pub run_local_build_check: bool,
     pub allow_non_main: bool,
+    pub allow_current_untagged: bool,
+    pub run_preflight_checks: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Step,
+    Success,
+    Warn,
+    Error,
 }
 
 #[derive(Clone, Debug)]
 pub enum WorkerMsg {
-    Log(String),
+    Log(LogLevel, String),
     Done(String),
     Failed(String),
 }
@@ -229,11 +241,22 @@ pub fn bump_version(current: &str, kind: BumpKind) -> Result<String> {
 }
 
 pub fn validate_release_version(current: &str, target: &str) -> Result<Version> {
+    validate_release_version_with_mode(current, target, false)
+}
+
+pub fn validate_release_version_with_mode(
+    current: &str,
+    target: &str,
+    allow_current_untagged: bool,
+) -> Result<Version> {
     let cur = parse_stable_version(current)
         .ok_or_else(|| anyhow::anyhow!("当前版本号无效：{current}"))?;
     let next = parse_stable_version(target)
         .ok_or_else(|| anyhow::anyhow!("新版本号必须为稳定版 MAJOR.MINOR.PATCH 格式：{target}"))?;
-    if next <= cur {
+    if next < cur {
+        bail!("新版本号 v{next} 不能低于当前版本 v{cur}");
+    }
+    if next == cur && !allow_current_untagged {
         bail!("新版本号 v{next} 必须大于当前版本 v{cur}");
     }
     Ok(next)
@@ -451,6 +474,10 @@ pub fn inspect_repo(repo_root: &Path) -> Result<RepoStatus> {
 
     let (commit_notes_draft, commit_count) = collect_commit_notes(repo_root, latest_tag.as_deref());
     let prev_meta = read_release_meta(repo_root);
+    let current_tag_name = format!("v{current_version}");
+    let current_version_tagged = run_cmd(repo_root, "git", &["tag", "-l", &current_tag_name])
+        .map(|out| out.lines().any(|line| line.trim() == current_tag_name))
+        .unwrap_or(false);
 
     Ok(RepoStatus {
         repo_root: repo_root.to_path_buf(),
@@ -462,6 +489,7 @@ pub fn inspect_repo(repo_root: &Path) -> Result<RepoStatus> {
         commit_notes_draft,
         commit_count,
         prev_meta,
+        current_version_tagged,
     })
 }
 
@@ -596,6 +624,182 @@ fn restore_release_files(
     }
 }
 
+fn run_capture_cmd(repo_root: &Path, program: &str, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(repo_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+        .with_context(|| format!("执行命令失败：{program} {}", args.join(" ")))
+}
+
+fn log_preflight_failure_output(output: &std::process::Output, log: &impl Fn(LogLevel, String)) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let key_lines: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            l.contains("error")
+                || l.contains("warning")
+                || l.contains("-->")
+                || l.contains("note:")
+                || l.contains("help:")
+        })
+        .collect();
+    let selected: Vec<&str> = if key_lines.is_empty() {
+        lines
+    } else {
+        key_lines
+    };
+    let max_lines = 120;
+    for line in selected.iter().take(max_lines) {
+        let level = if line.trim_start().starts_with("error") {
+            LogLevel::Error
+        } else {
+            LogLevel::Warn
+        };
+        log(level, line.to_string());
+    }
+    if selected.len() > max_lines {
+        log(
+            LogLevel::Warn,
+            format!(
+                "…其余 {} 行诊断输出已省略，可运行对应 cargo 命令查看完整日志",
+                selected.len() - max_lines
+            ),
+        );
+    }
+}
+
+/// Runs the fast CI gate (`cargo fmt --check` + `cargo clippy -D warnings`) without modifying files.
+pub fn run_ci_preflight(repo_root: &Path, log: &impl Fn(LogLevel, String)) -> Result<()> {
+    log(
+        LogLevel::Step,
+        "预检 1/2：执行 cargo fmt --all -- --check …".into(),
+    );
+    let fmt_out = run_capture_cmd(repo_root, "cargo", &["fmt", "--all", "--", "--check"])?;
+    if !fmt_out.status.success() {
+        let diff = String::from_utf8_lossy(&fmt_out.stdout);
+        let diff_lines: Vec<&str> = diff.lines().filter(|l| !l.trim().is_empty()).collect();
+        if !diff_lines.is_empty() {
+            log(
+                LogLevel::Warn,
+                "检测到未格式化的代码差异（cargo fmt --check 输出）：".into(),
+            );
+            for line in diff_lines.iter().take(120) {
+                log(LogLevel::Info, line.to_string());
+            }
+            if diff_lines.len() > 120 {
+                log(
+                    LogLevel::Warn,
+                    format!("…其余 {} 行差异已省略", diff_lines.len() - 120),
+                );
+            }
+        }
+        let stderr = String::from_utf8_lossy(&fmt_out.stderr);
+        for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            log(LogLevel::Error, line.to_owned());
+        }
+        log(
+            LogLevel::Warn,
+            "提示：请先运行 cargo fmt --all 格式化工作区后再发布".into(),
+        );
+        bail!("门禁预检未通过：cargo fmt --all -- --check 存在格式差异");
+    }
+    log(LogLevel::Success, "cargo fmt --all -- --check 通过".into());
+
+    log(
+        LogLevel::Step,
+        "预检 2/2：执行 cargo clippy --locked --workspace --all-targets -- -D warnings …".into(),
+    );
+    let clippy_out = run_capture_cmd(
+        repo_root,
+        "cargo",
+        &[
+            "clippy",
+            "--locked",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    if !clippy_out.status.success() {
+        log_preflight_failure_output(&clippy_out, log);
+        bail!(
+            "门禁预检未通过：cargo clippy --locked --workspace --all-targets -- -D warnings 报错"
+        );
+    }
+    log(
+        LogLevel::Success,
+        "cargo clippy --locked --workspace --all-targets -- -D warnings 通过".into(),
+    );
+    Ok(())
+}
+
+/// Runs only the CI gate preflight and reports progress through `WorkerMsg`.
+pub fn run_preflight_only(repo_root: &Path, tx: &Sender<WorkerMsg>) {
+    let log = |level: LogLevel, msg: String| {
+        let _ = tx.try_send(WorkerMsg::Log(level, msg));
+    };
+    log(
+        LogLevel::Step,
+        "开始门禁预检（只读检查，不修改任何文件）…".into(),
+    );
+    match run_ci_preflight(repo_root, &log) {
+        Ok(()) => {
+            let msg = "门禁预检通过：fmt 与 clippy 检查全部合格".to_owned();
+            log(LogLevel::Success, msg.clone());
+            let _ = tx.try_send(WorkerMsg::Done(msg));
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            log(LogLevel::Error, msg.clone());
+            let _ = tx.try_send(WorkerMsg::Failed(msg));
+        }
+    }
+}
+
+fn has_staged_release_changes(repo_root: &Path) -> Result<bool> {
+    let output = run_capture_cmd(
+        repo_root,
+        "git",
+        &[
+            "diff",
+            "--cached",
+            "--quiet",
+            "--",
+            "Cargo.toml",
+            "Cargo.lock",
+            RELEASE_META_FILENAME,
+        ],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            bail!("检查暂存区发布文件差异失败（git diff --cached --quiet）：{stderr}");
+        }
+    }
+}
+
 fn is_expected_release_commit(repo_root: &Path, orig_head: &str, commit_msg: &str) -> bool {
     let Ok(head) = run_cmd(repo_root, "git", &["rev-parse", "HEAD"]) else {
         return false;
@@ -686,19 +890,24 @@ fn rollback_failed_release(state: &ReleaseRollbackState, log: &impl Fn(String)) 
 }
 
 pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
-    let log = |msg: String| {
-        let _ = tx.try_send(WorkerMsg::Log(msg));
+    let log = |level: LogLevel, msg: String| {
+        let _ = tx.try_send(WorkerMsg::Log(level, msg));
     };
 
     let mut rollback: Option<ReleaseRollbackState> = None;
 
     let result = (|| -> Result<String> {
-        let next_ver = validate_release_version(&req.current_version, &req.new_version)?;
-        let tag = format!("v{next_ver}");
-        log(format!(
-            "准备发布 {tag}（当前版本 v{}）",
-            req.current_version
-        ));
+        let next_ver = validate_release_version_with_mode(
+            &req.current_version,
+            &req.new_version,
+            req.allow_current_untagged,
+        )?;
+        let next_str = next_ver.to_string();
+        let tag = format!("v{next_str}");
+        log(
+            LogLevel::Step,
+            format!("准备发布 {tag}（当前版本 v{}）", req.current_version),
+        );
 
         let status = inspect_repo(&req.repo_root)?;
         if !status.dirty_files.is_empty() {
@@ -721,13 +930,23 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             bail!("本地已存在标签 {tag}，请先撤回或使用更高版本号");
         }
 
+        if req.run_preflight_checks {
+            log(LogLevel::Step, "发布前执行门禁预检（fmt + clippy）…".into());
+            run_ci_preflight(&req.repo_root, &log)?;
+            log(
+                LogLevel::Success,
+                "发布前门禁预检全部通过，继续发布流程".into(),
+            );
+        }
+
         let askpass = if req.push_to_remote {
             match AskpassSession::start() {
                 Ok(s) => Some(s),
                 Err(err) => {
-                    log(format!(
-                        "警告：临时密码缓存启动失败，本次将逐次提示输入：{err:#}"
-                    ));
+                    log(
+                        LogLevel::Warn,
+                        format!("警告：临时密码缓存启动失败，本次将逐次提示输入：{err:#}"),
+                    );
                     None
                 }
             }
@@ -740,9 +959,10 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             if remote_name.is_empty() {
                 bail!("未选择目标远程仓库，请先配置或选择 git remote");
             }
-            log(format!(
-                "检查远程仓库 {remote_name} 是否已存在同名标签（若需认证将弹窗提示）…"
-            ));
+            log(
+                LogLevel::Info,
+                format!("检查远程仓库 {remote_name} 是否已存在同名标签（若需认证将弹窗提示）…"),
+            );
             let remote = run_git_remote_cmd(
                 &req.repo_root,
                 &[
@@ -770,7 +990,7 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             String::from_utf8(original_cargo_bytes.clone()).context("Cargo.toml 不是有效 UTF-8")?;
         let original_lock_bytes = read_optional_bytes(&lock_path)?;
         let original_meta_bytes = read_optional_bytes(&meta_path)?;
-        let updated_cargo = replace_workspace_version(&original_cargo, &next_ver.to_string())?;
+        let updated_cargo = replace_workspace_version(&original_cargo, &next_str)?;
         let commit_msg = format!("chore(release): {tag}");
 
         let state = rollback.insert(ReleaseRollbackState {
@@ -788,12 +1008,30 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             pushed_head: false,
         });
 
-        state.wrote_files = true;
-        log(format!("更新 Cargo.toml 版本为 {next_ver}"));
-        fs::write(&cargo_path, updated_cargo)?;
+        let reusing_version = next_str == req.current_version;
+        let mut wrote_any = false;
+
+        if !reusing_version || updated_cargo.as_bytes() != state.original_cargo.as_slice() {
+            log(LogLevel::Step, format!("更新 Cargo.toml 版本为 {next_ver}"));
+            fs::write(&cargo_path, &updated_cargo)?;
+            state.wrote_files = true;
+            wrote_any = true;
+
+            log(LogLevel::Info, "同步 Cargo.lock 工作区版本…".into());
+            run_cmd(
+                &req.repo_root,
+                "cargo",
+                &["update", "--workspace", "--offline"],
+            )?;
+        } else {
+            log(
+                LogLevel::Info,
+                format!("Cargo.toml 版本仍为 {next_ver} 且内容未变，跳过版本重写与 cargo update"),
+            );
+        }
 
         let meta = ReleaseMeta {
-            version: next_ver.to_string(),
+            version: next_str.clone(),
             breaking_update: req.breaking_update,
             breaking_reason: if req.breaking_update && !req.breaking_reason.trim().is_empty() {
                 Some(req.breaking_reason.trim().to_owned())
@@ -804,18 +1042,25 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             draft: req.draft_only,
             notes_md: req.notes_md.trim().to_owned(),
         };
-        log(format!("写入 {RELEASE_META_FILENAME}"));
-        write_release_meta(&req.repo_root, &meta)?;
-
-        log("同步 Cargo.lock 工作区版本…".into());
-        run_cmd(
-            &req.repo_root,
-            "cargo",
-            &["update", "--workspace", "--offline"],
-        )?;
+        let mut meta_json = serde_json::to_string_pretty(&meta)?;
+        meta_json.push('\n');
+        if state.original_meta.as_deref() != Some(meta_json.as_bytes()) {
+            log(LogLevel::Info, format!("写入 {RELEASE_META_FILENAME}"));
+            write_release_meta(&req.repo_root, &meta)?;
+            state.wrote_files = true;
+            wrote_any = true;
+        } else {
+            log(
+                LogLevel::Info,
+                format!("{RELEASE_META_FILENAME} 内容无变化，跳过重写"),
+            );
+        }
 
         if req.run_local_build_check {
-            log("执行本地打包校验（scripts/build-release.ps1 -EmitManifest）…".into());
+            log(
+                LogLevel::Step,
+                "执行本地打包校验（scripts/build-release.ps1 -EmitManifest）…".into(),
+            );
             let ps_script = req.repo_root.join("scripts").join("build-release.ps1");
             run_cmd(
                 &req.repo_root,
@@ -832,17 +1077,28 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
                     "-EmitManifest",
                 ],
             )?;
-            log("本地打包校验完成".into());
+            log(LogLevel::Success, "本地打包校验完成".into());
         }
 
-        log("提交发布版本改动并创建标签…".into());
-        run_cmd(
-            &req.repo_root,
-            "git",
-            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
-        )?;
-        run_cmd(&req.repo_root, "git", &["commit", "-m", &commit_msg])?;
-        state.committed = true;
+        if wrote_any {
+            run_cmd(
+                &req.repo_root,
+                "git",
+                &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
+            )?;
+        }
+
+        if has_staged_release_changes(&req.repo_root)? {
+            log(LogLevel::Step, format!("提交发布改动：{commit_msg}"));
+            run_cmd(&req.repo_root, "git", &["commit", "-m", &commit_msg])?;
+            state.committed = true;
+        } else {
+            log(
+                LogLevel::Info,
+                format!("发布文件无新改动，跳过重复提交，直接基于当前 HEAD 创建标签 {tag}"),
+            );
+            state.committed = false;
+        }
 
         let tag_msg = if req.breaking_update {
             format!(
@@ -856,7 +1112,10 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
         state.created_local_tag = true;
 
         if req.push_to_remote {
-            log(format!("推送分支与标签 {tag} 到 {remote_name}…"));
+            log(
+                LogLevel::Step,
+                format!("推送分支与标签 {tag} 到 {remote_name}…"),
+            );
             run_git_remote_cmd(
                 &req.repo_root,
                 &["push", remote_name, "HEAD"],
@@ -882,8 +1141,13 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             } else {
                 remote_name
             };
+            let local_desc = if state.committed {
+                format!("已在本地提交并创建标签 {tag}")
+            } else {
+                format!("已基于当前 HEAD 创建本地标签 {tag}（无文件改动，未新建提交）")
+            };
             Ok(format!(
-                "已在本地提交并创建标签 {tag}（未推送，可执行 git push {hint_remote} HEAD && git push {hint_remote} {tag}）"
+                "{local_desc}（未推送，可执行 git push {hint_remote} HEAD && git push {hint_remote} {tag}）"
             ))
         }
     })();
@@ -895,7 +1159,7 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
         Err(err) => {
             let rollback_summary = rollback
                 .as_ref()
-                .map(|state| rollback_failed_release(state, &log))
+                .map(|state| rollback_failed_release(state, &|m| log(LogLevel::Warn, m)))
                 .unwrap_or_default();
             let message = if rollback_summary.is_empty() {
                 format!("{err:#}")
@@ -915,7 +1179,7 @@ pub fn rollback_release_tag(
     tx: &Sender<WorkerMsg>,
 ) {
     let log = |msg: String| {
-        let _ = tx.try_send(WorkerMsg::Log(msg));
+        let _ = tx.try_send(WorkerMsg::Log(LogLevel::Info, msg));
     };
 
     let result = (|| -> Result<String> {
@@ -1284,6 +1548,204 @@ custom\tgit@gitlab.local:team/proj.git (push)\n";
                 .unwrap()
                 .trim(),
             unrelated_head
+        );
+    }
+
+    #[test]
+    fn validate_release_version_with_mode_covers_all_branches() {
+        // next < cur must fail regardless of allow_current_untagged.
+        assert!(validate_release_version_with_mode("0.4.0", "0.3.9", false).is_err());
+        assert!(validate_release_version_with_mode("0.4.0", "0.3.9", true).is_err());
+
+        // next == cur is only allowed in untagged continuation mode.
+        assert!(validate_release_version_with_mode("0.4.0", "0.4.0", false).is_err());
+        let same = validate_release_version_with_mode("0.4.0", "0.4.0", true).unwrap();
+        assert_eq!(same, Version::parse("0.4.0").unwrap());
+
+        // next > cur is always allowed.
+        for allow in [false, true] {
+            let patch = validate_release_version_with_mode("0.4.0", "0.4.1", allow).unwrap();
+            assert_eq!(patch, Version::parse("0.4.1").unwrap());
+            let minor = validate_release_version_with_mode("0.4.0", "0.5.0", allow).unwrap();
+            assert_eq!(minor, Version::parse("0.5.0").unwrap());
+        }
+    }
+
+    fn init_untagged_040_repo(dir: &Path) -> (String, ReleaseMeta) {
+        run_cmd(dir, "git", &["init", "-b", "main"]).unwrap();
+        run_cmd(dir, "git", &["config", "user.name", "Test User"]).unwrap();
+        run_cmd(dir, "git", &["config", "user.email", "test@example.com"]).unwrap();
+        run_cmd(dir, "git", &["config", "core.autocrlf", "false"]).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.4.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let meta = ReleaseMeta {
+            version: "0.4.0".into(),
+            breaking_update: false,
+            breaking_reason: None,
+            min_compatible_version: None,
+            draft: false,
+            notes_md: String::new(),
+        };
+        write_release_meta(dir, &meta).unwrap();
+        run_cmd(dir, "git", &["add", "."]).unwrap();
+        run_cmd(dir, "git", &["commit", "-m", "chore(release): v0.4.0"]).unwrap();
+        let head = run_cmd(dir, "git", &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        (head, meta)
+    }
+
+    fn collect_worker_msgs(rx: &async_channel::Receiver<WorkerMsg>) -> Vec<WorkerMsg> {
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        msgs
+    }
+
+    #[test]
+    fn untagged_continuation_e2e_skips_commit_and_creates_tag() {
+        let dir = TempDirGuard::new("continue-e2e");
+        let (orig_head, meta) = init_untagged_040_repo(&dir.0);
+
+        let before = inspect_repo(&dir.0).unwrap();
+        assert_eq!(before.current_version, "0.4.0");
+        assert!(!before.current_version_tagged);
+        assert!(before.dirty_files.is_empty());
+        assert_eq!(before.prev_meta.as_ref(), Some(&meta));
+
+        let (tx, rx) = async_channel::unbounded();
+        execute_release(
+            ReleaseRequest {
+                repo_root: dir.0.clone(),
+                current_version: "0.4.0".into(),
+                new_version: "0.4.0".into(),
+                remote_name: "origin".into(),
+                breaking_update: meta.breaking_update,
+                breaking_reason: meta.breaking_reason.clone().unwrap_or_default(),
+                min_compatible_version: meta.min_compatible_version.clone(),
+                draft_only: meta.draft,
+                notes_md: meta.notes_md.clone(),
+                push_to_remote: false,
+                run_local_build_check: false,
+                allow_non_main: false,
+                allow_current_untagged: true,
+                run_preflight_checks: false,
+            },
+            &tx,
+        );
+
+        let msgs = collect_worker_msgs(&rx);
+        assert!(
+            msgs.iter().any(|m| matches!(m, WorkerMsg::Done(_))),
+            "expected Done, got {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(m, WorkerMsg::Failed(_))),
+            "unexpected Failed: {msgs:?}"
+        );
+
+        let head_after = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(head_after, orig_head, "must not create an extra commit");
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-list", "--count", "HEAD"])
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-parse", "v0.4.0^{}"])
+                .unwrap()
+                .trim(),
+            orig_head
+        );
+
+        let after = inspect_repo(&dir.0).unwrap();
+        assert!(after.current_version_tagged);
+        assert!(after.dirty_files.is_empty());
+    }
+
+    #[test]
+    fn untagged_continuation_tag_only_push_failure_keeps_head_and_removes_tag() {
+        let dir = TempDirGuard::new("continue-push-fail");
+        let (orig_head, meta) = init_untagged_040_repo(&dir.0);
+
+        let remote_dir = TempDirGuard::new("bare-remote");
+        run_cmd(&remote_dir.0, "git", &["init", "--bare"]).unwrap();
+        let hook_path = remote_dir.0.join("hooks").join("pre-receive");
+        fs::write(
+            &hook_path,
+            "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let remote_path = remote_dir.0.to_string_lossy().replace('\\', "/");
+        run_cmd(&dir.0, "git", &["remote", "add", "origin", &remote_path]).unwrap();
+
+        let status = inspect_repo(&dir.0).unwrap();
+        assert!(!status.current_version_tagged);
+        assert!(status.dirty_files.is_empty());
+
+        let (tx, rx) = async_channel::unbounded();
+        execute_release(
+            ReleaseRequest {
+                repo_root: dir.0.clone(),
+                current_version: "0.4.0".into(),
+                new_version: "0.4.0".into(),
+                remote_name: "origin".into(),
+                breaking_update: meta.breaking_update,
+                breaking_reason: meta.breaking_reason.clone().unwrap_or_default(),
+                min_compatible_version: meta.min_compatible_version.clone(),
+                draft_only: meta.draft,
+                notes_md: meta.notes_md.clone(),
+                push_to_remote: true,
+                run_local_build_check: false,
+                allow_non_main: false,
+                allow_current_untagged: true,
+                run_preflight_checks: false,
+            },
+            &tx,
+        );
+
+        let msgs = collect_worker_msgs(&rx);
+        assert!(
+            msgs.iter().any(|m| matches!(m, WorkerMsg::Failed(_))),
+            "expected Failed on push rejection, got {msgs:?}"
+        );
+        assert!(!msgs.iter().any(|m| matches!(m, WorkerMsg::Done(_))));
+
+        assert_eq!(
+            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim(),
+            orig_head,
+            "HEAD must remain untouched when tag-only release push fails"
+        );
+        assert!(
+            run_cmd(&dir.0, "git", &["tag", "-l", "v0.4.0"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "local tag v0.4.0 must be deleted during rollback"
+        );
+        assert!(
+            run_cmd(&dir.0, "git", &["status", "--porcelain"])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "working tree must be clean after rollback"
+        );
+        assert!(
+            run_cmd(&remote_dir.0, "git", &["tag", "-l"])
+                .unwrap()
+                .trim()
+                .is_empty()
         );
     }
 }
