@@ -191,7 +191,11 @@ mod tests {
     #[test]
     fn results_transition_from_empty_respects_throttle() {
         for context_changed in [false, true] {
-            assert!(should_animate_results_transition(true, context_changed, None));
+            assert!(should_animate_results_transition(
+                true,
+                context_changed,
+                None
+            ));
             for ms in [160, 161, 500, 2_000] {
                 assert!(
                     should_animate_results_transition(
@@ -217,7 +221,12 @@ mod tests {
 
     #[test]
     fn results_transition_context_change_respects_throttle() {
-        for ms in [None, Some(Duration::from_millis(160)), Some(Duration::from_millis(161)), Some(Duration::from_millis(500))] {
+        for ms in [
+            None,
+            Some(Duration::from_millis(160)),
+            Some(Duration::from_millis(161)),
+            Some(Duration::from_millis(500)),
+        ] {
             assert!(
                 should_animate_results_transition(false, true, ms),
                 "was_empty=false context_changed=true elapsed={ms:?} must animate"

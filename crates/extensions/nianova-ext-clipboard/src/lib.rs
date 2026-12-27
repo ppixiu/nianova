@@ -2978,11 +2978,7 @@ mod phase_m3_clipboard_tests {
         cursor.into_inner()
     }
 
-    fn ingest_image_result(
-        svc: &ClipboardService,
-        png: Vec<u8>,
-        now_ms: i64,
-    ) -> Result<bool> {
+    fn ingest_image_result(svc: &ClipboardService, png: Vec<u8>, now_ms: i64) -> Result<bool> {
         svc.state.write().last_self_write = None;
         let dims = model::png_dimensions(&png).unwrap_or((8, 8));
         svc.ingest_outcome(
@@ -3023,7 +3019,11 @@ mod phase_m3_clipboard_tests {
         };
 
         let before_img_keys = img_keys_of(&storage);
-        assert_eq!(before_img_keys.len(), 4, "two images + two thumbnails committed");
+        assert_eq!(
+            before_img_keys.len(),
+            4,
+            "two images + two thumbnails committed"
+        );
         // Constrain max_items to 3 so the failed new image ingest would also evict index-0 image.
         svc.state.write().settings.max_items = 3;
         let before_records = records_of(&svc);

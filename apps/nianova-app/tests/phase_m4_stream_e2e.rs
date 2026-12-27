@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nianova_ext_sdk::{BlobRef, FileCategory, NianovaError, StorageBucket};
-use nianova_index::{
-    ExclusionConfig, FallbackIndexEngine, SnapshotLoadStatus,
-};
+use nianova_index::{ExclusionConfig, FallbackIndexEngine, SnapshotLoadStatus};
 use nianova_store::{BlobStore, FsBlobStore};
 use tempfile::TempDir;
 
@@ -108,7 +106,9 @@ fn m4_full_stack_blob_store_and_engine_stream_round_trip() {
 
     let mru = std::collections::HashMap::new();
     let g = engine_b.next_query_gen();
-    let (hits, _) = engine_b.search("jdbg", FileCategory::All, 10, &mru, g).unwrap();
+    let (hits, _) = engine_b
+        .search("jdbg", FileCategory::All, 10, &mru, g)
+        .unwrap();
     assert!(hits.iter().any(|h| h.title == "季度报告_alpha.txt"));
 
     // Write failure via failing BlobStore -> engine stays dirty, existing blob intact.
@@ -140,7 +140,9 @@ fn m4_full_stack_blob_store_and_engine_stream_round_trip() {
         ) -> nianova_ext_sdk::Result<Option<BlobRef>> {
             let mut sink = Vec::new();
             let _ = wf(&mut sink)?;
-            Err(NianovaError::Storage("simulated disk full on commit".into()))
+            Err(NianovaError::Storage(
+                "simulated disk full on commit".into(),
+            ))
         }
     }
     let res = save_engine_to_blob(&engine_a, &FailingBlobStore);
@@ -325,7 +327,10 @@ fn build_1m_v4_bytes(real_root: &Path) -> Vec<u8> {
     }
     // Sparse created_ts: 0 entries.
     out.extend_from_slice(&0u32.to_le_bytes());
-    assert!(out.len() < 128 * 1024 * 1024, "1M fixture must fit 128 MiB cap");
+    assert!(
+        out.len() < 128 * 1024 * 1024,
+        "1M fixture must fit 128 MiB cap"
+    );
     out
 }
 
@@ -356,7 +361,9 @@ fn m4_million_stream_snapshot_release_benchmark() {
         .expect("seed 1M blob committed");
     let seed_put_ms = put_t0.elapsed().as_secs_f64() * 1000.0;
     drop(bytes_1m);
-    println!("[1M setup] synth_ms={synth_ms:.2} raw_bytes={raw_vec_bytes} put_streaming_seed_ms={seed_put_ms:.2}");
+    println!(
+        "[1M setup] synth_ms={synth_ms:.2} raw_bytes={raw_vec_bytes} put_streaming_seed_ms={seed_put_ms:.2}"
+    );
 
     // 2) Cold load #1 via open_read + load_snapshot_reader (also populates engine_a).
     let engine_a = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
@@ -365,11 +372,13 @@ fn m4_million_stream_snapshot_release_benchmark() {
         let reader = blobs.open_read(&seed_blob).unwrap().unwrap();
         measure_with_peaks(|| engine_a.load_snapshot_reader(reader, &roots_a).unwrap())
     };
-    assert!(matches!(st_a, SnapshotLoadStatus::Loaded { .. }), "seed load: {st_a:?}");
+    assert!(
+        matches!(st_a, SnapshotLoadStatus::Loaded { .. }),
+        "seed load: {st_a:?}"
+    );
 
-    let (file_before, dir_before, est_before) = engine_a.with_store(|s| {
-        (s.file_count(), s.dir_count(), s.estimated_bytes())
-    });
+    let (file_before, dir_before, est_before) =
+        engine_a.with_store(|s| (s.file_count(), s.dir_count(), s.estimated_bytes()));
     assert_eq!(file_before, 900_000);
     assert_eq!(dir_before, 100_000);
 
@@ -382,16 +391,20 @@ fn m4_million_stream_snapshot_release_benchmark() {
         })
         .unwrap();
     assert!(engine_a.is_snapshot_dirty());
-    let (file_pre_save, dir_pre_save, est_pre_save) = engine_a.with_store(|s| {
-        (s.file_count(), s.dir_count(), s.estimated_bytes())
-    });
+    let (file_pre_save, dir_pre_save, est_pre_save) =
+        engine_a.with_store(|s| (s.file_count(), s.dir_count(), s.estimated_bytes()));
     assert_eq!((file_pre_save, dir_pre_save), (900_000, 100_000));
 
-    assert_eq!(est_pre_save, est_before, "non-pruning dirty must keep store footprint identical");
-    let (save_res, trace_save) =
-        measure_with_peaks(|| save_engine_to_blob(&engine_a, &blobs));
+    assert_eq!(
+        est_pre_save, est_before,
+        "non-pruning dirty must keep store footprint identical"
+    );
+    let (save_res, trace_save) = measure_with_peaks(|| save_engine_to_blob(&engine_a, &blobs));
     save_res.unwrap();
-    assert!(!engine_a.is_snapshot_dirty(), "stream save must clear dirty flag");
+    assert!(
+        !engine_a.is_snapshot_dirty(),
+        "stream save must clear dirty flag"
+    );
 
     let blob_path = tmp
         .path()
@@ -432,36 +445,66 @@ fn m4_million_stream_snapshot_release_benchmark() {
     );
 
     let (save_base, save_peak, save_end, save_ms) = (
-        trace_save.base, trace_save.peak, trace_save.end, trace_save.elapsed,
+        trace_save.base,
+        trace_save.peak,
+        trace_save.end,
+        trace_save.elapsed,
     );
     let (load_base, load_peak, load_end, load_ms) = (
-        trace_load.base, trace_load.peak, trace_load.end, trace_load.elapsed,
+        trace_load.base,
+        trace_load.peak,
+        trace_load.end,
+        trace_load.elapsed,
     );
     println!("=== M4 1,000,000-entry (900k files + 100k dirs) stream snapshot release metrics ===");
     println!("snapshot_version               = 4 (production persist_snapshot_stream)");
-    println!("disk_file_bytes                = {file_bytes} ({:.2} MiB)", file_bytes as f64 / MIB);
+    println!(
+        "disk_file_bytes                = {file_bytes} ({:.2} MiB)",
+        file_bytes as f64 / MIB
+    );
     println!("seed_put_streaming_ms          = {seed_put_ms:.2}");
-    println!("production_persist_save_ms     = {:.2}", save_ms.as_secs_f64() * 1000.0);
-    println!("cold_load_open_read_ms (seed)  = {:.2} -> count={file_before}, dirs={dir_before}", trace_seed.elapsed.as_secs_f64() * 1000.0);
-    println!("cold_load_open_read_ms (final) = {:.2} -> count={loaded_file_count}", load_ms.as_secs_f64() * 1000.0);
-    println!("estimated_bytes before/after   = {est_pre_save} / {est_after} ({:.2} MiB)", est_after as f64 / MIB);
+    println!(
+        "production_persist_save_ms     = {:.2}",
+        save_ms.as_secs_f64() * 1000.0
+    );
+    println!(
+        "cold_load_open_read_ms (seed)  = {:.2} -> count={file_before}, dirs={dir_before}",
+        trace_seed.elapsed.as_secs_f64() * 1000.0
+    );
+    println!(
+        "cold_load_open_read_ms (final) = {:.2} -> count={loaded_file_count}",
+        load_ms.as_secs_f64() * 1000.0
+    );
+    println!(
+        "estimated_bytes before/after   = {est_pre_save} / {est_after} ({:.2} MiB)",
+        est_after as f64 / MIB
+    );
     println!(
         "save mem MiB (WS/Private)      = base {:.2}/{:.2} -> peak {:.2}/{:.2} -> end {:.2}/{:.2}",
-        save_base.0 as f64 / MIB, save_base.1 as f64 / MIB,
-        save_peak.0 as f64 / MIB, save_peak.1 as f64 / MIB,
-        save_end.0 as f64 / MIB, save_end.1 as f64 / MIB,
+        save_base.0 as f64 / MIB,
+        save_base.1 as f64 / MIB,
+        save_peak.0 as f64 / MIB,
+        save_peak.1 as f64 / MIB,
+        save_end.0 as f64 / MIB,
+        save_end.1 as f64 / MIB,
     );
     println!(
         "load mem MiB (WS/Private)      = base {:.2}/{:.2} -> peak {:.2}/{:.2} -> end {:.2}/{:.2}",
-        load_base.0 as f64 / MIB, load_base.1 as f64 / MIB,
-        load_peak.0 as f64 / MIB, load_peak.1 as f64 / MIB,
-        load_end.0 as f64 / MIB, load_end.1 as f64 / MIB,
+        load_base.0 as f64 / MIB,
+        load_base.1 as f64 / MIB,
+        load_peak.0 as f64 / MIB,
+        load_peak.1 as f64 / MIB,
+        load_end.0 as f64 / MIB,
+        load_end.1 as f64 / MIB,
     );
     println!(
         "seed load mem MiB (WS/Private) = base {:.2}/{:.2} -> peak {:.2}/{:.2} -> end {:.2}/{:.2}",
-        trace_seed.base.0 as f64 / MIB, trace_seed.base.1 as f64 / MIB,
-        trace_seed.peak.0 as f64 / MIB, trace_seed.peak.1 as f64 / MIB,
-        trace_seed.end.0 as f64 / MIB, trace_seed.end.1 as f64 / MIB,
+        trace_seed.base.0 as f64 / MIB,
+        trace_seed.base.1 as f64 / MIB,
+        trace_seed.peak.0 as f64 / MIB,
+        trace_seed.peak.1 as f64 / MIB,
+        trace_seed.end.0 as f64 / MIB,
+        trace_seed.end.1 as f64 / MIB,
     );
     // Peak private-bytes growth during cold load must stay well below a 3x copy storm
     // (store steady-state footprint is est_after bytes).

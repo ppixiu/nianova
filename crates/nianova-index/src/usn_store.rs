@@ -2892,9 +2892,15 @@ mod phase_m2_usn_tests {
                 model.retain(|_, v| *v % 3 != mod_v);
             } else {
                 let max_old = model.values().copied().max().unwrap_or(0) as usize + 2;
-                let remap: Vec<u32> = (0..max_old).map(|i| {
-                    if (i * 7) % 5 == 0 { u32::MAX } else { (i * 13 % 50_000) as u32 }
-                }).collect();
+                let remap: Vec<u32> = (0..max_old)
+                    .map(|i| {
+                        if (i * 7) % 5 == 0 {
+                            u32::MAX
+                        } else {
+                            (i * 13 % 50_000) as u32
+                        }
+                    })
+                    .collect();
                 map.remap_values(&remap);
                 let mut new_model = HashMap::new();
                 for (&key, &v) in &model {
@@ -2908,16 +2914,43 @@ mod phase_m2_usn_tests {
 
             // Verify structural counters on every step.
             let non_empty_slots = map.keys.iter().filter(|&&kk| kk != FRN_EMPTY).count();
-            let live_slots = map.keys.iter().filter(|&&kk| kk != FRN_EMPTY && kk != FRN_TOMBSTONE).count();
-            assert_eq!(map.used, non_empty_slots, "used counter mismatch at step {step}");
-            assert_eq!(map.len(), live_slots, "len vs live slots mismatch at step {step}");
-            assert_eq!(map.len(), model.len(), "logical len mismatch at step {step}");
-            assert_eq!(map.entries().count(), model.len(), "iterator count mismatch at step {step}");
-            assert_eq!(map.get(k), model.get(&k).copied(), "spot get mismatch at step {step}");
+            let live_slots = map
+                .keys
+                .iter()
+                .filter(|&&kk| kk != FRN_EMPTY && kk != FRN_TOMBSTONE)
+                .count();
+            assert_eq!(
+                map.used, non_empty_slots,
+                "used counter mismatch at step {step}"
+            );
+            assert_eq!(
+                map.len(),
+                live_slots,
+                "len vs live slots mismatch at step {step}"
+            );
+            assert_eq!(
+                map.len(),
+                model.len(),
+                "logical len mismatch at step {step}"
+            );
+            assert_eq!(
+                map.entries().count(),
+                model.len(),
+                "iterator count mismatch at step {step}"
+            );
+            assert_eq!(
+                map.get(k),
+                model.get(&k).copied(),
+                "spot get mismatch at step {step}"
+            );
 
             if step % 500 == 0 {
                 for (&key, &val) in &model {
-                    assert_eq!(map.get(key), Some(val), "full model mismatch at step {step}");
+                    assert_eq!(
+                        map.get(key),
+                        Some(val),
+                        "full model mismatch at step {step}"
+                    );
                 }
             }
         }
@@ -2938,7 +2971,10 @@ mod phase_m2_usn_tests {
         let mut usn = UsnVolumeIndex::from_snapshot(
             UsnSnapshot::from_entries(
                 r"D:\".into(),
-                UsnJournalCursor { journal_id: 1, next_usn: 100 },
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 100,
+                },
                 vec![
                     mk_entry(10, 5, "node_modules", true, false),
                     mk_entry(11, 10, "tool", true, false),
@@ -2960,7 +2996,11 @@ mod phase_m2_usn_tests {
             (0..store.files().len()).any(|i| {
                 store.is_file_alive(i)
                     && !store.files()[i].is_dir()
-                    && store.materialize_entry(i).path.replace('/', "\\").eq_ignore_ascii_case(expected_suffix)
+                    && store
+                        .materialize_entry(i)
+                        .path
+                        .replace('/', "\\")
+                        .eq_ignore_ascii_case(expected_suffix)
             })
         };
         let check_frn_bijection = |usn: &UsnVolumeIndex, store: &IndexStore| {
@@ -2969,8 +3009,16 @@ mod phase_m2_usn_tests {
                 assert!(store.is_file_alive(si as usize), "dangling store_idx {si}");
             }
             let uniq: std::collections::HashSet<u32> = mapped.iter().copied().collect();
-            assert_eq!(uniq.len(), mapped.len(), "two FRNs mapped to same store slot");
-            assert_eq!(mapped.len(), store.file_count(), "map len vs file_count mismatch");
+            assert_eq!(
+                uniq.len(),
+                mapped.len(),
+                "two FRNs mapped to same store slot"
+            );
+            assert_eq!(
+                mapped.len(),
+                store.file_count(),
+                "map len vs file_count mismatch"
+            );
         };
 
         assert_eq!(store.file_count(), 3);
@@ -2978,8 +3026,16 @@ mod phase_m2_usn_tests {
 
         // 1. Cross-subdir leaf Rename: src/a.rs -> tests/a_moved.rs
         assert!(usn.apply_events(
-            &[UsnRecordEvent::Rename { frn: 100, parent_frn: 13, name: "a_moved.rs".into(), is_dir: false, is_hidden: false, is_system: false }],
-            &matcher, &mut store,
+            &[UsnRecordEvent::Rename {
+                frn: 100,
+                parent_frn: 13,
+                name: "a_moved.rs".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false
+            }],
+            &matcher,
+            &mut store,
         ));
         assert!(has_path(&store, r"D:\node_modules\tool\tests\a_moved.rs"));
         assert!(!has_path(&store, r"D:\node_modules\tool\src\a.rs"));
@@ -2993,24 +3049,55 @@ mod phase_m2_usn_tests {
 
         // 3. Rename leaf from outside volume root into nested root subdir, then back out, then Delete.
         assert!(usn.apply_events(
-            &[UsnRecordEvent::Rename { frn: 103, parent_frn: 12, name: "in_src.txt".into(), is_dir: false, is_hidden: false, is_system: false }],
-            &matcher, &mut store,
+            &[UsnRecordEvent::Rename {
+                frn: 103,
+                parent_frn: 12,
+                name: "in_src.txt".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false
+            }],
+            &matcher,
+            &mut store,
         ));
         assert!(has_path(&store, r"D:\node_modules\tool\src\in_src.txt"));
         assert!(usn.apply_events(
-            &[UsnRecordEvent::Rename { frn: 103, parent_frn: 14, name: "back_out.txt".into(), is_dir: false, is_hidden: false, is_system: false }],
-            &matcher, &mut store,
+            &[UsnRecordEvent::Rename {
+                frn: 103,
+                parent_frn: 14,
+                name: "back_out.txt".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false
+            }],
+            &matcher,
+            &mut store,
         ));
         assert!(!has_path(&store, r"D:\node_modules\tool\src\in_src.txt"));
         assert_eq!(store.file_count(), 2);
 
         // 4. Subdirectory subtree Rename: tests (contains t1.rs and a_moved.rs) -> specs under tool.
         assert!(usn.apply_events(
-            &[UsnRecordEvent::Rename { frn: 13, parent_frn: 11, name: "specs".into(), is_dir: true, is_hidden: false, is_system: false }],
-            &matcher, &mut store,
+            &[UsnRecordEvent::Rename {
+                frn: 13,
+                parent_frn: 11,
+                name: "specs".into(),
+                is_dir: true,
+                is_hidden: false,
+                is_system: false
+            }],
+            &matcher,
+            &mut store,
         ));
-        assert!(has_path(&store, r"D:\node_modules\tool\specs\t1.rs"), "t1.rs lost in subtree rename: file_count={}", store.file_count());
-        assert!(has_path(&store, r"D:\node_modules\tool\specs\a_moved.rs"), "a_moved.rs lost in subtree rename");
+        assert!(
+            has_path(&store, r"D:\node_modules\tool\specs\t1.rs"),
+            "t1.rs lost in subtree rename: file_count={}",
+            store.file_count()
+        );
+        assert!(
+            has_path(&store, r"D:\node_modules\tool\specs\a_moved.rs"),
+            "a_moved.rs lost in subtree rename"
+        );
         assert!(!has_path(&store, r"D:\node_modules\tool\tests\t1.rs"));
         check_frn_bijection(&usn, &store);
 

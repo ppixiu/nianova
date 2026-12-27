@@ -56,7 +56,11 @@ fn m2_1_path_separator_queries_and_generation_cancellation() {
     );
 
     let engine = SearchEngine::new();
-    for q in ["work/docs/report", r"work\docs\report", "work//docs//report"] {
+    for q in [
+        "work/docs/report",
+        r"work\docs\report",
+        "work//docs//report",
+    ] {
         let res = engine.search(
             &store,
             q,
@@ -161,15 +165,26 @@ fn m2_3_nested_root_leaf_ops_under_excluded_ancestor_all_work() {
 
     // Rename leaf into src/ from volume root.
     assert!(usn.apply_events(
-        &[UsnRecordEvent::Create(usn_entry(20, 11, "moved_in.rs", false, false))],
+        &[UsnRecordEvent::Create(usn_entry(
+            20,
+            11,
+            "moved_in.rs",
+            false,
+            false
+        ))],
         &matcher,
         &mut store,
     ));
-    assert!(store.find_file_index(
-        store.dir_id_by_path("d:/node_modules/tool").unwrap(),
-        "moved_in.rs",
-        false
-    ).is_some(), "Create under nested root must index file");
+    assert!(
+        store
+            .find_file_index(
+                store.dir_id_by_path("d:/node_modules/tool").unwrap(),
+                "moved_in.rs",
+                false
+            )
+            .is_some(),
+        "Create under nested root must index file"
+    );
 
     assert!(usn.apply_events(
         &[UsnRecordEvent::Rename {
@@ -185,10 +200,19 @@ fn m2_3_nested_root_leaf_ops_under_excluded_ancestor_all_work() {
     ));
     let src_id = store.dir_id_by_path("d:/node_modules/tool/src").unwrap();
     let renamed_idx = store.find_file_index(src_id, "renamed.rs", false);
-    assert!(renamed_idx.is_some(), "Rename under nested root must move file into src/");
+    assert!(
+        renamed_idx.is_some(),
+        "Rename under nested root must move file into src/"
+    );
 
     assert!(usn.apply_events(
-        &[UsnRecordEvent::BasicInfoChange(usn_entry(20, 12, "renamed.rs", false, true))],
+        &[UsnRecordEvent::BasicInfoChange(usn_entry(
+            20,
+            12,
+            "renamed.rs",
+            false,
+            true
+        ))],
         &matcher,
         &mut store,
     ));
@@ -197,7 +221,13 @@ fn m2_3_nested_root_leaf_ops_under_excluded_ancestor_all_work() {
         "BasicInfoChange hidden=true must hide file from store"
     );
     assert!(usn.apply_events(
-        &[UsnRecordEvent::BasicInfoChange(usn_entry(20, 12, "renamed.rs", false, false))],
+        &[UsnRecordEvent::BasicInfoChange(usn_entry(
+            20,
+            12,
+            "renamed.rs",
+            false,
+            false
+        ))],
         &matcher,
         &mut store,
     ));
@@ -223,10 +253,22 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
         entries.push(usn_entry(100 + i, 5, &format!("dir_{i:03}"), true, false));
     }
     for i in 0..1_000u64 {
-        entries.push(usn_entry(200 + i, 100 + i % 100, &format!("sub_{i}"), true, false));
+        entries.push(usn_entry(
+            200 + i,
+            100 + i % 100,
+            &format!("sub_{i}"),
+            true,
+            false,
+        ));
     }
     for i in 0..98_900u64 {
-        entries.push(usn_entry(1_200 + i, 200 + (i % 1_000), &format!("d_{i}"), true, false));
+        entries.push(usn_entry(
+            1_200 + i,
+            200 + (i % 1_000),
+            &format!("d_{i}"),
+            true,
+            false,
+        ));
     }
     let all_dirs: Vec<u64> = (100..100_100u64).collect();
     assert_eq!(entries.len(), 100_000);
@@ -249,7 +291,11 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
     let root_d = dir_store.insert_dir(NO_PARENT, "D:\\", false, false);
     let mut dir_map = HashMap::new();
     for e in entries.iter().filter(|e| e.is_dir) {
-        let parent = if e.parent_frn == 5 { root_d } else { dir_map[&e.parent_frn] };
+        let parent = if e.parent_frn == 5 {
+            root_d
+        } else {
+            dir_map[&e.parent_frn]
+        };
         let d = dir_store.insert_dir(parent, &e.name, false, false);
         dir_map.insert(e.frn, d);
         dir_store.insert_file_returning_index(
@@ -279,29 +325,52 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
     }
     dir_store.shrink_to_fit();
     let dir_mode_bytes = dir_store.estimated_bytes();
-    eprintln!("[BENCH] dir-mode IndexStore entries={} files={} estimated={:.2} MiB", dir_store.len(), dir_store.file_count(), dir_mode_bytes as f64 / MIB);
+    eprintln!(
+        "[BENCH] dir-mode IndexStore entries={} files={} estimated={:.2} MiB",
+        dir_store.len(),
+        dir_store.file_count(),
+        dir_mode_bytes as f64 / MIB
+    );
     let engine_for_dir = SearchEngine::new();
     let cat_paths_tmp = HashSet::new();
     let gen_tmp = AtomicU64::new(1);
-    let ctx_tmp = std::sync::Arc::new(RankingContext { now_ms: 1_800_000_000_000, usage: Default::default() });
+    let ctx_tmp = std::sync::Arc::new(RankingContext {
+        now_ms: 1_800_000_000_000,
+        usage: Default::default(),
+    });
     let mut dir_empty_times = Vec::new();
     for _ in 0..10 {
         let t = Instant::now();
         let _ = engine_for_dir.search_ranked_page_in_store(
             &dir_store,
-            &RankedPageRequest { query: String::new(), category: FileCategory::All, page_size: 50, context: ctx_tmp.clone(), session_id: 1, cursor: None },
-            &cat_paths_tmp, &gen_tmp, 1,
+            &RankedPageRequest {
+                query: String::new(),
+                category: FileCategory::All,
+                page_size: 50,
+                context: ctx_tmp.clone(),
+                session_id: 1,
+                cursor: None,
+            },
+            &cat_paths_tmp,
+            &gen_tmp,
+            1,
         );
         dir_empty_times.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     dir_empty_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    eprintln!("[BENCH] dir-mode 空输入分页首屏: P95={:.3} ms", dir_empty_times[(dir_empty_times.len() as f64 * 0.95).ceil() as usize - 1]);
+    eprintln!(
+        "[BENCH] dir-mode 空输入分页首屏: P95={:.3} ms",
+        dir_empty_times[(dir_empty_times.len() as f64 * 0.95).ceil() as usize - 1]
+    );
     drop(dir_store);
 
     // 2. USN-mode IndexStore + UsnVolumeIndex combined steady state.
     let snap = UsnSnapshot::from_entries(
         r"D:\".into(),
-        UsnJournalCursor { journal_id: 1, next_usn: 5_000_000 },
+        UsnJournalCursor {
+            journal_id: 1,
+            next_usn: 5_000_000,
+        },
         entries,
     );
     drop(matcher);
@@ -319,11 +388,25 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
     let combined_bytes = usn_store_bytes + usn_index_bytes;
     eprintln!(
         "[BENCH] USN from_snapshot build={:?} file_count={} store.len={} dir_count={} files_slots={} usn_frn_nodes={}",
-        build_elapsed, store.file_count(), store.len(), store.dir_count(), store.files().len(), usn.estimated_bytes()
+        build_elapsed,
+        store.file_count(),
+        store.len(),
+        store.dir_count(),
+        store.files().len(),
+        usn.estimated_bytes()
     );
-    eprintln!("[BENCH] USN-mode IndexStore estimated={:.2} MiB (target <= 55)", usn_store_bytes as f64 / MIB);
-    eprintln!("[BENCH] UsnVolumeIndex estimated={:.2} MiB", usn_index_bytes as f64 / MIB);
-    eprintln!("[BENCH] Combined (USN IndexStore + UsnVolumeIndex)={:.2} MiB (target <= 85)", combined_bytes as f64 / MIB);
+    eprintln!(
+        "[BENCH] USN-mode IndexStore estimated={:.2} MiB (target <= 55)",
+        usn_store_bytes as f64 / MIB
+    );
+    eprintln!(
+        "[BENCH] UsnVolumeIndex estimated={:.2} MiB",
+        usn_index_bytes as f64 / MIB
+    );
+    eprintln!(
+        "[BENCH] Combined (USN IndexStore + UsnVolumeIndex)={:.2} MiB (target <= 85)",
+        combined_bytes as f64 / MIB
+    );
 
     // 3. Query latencies on 1M store.
     let engine = SearchEngine::new();
@@ -343,7 +426,10 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
         times.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p50 = times[times.len() / 2];
         let p95 = times[(times.len() as f64 * 0.95).ceil() as usize - 1];
-        eprintln!("[BENCH] query {label} ({query:?}): P50={p50:.3} ms P95={p95:.3} ms max={:.3} ms", times[times.len() - 1]);
+        eprintln!(
+            "[BENCH] query {label} ({query:?}): P50={p50:.3} ms P95={p95:.3} ms max={:.3} ms",
+            times[times.len() - 1]
+        );
         p95
     };
 
@@ -352,13 +438,25 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
     let p95_ascii = measure("ASCII", "report_0042");
     let p95_path = measure("路径分隔符", "dir_05/sub_");
 
-    let context = std::sync::Arc::new(RankingContext { now_ms: 1_800_000_000_000, usage: Default::default() });
+    let context = std::sync::Arc::new(RankingContext {
+        now_ms: 1_800_000_000_000,
+        usage: Default::default(),
+    });
     let cat_paths = HashSet::new();
     for _ in 0..3 {
         let _ = engine.search_ranked_page_in_store(
             &store,
-            &RankedPageRequest { query: String::new(), category: FileCategory::All, page_size: 50, context: context.clone(), session_id: 1, cursor: None },
-            &cat_paths, &generation, 1,
+            &RankedPageRequest {
+                query: String::new(),
+                category: FileCategory::All,
+                page_size: 50,
+                context: context.clone(),
+                session_id: 1,
+                cursor: None,
+            },
+            &cat_paths,
+            &generation,
+            1,
         );
     }
     let mut empty_times = Vec::with_capacity(40);
@@ -366,15 +464,27 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
         let t = Instant::now();
         let page = engine.search_ranked_page_in_store(
             &store,
-            &RankedPageRequest { query: String::new(), category: FileCategory::All, page_size: 50, context: context.clone(), session_id: 1, cursor: None },
-            &cat_paths, &generation, 1,
+            &RankedPageRequest {
+                query: String::new(),
+                category: FileCategory::All,
+                page_size: 50,
+                context: context.clone(),
+                session_id: 1,
+                cursor: None,
+            },
+            &cat_paths,
+            &generation,
+            1,
         );
         empty_times.push(t.elapsed().as_secs_f64() * 1000.0);
         assert!(page.is_some());
     }
     empty_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let empty_p95 = empty_times[(empty_times.len() as f64 * 0.95).ceil() as usize - 1];
-    eprintln!("[BENCH] 空输入分页首屏: P50={:.3} ms P95={empty_p95:.3} ms", empty_times[empty_times.len() / 2]);
+    eprintln!(
+        "[BENCH] 空输入分页首屏: P50={:.3} ms P95={empty_p95:.3} ms",
+        empty_times[empty_times.len() / 2]
+    );
 
     // 4. prune + rebuild 5 rounds memory growth check on standalone store.
     let tmp_matcher = ExclusionMatcher::compile(&ExclusionConfig {
@@ -386,10 +496,16 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
             source_pack: None,
         }],
         ..ExclusionConfig::default()
-    }).unwrap();
+    })
+    .unwrap();
     // Re-create minimal entries from store file names matching rs for refill.
     let rs_entries: Vec<FileEntry> = (0..store.files().len())
-        .filter(|&i| store.is_file_alive(i) && store.pool_str(store.files()[i].name_off, store.files()[i].name_len).ends_with(".rs"))
+        .filter(|&i| {
+            store.is_file_alive(i)
+                && store
+                    .pool_str(store.files()[i].name_off, store.files()[i].name_len)
+                    .ends_with(".rs")
+        })
         .take(20_000)
         .map(|i| store.materialize_entry(i))
         .collect();
@@ -402,21 +518,58 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
         }
         store.shrink_to_fit();
         round_bytes.push(store.estimated_bytes());
-        eprintln!("[BENCH] prune+rebuild round {} estimated={:.2} MiB", r + 1, round_bytes[r] as f64 / MIB);
+        eprintln!(
+            "[BENCH] prune+rebuild round {} estimated={:.2} MiB",
+            r + 1,
+            round_bytes[r] as f64 / MIB
+        );
     }
     let growth = (round_bytes[4] as f64 - round_bytes[0] as f64) / round_bytes[0] as f64;
-    eprintln!("[BENCH] prune+rebuild 5-round memory growth={:.3}% (target < 5%)", growth * 100.0);
+    eprintln!(
+        "[BENCH] prune+rebuild 5-round memory growth={:.3}% (target < 5%)",
+        growth * 100.0
+    );
 
     let mut failures = Vec::new();
-    if usn_store_bytes as f64 / MIB > 55.0 { failures.push(format!("USN IndexStore {:.2} MiB > 55", usn_store_bytes as f64 / MIB)); }
-    if dir_mode_bytes as f64 / MIB > 70.0 { failures.push(format!("Dir IndexStore {:.2} MiB > 70", dir_mode_bytes as f64 / MIB)); }
-    if combined_bytes as f64 / MIB > 85.0 { failures.push(format!("Combined {:.2} MiB > 85", combined_bytes as f64 / MIB)); }
-    for (label, p95) in [("全拼", p95_full), ("简拼", p95_init), ("ASCII", p95_ascii), ("路径分隔符", p95_path)] {
-        if p95 > 30.0 { failures.push(format!("{label} P95 {p95:.3} ms > 30 ms")); }
+    if usn_store_bytes as f64 / MIB > 55.0 {
+        failures.push(format!(
+            "USN IndexStore {:.2} MiB > 55",
+            usn_store_bytes as f64 / MIB
+        ));
+    }
+    if dir_mode_bytes as f64 / MIB > 70.0 {
+        failures.push(format!(
+            "Dir IndexStore {:.2} MiB > 70",
+            dir_mode_bytes as f64 / MIB
+        ));
+    }
+    if combined_bytes as f64 / MIB > 85.0 {
+        failures.push(format!(
+            "Combined {:.2} MiB > 85",
+            combined_bytes as f64 / MIB
+        ));
+    }
+    for (label, p95) in [
+        ("全拼", p95_full),
+        ("简拼", p95_init),
+        ("ASCII", p95_ascii),
+        ("路径分隔符", p95_path),
+    ] {
+        if p95 > 30.0 {
+            failures.push(format!("{label} P95 {p95:.3} ms > 30 ms"));
+        }
     }
     // D6 (空输入分页首屏 P95) 为既有 browse.rs 全同分瓶颈，按派单结论记录但不作为 M2 阻断项。
-    eprintln!("[BENCH] D6 non-blocking record: USN empty-page P95 {empty_p95:.3} ms vs 20 ms reference");
-    if growth >= 0.05 { failures.push(format!("prune+rebuild growth {:.2}% >= 5%", growth * 100.0)); }
+    eprintln!(
+        "[BENCH] D6 non-blocking record: USN empty-page P95 {empty_p95:.3} ms vs 20 ms reference"
+    );
+    if growth >= 0.05 {
+        failures.push(format!("prune+rebuild growth {:.2}% >= 5%", growth * 100.0));
+    }
 
-    assert!(failures.is_empty(), "1M release benchmark gate failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "1M release benchmark gate failures:\n{}",
+        failures.join("\n")
+    );
 }

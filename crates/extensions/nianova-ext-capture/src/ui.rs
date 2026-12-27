@@ -986,15 +986,17 @@ mod phase_m3_font_guard_tests {
             height: 60,
         };
         let snapshot = ScreenSnapshot::new(
-            vec![ScreenFrame::new(
-                ScreenMonitor {
-                    id: 1,
-                    bounds,
-                    dpi: 96,
-                },
-                [255u8, 255, 255, 255].repeat(200 * 60),
-            )
-            .unwrap()],
+            vec![
+                ScreenFrame::new(
+                    ScreenMonitor {
+                        id: 1,
+                        bounds,
+                        dpi: 96,
+                    },
+                    [255u8, 255, 255, 255].repeat(200 * 60),
+                )
+                .unwrap(),
+            ],
             ScreenPoint { x: 0, y: 0 },
         )
         .unwrap();

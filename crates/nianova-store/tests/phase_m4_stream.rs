@@ -28,15 +28,12 @@ fn write_atomic_stream_round_trip_overwrite_and_no_temp_leftovers() {
 
     // 200 KiB payload crosses the internal 64 KiB BufWriter buffer boundary many times.
     let big = patterned_bytes(200 * 1024 + 37);
-    let written = write_atomic_stream(
-        &target,
-        &mut |w: &mut dyn Write| {
-            for chunk in big.chunks(4093) {
-                w.write_all(chunk).map_err(NianovaError::Io)?;
-            }
-            Ok(true)
-        },
-    )
+    let written = write_atomic_stream(&target, &mut |w: &mut dyn Write| {
+        for chunk in big.chunks(4093) {
+            w.write_all(chunk).map_err(NianovaError::Io)?;
+        }
+        Ok(true)
+    })
     .unwrap();
     assert!(written);
     assert_eq!(fs::read(&target).unwrap(), big);
@@ -67,15 +64,12 @@ fn write_atomic_stream_false_or_err_preserves_old_file_and_cleans_temp() {
     fs::write(&target, &original).unwrap();
 
     // Ok(false): aborts commit, drops buffered + partially written bytes.
-    let ok = write_atomic_stream(
-        &target,
-        &mut |w| {
-            w.write_all(&patterned_bytes(150_000))
-                .map_err(NianovaError::Io)?;
-            w.write_all(b"tail").map_err(NianovaError::Io)?;
-            Ok(false)
-        },
-    )
+    let ok = write_atomic_stream(&target, &mut |w| {
+        w.write_all(&patterned_bytes(150_000))
+            .map_err(NianovaError::Io)?;
+        w.write_all(b"tail").map_err(NianovaError::Io)?;
+        Ok(false)
+    })
     .unwrap();
     assert!(!ok, "Ok(false) from write_fn must propagate as Ok(false)");
     assert_eq!(fs::read(&target).unwrap(), original);
@@ -151,7 +145,14 @@ fn fs_blob_store_put_streaming_open_read_not_found_and_traversal() {
 
     // Traversal / invalid keys rejected before invoking producer closure.
     let blob_dir = tmp.path().join("index");
-    for bad_key in ["..", "../escape.bin", "a/b.bin", "a\\b.bin", "CON", "C:evil"] {
+    for bad_key in [
+        "..",
+        "../escape.bin",
+        "a/b.bin",
+        "a\\b.bin",
+        "CON",
+        "C:evil",
+    ] {
         let called = Cell::new(false);
         let err = store
             .put_streaming(bad_key, &mut |_w| {
@@ -163,7 +164,10 @@ fn fs_blob_store_put_streaming_open_read_not_found_and_traversal() {
             matches!(err, NianovaError::InvalidKey(_)),
             "key {bad_key:?} should yield InvalidKey, got {err:?}"
         );
-        assert!(!called.get(), "closure must not run for invalid key {bad_key:?}");
+        assert!(
+            !called.get(),
+            "closure must not run for invalid key {bad_key:?}"
+        );
         assert!(!tmp.path().join("escape.bin").exists());
 
         let bad_ref = BlobRef {
@@ -171,7 +175,10 @@ fn fs_blob_store_put_streaming_open_read_not_found_and_traversal() {
             namespace: "index".to_string(),
             key: bad_key.to_string(),
         };
-        assert!(store.open_read(&bad_ref).is_err(), "open_read must reject {bad_key:?}");
+        assert!(
+            store.open_read(&bad_ref).is_err(),
+            "open_read must reject {bad_key:?}"
+        );
     }
 
     // Cross-namespace BlobRef rejected with PermissionDenied on open_read.

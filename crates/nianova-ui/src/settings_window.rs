@@ -1003,9 +1003,7 @@ impl Render for SettingsView {
                                 .with_animation(
                                     ("settings-page-enter", self.page_anim_gen),
                                     Animation::new(MOTION_NORMAL).with_easing(ease_out_quint()),
-                                    |el, delta| {
-                                        el.opacity(delta).pt(px((1.0 - delta) * 6.0))
-                                    },
+                                    |el, delta| el.opacity(delta).pt(px((1.0 - delta) * 6.0)),
                                 ),
                         ),
                     ),

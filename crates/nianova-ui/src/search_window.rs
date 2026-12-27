@@ -1065,11 +1065,7 @@ impl SearchView {
         .detach();
     }
 
-    fn note_results_publish_for_motion(
-        &mut self,
-        next_query: &str,
-        next_category: FileCategory,
-    ) {
+    fn note_results_publish_for_motion(&mut self, next_query: &str, next_category: FileCategory) {
         let was_empty = self.results.is_empty();
         let context_changed =
             self.results_query != next_query || self.results_category != next_category;
@@ -1122,7 +1118,8 @@ impl SearchView {
                 if latest_query_gen.load(Ordering::Relaxed) != my_gen {
                     return None;
                 }
-                let context = Arc::new(ranking_context(storage.as_ref(), &index_engine, &mru_cache));
+                let context =
+                    Arc::new(ranking_context(storage.as_ref(), &index_engine, &mru_cache));
                 let (index_items, counts) = if query.trim().is_empty() {
                     let page = index_engine
                         .search_ranked_page(
@@ -1186,9 +1183,7 @@ impl SearchView {
 
             let Some((items, counts, stats)) = bg_task.await else {
                 let _ = weak.update(cx, |this, cx| {
-                    if this.query_gen.requested == my_gen
-                        && this.query_gen.published.is_none()
-                    {
+                    if this.query_gen.requested == my_gen && this.query_gen.published.is_none() {
                         this.show_loading_indicator = false;
                         cx.notify();
                     }
@@ -1296,8 +1291,9 @@ impl SearchView {
             let (result, stats, context) = cx
                 .background_executor()
                 .spawn(async move {
-                    let context = context
-                        .unwrap_or_else(|| Arc::new(ranking_context(storage.as_ref(), &engine, &mru_cache)));
+                    let context = context.unwrap_or_else(|| {
+                        Arc::new(ranking_context(storage.as_ref(), &engine, &mru_cache))
+                    });
                     let result = engine
                         .search_ranked_page(
                             &RankedPageRequest {
@@ -1748,11 +1744,12 @@ impl SearchView {
                 let is_delete = cmd == CMD_FILE_DELETE;
                 let entry_c = entry.clone();
                 let weak_c = weak.clone();
-                let mut popup_item = PopupMenuItem::new(act.label).on_click(move |_, window, cx| {
-                    let _ = weak_c.update(cx, |this, cx| {
-                        this.run_context_action(generation, &cmd, &entry_c, window, cx);
+                let mut popup_item =
+                    PopupMenuItem::new(act.label).on_click(move |_, window, cx| {
+                        let _ = weak_c.update(cx, |this, cx| {
+                            this.run_context_action(generation, &cmd, &entry_c, window, cx);
+                        });
                     });
-                });
                 if is_delete {
                     popup_item = popup_item.danger();
                 }
@@ -1807,9 +1804,7 @@ impl SearchView {
                         sub = sub.item(PopupMenuItem::new(resolved.action.label.clone()).on_click(
                             move |_, window, cx| {
                                 let _ = weak_c.update(cx, |this, cx| {
-                                    this.run_context_action(
-                                        generation, &cmd, &entry_c, window, cx,
-                                    );
+                                    this.run_context_action(generation, &cmd, &entry_c, window, cx);
                                 });
                             },
                         ));
@@ -1829,10 +1824,15 @@ impl SearchView {
             window,
             move |this, _, _: &DismissEvent, window, cx| {
                 // Ignore a stale dismiss arriving after a newer menu has replaced this one.
-                if this.active_context_menu.as_ref().is_some_and(|m| m.generation == menu_gen) {
+                if this
+                    .active_context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.generation == menu_gen)
+                {
                     this.active_context_menu = None;
                     if this.visible && this.rename_target.is_none() {
-                        this.input_state.update(cx, |state, cx| state.focus(window, cx));
+                        this.input_state
+                            .update(cx, |state, cx| state.focus(window, cx));
                     }
                     cx.notify();
                 }
@@ -1849,7 +1849,12 @@ impl SearchView {
         cx.notify();
     }
 
-    fn close_context_menu(&mut self, window: &mut Window, restore_focus: bool, cx: &mut Context<Self>) {
+    fn close_context_menu(
+        &mut self,
+        window: &mut Window,
+        restore_focus: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.active_context_menu.take().is_some() {
             if restore_focus && self.visible && self.rename_target.is_none() {
                 self.input_state
@@ -2331,10 +2336,9 @@ impl Render for SearchView {
                                         item_sizes,
                                         move |this, range, _window, cx| {
                                             if this.mode == SearchMode::Full
-                                                && this.browse.should_prefetch(
-                                                    range.end,
-                                                    this.results.len(),
-                                                )
+                                                && this
+                                                    .browse
+                                                    .should_prefetch(range.end, this.results.len())
                                             {
                                                 let weak = cx.entity().downgrade();
                                                 let session_id = this.browse.session_id;
@@ -2356,9 +2360,7 @@ impl Render for SearchView {
                                             }
                                             let mut rows = Vec::with_capacity(range.len());
                                             for idx in range {
-                                                if let Some(item) =
-                                                    this.results.get(idx).cloned()
-                                                {
+                                                if let Some(item) = this.results.get(idx).cloned() {
                                                     rows.push(this.render_result_row(
                                                         idx,
                                                         item,
@@ -2381,15 +2383,17 @@ impl Render for SearchView {
                                         .flex_col()
                                         .child(list);
                                     if results_anim_gen > 0 {
-                                        el.child(wrapper.with_animation(
-                                            ("search-results-enter", results_anim_gen),
-                                            Animation::new(MOTION_FAST)
-                                                .with_easing(ease_out_quint()),
-                                            |el, delta| {
-                                                el.opacity(0.72 + 0.28 * delta)
-                                                    .pt(px((1.0 - delta) * 4.0))
-                                            },
-                                        ))
+                                        el.child(
+                                            wrapper.with_animation(
+                                                ("search-results-enter", results_anim_gen),
+                                                Animation::new(MOTION_FAST)
+                                                    .with_easing(ease_out_quint()),
+                                                |el, delta| {
+                                                    el.opacity(0.72 + 0.28 * delta)
+                                                        .pt(px((1.0 - delta) * 4.0))
+                                                },
+                                            ),
+                                        )
                                     } else {
                                         el.child(wrapper)
                                     }
@@ -2403,10 +2407,7 @@ impl Render for SearchView {
                     .with_animation(
                         ("search-body-enter", show_anim_gen),
                         Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                        |el, delta| {
-                            el.opacity(0.88 + 0.12 * delta)
-                                .mt(px((1.0 - delta) * 4.0))
-                        },
+                        |el, delta| el.opacity(0.88 + 0.12 * delta).mt(px((1.0 - delta) * 4.0)),
                     ),
             )
             .when(is_full && self.browse.failed, |el| {
@@ -2441,25 +2442,29 @@ impl Render for SearchView {
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation());
                 el.child(
-                    deferred(anchored().child(scroll_blocker.child(
-                        anchored()
-                            .position(pos)
-                            .snap_to_window_with_margin(px(8.0))
-                            .anchor(Anchor::TopLeft)
-                            .child(
-                                div()
-                                    .id(("search-ctx-menu-anim", menu_gen))
-                                    .child(menu)
-                                    .with_animation(
-                                        ("search-ctx-menu-enter", menu_gen),
-                                        Animation::new(MOTION_FAST)
-                                            .with_easing(ease_out_quint()),
-                                        |el, delta| {
-                                            el.opacity(delta).mt(px((1.0 - delta) * 6.0))
-                                        },
+                    deferred(
+                        anchored().child(
+                            scroll_blocker.child(
+                                anchored()
+                                    .position(pos)
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .anchor(Anchor::TopLeft)
+                                    .child(
+                                        div()
+                                            .id(("search-ctx-menu-anim", menu_gen))
+                                            .child(menu)
+                                            .with_animation(
+                                                ("search-ctx-menu-enter", menu_gen),
+                                                Animation::new(MOTION_FAST)
+                                                    .with_easing(ease_out_quint()),
+                                                |el, delta| {
+                                                    el.opacity(delta).mt(px((1.0 - delta) * 6.0))
+                                                },
+                                            ),
                                     ),
                             ),
-                    )))
+                        ),
+                    )
                     .with_priority(gpui_kit::base::POPUP_PRIORITY),
                 )
             })
@@ -3331,9 +3336,7 @@ mod tests {
 
 #[cfg(test)]
 mod phase_m3_search_window_tests {
-    use super::{
-        APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query,
-    };
+    use super::{APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query};
     use std::time::Duration;
 
     #[test]

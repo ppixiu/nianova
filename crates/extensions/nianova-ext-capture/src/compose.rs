@@ -637,15 +637,17 @@ mod phase_m3_font_tests {
         };
         let pixels = [240u8, 240, 240, 255].repeat(320 * 80);
         ScreenSnapshot::new(
-            vec![ScreenFrame::new(
-                ScreenMonitor {
-                    id: 1,
-                    bounds,
-                    dpi: 96,
-                },
-                pixels,
-            )
-            .unwrap()],
+            vec![
+                ScreenFrame::new(
+                    ScreenMonitor {
+                        id: 1,
+                        bounds,
+                        dpi: 96,
+                    },
+                    pixels,
+                )
+                .unwrap(),
+            ],
             ScreenPoint { x: 0, y: 0 },
         )
         .unwrap()
@@ -684,13 +686,19 @@ mod phase_m3_font_tests {
             width: 320,
             height: 80,
         });
-        let plain_png = compose_png(&snapshot, &plain_editor).unwrap().png_bytes.to_vec();
+        let plain_png = compose_png(&snapshot, &plain_editor)
+            .unwrap()
+            .png_bytes
+            .to_vec();
 
         let mut baseline_png: Option<Vec<u8>> = None;
         let mut baseline_layer_rgba: Option<Vec<u8>> = None;
         for round in 0..4 {
             release_font_cache();
-            assert!(!fonts_cache_loaded(), "round {round}: cache must be cleared");
+            assert!(
+                !fonts_cache_loaded(),
+                "round {round}: cache must be cleared"
+            );
 
             let png = compose_png(&snapshot, &editor).unwrap().png_bytes.to_vec();
             assert_ne!(
@@ -707,7 +715,10 @@ mod phase_m3_font_tests {
                 .expect("text annotations produce an annotation layer");
 
             if let Some(ref expected) = baseline_png {
-                assert_eq!(&png, expected, "round {round}: PNG bytes changed after cache release");
+                assert_eq!(
+                    &png, expected,
+                    "round {round}: PNG bytes changed after cache release"
+                );
             } else {
                 baseline_png = Some(png);
             }

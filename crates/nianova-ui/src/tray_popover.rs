@@ -604,21 +604,18 @@ impl Render for TrayPopoverView {
                                         this.close_without_blur(window);
                                         ctrl.open_settings(target_tab, cx);
                                     }));
-                                div().relative().flex_1().child(btn).when(
-                                    has_update,
-                                    |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(8.0))
-                                                .h(px(8.0))
-                                                .rounded_full()
-                                                .bg(danger)
-                                                .absolute()
-                                                .right_2()
-                                                .top_2(),
-                                        )
-                                    },
-                                )
+                                div().relative().flex_1().child(btn).when(has_update, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(danger)
+                                            .absolute()
+                                            .right_2()
+                                            .top_2(),
+                                    )
+                                })
                             })
                             .child(
                                 danger_button("tray-quit-btn", "退出 Nianova", cx)
@@ -635,10 +632,7 @@ impl Render for TrayPopoverView {
                     .with_animation(
                         "tray-popover-enter",
                         Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                        |el, delta| {
-                            el.opacity(0.88 + 0.12 * delta)
-                                .mt(px((1.0 - delta) * 6.0))
-                        },
+                        |el, delta| el.opacity(0.88 + 0.12 * delta).mt(px((1.0 - delta) * 6.0)),
                     ),
             )
     }

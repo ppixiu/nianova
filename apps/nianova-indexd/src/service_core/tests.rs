@@ -1249,14 +1249,20 @@ fn m2_4_set_app_catalog_paths_validation_limits_and_atomicity() {
     let state = Arc::new(IndexdState::new().unwrap());
     let valid_one = vec![r"D:\Apps\Tool.exe".to_owned()];
     assert_eq!(
-        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: valid_one.clone() }),
+        state.handle_request(IndexRequest::SetAppCatalogPaths {
+            paths: valid_one.clone()
+        }),
         IndexResponse::Ack
     );
     let gen_after_valid = state.view_gen.load(Ordering::Acquire);
     assert_eq!(state.app_catalog_paths.read().len(), 1);
 
-    let over_50k: Vec<String> = (0..50_001).map(|i| format!(r"D:\Apps\app_{i}.exe")).collect();
-    let exact_50k: Vec<String> = (0..50_000).map(|i| format!(r"D:\Apps\app_{i}.exe")).collect();
+    let over_50k: Vec<String> = (0..50_001)
+        .map(|i| format!(r"D:\Apps\app_{i}.exe"))
+        .collect();
+    let exact_50k: Vec<String> = (0..50_000)
+        .map(|i| format!(r"D:\Apps\app_{i}.exe"))
+        .collect();
 
     let bad_cases = vec![
         over_50k,
@@ -1277,7 +1283,9 @@ fn m2_4_set_app_catalog_paths_validation_limits_and_atomicity() {
     assert_eq!(state.app_catalog_paths.read().len(), 1);
 
     assert_eq!(
-        state.handle_request(IndexRequest::SetAppCatalogPaths { paths: vec!["a".repeat(32_768)] }),
+        state.handle_request(IndexRequest::SetAppCatalogPaths {
+            paths: vec!["a".repeat(32_768)]
+        }),
         IndexResponse::Ack
     );
     assert_eq!(
@@ -1285,7 +1293,10 @@ fn m2_4_set_app_catalog_paths_validation_limits_and_atomicity() {
         IndexResponse::Ack
     );
     assert_eq!(state.app_catalog_paths.read().len(), 50_000);
-    let _ = SearchContextDto { now_ms: 0, usage: vec![] };
+    let _ = SearchContextDto {
+        now_ms: 0,
+        usage: vec![],
+    };
     state.stop_all();
 }
 
@@ -1295,21 +1306,64 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
     use nianova_ipc::protocol::{RankedPageCursorDto, SearchContextDto};
 
     let state = Arc::new(IndexdState::new().unwrap());
-    let ctx = || SearchContextDto { now_ms: 1_800_000_000_000, usage: vec![] };
+    let ctx = || SearchContextDto {
+        now_ms: 1_800_000_000_000,
+        usage: vec![],
+    };
     {
         let mut store = state.usn_store.write();
         let dir = store.insert_dir(nianova_index::NO_PARENT, r"D:\Apps", false, false);
         let doc_dir = store.insert_dir(nianova_index::NO_PARENT, r"D:\Docs", false, false);
-        store.insert_file(dir, "Tool.exe", "exe", FileCategory::App, 0, 1_700_000_000, false, false);
-        store.insert_file(dir, "Other.exe", "exe", FileCategory::App, 0, 1_700_000_000, false, false);
-        store.insert_file(doc_dir, "SpecialDoc.txt", "txt", FileCategory::Document, 0, 1_700_000_000, false, false);
-        store.insert_file(doc_dir, "SecondDoc.txt", "txt", FileCategory::Document, 0, 1_700_000_000, false, false);
+        store.insert_file(
+            dir,
+            "Tool.exe",
+            "exe",
+            FileCategory::App,
+            0,
+            1_700_000_000,
+            false,
+            false,
+        );
+        store.insert_file(
+            dir,
+            "Other.exe",
+            "exe",
+            FileCategory::App,
+            0,
+            1_700_000_000,
+            false,
+            false,
+        );
+        store.insert_file(
+            doc_dir,
+            "SpecialDoc.txt",
+            "txt",
+            FileCategory::Document,
+            0,
+            1_700_000_000,
+            false,
+            false,
+        );
+        store.insert_file(
+            doc_dir,
+            "SecondDoc.txt",
+            "txt",
+            FileCategory::Document,
+            0,
+            1_700_000_000,
+            false,
+            false,
+        );
         state.store_usn_counts(store.file_count(), store.dir_count());
     }
     {
         let mut layout = state.volumes.write();
-        layout.usn_volumes.insert("D:\\".to_owned(), vec![PathBuf::from(r"D:\")]);
-        layout.statuses.push(VolumeBackendStatusDto::UsnMft { volume: "D:\\".to_owned() });
+        layout
+            .usn_volumes
+            .insert("D:\\".to_owned(), vec![PathBuf::from(r"D:\")]);
+        layout.statuses.push(VolumeBackendStatusDto::UsnMft {
+            volume: "D:\\".to_owned(),
+        });
     }
 
     let catalog = vec![
@@ -1328,8 +1382,15 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
         context: ctx(),
     });
     let (rev_before, ranked_cursor_before, has_r_before_tool) = match &r_before {
-        IndexResponse::RankedPage { hits, has_more, revision, .. } => {
-            let has_tool = hits.iter().any(|h| h.item.title.contains("Tool") || h.item.title.contains("SpecialDoc"));
+        IndexResponse::RankedPage {
+            hits,
+            has_more,
+            revision,
+            ..
+        } => {
+            let has_tool = hits
+                .iter()
+                .any(|h| h.item.title.contains("Tool") || h.item.title.contains("SpecialDoc"));
             let last = hits.last().unwrap();
             let cursor = RankedPageCursorDto {
                 query: String::new(),
@@ -1357,7 +1418,10 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
         }
         other => panic!("unexpected Browse response: {other:?}"),
     };
-    assert!(browse_cursor_before.is_some(), "Browse must produce next cursor before update");
+    assert!(
+        browse_cursor_before.is_some(),
+        "Browse must produce next cursor before update"
+    );
 
     // Valid cursor works before SetAppCatalogPaths.
     let same_cursor_browse = state.handle_request(IndexRequest::Browse {
@@ -1365,14 +1429,20 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
         page_size: 1,
         cursor: browse_cursor_before.clone(),
     });
-    assert!(matches!(same_cursor_browse, IndexResponse::BrowsePage { .. }), "cursor must be valid before update: {same_cursor_browse:?}");
+    assert!(
+        matches!(same_cursor_browse, IndexResponse::BrowsePage { .. }),
+        "cursor must be valid before update: {same_cursor_browse:?}"
+    );
 
     let gen_before = state.view_gen.load(Ordering::Acquire);
     assert_eq!(
         state.handle_request(IndexRequest::SetAppCatalogPaths { paths: catalog }),
         IndexResponse::Ack
     );
-    assert!(state.view_gen.load(Ordering::Acquire) > gen_before, "SetAppCatalogPaths must bump view_gen");
+    assert!(
+        state.view_gen.load(Ordering::Acquire) > gen_before,
+        "SetAppCatalogPaths must bump view_gen"
+    );
 
     // Old cursors now rejected with cursor_invalid.
     match state.handle_request(IndexRequest::Browse {
@@ -1410,29 +1480,61 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
         }) {
             IndexResponse::RankedPage { hits, .. } => {
                 for h in &hits {
-                    let path = h.item.file_entry.as_ref().map(|e| e.path.as_str()).unwrap_or("");
-                    assert!(!path.ends_with("Tool.exe"), "Tool.exe leaked into RankedPage({q})");
-                    assert!(!path.ends_with("SpecialDoc.txt"), "SpecialDoc.txt leaked into RankedPage({q})");
+                    let path = h
+                        .item
+                        .file_entry
+                        .as_ref()
+                        .map(|e| e.path.as_str())
+                        .unwrap_or("");
+                    assert!(
+                        !path.ends_with("Tool.exe"),
+                        "Tool.exe leaked into RankedPage({q})"
+                    );
+                    assert!(
+                        !path.ends_with("SpecialDoc.txt"),
+                        "SpecialDoc.txt leaked into RankedPage({q})"
+                    );
                 }
             }
             other => panic!("unexpected RankedPage({q}): {other:?}"),
         }
     }
 
-    match state.handle_request(IndexRequest::Browse { category: FileCategory::App, page_size: 10, cursor: None }) {
+    match state.handle_request(IndexRequest::Browse {
+        category: FileCategory::App,
+        page_size: 10,
+        cursor: None,
+    }) {
         IndexResponse::BrowsePage { items, .. } => {
-            assert!(items.iter().all(|i| !i.title.contains("Tool.exe")), "Browse App did not dedup Tool.exe: {items:?}");
-            assert!(items.iter().any(|i| i.title.contains("Other.exe")), "Other.exe should remain in Browse App");
+            assert!(
+                items.iter().all(|i| !i.title.contains("Tool.exe")),
+                "Browse App did not dedup Tool.exe: {items:?}"
+            );
+            assert!(
+                items.iter().any(|i| i.title.contains("Other.exe")),
+                "Other.exe should remain in Browse App"
+            );
         }
         other => panic!("unexpected Browse: {other:?}"),
     }
 
     // QuickRecommendations also honors cached app_catalog_paths for files.
-    match state.handle_request(IndexRequest::QuickRecommendations { category: FileCategory::All, context: ctx() }) {
+    match state.handle_request(IndexRequest::QuickRecommendations {
+        category: FileCategory::All,
+        context: ctx(),
+    }) {
         IndexResponse::Recommendations(rows) => {
             for r in &rows {
-                let path = r.item.file_entry.as_ref().map(|e| e.path.as_str()).unwrap_or("");
-                assert!(!path.ends_with("SpecialDoc.txt"), "SpecialDoc.txt leaked into QuickRecommendations");
+                let path = r
+                    .item
+                    .file_entry
+                    .as_ref()
+                    .map(|e| e.path.as_str())
+                    .unwrap_or("");
+                assert!(
+                    !path.ends_with("SpecialDoc.txt"),
+                    "SpecialDoc.txt leaked into QuickRecommendations"
+                );
             }
         }
         other => panic!("unexpected Recommendations: {other:?}"),

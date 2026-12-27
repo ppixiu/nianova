@@ -181,9 +181,14 @@ fn m4_v3_snapshot_invalid_and_preserves_current_store() {
     assert_sentinel_untouched(&store, est);
 
     let engine = FallbackIndexEngine::new(cfg).unwrap();
-    engine.set_apps(vec![make_app(r"D:\Apps\SentinelApp.exe", "SentinelApp.exe")]);
+    engine.set_apps(vec![make_app(
+        r"D:\Apps\SentinelApp.exe",
+        "SentinelApp.exe",
+    )]);
     let est2 = engine.with_store(|s| s.estimated_bytes());
-    let st = engine.load_snapshot_reader(Cursor::new(v3), &[root]).unwrap();
+    let st = engine
+        .load_snapshot_reader(Cursor::new(v3), &[root])
+        .unwrap();
     assert_eq!(st, SnapshotLoadStatus::InvalidOrCorrupt);
     assert!(engine.with_store(|s| s.estimated_bytes() == est2 && s.apps().len() == 1));
     engine.stop();
@@ -311,7 +316,16 @@ fn m4_hostile_header_counts_and_tags_rejected_without_mutation() {
     let cfg = cfg_default();
     let mut st = IndexStore::new();
     let d = st.insert_dir(NO_PARENT, "d", false, false);
-    st.insert_file(d, "f.txt", "txt", FileCategory::Document, 5, 10, false, false);
+    st.insert_file(
+        d,
+        "f.txt",
+        "txt",
+        FileCategory::Document,
+        5,
+        10,
+        false,
+        false,
+    );
     let valid = encode_store_v4(&st, std::slice::from_ref(&root), &cfg, &[]);
     let off = offsets_of(&valid);
 
@@ -464,7 +478,13 @@ fn m4_hostile_sparse_section_rejected_without_mutation() {
     let good = build_raw_v4(&mk(sparse_raw_bytes(&[(0, 12345)]), 1), excl);
     let mut ok_store = IndexStore::new();
     assert!(matches!(
-        read_snapshot_stream(good.as_slice(), &mut ok_store, std::slice::from_ref(&root), &cfg, &[]),
+        read_snapshot_stream(
+            good.as_slice(),
+            &mut ok_store,
+            std::slice::from_ref(&root),
+            &cfg,
+            &[]
+        ),
         SnapshotLoadStatus::Loaded { .. }
     ));
     assert_eq!(ok_store.created_ts(0), Some(12345));
@@ -486,24 +506,21 @@ fn m4_hostile_sparse_section_rejected_without_mutation() {
             "out-of-bounds file_idx == u32::MAX",
             build_raw_v4(&mk(sparse_raw_bytes(&[(u32::MAX, 10)]), 2), excl),
         ),
-        (
-            "sparse record bytes truncated inside budget",
-            {
-                let mut raw = Vec::new();
-                raw.extend_from_slice(&2u32.to_le_bytes());
-                raw.extend_from_slice(&0u32.to_le_bytes());
-                raw.extend_from_slice(&10u64.to_le_bytes());
-                raw.extend_from_slice(&1u32.to_le_bytes());
-                raw.extend_from_slice(&[0u8; 4]);
-                build_raw_v4(
-                    &RawSpec {
-                        sparse_raw: Some(raw),
-                        ..mk(Vec::new(), 2)
-                    },
-                    excl,
-                )
-            },
-        ),
+        ("sparse record bytes truncated inside budget", {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&10u64.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&[0u8; 4]);
+            build_raw_v4(
+                &RawSpec {
+                    sparse_raw: Some(raw),
+                    ..mk(Vec::new(), 2)
+                },
+                excl,
+            )
+        }),
     ];
     for (label, bytes) in &cases {
         expect_invalid_on_sentinel(bytes, &root, &cfg, label);
@@ -524,7 +541,11 @@ fn m4_sparse_duplicate_zero_ts_file_idx_rejected() {
             vec![(0u32, 0u64), (0u32, 99u64)],
             2usize,
         ),
-        ("duplicate idx where both ts=0", vec![(0u32, 0u64), (0u32, 0u64)], 2usize),
+        (
+            "duplicate idx where both ts=0",
+            vec![(0u32, 0u64), (0u32, 0u64)],
+            2usize,
+        ),
         (
             "duplicate idx where middle record has ts=0",
             vec![(0u32, 50u64), (0u32, 0u64), (0u32, 60u64)],
@@ -580,24 +601,27 @@ fn m4_hostile_body_structures_rejected_without_mutation() {
     let excl = exclusion_config_hash(&cfg);
     let roots = normalize_root_set(std::slice::from_ref(&root));
 
-    let mk_meta = |pool: Vec<u8>,
-                   dirs: Vec<(u32, u32, u16, u8)>,
-                   files: Vec<(u32, u32, u16, u8, u8)>| {
-        let metas = files.iter().map(|_| (1u64, 2i64, 3u64)).collect();
-        RawSpec {
-            roots: roots.clone(),
-            has_meta: true,
-            pool,
-            dirs,
-            files,
-            metas,
-            sparse_raw: None,
-        }
-    };
+    let mk_meta =
+        |pool: Vec<u8>, dirs: Vec<(u32, u32, u16, u8)>, files: Vec<(u32, u32, u16, u8, u8)>| {
+            let metas = files.iter().map(|_| (1u64, 2i64, 3u64)).collect();
+            RawSpec {
+                roots: roots.clone(),
+                has_meta: true,
+                pool,
+                dirs,
+                files,
+                metas,
+                sparse_raw: None,
+            }
+        };
     let doc = category_to_u8(FileCategory::Document);
 
     let base_bytes = build_raw_v4(
-        &mk_meta(b"abc.txt".to_vec(), vec![(NO_PARENT, 0, 0, 0)], vec![(0, 0, 3, doc, 0)]),
+        &mk_meta(
+            b"abc.txt".to_vec(),
+            vec![(NO_PARENT, 0, 0, 0)],
+            vec![(0, 0, 3, doc, 0)],
+        ),
         excl,
     );
     let mut trailing = base_bytes.clone();
@@ -621,33 +645,53 @@ fn m4_hostile_body_structures_rejected_without_mutation() {
     expect_invalid_on_sentinel(&two_cycle, &root, &cfg, "2-dir cycle");
 
     let oob_span = build_raw_v4(
-        &mk_meta(b"abc".to_vec(), vec![(NO_PARENT, 0, 0, 0)], vec![(0, 1, 10, doc, 0)]),
+        &mk_meta(
+            b"abc".to_vec(),
+            vec![(NO_PARENT, 0, 0, 0)],
+            vec![(0, 1, 10, doc, 0)],
+        ),
         excl,
     );
     expect_invalid_on_sentinel(&oob_span, &root, &cfg, "span exceeds pool");
 
     let mid_utf8 = build_raw_v4(
-        &mk_meta("你好".as_bytes().to_vec(), vec![(NO_PARENT, 0, 0, 0)], vec![(0, 1, 3, doc, 0)]),
+        &mk_meta(
+            "你好".as_bytes().to_vec(),
+            vec![(NO_PARENT, 0, 0, 0)],
+            vec![(0, 1, 3, doc, 0)],
+        ),
         excl,
     );
     expect_invalid_on_sentinel(&mid_utf8, &root, &cfg, "mid-char UTF-8 span");
 
     let bad_pool = build_raw_v4(
-        &mk_meta(vec![0xFF, 0xFE], vec![(NO_PARENT, 0, 1, 0)], vec![(0, 0, 1, doc, 0)]),
+        &mk_meta(
+            vec![0xFF, 0xFE],
+            vec![(NO_PARENT, 0, 1, 0)],
+            vec![(0, 0, 1, doc, 0)],
+        ),
         excl,
     );
     expect_invalid_on_sentinel(&bad_pool, &root, &cfg, "non-UTF8 pool");
 
     for tag in [10u8, 255u8] {
         let bad_cat = build_raw_v4(
-            &mk_meta(b"abc.txt".to_vec(), vec![(NO_PARENT, 0, 0, 0)], vec![(0, 0, 3, tag, 0)]),
+            &mk_meta(
+                b"abc.txt".to_vec(),
+                vec![(NO_PARENT, 0, 0, 0)],
+                vec![(0, 0, 3, tag, 0)],
+            ),
             excl,
         );
         expect_invalid_on_sentinel(&bad_cat, &root, &cfg, "invalid category tag");
     }
 
     let file_oob_parent = build_raw_v4(
-        &mk_meta(b"abc".to_vec(), vec![(NO_PARENT, 0, 0, 0)], vec![(3, 0, 3, doc, 0)]),
+        &mk_meta(
+            b"abc".to_vec(),
+            vec![(NO_PARENT, 0, 0, 0)],
+            vec![(3, 0, 3, doc, 0)],
+        ),
         excl,
     );
     expect_invalid_on_sentinel(&file_oob_parent, &root, &cfg, "file parent OOB");
@@ -790,8 +834,14 @@ fn build_usn_store_with_tombstones() -> (IndexStore, PathBuf) {
         store.created_ts(find_live_file(&store, "pinyin_jiushou.rs")),
         None
     );
-    assert!(store.files().len() > store.len(), "expected dead file slots before save");
-    assert!(store.dirs().len() > store.dir_count(), "expected dead dir slots before save");
+    assert!(
+        store.files().len() > store.len(),
+        "expected dead file slots before save"
+    );
+    assert!(
+        store.dirs().len() > store.dir_count(),
+        "expected dead dir slots before save"
+    );
     (store, root_path)
 }
 
@@ -805,12 +855,24 @@ fn m4_usn_mode_sparse_created_and_tombstone_compaction_round_trip() {
     let vol = vec!["vol-usn-1".to_string()];
     let bytes = encode_store_v4(&source, std::slice::from_ref(&root), &cfg, &vol);
     let off = offsets_of(&bytes);
-    assert_eq!(bytes[off.has_meta], 0, "USN fixture must encode has_meta == 0");
+    assert_eq!(
+        bytes[off.has_meta], 0,
+        "USN fixture must encode has_meta == 0"
+    );
 
     let mut restored = IndexStore::new();
     restored.replace_apps(vec![make_app(r"D:\Apps\KeptFresh.exe", "KeptFresh.exe")]);
-    let status = read_snapshot_stream(bytes.as_slice(), &mut restored, std::slice::from_ref(&root), &cfg, &vol);
-    assert!(matches!(status, SnapshotLoadStatus::Loaded { .. }), "got {status:?}");
+    let status = read_snapshot_stream(
+        bytes.as_slice(),
+        &mut restored,
+        std::slice::from_ref(&root),
+        &cfg,
+        &vol,
+    );
+    assert!(
+        matches!(status, SnapshotLoadStatus::Loaded { .. }),
+        "got {status:?}"
+    );
 
     assert_eq!(restored.dir_count(), source.dir_count());
     assert_eq!(restored.file_count(), source.file_count());
@@ -846,9 +908,7 @@ fn m4_usn_mode_sparse_created_and_tombstone_compaction_round_trip() {
         .files()
         .iter()
         .find(|f| {
-            f.is_alive()
-                && f.is_dir()
-                && restored.pool_str(f.name_off, f.name_len) == "项目资料"
+            f.is_alive() && f.is_dir() && restored.pool_str(f.name_off, f.name_len) == "项目资料"
         })
         .expect("live Folder FileNode present");
     let folder_dir = restored
@@ -941,10 +1001,16 @@ fn m4_usn_mode_engine_persist_stream_and_load_reader_round_trip() {
 
     let raw_bytes = fs::read(&snap_file).unwrap();
     let off = offsets_of(&raw_bytes);
-    assert_eq!(raw_bytes[off.has_meta], 0, "engine store must remain has_meta == 0");
+    assert_eq!(
+        raw_bytes[off.has_meta], 0,
+        "engine store must remain has_meta == 0"
+    );
 
     let engine_b = FallbackIndexEngine::new(cfg2.clone()).unwrap();
-    engine_b.set_apps(vec![make_app(r"D:\Apps\PreloadedFresh.exe", "PreloadedFresh.exe")]);
+    engine_b.set_apps(vec![make_app(
+        r"D:\Apps\PreloadedFresh.exe",
+        "PreloadedFresh.exe",
+    )]);
     let st = engine_b
         .load_snapshot_reader(BufReader::new(fs::File::open(&snap_file).unwrap()), &[root])
         .unwrap();
@@ -964,7 +1030,9 @@ fn m4_usn_mode_engine_persist_stream_and_load_reader_round_trip() {
 
     let mru = HashMap::new();
     let g2 = engine_b.next_query_gen();
-    let (hits_txt, _) = engine_b.search("归档2025", FileCategory::All, 10, &mru, g2).unwrap();
+    let (hits_txt, _) = engine_b
+        .search("归档2025", FileCategory::All, 10, &mru, g2)
+        .unwrap();
     assert_eq!(hits_txt.len(), 1);
     assert_eq!(hits_txt[0].title, "归档2025.txt");
 
@@ -1040,12 +1108,24 @@ fn m4_meta_mode_large_negative_timestamps_and_tombstone_round_trip() {
     let vol: Vec<String> = Vec::new();
     let bytes = encode_store_v4(&source, std::slice::from_ref(&root), &cfg, &vol);
     let off = offsets_of(&bytes);
-    assert_eq!(bytes[off.has_meta], 1, "meta fixture must encode has_meta == 1");
+    assert_eq!(
+        bytes[off.has_meta], 1,
+        "meta fixture must encode has_meta == 1"
+    );
 
     let mut restored = IndexStore::new();
     restored.replace_apps(vec![make_app(r"D:\Apps\MetaApp.exe", "MetaApp.exe")]);
-    let st = read_snapshot_stream(bytes.as_slice(), &mut restored, std::slice::from_ref(&root), &cfg, &vol);
-    assert!(matches!(st, SnapshotLoadStatus::Loaded { .. }), "got {st:?}");
+    let st = read_snapshot_stream(
+        bytes.as_slice(),
+        &mut restored,
+        std::slice::from_ref(&root),
+        &cfg,
+        &vol,
+    );
+    assert!(
+        matches!(st, SnapshotLoadStatus::Loaded { .. }),
+        "got {st:?}"
+    );
 
     assert_eq!(restored.dir_count(), source.dir_count());
     assert_eq!(restored.file_count(), source.file_count());
@@ -1215,7 +1295,10 @@ fn m4_persist_snapshot_stream_dirty_and_delete_stale_semantics() {
     .unwrap();
     assert_eq!(det_writes.get(), 0, "empty index must not call write");
     assert_eq!(det_deletes.get(), 1, "empty index must call delete_stale");
-    assert!(!det.is_snapshot_dirty(), "empty index ack advances saved_gen");
+    assert!(
+        !det.is_snapshot_dirty(),
+        "empty index ack advances saved_gen"
+    );
     det.stop();
 
     // 5) pending_rescan = true -> delete_stale + advance saved_gen.
@@ -1273,7 +1356,16 @@ fn m4_write_snapshot_stream_respects_128mib_cap() {
     assert_eq!(base_name.len(), 122);
     for i in 0..1_000_000usize {
         let name = format!("{i:07}_{base_name}");
-        store.insert_file_returning_index(d, &name, "txt", FileCategory::Document, 0, 0, false, false);
+        store.insert_file_returning_index(
+            d,
+            &name,
+            "txt",
+            FileCategory::Document,
+            0,
+            0,
+            false,
+            false,
+        );
     }
     let root = PathBuf::from(r"D:\m4_oversize_root");
     let cfg = cfg_default();
@@ -1346,16 +1438,39 @@ fn m4_hybrid_engine_connected_persist_stream_is_noop_and_load_rejected() {
             },
         )
         .unwrap();
-    assert_eq!(write_called.get(), 0, "connected mode must not invoke write");
-    assert_eq!(delete_called.get(), 0, "connected mode must not invoke delete_stale");
+    assert_eq!(
+        write_called.get(),
+        0,
+        "connected mode must not invoke write"
+    );
+    assert_eq!(
+        delete_called.get(),
+        0,
+        "connected mode must not invoke delete_stale"
+    );
 
     let mut st = IndexStore::new();
     let d = st.insert_dir(NO_PARENT, "d", false, false);
-    st.insert_file(d, "x.txt", "txt", FileCategory::Document, 1, 2, false, false);
+    st.insert_file(
+        d,
+        "x.txt",
+        "txt",
+        FileCategory::Document,
+        1,
+        2,
+        false,
+        false,
+    );
     let snap = encode_store_v4(&st, std::slice::from_ref(&root), &cfg, &[]);
-    let lstat = hybrid.load_snapshot_reader(Cursor::new(snap), &[root]).unwrap();
+    let lstat = hybrid
+        .load_snapshot_reader(Cursor::new(snap), &[root])
+        .unwrap();
     assert_eq!(lstat, SnapshotLoadStatus::MismatchedConfig);
-    assert_eq!(hybrid.stats().file_count, 0, "connected load must not populate local store");
+    assert_eq!(
+        hybrid.stats().file_count,
+        0,
+        "connected load must not populate local store"
+    );
 
     hybrid.stop();
     stop.store(true, Ordering::Release);
@@ -1363,7 +1478,10 @@ fn m4_hybrid_engine_connected_persist_stream_is_noop_and_load_rejected() {
     let _ = accept_thread.join();
 }
 
-fn serve_m4_mock_client(mut stream: nianova_platform::PlatformIpcStream, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+fn serve_m4_mock_client(
+    mut stream: nianova_platform::PlatformIpcStream,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use std::io::ErrorKind;
     use std::time::Duration;
 
