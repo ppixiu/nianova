@@ -15,10 +15,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
-    IShellItemImageFactory, IShellLinkW, KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST, SHELLEXECUTEINFOW,
-    SHCreateItemFromParsingName, SHGetIDListFromObject, SHGetKnownFolderItem, SIIGBF,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
-    SLGP_RAWPATH, ShellExecuteExW, ShellLink,
+    IShellItemImageFactory, IShellLinkW, KNOWN_FOLDER_FLAG, SEE_MASK_IDLIST,
+    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderItem,
+    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SLGP_RAWPATH, ShellExecuteExW, ShellLink,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
@@ -84,7 +84,11 @@ fn package_directory(aumid: &str) -> Option<PathBuf> {
             ptr::null_mut(),
         )
     };
-    if status != ERROR_INSUFFICIENT_BUFFER || count == 0 || count > 64 || !(1..=32_768).contains(&len) {
+    if status != ERROR_INSUFFICIENT_BUFFER
+        || count == 0
+        || count > 64
+        || !(1..=32_768).contains(&len)
+    {
         return None;
     }
     let mut names = vec![ptr::null_mut(); count as usize];
@@ -212,7 +216,10 @@ pub(super) fn shortcut_icon_location(path: &Path) -> Option<(PathBuf, i32)> {
         if written == 0 || written > needed {
             return None;
         }
-        let end = expanded.iter().position(|u| *u == 0).unwrap_or(written as usize);
+        let end = expanded
+            .iter()
+            .position(|u| *u == 0)
+            .unwrap_or(written as usize);
         let expanded = PathBuf::from(OsString::from_wide(&expanded[..end]));
         if expanded.as_os_str().is_empty() {
             return None;

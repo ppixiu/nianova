@@ -320,16 +320,16 @@ impl CachingHostThumbnailProvider {
             .or_else(|_| fs::symlink_metadata(path))
             .ok()
             .and_then(|meta| {
-            meta.is_file().then(|| {
-                let modified_ts = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                thumbnail_cache_key(path, meta.len(), modified_ts, size_px)
+                meta.is_file().then(|| {
+                    let modified_ts = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    thumbnail_cache_key(path, meta.len(), modified_ts, size_px)
+                })
             })
-        })
     }
 
     fn cached_png(

@@ -34,21 +34,13 @@ fn should_auto_clear_query_handles_boundaries() {
         false
     ));
     assert!(!should_auto_clear_query(None, Some(0), true));
-    assert!(!should_auto_clear_query(
-        None,
-        Some(60),
-        true
-    ));
+    assert!(!should_auto_clear_query(None, Some(60), true));
     assert!(!should_auto_clear_query(
         Some(Duration::from_secs(3600)),
         None,
         true
     ));
-    assert!(should_auto_clear_query(
-        Some(Duration::ZERO),
-        Some(0),
-        true
-    ));
+    assert!(should_auto_clear_query(Some(Duration::ZERO), Some(0), true));
     assert!(should_auto_clear_query(
         Some(Duration::from_millis(1)),
         Some(0),
@@ -333,22 +325,27 @@ fn shell_app_aumid_from_item_matches_only_shell_launcher_rows() {
         is_hidden: false,
         is_system: false,
     };
-    let make = |id: &str, file_entry: Option<FileEntry>, command_id: Option<&str>| SearchResultItem {
-        id: id.into(),
-        title: String::new(),
-        subtitle: String::new(),
-        kind_label: String::new(),
-        icon_key: None,
-        file_entry,
-        command_id: command_id.map(str::to_owned),
-        payload: None,
-        score: 0,
-        is_top_row: false,
-        source_name: String::new(),
-    };
+    let make =
+        |id: &str, file_entry: Option<FileEntry>, command_id: Option<&str>| SearchResultItem {
+            id: id.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            kind_label: String::new(),
+            icon_key: None,
+            file_entry,
+            command_id: command_id.map(str::to_owned),
+            payload: None,
+            score: 0,
+            is_top_row: false,
+            source_name: String::new(),
+        };
 
     assert_eq!(
-        shell_app_aumid_from_item(&make("shell-app: Microsoft.WindowsCalculator_8wekyb3d8bbwe!App ", None, None)),
+        shell_app_aumid_from_item(&make(
+            "shell-app: Microsoft.WindowsCalculator_8wekyb3d8bbwe!App ",
+            None,
+            None
+        )),
         Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
     );
     assert_eq!(

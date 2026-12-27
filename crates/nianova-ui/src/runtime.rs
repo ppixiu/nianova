@@ -17,8 +17,7 @@ use nianova_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
     CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus, ExtensionManager,
     MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE,
-    MIN_UI_SCALE_PERCENT, RootVolumeBinding,
-    ThemeId,
+    MIN_UI_SCALE_PERCENT, RootVolumeBinding, ThemeId,
 };
 use nianova_ext_sdk::{
     ContextMenuPolicy, FileEntry, HotkeySpec, NianovaError, ScreenMonitor, ScreenRect,

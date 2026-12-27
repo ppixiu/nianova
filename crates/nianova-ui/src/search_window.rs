@@ -142,9 +142,7 @@ pub(crate) fn should_extract_shell_icon(entry: &FileEntry) -> bool {
     )
 }
 
-pub(crate) fn shell_app_aumid_from_item(
-    item: &nianova_ext_sdk::SearchResultItem,
-) -> Option<&str> {
+pub(crate) fn shell_app_aumid_from_item(item: &nianova_ext_sdk::SearchResultItem) -> Option<&str> {
     if item.file_entry.is_some() || item.command_id.is_some() {
         return None;
     }
@@ -682,8 +680,7 @@ impl SearchView {
         self.browse = FullSearchSession::default();
         self.results.clear();
         self.result_item_sizes = Rc::new(Vec::new());
-        self.result_scroll
-            .scroll_to_item(0, ScrollStrategy::Top);
+        self.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.suppress_input_change_search = true;
         self.input_state
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -705,8 +702,8 @@ impl SearchView {
         if let Some(secs) = configured
             && self.has_clearable_search_state()
         {
-            let remaining = Duration::from_secs(u64::from(secs))
-                .saturating_sub(hidden_at.elapsed());
+            let remaining =
+                Duration::from_secs(u64::from(secs)).saturating_sub(hidden_at.elapsed());
             let my_gen = self.auto_clear_gen;
             let win_handle = self.window_handle;
             let weak = cx.entity().downgrade();
@@ -2101,9 +2098,9 @@ impl SearchView {
         let thumbnails = Arc::clone(&self.controller.services().thumbnails);
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            let bg = cx.background_executor().spawn(async move {
-                thumbnails.shell_app_icon_png(&aumid, APP_ICON_SIZE_PX)
-            });
+            let bg = cx
+                .background_executor()
+                .spawn(async move { thumbnails.shell_app_icon_png(&aumid, APP_ICON_SIZE_PX) });
             let loaded = match bg.await {
                 Ok(Some(bytes)) if !bytes.is_empty() => Some(image_source_from_png_bytes(&bytes)),
                 Ok(_) => None,

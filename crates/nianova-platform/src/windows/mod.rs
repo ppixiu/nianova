@@ -1299,8 +1299,8 @@ fn hicon_to_png(hicon: HICON, target_px: u32) -> Result<Option<Vec<u8>>> {
             return Ok(None);
         }
         let final_rgba = if mask_w > target_px || height > target_px {
-            let scale =
-                (f64::from(target_px) / f64::from(mask_w)).min(f64::from(target_px) / f64::from(height));
+            let scale = (f64::from(target_px) / f64::from(mask_w))
+                .min(f64::from(target_px) / f64::from(height));
             let tw = ((f64::from(mask_w) * scale).round() as u32).clamp(1, target_px);
             let th = ((f64::from(height) * scale).round() as u32).clamp(1, target_px);
             image::imageops::thumbnail(&rgba, tw, th)
@@ -2453,10 +2453,7 @@ mod tests {
         assert_eq!(
             rgba,
             vec![
-                0, 0, 0, 0,
-                0, 0, 0, 255,
-                255, 255, 255, 255,
-                255, 255, 255, 255,
+                0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255,
             ]
         );
     }

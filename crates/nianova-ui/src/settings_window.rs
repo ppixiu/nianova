@@ -194,8 +194,7 @@ impl SettingsView {
         let last_auto_clear_secs =
             initial_auto_clear.unwrap_or_else(|| DEFAULT_SEARCH_AUTO_CLEAR_SECS.unwrap_or(60));
         let auto_clear_secs_input = cx.new(|cx| {
-            let mut st =
-                InputState::new(window, cx).placeholder("秒数（0 表示隐藏立即清除）");
+            let mut st = InputState::new(window, cx).placeholder("秒数（0 表示隐藏立即清除）");
             st.set_value(last_auto_clear_secs.to_string(), window, cx);
             st
         });
@@ -1088,71 +1087,56 @@ impl SettingsView {
                 ),
             )
             .child({
-                let mut card = surface_card(cx)
-                    .id("general-auto-clear-card")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(section_header("搜索栏自动清除", cx))
-                                    .child(
-                                        Label::new("搜索窗口隐藏后超过设定时间自动清除已输入文字")
-                                            .id("general-auto-clear-desc")
-                                            .text_xs()
-                                            .text_color(muted),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("settings-auto-clear-switch")
-                                    .checked(auto_clear_secs.is_some())
-                                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                                        if *checked {
-                                            let secs = this.last_auto_clear_secs;
-                                            match this.controller.set_search_auto_clear(
-                                                Some(secs),
-                                                cx,
-                                            ) {
-                                                Ok(()) => {
-                                                    this.auto_clear_secs_input.update(
-                                                        cx,
-                                                        |st, cx| {
-                                                            st.set_value(
-                                                                secs.to_string(),
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    );
-                                                    this.set_feedback(
-                                                        format!("已开启搜索栏自动清除（{secs} 秒）"),
-                                                        false,
-                                                    );
-                                                }
-                                                Err(err) => {
-                                                    this.set_feedback(err.to_string(), true)
-                                                }
+                let mut card = surface_card(cx).id("general-auto-clear-card").child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(section_header("搜索栏自动清除", cx))
+                                .child(
+                                    Label::new("搜索窗口隐藏后超过设定时间自动清除已输入文字")
+                                        .id("general-auto-clear-desc")
+                                        .text_xs()
+                                        .text_color(muted),
+                                ),
+                        )
+                        .child(
+                            Switch::new("settings-auto-clear-switch")
+                                .checked(auto_clear_secs.is_some())
+                                .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                    if *checked {
+                                        let secs = this.last_auto_clear_secs;
+                                        match this.controller.set_search_auto_clear(Some(secs), cx)
+                                        {
+                                            Ok(()) => {
+                                                this.auto_clear_secs_input.update(cx, |st, cx| {
+                                                    st.set_value(secs.to_string(), window, cx)
+                                                });
+                                                this.set_feedback(
+                                                    format!("已开启搜索栏自动清除（{secs} 秒）"),
+                                                    false,
+                                                );
                                             }
-                                        } else {
-                                            match this.controller.set_search_auto_clear(None, cx) {
-                                                Ok(()) => {
-                                                    this.set_feedback("已关闭搜索栏自动清除", false)
-                                                }
-                                                Err(err) => {
-                                                    this.set_feedback(err.to_string(), true)
-                                                }
-                                            }
+                                            Err(err) => this.set_feedback(err.to_string(), true),
                                         }
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                                    } else {
+                                        match this.controller.set_search_auto_clear(None, cx) {
+                                            Ok(()) => {
+                                                this.set_feedback("已关闭搜索栏自动清除", false)
+                                            }
+                                            Err(err) => this.set_feedback(err.to_string(), true),
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
                 if let Some(current_secs) = auto_clear_secs {
                     let presets = [
                         (0u32, "立即"),
@@ -1164,13 +1148,11 @@ impl SettingsView {
                     ];
                     card = card
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .children(presets.into_iter().enumerate().map(
-                                    |(idx, (preset, label))| {
+                            div().flex().flex_wrap().items_center().gap_2().children(
+                                presets
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, (preset, label))| {
                                         let btn = if current_secs == preset {
                                             primary_button(
                                                 ("general-auto-clear-preset", idx),
@@ -1187,20 +1169,13 @@ impl SettingsView {
                                         btn.small().on_click(cx.listener(
                                             move |this, _, window, cx| {
                                                 this.last_auto_clear_secs = preset;
-                                                this.auto_clear_secs_input.update(
-                                                    cx,
-                                                    |st, cx| {
-                                                        st.set_value(
-                                                            preset.to_string(),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                                match this.controller.set_search_auto_clear(
-                                                    Some(preset),
-                                                    cx,
-                                                ) {
+                                                this.auto_clear_secs_input.update(cx, |st, cx| {
+                                                    st.set_value(preset.to_string(), window, cx)
+                                                });
+                                                match this
+                                                    .controller
+                                                    .set_search_auto_clear(Some(preset), cx)
+                                                {
                                                     Ok(()) => this.set_feedback(
                                                         if preset == 0 {
                                                             "已设为隐藏后立即清除".to_owned()
@@ -1218,8 +1193,8 @@ impl SettingsView {
                                                 cx.notify();
                                             },
                                         ))
-                                    },
-                                )),
+                                    }),
+                            ),
                         )
                         .child(
                             div()
@@ -1234,13 +1209,13 @@ impl SettingsView {
                                         .text_color(fg),
                                 )
                                 .child(
-                                    div().w(px(140.0)).child(Input::new(
-                                        &self.auto_clear_secs_input,
-                                    )),
+                                    div()
+                                        .w(px(140.0))
+                                        .child(Input::new(&self.auto_clear_secs_input)),
                                 )
                                 .child(
-                                    tonal_button("general-auto-clear-apply", "应用", cx)
-                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                    tonal_button("general-auto-clear-apply", "应用", cx).on_click(
+                                        cx.listener(|this, _, _window, cx| {
                                             let raw = this
                                                 .auto_clear_secs_input
                                                 .read(cx)
@@ -1249,10 +1224,10 @@ impl SettingsView {
                                             match parse_auto_clear_secs(&raw) {
                                                 Ok(secs) => {
                                                     this.last_auto_clear_secs = secs;
-                                                    match this.controller.set_search_auto_clear(
-                                                        Some(secs),
-                                                        cx,
-                                                    ) {
+                                                    match this
+                                                        .controller
+                                                        .set_search_auto_clear(Some(secs), cx)
+                                                    {
                                                         Ok(()) => this.set_feedback(
                                                             if secs == 0 {
                                                                 "已设为隐藏后立即清除".to_owned()
@@ -1263,14 +1238,16 @@ impl SettingsView {
                                                             },
                                                             false,
                                                         ),
-                                                        Err(err) => this
-                                                            .set_feedback(err.to_string(), true),
+                                                        Err(err) => {
+                                                            this.set_feedback(err.to_string(), true)
+                                                        }
                                                     }
                                                 }
                                                 Err(err) => this.set_feedback(err, true),
                                             }
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         );
                 }
