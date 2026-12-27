@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::{IconName, icon_assets};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     separator::Separator,
@@ -36,11 +36,11 @@ use crate::ui::{CaptureWindows, ExportDestination, ExportResult, dpi_scale, poin
 use crate::{Annotation, CaptureRuntime, Editor, selection_from_drag};
 
 const TILE_EDGE: usize = 2048;
-const TOOLBAR_WIDTH: f32 = 448.0;
-const TOOLBAR_MAIN_HEIGHT: f32 = 40.0;
-const TOOLBAR_CONTEXT_HEIGHT: f32 = 36.0;
-const TOOLBAR_TYPING_HEIGHT: f32 = 44.0;
-const TOOLBAR_FEEDBACK_HEIGHT: f32 = 28.0;
+const TOOLBAR_ICON_BUTTON_SIZE: f32 = 32.0;
+const TOOLBAR_OPTION_BUTTON_SIZE: f32 = 28.0;
+const TOOLBAR_ICON_SIZE: f32 = 18.0;
+const TOOLBAR_GROUP_GAP: f32 = 4.0;
+const TOOLBAR_BAR_GAP: f32 = 6.0;
 const MAX_EDIT_ANNOTATIONS: usize = 256;
 const MAX_BRUSH_POINTS: usize = 8192;
 
@@ -626,6 +626,70 @@ pub(crate) fn compute_toolbar_placement(
     }
 }
 
+fn toolbar_rem_scale(cx: &App) -> f32 {
+    (f32::from(cx.theme().font_size) / 16.0).clamp(0.75, 2.0)
+}
+
+/// Estimates the content-driven toolbar bounds for placement clamping and
+/// overlap checks. The toolbar surface itself shrink-wraps its widest row.
+pub(crate) fn estimate_toolbar_dimensions(
+    tool: Tool,
+    typing: bool,
+    has_feedback: bool,
+    rem_scale: f32,
+) -> (f32, f32) {
+    let icon_btn = TOOLBAR_ICON_BUTTON_SIZE * rem_scale;
+    let dot_btn = TOOLBAR_OPTION_BUTTON_SIZE * rem_scale;
+    let group_gap = TOOLBAR_GROUP_GAP * rem_scale;
+    let bar_gap = TOOLBAR_BAR_GAP * rem_scale;
+    let sep_w = 1.0;
+
+    // 12 icon buttons across 3 groups (5 + 1 + 3 inner gaps), 2 separators,
+    // 4 inter-group gaps and Toolbar horizontal padding (2 * 6*rs).
+    let main_bar_width =
+        12.0 * icon_btn + 9.0 * group_gap + 2.0 * sep_w + 4.0 * bar_gap + 12.0 * rem_scale;
+
+    // Text option buttons: 15px per CJK glyph + 16px padding + 6px metric slack.
+    let text_btn = |chars: f32| (15.0 * chars + 22.0) * rem_scale;
+    let context_bar_width = match tool {
+        Tool::Select => 0.0,
+        Tool::Rect => {
+            (3.0 * text_btn(2.0) + 4.0 * dot_btn + 6.0 * dot_btn + 2.0 * sep_w)
+                + 14.0 * group_gap
+                + 12.0 * rem_scale
+        }
+        Tool::Arrow | Tool::Brush => {
+            (4.0 * dot_btn + 6.0 * dot_btn + sep_w) + 10.0 * group_gap + 12.0 * rem_scale
+        }
+        Tool::Mosaic => 3.0 * text_btn(1.0) + 2.0 * group_gap + 12.0 * rem_scale,
+        Tool::Text => {
+            (3.0 * text_btn(1.0) + text_btn(2.0) + 6.0 * dot_btn + sep_w)
+                + 10.0 * group_gap
+                + 12.0 * rem_scale
+        }
+    };
+
+    // input_row uses min_w(300*rs) plus its own px(8*rs) horizontal padding.
+    let input_row_width = if typing { 316.0 * rem_scale } else { 0.0 };
+    let content_width = main_bar_width.max(context_bar_width).max(input_row_width);
+    let width = content_width + 8.0 * rem_scale + 2.0;
+
+    // Outer vertical padding (2 * 4*rs) + 1px top/bottom borders, main row 40*rs.
+    let mut height = 40.0 * rem_scale + 8.0 * rem_scale + 2.0;
+    if tool != Tool::Select {
+        // context_bar row (28*rs content + 4*rs top padding) + 1px separator.
+        height += 32.0 * rem_scale + 1.0;
+    }
+    if typing {
+        // input_row (32*rs controls + 4*rs top padding).
+        height += 36.0 * rem_scale;
+    }
+    if has_feedback {
+        height += 24.0 * rem_scale;
+    }
+    (width, height)
+}
+
 pub(crate) fn should_show_toolbar(drag_kind: Option<&DragKind>, inside_selection: bool) -> bool {
     match drag_kind {
         None => true,
@@ -1025,24 +1089,18 @@ impl Render for OverlayView {
         let toolbar = editor
             .filter(|_| edit.toolbar_monitor == monitor.id)
             .and_then(|editor| {
-                let toolbar_height = TOOLBAR_MAIN_HEIGHT
-                    + if tool != Tool::Select {
-                        TOOLBAR_CONTEXT_HEIGHT
-                    } else {
-                        0.0
-                    }
-                    + if typing { TOOLBAR_TYPING_HEIGHT } else { 0.0 }
-                    + if edit.feedback.is_some() {
-                        TOOLBAR_FEEDBACK_HEIGHT
-                    } else {
-                        0.0
-                    };
+                let (toolbar_width, toolbar_height) = estimate_toolbar_dimensions(
+                    tool,
+                    typing,
+                    edit.feedback.is_some(),
+                    toolbar_rem_scale(cx),
+                );
                 let selection_logical =
                     logical_bounds(editor.selection(), monitor, point(px(0.0), px(0.0)));
                 let placement = compute_toolbar_placement(
                     selection_logical,
                     viewport,
-                    TOOLBAR_WIDTH,
+                    toolbar_width,
                     toolbar_height,
                 );
                 should_show_toolbar(
@@ -1135,8 +1193,14 @@ fn tool_icon_button(
     selected: bool,
     cx: &App,
 ) -> Button {
+    let rem_scale = toolbar_rem_scale(cx);
+    let button_size = TOOLBAR_ICON_BUTTON_SIZE * rem_scale;
     option_button(id, selected, cx)
-        .icon(capture_icon(icon_name, 15.0))
+        .w(px(button_size))
+        .h(px(button_size))
+        .p_0()
+        // Custom child keeps the exact icon size; Button::icon overrides it by Size.
+        .child(capture_icon(icon_name, TOOLBAR_ICON_SIZE * rem_scale))
         .tooltip(tooltip)
         .accessibility_label(tooltip)
 }
@@ -1144,7 +1208,7 @@ fn tool_icon_button(
 fn option_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
     let tokens = design_tokens(cx);
     let radius = ButtonRounded::Size(px(tokens.button_radius));
-    let button = if selected {
+    if selected {
         let theme = cx.theme();
         let variant = ButtonCustomVariant::new(cx)
             .color(theme.primary)
@@ -1154,8 +1218,7 @@ fn option_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
         Button::new(id).custom(variant).rounded(radius)
     } else {
         Button::new(id).ghost().rounded(radius)
-    };
-    button.small().compact()
+    }
 }
 
 fn swatch_hsla([r, g, b]: [u8; 3]) -> Hsla {
@@ -1219,6 +1282,8 @@ impl OverlayView {
             )
         };
         let mute = state.busy || state.typing;
+        let rem_scale = toolbar_rem_scale(cx);
+        let group_gap = TOOLBAR_GROUP_GAP * rem_scale;
 
         let tool_specs = [
             (Tool::Select, IconName::Crop, "调整选区"),
@@ -1230,7 +1295,8 @@ impl OverlayView {
         ];
         let mut tools_group = ToolbarGroup::new(("capture-tools", monitor.id))
             .label("标注工具")
-            .small();
+            .with_size(Size::Medium)
+            .gap(px(group_gap));
         for (index, (candidate, icon_name, label)) in tool_specs.into_iter().enumerate() {
             let button = tool_icon_button(
                 ("capture-tool", index),
@@ -1248,7 +1314,8 @@ impl OverlayView {
 
         let mut history_group = ToolbarGroup::new(("capture-history", monitor.id))
             .label("历史记录")
-            .small();
+            .with_size(Size::Medium)
+            .gap(px(group_gap));
         let undo_button =
             tool_icon_button("capture-undo", IconName::Undo2, "撤销 (Ctrl+Z)", false, cx)
                 .disabled(mute || !state.undo)
@@ -1268,12 +1335,14 @@ impl OverlayView {
         )
         .disabled(mute)
         .on_click(cx.listener(|this, _, _, cx| this.owner.pin_selection(cx)));
+        let save_btn_size = TOOLBAR_ICON_BUTTON_SIZE * rem_scale;
         let save_button = Button::new("capture-save")
             .primary()
             .rounded(ButtonRounded::Size(px(tokens.button_radius)))
-            .small()
-            .compact()
-            .icon(capture_icon(IconName::Save, 15.0))
+            .w(px(save_btn_size))
+            .h(px(save_btn_size))
+            .p_0()
+            .child(capture_icon(IconName::Save, TOOLBAR_ICON_SIZE * rem_scale))
             .tooltip("保存为 PNG")
             .accessibility_label("保存")
             .disabled(mute)
@@ -1294,19 +1363,35 @@ impl OverlayView {
             );
         let actions_group = ToolbarGroup::new(("capture-actions", monitor.id))
             .label("导出操作")
-            .small()
+            .with_size(Size::Medium)
+            .gap(px(group_gap))
             .content(pin_button)
             .content(save_button)
             .content(copy_button)
             .content(cancel_button);
 
         let main_bar = Toolbar::new(("capture-main-toolbar", monitor.id))
-            .small()
-            .child(tools_group)
-            .content(Separator::vertical().h(px(18.0)))
-            .child(history_group)
-            .content(Separator::vertical().h(px(18.0)))
-            .child(actions_group)
+            .with_size(Size::Medium)
+            .px(px(6.0 * rem_scale))
+            .py(px(4.0 * rem_scale))
+            .gap(px(TOOLBAR_BAR_GAP * rem_scale))
+            .min_h(px(0.0))
+            .justify_center()
+            .content(tools_group)
+            .content(
+                Separator::vertical()
+                    .w(px(1.0))
+                    .h(px(20.0 * rem_scale))
+                    .into_any_element(),
+            )
+            .content(history_group)
+            .content(
+                Separator::vertical()
+                    .w(px(1.0))
+                    .h(px(20.0 * rem_scale))
+                    .into_any_element(),
+            )
+            .content(actions_group)
             .into_any_element();
 
         let context_bar = self.context_bar(state.tool, state.options, mute, cx);
@@ -1314,8 +1399,8 @@ impl OverlayView {
             let confirm = Button::new("capture-confirm-text")
                 .primary()
                 .rounded(ButtonRounded::Size(px(tokens.button_radius)))
-                .small()
-                .compact()
+                .h(px(32.0 * rem_scale))
+                .px(px(12.0 * rem_scale))
                 .label("确定")
                 .tooltip("确认标注文字")
                 .accessibility_label("确认标注文字")
@@ -1326,8 +1411,8 @@ impl OverlayView {
             let cancel_text = Button::new("capture-cancel-text")
                 .ghost()
                 .rounded(ButtonRounded::Size(px(tokens.button_radius)))
-                .small()
-                .compact()
+                .h(px(32.0 * rem_scale))
+                .px(px(12.0 * rem_scale))
                 .label("取消")
                 .tooltip("取消文字输入")
                 .accessibility_label("取消文字输入")
@@ -1335,16 +1420,18 @@ impl OverlayView {
                     this.finish_text(None, window, cx);
                 }));
             div()
+                .w_full()
+                .min_w(px(300.0 * rem_scale))
                 .flex()
-                .gap_1()
+                .gap(px(8.0 * rem_scale))
                 .items_center()
-                .px_2()
-                .pt_1()
+                .px(px(8.0 * rem_scale))
+                .pt(px(4.0 * rem_scale))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.input).small()),
+                        .child(Input::new(&self.input).h(px(32.0 * rem_scale))),
                 )
                 .child(confirm)
                 .child(cancel_text)
@@ -1352,15 +1439,21 @@ impl OverlayView {
         });
         let feedback_row = state.feedback.map(|message| {
             div()
-                .px_2()
-                .pt_1()
+                .w_full()
+                .px(px(8.0 * rem_scale))
+                .pt(px(4.0 * rem_scale))
                 .text_xs()
                 .text_color(muted_fg)
                 .child(message)
                 .into_any_element()
         });
 
-        let hsep = || Separator::horizontal().h(px(1.0)).into_any_element();
+        let hsep = || {
+            Separator::horizontal()
+                .w_full()
+                .h(px(1.0))
+                .into_any_element()
+        };
         let mut children = Vec::new();
         if placement.above_selection {
             if let Some(context_bar) = context_bar {
@@ -1394,11 +1487,12 @@ impl OverlayView {
             .absolute()
             .left(px(placement.x))
             .top(px(placement.y))
-            .w(px(placement.width))
+            .max_w(px(placement.width))
             .flex()
             .flex_col()
-            .px_1()
-            .py_1()
+            .items_center()
+            .px(px(4.0 * rem_scale))
+            .py(px(4.0 * rem_scale))
             .block_mouse_except_scroll()
             .rounded(px(radius))
             .border_1()
@@ -1420,6 +1514,14 @@ impl OverlayView {
         if tool == Tool::Select {
             return None;
         }
+        let rem_scale = toolbar_rem_scale(cx);
+        let option_btn_size = TOOLBAR_OPTION_BUTTON_SIZE * rem_scale;
+        let context_sep = || {
+            Separator::vertical()
+                .w(px(1.0))
+                .h(px(20.0 * rem_scale))
+                .into_any_element()
+        };
         let (primary, border_color, foreground) = {
             let theme = cx.theme();
             (theme.primary, theme.border, theme.foreground)
@@ -1437,6 +1539,9 @@ impl OverlayView {
                     options.rect_fill == fill_mode,
                     cx,
                 )
+                .small()
+                .h(px(option_btn_size))
+                .px(px(8.0 * rem_scale))
                 .label(label)
                 .tooltip(label)
                 .accessibility_label(label)
@@ -1446,14 +1551,14 @@ impl OverlayView {
                 }));
                 items.push(button.into_any_element());
             }
-            items.push(Separator::vertical().h(px(16.0)).into_any_element());
+            items.push(context_sep());
         }
 
         if matches!(tool, Tool::Rect | Tool::Arrow | Tool::Brush) {
             for (index, (label, width)) in STROKE_WIDTH_PRESETS.iter().enumerate() {
                 let width = *width;
                 let selected = options.stroke_width == width;
-                let dot_px = 5.0 + f32::from(width) * 0.8;
+                let dot_px = (6.0 + f32::from(width) * 0.9) * rem_scale;
                 let dot_color = if selected {
                     primary
                 } else {
@@ -1464,6 +1569,9 @@ impl OverlayView {
                 };
                 let tooltip = format!("粗细：{label} ({width}px)");
                 let button = option_button(("capture-stroke", index), selected, cx)
+                    .w(px(option_btn_size))
+                    .h(px(option_btn_size))
+                    .p_0()
                     .tooltip(tooltip.clone())
                     .accessibility_label(tooltip)
                     .disabled(mute)
@@ -1492,6 +1600,9 @@ impl OverlayView {
                     options.mosaic_block == block_size,
                     cx,
                 )
+                .small()
+                .h(px(option_btn_size))
+                .px(px(8.0 * rem_scale))
                 .label(*label)
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip)
@@ -1511,6 +1622,9 @@ impl OverlayView {
                     options.font_size == font_size,
                     cx,
                 )
+                .small()
+                .h(px(option_btn_size))
+                .px(px(8.0 * rem_scale))
                 .label(*label)
                 .tooltip(format!("字号：{label}"))
                 .accessibility_label(format!("字号{label}"))
@@ -1523,7 +1637,7 @@ impl OverlayView {
         }
 
         if matches!(tool, Tool::Rect | Tool::Arrow | Tool::Brush | Tool::Text) {
-            items.push(Separator::vertical().h(px(16.0)).into_any_element());
+            items.push(context_sep());
             for (index, (label, color)) in ANNOTATION_COLORS.iter().enumerate() {
                 let color = *color;
                 let selected = options.color == color;
@@ -1538,15 +1652,19 @@ impl OverlayView {
                         ..border_color
                     }
                 };
+                let swatch_px = 16.0 * rem_scale;
                 let button = option_button(("capture-color", index), selected, cx)
+                    .w(px(option_btn_size))
+                    .h(px(option_btn_size))
+                    .p_0()
                     .tooltip(format!("颜色：{label}"))
                     .accessibility_label(format!("颜色{label}"))
                     .disabled(mute)
                     .child(
                         div()
-                            .w(px(14.0))
-                            .h(px(14.0))
-                            .rounded(px(7.0))
+                            .w(px(swatch_px))
+                            .h(px(swatch_px))
+                            .rounded(px(swatch_px / 2.0))
                             .bg(swatch_hsla(color))
                             .border_1()
                             .border_color(outline),
@@ -1564,9 +1682,9 @@ impl OverlayView {
                 .items_center()
                 .justify_center()
                 .flex_wrap()
-                .gap_1()
-                .px_1()
-                .pt_1()
+                .gap(px(TOOLBAR_GROUP_GAP * rem_scale))
+                .px(px(6.0 * rem_scale))
+                .pt(px(4.0 * rem_scale))
                 .children(items)
                 .into_any_element(),
         )
@@ -1872,7 +1990,8 @@ mod tests {
     use super::{
         CaptureIconAssets, Drag, DragKind, OverlayEdit, RectFill, ScreenPoint, ScreenRect,
         SelectionHandle, SelectionHit, TOOLBAR_ICON_NAMES, Tool, ToolOptions,
-        compute_toolbar_placement, hit_test_selection, should_show_toolbar,
+        compute_toolbar_placement, estimate_toolbar_dimensions, hit_test_selection,
+        should_show_toolbar,
     };
     use crate::DEFAULT_ANNOTATION_COLOR;
 
@@ -2038,6 +2157,156 @@ mod tests {
         let annotate = annotate_drag(Tool::Rect, ToolOptions::default());
         assert!(should_show_toolbar(Some(&annotate), false));
         assert!(!should_show_toolbar(Some(&annotate), true));
+    }
+
+    #[test]
+    fn toolbar_rem_scale_boundaries_clamp_font_ratios() {
+        // `toolbar_rem_scale(cx)` computes `(f32::from(cx.theme().font_size) / 16.0).clamp(0.75, 2.0)`.
+        // Constructing `&App` requires gpui's `test-support` feature (not enabled), so verify the
+        // exact font-ratio-to-scale mapping here and exercise those scales on dimensions below.
+        let rem_scale_for_font_px = |font_px: f32| (font_px / 16.0).clamp(0.75, 2.0);
+        assert!((rem_scale_for_font_px(0.5 * 16.0) - 0.75).abs() < f32::EPSILON);
+        assert!((rem_scale_for_font_px(16.0) - 1.0).abs() < f32::EPSILON);
+        assert!((rem_scale_for_font_px(24.0) - 1.5).abs() < f32::EPSILON);
+        assert!((rem_scale_for_font_px(3.0 * 16.0) - 2.0).abs() < f32::EPSILON);
+
+        // Verify estimate_toolbar_dimensions itself scales predictably at clamp boundaries.
+        let (_, base_h) = estimate_toolbar_dimensions(Tool::Select, false, false, 1.0);
+        let (_, min_h) = estimate_toolbar_dimensions(Tool::Select, false, false, 0.75);
+        assert!(min_h < base_h);
+        assert!((min_h - (48.0 * 0.75 + 2.0)).abs() < 1e-3);
+        assert!((base_h - (48.0 + 2.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn estimate_toolbar_dimensions_covers_all_tools_modes_and_scales() {
+        let tools = [
+            Tool::Select,
+            Tool::Rect,
+            Tool::Arrow,
+            Tool::Brush,
+            Tool::Mosaic,
+            Tool::Text,
+        ];
+        let scales = [0.75_f32, 1.0, 1.5, 2.0];
+
+        for tool in tools {
+            for typing in [false, true] {
+                for has_feedback in [false, true] {
+                    let mut prev_w = 0.0_f32;
+                    let mut prev_h = 0.0_f32;
+                    for scale in scales {
+                        let (w, h) = estimate_toolbar_dimensions(tool, typing, has_feedback, scale);
+                        assert!(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+                        assert!(w > prev_w, "width must grow with rem_scale for {tool:?}");
+                        assert!(h > prev_h, "height must grow with rem_scale for {tool:?}");
+                        prev_w = w;
+                        prev_h = h;
+
+                        // Main toolbar is 12 icon buttons (384*rs) + 9 group gaps (36*rs)
+                        // + 4 bar gaps (24*rs) + 2 separators (2px) + Toolbar px (12*rs).
+                        let main_bar_min_w = 456.0 * scale + 2.0;
+                        assert!(
+                            w >= main_bar_min_w + 8.0 * scale + 2.0 - 1e-3,
+                            "outer estimate width {w} must fit main bar at scale {scale} for {tool:?}"
+                        );
+
+                        let expected_h = 48.0 * scale
+                            + 2.0
+                            + if tool != Tool::Select {
+                                32.0 * scale + 1.0
+                            } else {
+                                0.0
+                            }
+                            + if typing { 36.0 * scale } else { 0.0 }
+                            + if has_feedback { 24.0 * scale } else { 0.0 };
+                        assert!(
+                            (h - expected_h).abs() < 1e-3,
+                            "unexpected height {h} vs {expected_h} for {tool:?}"
+                        );
+                    }
+
+                    // Select without a context bar is never taller than any context-bar mode.
+                    let (_, select_h) =
+                        estimate_toolbar_dimensions(Tool::Select, typing, has_feedback, 1.0);
+                    for other in tools.into_iter().filter(|t| *t != Tool::Select) {
+                        let (_, other_h) =
+                            estimate_toolbar_dimensions(other, typing, has_feedback, 1.0);
+                        assert!(select_h <= other_h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn estimated_toolbar_dimensions_stay_inside_viewport_for_edge_and_narrow_cases() {
+        let tools = [
+            Tool::Select,
+            Tool::Rect,
+            Tool::Arrow,
+            Tool::Brush,
+            Tool::Mosaic,
+            Tool::Text,
+        ];
+        let scales = [0.75_f32, 1.0, 1.5, 2.0];
+        let viewports = [
+            (1920.0, 1080.0),
+            (1024.0, 768.0),
+            (480.0, 640.0),
+            (360.0, 640.0),
+            (240.0, 640.0),
+            (120.0, 320.0),
+        ];
+
+        for (vw, vh) in viewports {
+            let viewport = size(px(vw), px(vh));
+            let selections = [
+                bounds(0.0, 0.0, 40.0, 40.0),
+                bounds(vw - 20.0, 0.0, 20.0, 40.0),
+                bounds(0.0, vh - 20.0, 40.0, 20.0),
+                bounds(vw - 20.0, vh - 20.0, 20.0, 20.0),
+                bounds(vw * 0.5 - 10.0, vh * 0.5 - 10.0, 20.0, 20.0),
+                bounds(-30.0, -20.0, 60.0, 60.0),
+            ];
+            for (tool, typing, has_feedback, scale) in tools
+                .into_iter()
+                .flat_map(|tool| {
+                    [false, true].into_iter().flat_map(move |typing| {
+                        [false, true]
+                            .into_iter()
+                            .map(move |feedback| (tool, typing, feedback))
+                    })
+                })
+                .flat_map(|(tool, typing, feedback)| {
+                    scales
+                        .into_iter()
+                        .map(move |scale| (tool, typing, feedback, scale))
+                })
+            {
+                let (tw, th) = estimate_toolbar_dimensions(tool, typing, has_feedback, scale);
+                for selection in selections {
+                    let placement = compute_toolbar_placement(selection, viewport, tw, th);
+                    assert!(
+                        placement.width <= vw + 1e-3,
+                        "toolbar width {} exceeds viewport {vw}",
+                        placement.width
+                    );
+                    assert!(
+                        placement.x >= -1e-3 && placement.x + placement.width <= vw + 1e-3,
+                        "toolbar x range [{}..{}] escapes viewport width {vw}",
+                        placement.x,
+                        placement.x + placement.width
+                    );
+                    assert!(
+                        placement.y >= -1e-3 && placement.y + placement.height <= vh + 1e-3,
+                        "toolbar y range [{}..{}] escapes viewport height {vh}",
+                        placement.y,
+                        placement.y + placement.height
+                    );
+                }
+            }
+        }
     }
 
     #[test]

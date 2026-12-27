@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::search_session::{
-    FullSearchSession, SearchRow, indexed_rows, provider_row, result_key, selected_row_index,
-    source_changed,
+    FullSearchSession, SearchRow, indexed_rows, provider_row, resolve_selected_row_index,
+    result_key, source_changed,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
@@ -329,6 +329,8 @@ pub struct SearchView {
     query_text: String,
     selected_category: FileCategory,
     results: Vec<SearchRow>,
+    results_query: String,
+    results_category: FileCategory,
     result_row_height: f32,
     result_item_sizes: Rc<Vec<Size<Pixels>>>,
     category_counts: CategoryCounts,
@@ -501,6 +503,8 @@ impl SearchView {
             query_text: String::new(),
             selected_category: FileCategory::All,
             results: Vec::new(),
+            results_query: String::new(),
+            results_category: FileCategory::All,
             result_row_height,
             result_item_sizes: Rc::new(Vec::new()),
             category_counts: CategoryCounts::default(),
@@ -655,6 +659,9 @@ impl SearchView {
         self.trim_app_icon_cache(APP_ICON_CACHE_HIDDEN_LIMIT, cx);
         self.results.clear();
         self.results.shrink_to_fit();
+        self.selected_idx = 0;
+        self.hovered_idx = None;
+        self.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.result_item_sizes = Rc::new(Vec::new());
         self.app_icon_inflight.shrink_to_fit();
         self.anim = None;
@@ -686,6 +693,8 @@ impl SearchView {
         self.rename_target = None;
         self.browse = FullSearchSession::default();
         self.results.clear();
+        self.results_query.clear();
+        self.results_category = FileCategory::All;
         self.result_item_sizes = Rc::new(Vec::new());
         self.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.suppress_input_change_search = true;
@@ -983,6 +992,7 @@ impl SearchView {
 
         let query = self.query_text.clone();
         let category = effective_category(self.mode, self.selected_category);
+        let result_query = query.trim().to_owned();
         let limit = QUICK_RESULT_LIMIT;
         let providers = services.ext_manager.read().search_providers();
         self.preview_active = read_preview_active(&services);
@@ -1076,13 +1086,29 @@ impl SearchView {
                 }
                 this.result_item_sizes =
                     Rc::new(vec![size(px(0.0), px(this.result_row_height)); items.len()]);
-                let selected = this
+                let published_context = (!this.results.is_empty())
+                    .then_some((this.results_query.as_str(), this.results_category));
+                let previous = this
                     .results
                     .get(this.selected_idx)
                     .map(|row| result_key(&row.item));
-                this.selected_idx =
-                    selected_row_index(&items, selected.as_deref(), this.selected_idx);
+                match resolve_selected_row_index(
+                    &items,
+                    previous.as_deref(),
+                    this.selected_idx,
+                    published_context,
+                    &result_query,
+                    category,
+                ) {
+                    Some(index) => this.selected_idx = index,
+                    None => {
+                        this.selected_idx = 0;
+                        this.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                }
                 this.results = items;
+                this.results_query = result_query;
+                this.results_category = category;
                 this.category_counts = counts;
                 this.index_stats = stats;
                 if this.selected_idx >= this.results.len() {
@@ -1130,6 +1156,7 @@ impl SearchView {
         let session_id = self.browse.session_id;
         let category = effective_category(self.mode, self.selected_category);
         let query = self.query_text.trim().to_owned();
+        let result_query = query.clone();
         let context = self.browse.context.clone();
         let storage = services.storage.clone();
         let mru_cache = services.mru_cache.clone();
@@ -1215,13 +1242,29 @@ impl SearchView {
                         }
                         this.browse.context = Some(context);
                         if reset {
+                            let published_context = (!this.results.is_empty())
+                                .then_some((this.results_query.as_str(), this.results_category));
                             let previous = this
                                 .results
                                 .get(this.selected_idx)
                                 .map(|row| result_key(&row.item));
-                            this.selected_idx =
-                                selected_row_index(&items, previous.as_deref(), this.selected_idx);
+                            match resolve_selected_row_index(
+                                &items,
+                                previous.as_deref(),
+                                this.selected_idx,
+                                published_context,
+                                &result_query,
+                                category,
+                            ) {
+                                Some(index) => this.selected_idx = index,
+                                None => {
+                                    this.selected_idx = 0;
+                                    this.result_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                                }
+                            }
                             this.results = items;
+                            this.results_query = result_query;
+                            this.results_category = category;
                             this.category_counts = counts;
                             this.result_item_sizes =
                                 Rc::new(vec![

@@ -1,4 +1,4 @@
-use nianova_ext_sdk::SearchResultItem;
+use nianova_ext_sdk::{FileCategory, SearchResultItem};
 use nianova_index::browse::SearchRevision;
 use nianova_index::ranked_page::RankedPageCursor;
 use nianova_index::ranking::RankingContext;
@@ -118,6 +118,25 @@ pub(crate) fn selected_row_index(
         .unwrap_or_else(|| fallback.min(rows.len().saturating_sub(1)))
 }
 
+/// Returns `Some(index)` to keep the current selection when the incoming rows belong to the
+/// same query/category context as the published non-empty results; otherwise returns `None`
+/// to force selecting the first row and scrolling back to the top.
+pub(crate) fn resolve_selected_row_index(
+    rows: &[SearchRow],
+    previous: Option<&str>,
+    fallback: usize,
+    published_context: Option<(&str, FileCategory)>,
+    next_query: &str,
+    next_category: FileCategory,
+) -> Option<usize> {
+    let (published_query, published_category) = published_context?;
+    if published_query == next_query.trim() && published_category == next_category {
+        Some(selected_row_index(rows, previous, fallback))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn result_key(item: &SearchResultItem) -> String {
     item.file_entry.as_ref().map_or_else(
         || item.id.clone(),
@@ -207,6 +226,198 @@ mod tests {
         let rows = vec![row("third"), row("selected"), row("first")];
         assert_eq!(selected_index(&rows, Some("selected"), 2), 1);
         assert_eq!(selected_index(&rows, Some("gone"), 9), 2);
+    }
+
+    fn search_row(id: &str) -> SearchRow {
+        SearchRow::with_highlights(
+            nianova_ext_sdk::SearchResultItem {
+                id: id.into(),
+                title: id.into(),
+                subtitle: String::new(),
+                kind_label: String::new(),
+                icon_key: None,
+                file_entry: None,
+                command_id: None,
+                payload: None,
+                score: 0,
+                is_top_row: false,
+                source_name: String::new(),
+            },
+            Vec::new(),
+        )
+    }
+
+    fn rows_with_target_at(target: &str, position: usize, len: usize) -> Vec<SearchRow> {
+        assert!(position < len);
+        (0..len)
+            .map(|idx| {
+                if idx == position {
+                    search_row(target)
+                } else {
+                    search_row(&format!("other-{idx}"))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resolve_selection_resets_instead_of_jumping_to_reordered_app() {
+        // Regression: empty query published `app_a` at row 0; typing `"foo"` moved `app_a`
+        // to rank 14/42. Tracking the old key alone jumped selection deep into the list.
+        for position in [14usize, 42usize] {
+            let incoming = rows_with_target_at("app_a", position, 64);
+            // Legacy tracking helper alone would return the deep index.
+            assert_eq!(
+                selected_row_index(&incoming, Some("app_a"), 0),
+                position,
+                "precondition: legacy key tracking would jump to rank {position}"
+            );
+            assert_eq!(
+                resolve_selected_row_index(
+                    &incoming,
+                    Some("app_a"),
+                    0,
+                    Some(("", FileCategory::All)),
+                    "foo",
+                    FileCategory::All,
+                ),
+                None,
+                "query change must reset selection (target at {position}) instead of jumping"
+            );
+        }
+
+        // Clearing a keyword back to empty query must also reset, never reuse fallback.
+        let empty_results = rows_with_target_at("app_a", 0, 30);
+        assert_eq!(
+            resolve_selected_row_index(
+                &empty_results,
+                Some("app_a"),
+                12,
+                Some(("foo", FileCategory::All)),
+                "",
+                FileCategory::All,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_selection_distinguishes_trim_equivalence_from_query_edits() {
+        let rows = rows_with_target_at("target", 5, 20);
+
+        // Leading/trailing whitespace differences are the same normalized query.
+        assert_eq!(
+            resolve_selected_row_index(
+                &rows,
+                Some("target"),
+                5,
+                Some(("foo", FileCategory::All)),
+                " foo ",
+                FileCategory::All,
+            ),
+            Some(5)
+        );
+
+        // Genuine query edits, including shrinking `"fo" -> "f"` or clearing `"fo" -> ""`.
+        for (published, next) in [("f", "fo"), ("fo", "f"), ("fo", ""), ("foo", "foobar")] {
+            assert_eq!(
+                resolve_selected_row_index(
+                    &rows,
+                    Some("target"),
+                    0,
+                    Some((published, FileCategory::All)),
+                    next,
+                    FileCategory::All,
+                ),
+                None,
+                "query edit {published:?} -> {next:?} must reset selection"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_selection_resets_when_category_changes() {
+        let rows = rows_with_target_at("target", 0, 10);
+        for (published_cat, next_cat) in [
+            (FileCategory::All, FileCategory::Document),
+            (FileCategory::Document, FileCategory::All),
+        ] {
+            assert_eq!(
+                resolve_selected_row_index(
+                    &rows,
+                    Some("target"),
+                    0,
+                    Some(("foo", published_cat)),
+                    "foo",
+                    next_cat,
+                ),
+                None,
+                "category change {published_cat:?} -> {next_cat:?} must reset even for identical query"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_selection_ignores_stale_fallback_without_published_context() {
+        let rows = rows_with_target_at("target", 7, 20);
+        assert_eq!(
+            resolve_selected_row_index(&rows, Some("target"), 17, None, "", FileCategory::All,),
+            None,
+            "first load / after hide() must never fall back to stale fallback index"
+        );
+    }
+
+    #[test]
+    fn resolve_selection_tracks_key_or_clamps_fallback_in_same_context() {
+        let rows = rows_with_target_at("target", 7, 20);
+        let ctx = Some(("foo", FileCategory::Document));
+
+        // Background refresh / scan poll / Quick<->Full switch: key moved, follow new index.
+        assert_eq!(
+            resolve_selected_row_index(
+                &rows,
+                Some("target"),
+                0,
+                ctx,
+                "foo",
+                FileCategory::Document,
+            ),
+            Some(7)
+        );
+
+        // Previous item disappeared: clamp fallback to list bounds.
+        assert_eq!(
+            resolve_selected_row_index(
+                &rows,
+                Some("vanished"),
+                3,
+                ctx,
+                " foo ",
+                FileCategory::Document,
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_selected_row_index(
+                &rows,
+                Some("vanished"),
+                50,
+                ctx,
+                "foo",
+                FileCategory::Document,
+            ),
+            Some(19)
+        );
+        assert_eq!(
+            resolve_selected_row_index(&rows, None, 4, ctx, "foo", FileCategory::Document,),
+            Some(4)
+        );
+
+        // Empty incoming list clamps fallback to 0 safely.
+        assert_eq!(
+            resolve_selected_row_index(&[], Some("target"), 8, ctx, "foo", FileCategory::Document,),
+            Some(0)
+        );
     }
 }
 
