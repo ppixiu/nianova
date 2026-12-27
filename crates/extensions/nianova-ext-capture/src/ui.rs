@@ -912,7 +912,7 @@ mod tests {
         edit.set_selection(desktop.frames()[0].monitor().bounds, 1);
         assert!(edit.commit_text(ScreenPoint { x: 7, y: 9 }, "标注 ABC"));
         assert!(
-            matches!(edit.editor().unwrap().annotations(), [crate::Annotation::Text { origin, value }] if *origin == ScreenPoint { x: 7, y: 9 } && value == "标注 ABC")
+            matches!(edit.editor().unwrap().annotations(), [crate::Annotation::Text { origin, value, .. }] if *origin == ScreenPoint { x: 7, y: 9 } && value == "标注 ABC")
         );
     }
 }

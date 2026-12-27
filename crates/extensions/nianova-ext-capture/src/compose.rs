@@ -16,14 +16,11 @@ use tiny_skia::{
     Stroke, Transform,
 };
 
-use crate::editor::{Annotation, Editor, bottom_edge, from_edges, intersection, right_edge};
+use crate::editor::{
+    Annotation, Editor, RectFill, bottom_edge, from_edges, intersection, right_edge,
+};
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
-const STROKE_WIDTH: f32 = 3.0;
-const MOSAIC_BLOCK: i64 = 12;
-const TEXT_SIZE: f32 = 22.0;
-const TEXT_LINE_HEIGHT: f32 = 27.0;
-const ANNOTATION_COLOR: [u8; 3] = [0xe0, 0x65, 0x5f];
 
 /// Screenshot or pinned source image with an sRGB PNG representation.
 #[derive(Clone, Debug)]
@@ -264,18 +261,105 @@ fn render_layer(
 ) -> Result<Option<Layer>> {
     let clip = local_selection(selection);
     match annotation {
-        Annotation::Mosaic { bounds } => mosaic_layer(desktop, selection, *bounds),
-        Annotation::Text { origin, value } => text_layer(clip, *origin, value),
+        Annotation::Mosaic { bounds, block_size } => {
+            mosaic_layer(desktop, selection, *bounds, *block_size)
+        }
+        Annotation::Text {
+            origin,
+            value,
+            color,
+            font_size,
+        } => text_layer(clip, *origin, value, *color, *font_size),
         _ => shape_layer(clip, annotation),
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeFill {
+    None,
+    Translucent,
+    Solid,
+}
+
+pub(crate) fn arrow_head_size(length: f32, stroke_width: f32) -> f32 {
+    (length * 0.42).min((stroke_width * 4.0).max(12.0))
+}
+
 fn shape_layer(clip: ScreenRect, annotation: &Annotation) -> Result<Option<Layer>> {
-    let Some((path, filled)) = annotation_path(annotation) else {
+    let (raw_width, color, mut fill_mode) = match annotation {
+        Annotation::Rect {
+            color,
+            stroke_width,
+            fill,
+            ..
+        } => {
+            let mode = match fill {
+                RectFill::Outline => ShapeFill::None,
+                RectFill::Translucent => ShapeFill::Translucent,
+                RectFill::Solid => ShapeFill::Solid,
+            };
+            (*stroke_width, *color, mode)
+        }
+        Annotation::Arrow {
+            color,
+            stroke_width,
+            ..
+        }
+        | Annotation::Brush {
+            color,
+            stroke_width,
+            ..
+        } => (*stroke_width, *color, ShapeFill::None),
+        _ => return Ok(None),
+    };
+    let stroke_width = f32::from(raw_width.max(1));
+    let path = match annotation {
+        Annotation::Rect { bounds, .. } => {
+            let rect = tiny_skia::Rect::from_xywh(
+                bounds.x as f32,
+                bounds.y as f32,
+                bounds.width as f32,
+                bounds.height as f32,
+            );
+            let Some(rect) = rect else {
+                return Ok(None);
+            };
+            let mut path = PathBuilder::new();
+            path.push_rect(rect);
+            path.finish()
+        }
+        Annotation::Arrow { start, end, .. } => arrow_path(*start, *end, stroke_width),
+        Annotation::Brush { points, .. } => {
+            let Some(first) = points.first() else {
+                return Ok(None);
+            };
+            if points.iter().all(|p| p == first) {
+                fill_mode = ShapeFill::Solid;
+                PathBuilder::from_circle(
+                    first.x as f32,
+                    first.y as f32,
+                    (stroke_width / 2.0).max(1.0),
+                )
+            } else {
+                let mut path = PathBuilder::new();
+                path.move_to(first.x as f32, first.y as f32);
+                for point in &points[1..] {
+                    path.line_to(point.x as f32, point.y as f32);
+                }
+                path.finish()
+            }
+        }
+        _ => None,
+    };
+    let Some(path) = path else {
         return Ok(None);
     };
+    let pad = if fill_mode == ShapeFill::Solid {
+        2.0
+    } else {
+        (stroke_width * 0.5).ceil() + 2.0
+    };
     let edges = path.bounds();
-    let pad = 2.0;
     let Some(bounds) = from_edges(
         ((edges.left() - pad).floor() as i64).max(i64::from(clip.x)),
         ((edges.top() - pad).floor() as i64).max(i64::from(clip.y)),
@@ -286,17 +370,28 @@ fn shape_layer(clip: ScreenRect, annotation: &Annotation) -> Result<Option<Layer
     };
     let mut bitmap = pixmap(bounds.width, bounds.height)?;
     let mut paint = Paint::default();
-    let [r, g, b] = ANNOTATION_COLOR;
-    paint.set_color_rgba8(r, g, b, 255);
+    let [r, g, b] = color;
     let shift = Transform::from_translate(-(bounds.x as f32), -(bounds.y as f32));
-    if filled {
+    if fill_mode != ShapeFill::None {
+        paint.set_color_rgba8(
+            r,
+            g,
+            b,
+            if fill_mode == ShapeFill::Translucent {
+                72
+            } else {
+                255
+            },
+        );
         bitmap.fill_path(&path, &paint, FillRule::Winding, shift, None);
-    } else {
+    }
+    if fill_mode != ShapeFill::Solid {
+        paint.set_color_rgba8(r, g, b, 255);
         bitmap.stroke_path(
             &path,
             &paint,
             &Stroke {
-                width: STROKE_WIDTH,
+                width: stroke_width,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Default::default()
@@ -311,68 +406,46 @@ fn shape_layer(clip: ScreenRect, annotation: &Annotation) -> Result<Option<Layer
     }))
 }
 
-fn annotation_path(annotation: &Annotation) -> Option<(tiny_skia::Path, bool)> {
-    let mut path = PathBuilder::new();
-    match annotation {
-        Annotation::Rect { bounds } => path.push_rect(tiny_skia::Rect::from_xywh(
-            bounds.x as f32,
-            bounds.y as f32,
-            bounds.width as f32,
-            bounds.height as f32,
-        )?),
-        Annotation::Arrow { start, end } => {
-            let (x, y) = (end.x as f32, end.y as f32);
-            let (a, b) = (start.x as f32, start.y as f32);
-            let dx = x - a;
-            let dy = y - b;
-            let length = dx.hypot(dy);
-            if length == 0.0 {
-                return None;
-            }
-            let size = (length * 0.42).min(12.0);
-            let (ux, uy) = (dx / length * size, dy / length * size);
-            path.move_to(a, b);
-            path.line_to(x, y);
-            path.move_to(x - ux - uy * 0.55, y - uy + ux * 0.55);
-            path.line_to(x, y);
-            path.line_to(x - ux + uy * 0.55, y - uy - ux * 0.55);
-        }
-        Annotation::Brush { points } => {
-            let first = points.first()?;
-            if points.iter().all(|p| p == first) {
-                return Some((
-                    PathBuilder::from_circle(first.x as f32, first.y as f32, STROKE_WIDTH / 2.0)?,
-                    true,
-                ));
-            }
-            path.move_to(first.x as f32, first.y as f32);
-            for point in &points[1..] {
-                path.line_to(point.x as f32, point.y as f32);
-            }
-        }
-        _ => return None,
+fn arrow_path(start: ScreenPoint, end: ScreenPoint, stroke_width: f32) -> Option<tiny_skia::Path> {
+    let (x, y) = (end.x as f32, end.y as f32);
+    let (a, b) = (start.x as f32, start.y as f32);
+    let dx = x - a;
+    let dy = y - b;
+    let length = dx.hypot(dy);
+    if length == 0.0 {
+        return None;
     }
-    Some((path.finish()?, false))
+    let size = arrow_head_size(length, stroke_width);
+    let (ux, uy) = (dx / length * size, dy / length * size);
+    let mut path = PathBuilder::new();
+    path.move_to(a, b);
+    path.line_to(x, y);
+    path.move_to(x - ux - uy * 0.55, y - uy + ux * 0.55);
+    path.line_to(x, y);
+    path.line_to(x - ux + uy * 0.55, y - uy - ux * 0.55);
+    path.finish()
 }
 
 fn mosaic_layer(
     desktop: &ScreenSnapshot,
     selection: ScreenRect,
     annotation: ScreenRect,
+    block_size: u16,
 ) -> Result<Option<Layer>> {
     let Some(bounds) = intersection(local_selection(selection), annotation) else {
         return Ok(None);
     };
+    let block_size = i64::from(block_size.clamp(4, 64));
     let mut bitmap = pixmap(bounds.width, bounds.height)?;
-    let top = i64::from(bounds.y).div_euclid(MOSAIC_BLOCK) * MOSAIC_BLOCK;
-    let left = i64::from(bounds.x).div_euclid(MOSAIC_BLOCK) * MOSAIC_BLOCK;
-    for y in (top..bottom_edge(bounds)).step_by(MOSAIC_BLOCK as usize) {
-        for x in (left..right_edge(bounds)).step_by(MOSAIC_BLOCK as usize) {
+    let top = i64::from(bounds.y).div_euclid(block_size) * block_size;
+    let left = i64::from(bounds.x).div_euclid(block_size) * block_size;
+    for y in (top..bottom_edge(bounds)).step_by(block_size as usize) {
+        for x in (left..right_edge(bounds)).step_by(block_size as usize) {
             let block = ScreenRect {
                 x: x as i32,
                 y: y as i32,
-                width: MOSAIC_BLOCK as u32,
-                height: MOSAIC_BLOCK as u32,
+                width: block_size as u32,
+                height: block_size as u32,
             };
             let sample = intersection(local_selection(selection), block)
                 .expect("block intersects selection");
@@ -448,13 +521,21 @@ fn average_frozen(desktop: &ScreenSnapshot, block: ScreenRect) -> Option<Premult
     PremultipliedColorU8::from_rgba(r, g, b, 255)
 }
 
-fn text_layer(clip: ScreenRect, origin: ScreenPoint, value: &str) -> Result<Option<Layer>> {
+fn text_layer(
+    clip: ScreenRect,
+    origin: ScreenPoint,
+    value: &str,
+    color: [u8; 3],
+    font_size: u16,
+) -> Result<Option<Layer>> {
     if value.trim().is_empty()
         || i64::from(origin.x) >= right_edge(clip)
         || i64::from(origin.y) >= bottom_edge(clip)
     {
         return Ok(None);
     }
+    let font_size = f32::from(font_size.clamp(10, 96));
+    let line_height = (font_size * 1.23).round().max(font_size + 2.0);
     // Share one process-wide font database and glyph cache across background worker threads
     // so system fonts are scanned once instead of once per executor thread.
     static FONTS: OnceLock<Mutex<(FontSystem, SwashCache)>> = OnceLock::new();
@@ -462,14 +543,14 @@ fn text_layer(clip: ScreenRect, origin: ScreenPoint, value: &str) -> Result<Opti
         .get_or_init(|| Mutex::new((FontSystem::new(), SwashCache::new())))
         .lock();
     let (fonts, cache) = &mut *guard;
-    let mut buffer = Buffer::new(fonts, Metrics::new(TEXT_SIZE, TEXT_LINE_HEIGHT));
+    let mut buffer = Buffer::new(fonts, Metrics::new(font_size, line_height));
     buffer.set_size(
         Some((right_edge(clip) - i64::from(origin.x)) as f32),
         Some((bottom_edge(clip) - i64::from(origin.y)) as f32),
     );
     buffer.set_text(value, &Attrs::new(), Shaping::Advanced, None);
 
-    let [r, g, b] = ANNOTATION_COLOR;
+    let [r, g, b] = color;
     let color = Color::rgb(r, g, b);
     // Measure actual glyph coverage before allocating a clipped annotation texture.
     let mut measured: Option<(i64, i64, i64, i64)> = None;

@@ -24,7 +24,11 @@ pub mod ui;
 pub use compose::{
     AnnotationLayer, CaptureImage, compose_png, load_image_png, render_annotation_layer,
 };
-pub use editor::{Annotation, Editor, selection_from_drag};
+pub use editor::{
+    ANNOTATION_COLORS, Annotation, DEFAULT_ANNOTATION_COLOR, Editor, MOSAIC_BLOCK_PRESETS,
+    RectFill, STROKE_WIDTH_PRESETS, SelectionHandle, TEXT_SIZE_PRESETS, ToolOptions,
+    move_selection, resize_selection, selection_from_drag,
+};
 
 pub const EXT_CAPTURE_ID: &str = "official.capture";
 pub const CMD_CAPTURE_START: &str = "official.capture.start";

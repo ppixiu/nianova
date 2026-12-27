@@ -128,11 +128,13 @@ fn overlapping_mosaic_resamples_frozen_pixels() {
     let mut editor = Editor::new(rect(20, -10, 24, 24));
     editor.push(Annotation::Mosaic {
         bounds: rect(0, 0, 8, 10),
+        block_size: 12,
     });
     let once = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
     assert_eq!(once.get_pixel(0, 0).0, [60, 60, 60, 255]);
     editor.push(Annotation::Mosaic {
         bounds: rect(0, 0, 8, 10),
+        block_size: 12,
     });
     assert_eq!(
         decode(&compose_png(&snapshot, &editor).unwrap().png_bytes),
@@ -156,6 +158,7 @@ fn mosaic_layers_leave_monitor_gaps_transparent() {
     let selection = rect(-5, 0, 10, 3);
     let mosaic = Annotation::Mosaic {
         bounds: rect(0, 0, 10, 3),
+        block_size: 12,
     };
     let layer = render_annotation_layer(&snapshot, selection, &mosaic)
         .unwrap()
@@ -177,21 +180,31 @@ fn editor_tests_cover_tools_and_stack() {
     let base = [21, 37, 56, 255];
     let snapshot = desktop(vec![solid_frame(1, selection, 96, base)]);
     let mut editor = Editor::new(selection);
+    let defaults = ToolOptions::default();
     assert!(!editor.undo());
     assert!(!editor.redo());
     editor.push(Annotation::Rect {
         bounds: rect(-5, 8, 20, 10),
+        color: defaults.color,
+        stroke_width: defaults.stroke_width,
+        fill: defaults.rect_fill,
     });
     editor.push(Annotation::Arrow {
         start: point(20, 20),
         end: point(45, 20),
+        color: defaults.color,
+        stroke_width: defaults.stroke_width,
     });
     editor.push(Annotation::Brush {
         points: vec![point(2, 32), point(15, 32)],
+        color: defaults.color,
+        stroke_width: defaults.stroke_width,
     });
     editor.push(Annotation::Text {
         origin: point(49, 12),
         value: "Aa".into(),
+        color: defaults.color,
+        font_size: defaults.font_size,
     });
     assert_eq!(editor.annotations().len(), 4);
     let rgba = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
@@ -206,6 +219,8 @@ fn editor_tests_cover_tools_and_stack() {
     assert!(editor.undo());
     editor.push(Annotation::Brush {
         points: vec![point(48, 35)],
+        color: defaults.color,
+        stroke_width: defaults.stroke_width,
     });
     assert!(!editor.redo());
     assert_eq!(editor.selection(), selection);
@@ -555,4 +570,625 @@ fn conflicting_alt_p_rolls_back_first_hotkey_and_other_contributions() {
         manager.execute_command(CMD_CAPTURE_START, None),
         Err(NianovaError::NotFound(_))
     ));
+}
+
+fn channel_close(actual: u8, expected: u8) -> bool {
+    actual.abs_diff(expected) <= 2
+}
+
+#[test]
+fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
+    let defaults = ToolOptions::default();
+    assert_eq!(defaults.color, DEFAULT_ANNOTATION_COLOR);
+    assert_eq!(defaults.stroke_width, 3);
+    assert_eq!(defaults.rect_fill, RectFill::Outline);
+    assert_eq!(defaults.mosaic_block, 12);
+    assert_eq!(defaults.font_size, 22);
+    assert_eq!(STROKE_WIDTH_PRESETS.map(|(_, width)| width), [2, 3, 6, 10]);
+    assert_eq!(MOSAIC_BLOCK_PRESETS.map(|(_, block)| block), [8, 12, 20]);
+    assert_eq!(TEXT_SIZE_PRESETS.map(|(_, size)| size), [16, 22, 30, 40]);
+    assert_eq!(ANNOTATION_COLORS[0].1, DEFAULT_ANNOTATION_COLOR);
+
+    // 10px stroke centered on the selection edges must paint up to its inner half-width
+    // without being clipped away by the annotation layer bounds.
+    let base = [12, 34, 56, 255];
+    let edge_snapshot = desktop(vec![solid_frame(1, rect(0, 0, 100, 80), 96, base)]);
+    let stroke_color = [230, 40, 70];
+    let mut edge_editor = Editor::new(rect(0, 0, 100, 80));
+    edge_editor.push(Annotation::Brush {
+        points: vec![point(20, 0), point(80, 0)],
+        color: stroke_color,
+        stroke_width: 10,
+    });
+    edge_editor.push(Annotation::Brush {
+        points: vec![point(0, 20), point(0, 60)],
+        color: stroke_color,
+        stroke_width: 10,
+    });
+    edge_editor.push(Annotation::Brush {
+        points: vec![point(100, 20), point(100, 60)],
+        color: stroke_color,
+        stroke_width: 10,
+    });
+    edge_editor.push(Annotation::Brush {
+        points: vec![point(20, 80), point(80, 80)],
+        color: stroke_color,
+        stroke_width: 10,
+    });
+    let edge_png = decode(&compose_png(&edge_snapshot, &edge_editor).unwrap().png_bytes);
+    for pos in [
+        (50, 0),
+        (50, 4),
+        (0, 40),
+        (4, 40),
+        (99, 40),
+        (96, 40),
+        (50, 79),
+        (50, 76),
+    ] {
+        assert_eq!(edge_png.get_pixel(pos.0, pos.1).0, [230, 40, 70, 255]);
+    }
+    for pos in [(50, 6), (6, 40), (93, 40), (50, 73), (80, 20)] {
+        assert_eq!(edge_png.get_pixel(pos.0, pos.1).0, base);
+    }
+
+    // Rect fill modes on a contrasting opaque background. Stroke is centered on the
+    // path outline, so a 4px stroke on x=10 covers physical pixels [8, 12).
+    let fill_base = [100, 50, 200, 255];
+    let fill_color = [200, 40, 20];
+    let fill_snapshot = desktop(vec![solid_frame(1, rect(0, 0, 100, 80), 96, fill_base)]);
+    let rect_bounds = rect(10, 10, 50, 40);
+    let mut outline_editor = Editor::new(rect(0, 0, 100, 80));
+    outline_editor.push(Annotation::Rect {
+        bounds: rect_bounds,
+        color: fill_color,
+        stroke_width: 4,
+        fill: RectFill::Outline,
+    });
+    let outline_png = decode(
+        &compose_png(&fill_snapshot, &outline_editor)
+            .unwrap()
+            .png_bytes,
+    );
+    assert_eq!(outline_png.get_pixel(8, 30).0, [200, 40, 20, 255]);
+    assert_eq!(outline_png.get_pixel(10, 30).0, [200, 40, 20, 255]);
+    assert_eq!(outline_png.get_pixel(11, 30).0, [200, 40, 20, 255]);
+    assert_eq!(outline_png.get_pixel(7, 30).0, fill_base);
+    assert_eq!(outline_png.get_pixel(35, 30).0, fill_base);
+
+    let mut translucent_editor = Editor::new(rect(0, 0, 100, 80));
+    translucent_editor.push(Annotation::Rect {
+        bounds: rect_bounds,
+        color: fill_color,
+        stroke_width: 4,
+        fill: RectFill::Translucent,
+    });
+    let translucent_png = decode(
+        &compose_png(&fill_snapshot, &translucent_editor)
+            .unwrap()
+            .png_bytes,
+    );
+    assert_eq!(translucent_png.get_pixel(10, 30).0, [200, 40, 20, 255]);
+    assert_eq!(translucent_png.get_pixel(11, 30).0, [200, 40, 20, 255]);
+    let interior = translucent_png.get_pixel(35, 30).0;
+    let expected = [
+        ((200_u32 * 72 + 100 * 183 + 127) / 255) as u8,
+        ((40_u32 * 72 + 50 * 183 + 127) / 255) as u8,
+        ((20_u32 * 72 + 200 * 183 + 127) / 255) as u8,
+        255,
+    ];
+    for index in 0..3 {
+        assert!(
+            channel_close(interior[index], expected[index]),
+            "translucent pixel {interior:?} expected alpha-72 blend near {expected:?}"
+        );
+    }
+    assert_eq!(interior[3], 255);
+    assert_ne!(interior, fill_base);
+    assert_ne!(interior, [200, 40, 20, 255]);
+
+    let mut solid_editor = Editor::new(rect(0, 0, 100, 80));
+    solid_editor.push(Annotation::Rect {
+        bounds: rect_bounds,
+        color: fill_color,
+        stroke_width: 4,
+        fill: RectFill::Solid,
+    });
+    let solid_png = decode(
+        &compose_png(&fill_snapshot, &solid_editor)
+            .unwrap()
+            .png_bytes,
+    );
+    assert_eq!(solid_png.get_pixel(35, 30).0, [200, 40, 20, 255]);
+    assert_eq!(solid_png.get_pixel(11, 11).0, [200, 40, 20, 255]);
+    assert_eq!(solid_png.get_pixel(5, 5).0, fill_base);
+
+    // Mosaic granularity 8/12/20: uniform blocks, distinct granularity, frozen sampling,
+    // overlap without double-blurring, and transparent monitor gaps.
+    let mut pattern = Vec::new();
+    let mut grays = Vec::with_capacity(120 * 120);
+    for y in 0..120_u32 {
+        for x in 0..120_u32 {
+            let gray = (x.wrapping_mul(73) ^ y.wrapping_mul(151)).wrapping_add(41) % 251;
+            grays.push(gray);
+            pattern.extend_from_slice(&[gray as u8, gray as u8, gray as u8, 255]);
+        }
+    }
+    let mosaic_snapshot = desktop(vec![frame(1, rect(0, 0, 120, 120), 96, pattern)]);
+    let mosaic_selection = rect(0, 0, 120, 120);
+    let mut layers = Vec::new();
+    for block_size in [8_u16, 12, 20] {
+        let layer = render_annotation_layer(
+            &mosaic_snapshot,
+            mosaic_selection,
+            &Annotation::Mosaic {
+                bounds: mosaic_selection,
+                block_size,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(layer.bounds, rect(0, 0, 120, 120));
+        let block = u32::from(block_size);
+        let mut block_colors = BTreeSet::new();
+        let mut mosaic_changed_pixels = 0_usize;
+        for ty in (0..120_u32).step_by(block as usize) {
+            for tx in (0..120_u32).step_by(block as usize) {
+                let mut sum = 0_u32;
+                let mut count = 0_u32;
+                let mut source_min = 255_u32;
+                let mut source_max = 0_u32;
+                for y in ty..ty + block {
+                    for x in tx..tx + block {
+                        let gray = grays[(y * 120 + x) as usize];
+                        sum += gray;
+                        count += 1;
+                        source_min = source_min.min(gray);
+                        source_max = source_max.max(gray);
+                    }
+                }
+                assert!(
+                    source_max > source_min,
+                    "test pattern block ({tx},{ty}) unexpectedly lacks variance"
+                );
+                let avg = ((sum + count / 2) / count) as u8;
+                for y in ty..ty + block {
+                    for x in tx..tx + block {
+                        let index = (y * 120 + x) as usize;
+                        let offset = index * 4;
+                        assert_eq!(
+                            &layer.rgba[offset..offset + 4],
+                            &[avg, avg, avg, 255],
+                            "block ({tx},{ty}) size {block} must average frozen source pixels"
+                        );
+                        if u32::from(layer.rgba[offset]) != grays[index] {
+                            mosaic_changed_pixels += 1;
+                        }
+                    }
+                }
+                block_colors.insert(avg);
+            }
+        }
+        assert!(block_colors.len() > 1);
+        assert!(mosaic_changed_pixels > 0);
+        layers.push(layer.rgba);
+    }
+    assert_ne!(layers[0], layers[1]);
+    assert_ne!(layers[1], layers[2]);
+    assert_ne!(layers[0], layers[2]);
+
+    let base_mosaic = Annotation::Mosaic {
+        bounds: rect(0, 0, 120, 120),
+        block_size: 20,
+    };
+    let top_mosaic = Annotation::Mosaic {
+        bounds: rect(40, 40, 64, 64),
+        block_size: 8,
+    };
+    let base_only = render_annotation_layer(&mosaic_snapshot, mosaic_selection, &base_mosaic)
+        .unwrap()
+        .unwrap();
+    let top_only = render_annotation_layer(&mosaic_snapshot, mosaic_selection, &top_mosaic)
+        .unwrap()
+        .unwrap();
+    let mut mosaic_editor = Editor::new(mosaic_selection);
+    mosaic_editor.push(base_mosaic);
+    mosaic_editor.push(top_mosaic);
+    let stacked = decode(
+        &compose_png(&mosaic_snapshot, &mosaic_editor)
+            .unwrap()
+            .png_bytes,
+    );
+    let mut overlap_differs = 0;
+    for y in 40..104 {
+        for x in 40..104 {
+            let layer_offset = ((y - 40) * 64 + (x - 40)) as usize * 4;
+            let base_offset = ((y - 40) * 120 + (x - 40)) as usize * 4;
+            let expected = &top_only.rgba[layer_offset..layer_offset + 4];
+            assert_eq!(stacked.get_pixel(x, y).0.as_slice(), expected);
+            if base_only.rgba[base_offset..base_offset + 4] != expected[..] {
+                overlap_differs += 1;
+            }
+        }
+    }
+    assert!(
+        overlap_differs > 0,
+        "overlap assertion did not exercise top mosaic"
+    );
+
+    let gap_snapshot = desktop(vec![
+        solid_frame(1, rect(-10, 0, 10, 20), 96, [200, 30, 40, 255]),
+        solid_frame(2, rect(4, 0, 10, 20), 96, [30, 200, 40, 255]),
+    ]);
+    let gap_layer = render_annotation_layer(
+        &gap_snapshot,
+        rect(-10, 0, 24, 20),
+        &Annotation::Mosaic {
+            bounds: rect(0, 0, 24, 20),
+            block_size: 8,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    for y in 0..20_usize {
+        for x in 0..24_usize {
+            let offset = (y * 24 + x) * 4;
+            let expected: [u8; 4] = if x < 8 {
+                [200, 30, 40, 255]
+            } else if (10..14).contains(&x) {
+                [0, 0, 0, 0] // cross-monitor gap stays fully transparent
+            } else if x < 16 {
+                // Block [8, 16) straddles the gap: averages 2 red px (-2..0) + 2 green px (4..6),
+                // skipping the transparent gap, and paints only visible monitor pixels.
+                [115, 115, 40, 255]
+            } else {
+                [30, 200, 40, 255]
+            };
+            assert_eq!(
+                gap_layer.rgba[offset..offset + 4],
+                expected,
+                "gap mosaic mismatch at local ({x},{y})"
+            );
+        }
+    }
+
+    // Text sizes 16/22/30/40 and exact 27px line pitch for 22px.
+    let text_snapshot = desktop(vec![solid_frame(
+        1,
+        rect(0, 0, 200, 180),
+        96,
+        [0, 0, 0, 255],
+    )]);
+    let text_color = [40, 180, 90];
+    let mut glyph_heights = Vec::new();
+    for font_size in [16_u16, 22, 30, 40] {
+        let layer = render_annotation_layer(
+            &text_snapshot,
+            rect(0, 0, 200, 180),
+            &Annotation::Text {
+                origin: point(10, 10),
+                value: "H\nH".into(),
+                color: text_color,
+                font_size,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut rows: Vec<i32> = (0..layer.bounds.height as i32)
+            .filter(|row| {
+                (0..layer.bounds.width as i32).any(|col| {
+                    let offset = ((*row as u32 * layer.bounds.width + col as u32) * 4 + 3) as usize;
+                    layer.rgba[offset] != 0
+                })
+            })
+            .map(|row| layer.bounds.y + row)
+            .collect();
+        rows.sort_unstable();
+        let mut groups: Vec<(i32, i32)> = Vec::new();
+        for y in rows {
+            if let Some(last) = groups.last_mut()
+                && last.1 + 1 == y
+            {
+                last.1 = y;
+            } else {
+                groups.push((y, y));
+            }
+        }
+        assert_eq!(
+            groups.len(),
+            2,
+            "expected two text lines for font size {font_size}"
+        );
+        glyph_heights.push(groups[0].1 - groups[0].0 + 1);
+        let pitch = groups[1].0 - groups[0].0;
+        if font_size == 22 {
+            assert_eq!(pitch, 27, "22px text must use 27px line height");
+        }
+        assert!(
+            layer
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] == 255 && px[..3] == text_color),
+            "custom text color missing for font size {font_size}"
+        );
+    }
+    assert!(glyph_heights.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn selection_resize_all_eight_handles_and_flip() {
+    let snapshot = desktop(vec![
+        solid_frame(1, rect(-200, -100, 200, 150), 96, [10, 20, 30, 255]),
+        solid_frame(2, rect(0, -100, 200, 150), 96, [40, 50, 60, 255]),
+    ]);
+    let initial = rect(-50, -40, 80, 60);
+    for (handle, cursor, expected) in [
+        (
+            SelectionHandle::TopLeft,
+            point(-80, -60),
+            rect(-80, -60, 110, 80),
+        ),
+        (
+            SelectionHandle::Top,
+            point(-10, -70),
+            rect(-50, -70, 80, 90),
+        ),
+        (
+            SelectionHandle::TopRight,
+            point(60, -70),
+            rect(-50, -70, 110, 90),
+        ),
+        (
+            SelectionHandle::Right,
+            point(90, 0),
+            rect(-50, -40, 140, 60),
+        ),
+        (
+            SelectionHandle::BottomRight,
+            point(80, 40),
+            rect(-50, -40, 130, 80),
+        ),
+        (
+            SelectionHandle::Bottom,
+            point(0, 40),
+            rect(-50, -40, 80, 80),
+        ),
+        (
+            SelectionHandle::BottomLeft,
+            point(-90, 40),
+            rect(-90, -40, 120, 80),
+        ),
+        (
+            SelectionHandle::Left,
+            point(-120, 0),
+            rect(-120, -40, 150, 60),
+        ),
+    ] {
+        assert_eq!(
+            resize_selection(&snapshot, initial, handle, cursor),
+            Some(expected),
+            "handle {handle:?}"
+        );
+    }
+
+    // Dragging across the opposite edge flips the rectangle orientation.
+    assert_eq!(
+        resize_selection(&snapshot, initial, SelectionHandle::Left, point(80, 0)),
+        Some(rect(30, -40, 50, 60))
+    );
+    assert_eq!(
+        resize_selection(&snapshot, initial, SelectionHandle::Bottom, point(0, -90)),
+        Some(rect(-50, -90, 80, 50))
+    );
+    // Flip combined with desktop envelope clamping.
+    assert_eq!(
+        resize_selection(
+            &snapshot,
+            initial,
+            SelectionHandle::TopLeft,
+            point(100, 100)
+        ),
+        Some(rect(30, 20, 70, 30))
+    );
+
+    // Negative-coordinate multi-monitor envelope clipping.
+    let negative = desktop(vec![
+        solid_frame(1, rect(-3000, 0, 3000, 1800), 96, [1, 2, 3, 255]),
+        solid_frame(2, rect(0, 0, 1920, 1080), 144, [4, 5, 6, 255]),
+    ]);
+    assert_eq!(
+        resize_selection(
+            &negative,
+            rect(-100, 50, 200, 100),
+            SelectionHandle::TopLeft,
+            point(-5000, -50),
+        ),
+        Some(rect(-3000, 0, 3100, 150))
+    );
+
+    // Single-pixel selection: resize down to 1x1, resize 1x1 within bounds, and reject zero area.
+    let one_px = rect(10, 10, 1, 1);
+    assert_eq!(
+        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(11, 10)),
+        Some(one_px)
+    );
+    assert_eq!(
+        resize_selection(&snapshot, one_px, SelectionHandle::Bottom, point(10, 11)),
+        Some(one_px)
+    );
+    assert_eq!(
+        resize_selection(
+            &snapshot,
+            rect(0, 0, 40, 40),
+            SelectionHandle::BottomRight,
+            point(1, 1)
+        ),
+        Some(rect(0, 0, 1, 1))
+    );
+    assert_eq!(
+        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(9, 10)),
+        Some(rect(9, 10, 1, 1))
+    );
+    assert_eq!(
+        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(10, 10)),
+        None
+    );
+
+    // Selection resized entirely into a cross-monitor gap has no monitor pixels.
+    let with_gap = desktop(vec![
+        solid_frame(1, rect(-20, 0, 10, 20), 96, [10, 0, 0, 255]),
+        solid_frame(2, rect(10, 0, 10, 20), 96, [0, 20, 0, 255]),
+    ]);
+    let straddling = rect(-14, 0, 6, 10);
+    assert_eq!(
+        resize_selection(&with_gap, straddling, SelectionHandle::Left, point(-4, 5)),
+        None
+    );
+    assert!(selection_from_drag(&with_gap, point(-9, 0), point(9, 10)).is_none());
+
+    // Sparse monitors create a large envelope with tiny captured pixel totals, so the
+    // capture pixel limit is enforced by resize/move rather than by snapshot creation.
+    let sparse = desktop(vec![
+        solid_frame(1, rect(-30_000, -30_000, 4, 4), 96, [1, 1, 1, 255]),
+        solid_frame(2, rect(30_000, 30_000, 4, 4), 96, [2, 2, 2, 255]),
+    ]);
+    assert_eq!(
+        resize_selection(
+            &sparse,
+            rect(-30_000, -30_000, 60_000, 60_000),
+            SelectionHandle::BottomRight,
+            point(29_000, 29_000),
+        ),
+        None
+    );
+    assert_eq!(
+        move_selection(&sparse, rect(-30_000, -30_000, 10_000, 10_000), 0, 0,),
+        None
+    );
+}
+
+#[test]
+fn selection_move_clamps_to_desktop_and_preserves_size() {
+    let snapshot = desktop(vec![
+        solid_frame(1, rect(-200, -100, 150, 120), 96, [10, 20, 30, 255]),
+        solid_frame(2, rect(0, -100, 100, 120), 144, [40, 50, 60, 255]),
+    ]);
+    let initial = rect(-50, -40, 40, 30);
+    let moved = move_selection(&snapshot, initial, 35, -15).unwrap();
+    assert_eq!(moved, rect(-15, -55, 40, 30));
+    assert_eq!((moved.width, moved.height), (initial.width, initial.height));
+
+    let min_clamped = move_selection(&snapshot, initial, -10_000, -10_000).unwrap();
+    assert_eq!(min_clamped, rect(-200, -100, 40, 30));
+    assert_eq!((min_clamped.width, min_clamped.height), (40, 30));
+
+    let max_clamped = move_selection(&snapshot, initial, i32::MAX, i32::MAX).unwrap();
+    assert_eq!(max_clamped, rect(60, -10, 40, 30));
+    assert_eq!((max_clamped.width, max_clamped.height), (40, 30));
+
+    // Selection wider/taller than the envelope falls back to env_left / env_top.
+    let oversized = rect(-50, -40, 500, 300);
+    for (dx, dy) in [(10, 20), (i32::MIN, i32::MIN), (i32::MAX, i32::MAX)] {
+        let moved = move_selection(&snapshot, oversized, dx, dy).unwrap();
+        assert_eq!(moved, rect(-200, -100, 500, 300));
+    }
+    assert_eq!(move_selection(&snapshot, rect(0, 0, 0, 10), 1, 1), None);
+}
+
+#[test]
+fn updating_selection_shifts_annotations_and_redo_stack() {
+    let initial = rect(100, 200, 80, 60);
+    let mut editor = Editor::new(initial);
+    editor.push(Annotation::Rect {
+        bounds: rect(10, 10, 20, 15),
+        color: [200, 10, 20],
+        stroke_width: 6,
+        fill: RectFill::Translucent,
+    });
+    editor.push(Annotation::Arrow {
+        start: point(5, 6),
+        end: point(20, 25),
+        color: [10, 200, 30],
+        stroke_width: 4,
+    });
+    editor.push(Annotation::Brush {
+        points: vec![point(1, 2), point(3, 4), point(5, 8)],
+        color: [30, 40, 200],
+        stroke_width: 10,
+    });
+    editor.push(Annotation::Mosaic {
+        bounds: rect(2, 3, 12, 14),
+        block_size: 20,
+    });
+    editor.push(Annotation::Text {
+        origin: point(7, 9),
+        value: "锚定".into(),
+        color: [11, 22, 33],
+        font_size: 30,
+    });
+    assert!(editor.undo()); // Text -> undone
+    assert!(editor.undo()); // Mosaic -> undone (on top of Text)
+
+    let next = rect(130, 185, 80, 60);
+    editor.update_selection(next);
+    assert_eq!(editor.selection(), next);
+    // Selection moved by (+30, -15); relative coordinates move by (-30, +15) so the
+    // absolute desktop position stays anchored.
+    assert_eq!(
+        editor.annotations(),
+        [
+            Annotation::Rect {
+                bounds: rect(-20, 25, 20, 15),
+                color: [200, 10, 20],
+                stroke_width: 6,
+                fill: RectFill::Translucent,
+            },
+            Annotation::Arrow {
+                start: point(-25, 21),
+                end: point(-10, 40),
+                color: [10, 200, 30],
+                stroke_width: 4,
+            },
+            Annotation::Brush {
+                points: vec![point(-29, 17), point(-27, 19), point(-25, 23)],
+                color: [30, 40, 200],
+                stroke_width: 10,
+            },
+        ]
+    );
+
+    // Redo pulls translated items from the undone stack.
+    assert!(editor.redo()); // Mosaic
+    assert!(editor.redo()); // Text
+    assert_eq!(editor.annotations().len(), 5);
+    assert_eq!(
+        editor.annotations()[3],
+        Annotation::Mosaic {
+            bounds: rect(-28, 18, 12, 14),
+            block_size: 20,
+        }
+    );
+    assert_eq!(
+        editor.annotations()[4],
+        Annotation::Text {
+            origin: point(-23, 24),
+            value: "锚定".into(),
+            color: [11, 22, 33],
+            font_size: 30,
+        }
+    );
+
+    // A second selection update shifts both remaining active items and freshly undone items.
+    assert!(editor.undo()); // Text back to undone at (-23, 24)
+    let third = rect(90, 230, 80, 60); // from (130, 185) -> delta (-40, +45), relative shift (+40, -45)
+    editor.update_selection(third);
+    assert!(editor.redo());
+    assert!(matches!(
+        editor.annotations().last(),
+        Some(Annotation::Text { origin, .. }) if *origin == point(17, -21)
+    ));
+    assert_eq!(editor.selection(), third);
+    assert!(!editor.redo());
 }

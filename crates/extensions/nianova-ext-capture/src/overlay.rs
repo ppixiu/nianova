@@ -2,36 +2,81 @@
 
 use std::sync::Arc;
 
+use gpui_kit::assets::{IconName, icon_assets};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
+    separator::Separator,
+    toolbar::{Toolbar, ToolbarGroup},
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, BorderStyle, Bounds, ContentMask, Context, DispatchPhase,
-    Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
-    Render, RenderImage, Role, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    canvas, div, fill, outline, point, px, rgb, size,
+    AnyElement, App, AppContext as _, AssetSource as _, BorderStyle, Bounds, ContentMask, Context,
+    CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PathBuilder, Pixels, Point, Render, RenderImage, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, outline,
+    point, px, rgb, size,
 };
 use image::{Frame, RgbaImage};
 use nianova_ext_sdk::{
     NianovaError, Result, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
 };
 use nianova_ui_sdk::WindowSlotContext;
-use nianova_ui_sdk::design::{design_tokens, ghost_button, primary_button, tonal_button};
+use nianova_ui_sdk::design::design_tokens;
 use parking_lot::Mutex;
 
-use crate::compose::render_annotations;
-use crate::editor::{bottom_edge, from_edges, intersection, right_edge};
+use crate::compose::{arrow_head_size, render_annotations};
+use crate::editor::{
+    ANNOTATION_COLORS, MOSAIC_BLOCK_PRESETS, RectFill, STROKE_WIDTH_PRESETS, SelectionHandle,
+    TEXT_SIZE_PRESETS, ToolOptions, bottom_edge, from_edges, intersection, move_selection,
+    resize_selection, right_edge,
+};
 use crate::ui::{CaptureWindows, ExportDestination, ExportResult, dpi_scale, point_in_desktop};
 use crate::{Annotation, CaptureRuntime, Editor, selection_from_drag};
 
 const TILE_EDGE: usize = 2048;
-const TOOLBAR_BASE_WIDTH: f32 = 620.0;
-const TOOLBAR_ROW_HEIGHT: f32 = 34.0;
+const TOOLBAR_WIDTH: f32 = 448.0;
+const TOOLBAR_MAIN_HEIGHT: f32 = 40.0;
+const TOOLBAR_CONTEXT_HEIGHT: f32 = 36.0;
+const TOOLBAR_TYPING_HEIGHT: f32 = 44.0;
+const TOOLBAR_FEEDBACK_HEIGHT: f32 = 28.0;
 const MAX_EDIT_ANNOTATIONS: usize = 256;
 const MAX_BRUSH_POINTS: usize = 8192;
+
+icon_assets!(
+    pub(crate) CaptureIconAssets,
+    [
+        Crop, Square, ArrowUpRight, Pencil, Grid3x3, Type, Undo2, Redo2, Copy, Save, Pin, X, Check,
+    ]
+);
+
+// Exposed for unit tests verifying that every toolbar icon SVG is embedded.
+#[allow(dead_code)]
+pub(crate) const TOOLBAR_ICON_NAMES: [IconName; 13] = [
+    IconName::Crop,
+    IconName::Square,
+    IconName::ArrowUpRight,
+    IconName::Pencil,
+    IconName::Grid3x3,
+    IconName::Type,
+    IconName::Undo2,
+    IconName::Redo2,
+    IconName::Copy,
+    IconName::Save,
+    IconName::Pin,
+    IconName::X,
+    IconName::Check,
+];
+
+pub(crate) fn capture_icon(icon_name: IconName, size_px: f32) -> Icon {
+    // Load from our embedded subset so icons still render when the host registers `Assets`.
+    let icon = match CaptureIconAssets.load(icon_name.path().as_ref()) {
+        Ok(Some(bytes)) => Icon::default().data(&bytes),
+        _ => Icon::new(icon_name),
+    };
+    icon.with_size(px(size_px))
+}
 
 pub(crate) struct OverlaySession {
     pub id: u64,
@@ -177,7 +222,7 @@ pub(crate) fn display_images(bounds: ScreenRect, rgba: &[u8]) -> Result<Vec<Plac
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Tool {
+pub(crate) enum Tool {
     #[default]
     Select,
     Rect,
@@ -187,36 +232,54 @@ enum Tool {
     Text,
 }
 
-impl Tool {
-    const EDITORS: [(Self, &'static str); 5] = [
-        (Self::Rect, "矩形"),
-        (Self::Arrow, "箭头"),
-        (Self::Brush, "画笔"),
-        (Self::Mosaic, "马赛克"),
-        (Self::Text, "文字"),
-    ];
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DragKind {
+    NewSelection,
+    ResizeSelection {
+        initial: ScreenRect,
+        handle: SelectionHandle,
+    },
+    MoveSelection {
+        initial: ScreenRect,
+    },
+    Annotate {
+        tool: Tool,
+        brush: Vec<ScreenPoint>,
+        options: ToolOptions,
+    },
 }
 
-struct Drag {
+pub(crate) struct Drag {
+    pub(crate) kind: DragKind,
     monitor: u64,
     start: ScreenPoint,
     end: ScreenPoint,
-    tool: Tool,
-    brush: Vec<ScreenPoint>,
 }
 
 impl Drag {
     fn update(&mut self, end: ScreenPoint) {
         self.end = end;
-        if self.tool == Tool::Brush
-            && self.brush.last() != Some(&end)
-            && self.brush.len() < MAX_BRUSH_POINTS
+        if let DragKind::Annotate {
+            tool: Tool::Brush,
+            brush,
+            ..
+        } = &mut self.kind
+            && brush.last() != Some(&end)
+            && brush.len() < MAX_BRUSH_POINTS
         {
-            self.brush.push(end);
+            brush.push(end);
         }
     }
 
     fn annotation(&self, selection: ScreenRect) -> Option<Annotation> {
+        let DragKind::Annotate {
+            tool,
+            brush,
+            options,
+        } = &self.kind
+        else {
+            return None;
+        };
         let start = relative(self.start, selection);
         let end = relative(self.end, selection);
         let bounds = from_edges(
@@ -225,16 +288,30 @@ impl Drag {
             i64::from(start.x.max(end.x)),
             i64::from(start.y.max(end.y)),
         );
-        match self.tool {
-            Tool::Rect => Some(Annotation::Rect { bounds: bounds? }),
-            Tool::Mosaic => Some(Annotation::Mosaic { bounds: bounds? }),
-            Tool::Arrow if start != end => Some(Annotation::Arrow { start, end }),
+        match tool {
+            Tool::Rect => Some(Annotation::Rect {
+                bounds: bounds?,
+                color: options.color,
+                stroke_width: options.stroke_width,
+                fill: options.rect_fill,
+            }),
+            Tool::Mosaic => Some(Annotation::Mosaic {
+                bounds: bounds?,
+                block_size: options.mosaic_block,
+            }),
+            Tool::Arrow if start != end => Some(Annotation::Arrow {
+                start,
+                end,
+                color: options.color,
+                stroke_width: options.stroke_width,
+            }),
             Tool::Brush => Some(Annotation::Brush {
-                points: self
-                    .brush
+                points: brush
                     .iter()
                     .map(|point| relative(*point, selection))
                     .collect(),
+                color: options.color,
+                stroke_width: options.stroke_width,
             }),
             _ => None,
         }
@@ -247,6 +324,7 @@ pub(crate) struct OverlayEdit {
     tool: Tool,
     drag: Option<Drag>,
     text_at: Option<(u64, ScreenPoint)>,
+    pub(crate) options: ToolOptions,
     pub(crate) toolbar_monitor: u64,
     busy: Option<u64>,
     feedback: Option<String>,
@@ -278,6 +356,15 @@ impl OverlayEdit {
         self.feedback = None;
     }
 
+    pub fn update_selection(&mut self, selection: ScreenRect, monitor: u64) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.update_selection(selection);
+            self.revision += 1;
+            self.toolbar_monitor = monitor;
+            self.feedback = None;
+        }
+    }
+
     fn push_annotation(&mut self, annotation: Annotation) -> bool {
         let Some(editor) = self.editor.as_mut() else {
             return false;
@@ -302,6 +389,8 @@ impl OverlayEdit {
         self.push_annotation(Annotation::Text {
             origin,
             value: value.chars().take(512).collect(),
+            color: self.options.color,
+            font_size: self.options.font_size,
         })
     }
 
@@ -374,9 +463,187 @@ pub(crate) fn contains(bounds: ScreenRect, pos: ScreenPoint) -> bool {
 
 fn relative(point: ScreenPoint, bounds: ScreenRect) -> ScreenPoint {
     ScreenPoint {
-        x: point.x - bounds.x,
-        y: point.y - bounds.y,
+        x: point.x.saturating_sub(bounds.x),
+        y: point.y.saturating_sub(bounds.y),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionHit {
+    Handle(SelectionHandle),
+    Interior,
+}
+
+pub(crate) fn hit_test_selection(
+    selection: ScreenRect,
+    pos: ScreenPoint,
+    dpi: u32,
+) -> Option<SelectionHit> {
+    let radius = 8.0 * (f64::from(dpi.max(1)) / 96.0);
+    let (left, top) = (f64::from(selection.x), f64::from(selection.y));
+    let (right, bottom) = (
+        left + f64::from(selection.width),
+        top + f64::from(selection.height),
+    );
+    let (mid_x, mid_y) = ((left + right) * 0.5, (top + bottom) * 0.5);
+    let (px, py) = (f64::from(pos.x), f64::from(pos.y));
+    let near = |x: f64, y: f64| {
+        let dx = px - x;
+        let dy = py - y;
+        dx * dx + dy * dy <= radius * radius
+    };
+    for (cx, cy, handle) in [
+        (left, top, SelectionHandle::TopLeft),
+        (right, top, SelectionHandle::TopRight),
+        (left, bottom, SelectionHandle::BottomLeft),
+        (right, bottom, SelectionHandle::BottomRight),
+    ] {
+        if near(cx, cy) {
+            return Some(SelectionHit::Handle(handle));
+        }
+    }
+    for (cx, cy, handle) in [
+        (mid_x, top, SelectionHandle::Top),
+        (mid_x, bottom, SelectionHandle::Bottom),
+        (left, mid_y, SelectionHandle::Left),
+        (right, mid_y, SelectionHandle::Right),
+    ] {
+        if near(cx, cy) {
+            return Some(SelectionHit::Handle(handle));
+        }
+    }
+    if px >= left - radius && px <= right + radius {
+        if (py - top).abs() <= radius {
+            return Some(SelectionHit::Handle(SelectionHandle::Top));
+        }
+        if (py - bottom).abs() <= radius {
+            return Some(SelectionHit::Handle(SelectionHandle::Bottom));
+        }
+    }
+    if py >= top - radius && py <= bottom + radius {
+        if (px - left).abs() <= radius {
+            return Some(SelectionHit::Handle(SelectionHandle::Left));
+        }
+        if (px - right).abs() <= radius {
+            return Some(SelectionHit::Handle(SelectionHandle::Right));
+        }
+    }
+    contains(selection, pos).then_some(SelectionHit::Interior)
+}
+
+fn handle_cursor(handle: SelectionHandle) -> CursorStyle {
+    match handle {
+        SelectionHandle::TopLeft | SelectionHandle::BottomRight => {
+            CursorStyle::ResizeUpLeftDownRight
+        }
+        SelectionHandle::TopRight | SelectionHandle::BottomLeft => {
+            CursorStyle::ResizeUpRightDownLeft
+        }
+        SelectionHandle::Top | SelectionHandle::Bottom => CursorStyle::ResizeUpDown,
+        SelectionHandle::Left | SelectionHandle::Right => CursorStyle::ResizeLeftRight,
+    }
+}
+
+fn selection_hit_cursor(hit: SelectionHit) -> CursorStyle {
+    match hit {
+        SelectionHit::Handle(handle) => handle_cursor(handle),
+        SelectionHit::Interior => CursorStyle::OpenHand,
+    }
+}
+
+fn idle_cursor(
+    tool: Tool,
+    selection: Option<ScreenRect>,
+    pos: ScreenPoint,
+    dpi: u32,
+) -> CursorStyle {
+    match tool {
+        Tool::Select => selection
+            .and_then(|bounds| hit_test_selection(bounds, pos, dpi))
+            .map_or(CursorStyle::Crosshair, selection_hit_cursor),
+        Tool::Text if selection.is_some_and(|bounds| contains(bounds, pos)) => CursorStyle::IBeam,
+        _ => CursorStyle::Crosshair,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ToolbarPlacement {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub inside_selection: bool,
+    pub above_selection: bool,
+}
+
+pub(crate) fn compute_toolbar_placement(
+    selection_logical: Bounds<Pixels>,
+    viewport: gpui_kit::Size<Pixels>,
+    toolbar_width: f32,
+    toolbar_height: f32,
+) -> ToolbarPlacement {
+    let margin = 8.0_f32;
+    let gap = 8.0_f32;
+    let viewport_width = viewport.width.as_f32();
+    let viewport_height = viewport.height.as_f32();
+    let width = toolbar_width.min((viewport_width - margin * 2.0).max(1.0));
+    let x = (selection_logical.center().x.as_f32() - width / 2.0)
+        .clamp(margin, (viewport_width - width - margin).max(margin));
+
+    let below = selection_logical.bottom().as_f32() + gap;
+    let above = selection_logical.top().as_f32() - toolbar_height - gap;
+    let (y, above_selection) =
+        if below + toolbar_height <= viewport_height - margin && below >= margin {
+            (below, false)
+        } else if above >= margin && above + toolbar_height <= viewport_height - margin {
+            (above, true)
+        } else {
+            (
+                (selection_logical.bottom().as_f32().min(viewport_height) - toolbar_height - gap)
+                    .clamp(
+                        margin,
+                        (viewport_height - toolbar_height - margin).max(margin),
+                    ),
+                false,
+            )
+        };
+
+    let overlap_left = x.max(selection_logical.left().as_f32());
+    let overlap_right = (x + width).min(selection_logical.right().as_f32());
+    let overlap_top = y.max(selection_logical.top().as_f32());
+    let overlap_bottom = (y + toolbar_height).min(selection_logical.bottom().as_f32());
+    let inside_selection = overlap_right > overlap_left && overlap_bottom > overlap_top;
+
+    ToolbarPlacement {
+        x,
+        y,
+        width,
+        height: toolbar_height,
+        inside_selection,
+        above_selection,
+    }
+}
+
+pub(crate) fn should_show_toolbar(drag_kind: Option<&DragKind>, inside_selection: bool) -> bool {
+    match drag_kind {
+        None => true,
+        Some(
+            DragKind::NewSelection
+            | DragKind::ResizeSelection { .. }
+            | DragKind::MoveSelection { .. },
+        ) => false,
+        Some(DragKind::Annotate { .. }) => !inside_selection,
+    }
+}
+
+struct ToolbarState {
+    tool: Tool,
+    options: ToolOptions,
+    busy: bool,
+    typing: bool,
+    undo: bool,
+    redo: bool,
+    feedback: Option<String>,
 }
 
 pub(crate) struct OverlayView {
@@ -386,6 +653,7 @@ pub(crate) struct OverlayView {
     images: Vec<PlacedImage>,
     focus: FocusHandle,
     input: Entity<InputState>,
+    hover_cursor: CursorStyle,
     _input_events: Subscription,
 }
 
@@ -427,6 +695,7 @@ impl OverlayView {
             images,
             focus,
             input,
+            hover_cursor: CursorStyle::Crosshair,
             _input_events: input_events,
         }
     }
@@ -456,19 +725,48 @@ impl OverlayView {
             }
             return;
         }
-        if tool != Tool::Select && !selection.is_some_and(|bounds| contains(bounds, pos)) {
-            return;
-        }
+
+        let kind = if tool == Tool::Select {
+            match selection.and_then(|bounds| hit_test_selection(bounds, pos, self.monitor.dpi)) {
+                Some(SelectionHit::Handle(handle)) => {
+                    self.hover_cursor = handle_cursor(handle);
+                    DragKind::ResizeSelection {
+                        initial: selection.expect("selection hit implies a selection"),
+                        handle,
+                    }
+                }
+                Some(SelectionHit::Interior) => {
+                    self.hover_cursor = CursorStyle::ClosedHand;
+                    DragKind::MoveSelection {
+                        initial: selection.expect("selection hit implies a selection"),
+                    }
+                }
+                None => {
+                    self.hover_cursor = CursorStyle::Crosshair;
+                    DragKind::NewSelection
+                }
+            }
+        } else {
+            if !selection.is_some_and(|bounds| contains(bounds, pos)) {
+                return;
+            }
+            self.hover_cursor = CursorStyle::Crosshair;
+            let brush = if tool == Tool::Brush {
+                vec![pos]
+            } else {
+                Vec::new()
+            };
+            DragKind::Annotate {
+                tool,
+                brush,
+                options: edit.options,
+            }
+        };
         edit.drag = Some(Drag {
             monitor: self.monitor.id,
             start: pos,
             end: pos,
-            tool,
-            brush: if tool == Tool::Brush {
-                vec![pos]
-            } else {
-                Vec::new()
-            },
+            kind,
         });
         edit.feedback = None;
         drop(edit);
@@ -477,26 +775,49 @@ impl OverlayView {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let mut edit = self.session.edit.lock();
-        let Some(drag) = edit
-            .drag
-            .as_mut()
-            .filter(|drag| drag.monitor == self.monitor.id)
-        else {
-            return;
-        };
-        if event.pressed_button == Some(MouseButton::Left) {
-            let pos = self.screen_point(event.position);
-            if drag.end == pos {
-                return;
+        let pos = self.screen_point(event.position);
+        let mut next_cursor = None;
+        let mut drag_redraw = false;
+        {
+            let mut edit = self.session.edit.lock();
+            if let Some(drag) = edit
+                .drag
+                .as_mut()
+                .filter(|drag| drag.monitor == self.monitor.id)
+            {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    if drag.end != pos {
+                        drag.update(pos);
+                        drag_redraw = true;
+                    }
+                    next_cursor = Some(match &drag.kind {
+                        DragKind::MoveSelection { .. } => CursorStyle::ClosedHand,
+                        DragKind::ResizeSelection { handle, .. } => handle_cursor(*handle),
+                        DragKind::NewSelection | DragKind::Annotate { .. } => {
+                            CursorStyle::Crosshair
+                        }
+                    });
+                } else {
+                    // Windows may release capture without a button-up event when another app takes it.
+                    edit.drag = None;
+                    drag_redraw = true;
+                }
             }
-            drag.update(pos);
-        } else {
-            // Windows may release capture without a button-up event when another app takes it.
-            edit.drag = None;
+            if next_cursor.is_none() {
+                let selection = edit.editor.as_ref().map(Editor::selection);
+                next_cursor = Some(idle_cursor(edit.tool, selection, pos, self.monitor.dpi));
+            }
         }
-        drop(edit);
-        cx.refresh_windows();
+        let mut cursor_changed = false;
+        if let Some(cursor) = next_cursor.filter(|cursor| *cursor != self.hover_cursor) {
+            self.hover_cursor = cursor;
+            cursor_changed = true;
+        }
+        if drag_redraw {
+            cx.refresh_windows();
+        } else if cursor_changed {
+            cx.notify();
+        }
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
@@ -513,28 +834,50 @@ impl OverlayView {
         }
         let mut drag = edit.drag.take().expect("origin drag was just checked");
         drag.update(self.screen_point(event.position));
-        let changed = if drag.tool == Tool::Select {
-            if let Some(selection) =
-                selection_from_drag(&self.session.desktop, drag.start, drag.end)
-            {
-                let toolbar_monitor = self
-                    .session
-                    .desktop
-                    .frames()
-                    .iter()
-                    .find(|frame| contains(frame.monitor().bounds, drag.end))
-                    .map_or(self.monitor.id, |frame| frame.monitor().id);
-                edit.set_selection(selection, toolbar_monitor);
-                true
-            } else {
-                false
+        let pos = drag.end;
+        let changed = match &drag.kind {
+            DragKind::NewSelection => {
+                if let Some(selection) =
+                    selection_from_drag(&self.session.desktop, drag.start, drag.end)
+                {
+                    let toolbar_monitor = self
+                        .session
+                        .desktop
+                        .frames()
+                        .iter()
+                        .find(|frame| contains(frame.monitor().bounds, drag.end))
+                        .map_or(self.monitor.id, |frame| frame.monitor().id);
+                    edit.set_selection(selection, toolbar_monitor);
+                    true
+                } else {
+                    false
+                }
             }
-        } else {
-            edit.editor
+            DragKind::ResizeSelection { initial, handle } => {
+                resize_selection(&self.session.desktop, *initial, *handle, pos).is_some_and(
+                    |selection| {
+                        edit.update_selection(selection, self.monitor.id);
+                        true
+                    },
+                )
+            }
+            DragKind::MoveSelection { initial } => {
+                let dx = pos.x.saturating_sub(drag.start.x);
+                let dy = pos.y.saturating_sub(drag.start.y);
+                move_selection(&self.session.desktop, *initial, dx, dy).is_some_and(|selection| {
+                    edit.update_selection(selection, self.monitor.id);
+                    true
+                })
+            }
+            DragKind::Annotate { .. } => edit
+                .editor
                 .as_ref()
                 .and_then(|editor| drag.annotation(editor.selection()))
-                .is_some_and(|annotation| edit.push_annotation(annotation))
+                .is_some_and(|annotation| edit.push_annotation(annotation)),
         };
+        let selection = edit.editor.as_ref().map(Editor::selection);
+        let cursor = idle_cursor(edit.tool, selection, pos, self.monitor.dpi);
+        self.hover_cursor = cursor;
         drop(edit);
         if changed {
             self.session.rebuild_preview(cx);
@@ -588,8 +931,17 @@ impl OverlayView {
         } else {
             tool
         };
+        self.hover_cursor = CursorStyle::Crosshair;
         drop(edit);
         self.focus.focus(window, cx);
+        cx.refresh_windows();
+    }
+
+    fn update_options(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut ToolOptions)) {
+        {
+            let mut edit = self.session.edit.lock();
+            update(&mut edit.options);
+        }
         cx.refresh_windows();
     }
 }
@@ -599,9 +951,31 @@ impl Render for OverlayView {
         let monitor = self.monitor;
         let edit = self.session.edit.lock();
         let editor = edit.editor.as_ref();
-        let visible_selection = match edit.drag.as_ref().filter(|drag| drag.tool == Tool::Select) {
-            Some(drag) => selection_from_drag(&self.session.desktop, drag.start, drag.end),
-            None => editor.map(Editor::selection),
+        let is_new_selection_drag = matches!(
+            edit.drag.as_ref().map(|drag| &drag.kind),
+            Some(DragKind::NewSelection)
+        );
+        let visible_selection = match edit.drag.as_ref().map(|drag| &drag.kind) {
+            Some(DragKind::NewSelection) => edit
+                .drag
+                .as_ref()
+                .and_then(|drag| selection_from_drag(&self.session.desktop, drag.start, drag.end)),
+            Some(DragKind::ResizeSelection { initial, handle }) => edit
+                .drag
+                .as_ref()
+                .and_then(|drag| {
+                    resize_selection(&self.session.desktop, *initial, *handle, drag.end)
+                })
+                .or_else(|| editor.map(Editor::selection)),
+            Some(DragKind::MoveSelection { initial }) => edit.drag.as_ref().and_then(|drag| {
+                move_selection(
+                    &self.session.desktop,
+                    *initial,
+                    drag.end.x.saturating_sub(drag.start.x),
+                    drag.end.y.saturating_sub(drag.start.y),
+                )
+            }),
+            _ => editor.map(Editor::selection),
         };
         let draft = edit.drag.as_ref().zip(editor).and_then(|(drag, editor)| {
             let selection = editor.selection();
@@ -617,27 +991,83 @@ impl Render for OverlayView {
         } else {
             Vec::new()
         };
+        let options = edit.options;
         let text_marker = edit
             .text_at
             .filter(|(mon, _)| *mon == monitor.id)
             .and_then(|(_, origin)| editor.map(|e| (e.selection(), origin)));
         let tool = edit.tool;
-        let busy = edit.busy.is_some();
         let typing = edit.text_at.is_some();
-        let feedback = edit.feedback.clone();
+        let show_handles = tool == Tool::Select && !typing && !is_new_selection_drag;
+        let badge_monitor = visible_selection.and_then(|selection| {
+            let top_left = ScreenPoint {
+                x: selection.x,
+                y: selection.y,
+            };
+            self.session
+                .desktop
+                .frames()
+                .iter()
+                .find(|frame| contains(frame.monitor().bounds, top_left))
+                .or_else(|| {
+                    self.session
+                        .desktop
+                        .frames()
+                        .iter()
+                        .find(|frame| contains_overlap(frame.monitor().bounds, selection))
+                })
+                .map(|frame| frame.monitor().id)
+        });
+
+        let viewport = window.viewport_size();
         let toolbar = editor
-            .filter(|_| edit.toolbar_monitor == monitor.id && edit.drag.is_none())
-            .map(|editor| {
-                (
-                    editor.selection(),
-                    !editor.annotations().is_empty(),
-                    edit.redo_depth > 0,
+            .filter(|_| edit.toolbar_monitor == monitor.id)
+            .and_then(|editor| {
+                let toolbar_height = TOOLBAR_MAIN_HEIGHT
+                    + if tool != Tool::Select {
+                        TOOLBAR_CONTEXT_HEIGHT
+                    } else {
+                        0.0
+                    }
+                    + if typing { TOOLBAR_TYPING_HEIGHT } else { 0.0 }
+                    + if edit.feedback.is_some() {
+                        TOOLBAR_FEEDBACK_HEIGHT
+                    } else {
+                        0.0
+                    };
+                let selection_logical =
+                    logical_bounds(editor.selection(), monitor, point(px(0.0), px(0.0)));
+                let placement = compute_toolbar_placement(
+                    selection_logical,
+                    viewport,
+                    TOOLBAR_WIDTH,
+                    toolbar_height,
+                );
+                should_show_toolbar(
+                    edit.drag.as_ref().map(|drag| &drag.kind),
+                    placement.inside_selection,
                 )
+                .then(|| {
+                    (
+                        ToolbarState {
+                            tool,
+                            options,
+                            busy: edit.busy.is_some(),
+                            typing,
+                            undo: !editor.annotations().is_empty(),
+                            redo: edit.redo_depth > 0,
+                            feedback: edit.feedback.clone(),
+                        },
+                        placement,
+                    )
+                })
             });
         drop(edit);
+
         let images = self.images.clone();
         let view = cx.entity().downgrade();
         let accent = cx.theme().primary;
+        let surface = cx.theme().popover;
         let drawing = canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
@@ -645,12 +1075,15 @@ impl Render for OverlayView {
                     paint_image(image, monitor, bounds, window);
                 }
                 if let Some((selection, ref annotation)) = draft {
-                    paint_draft(selection, annotation, monitor, bounds, window);
+                    paint_draft(selection, annotation, monitor, bounds, accent, window);
                 }
                 if let Some((selection, origin)) = text_marker {
-                    paint_text_marker(selection, origin, monitor, bounds, window);
+                    paint_text_marker(selection, origin, options, monitor, bounds, window);
                 }
                 paint_shade(visible_selection, monitor, bounds, accent, window);
+                if show_handles && let Some(selection) = visible_selection {
+                    paint_selection_handles(selection, monitor, bounds, surface, accent, window);
+                }
                 let motion = view.clone();
                 window.on_mouse_event(move |ev, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
@@ -666,18 +1099,20 @@ impl Render for OverlayView {
         )
         .size_full();
 
+        let size_badge = visible_selection
+            .filter(|selection| {
+                badge_monitor == Some(monitor.id) && contains_overlap(*selection, monitor.bounds)
+            })
+            .map(|selection| self.size_badge(selection, cx));
         let backdrop = div()
             .id(("capture-canvas", monitor.id))
             .absolute()
             .inset_0()
             .child(drawing)
-            .cursor_crosshair()
+            .cursor(self.hover_cursor)
+            .children(size_badge)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down));
-        let toolbar = toolbar.map(|(selection, undo, redo)| {
-            self.toolbar(
-                selection, tool, busy, typing, undo, redo, feedback, window, cx,
-            )
-        });
+        let toolbar = toolbar.map(|(state, placement)| self.toolbar(state, placement, cx));
         div()
             .id(("capture-overlay", monitor.id))
             .size_full()
@@ -691,106 +1126,275 @@ impl Render for OverlayView {
     }
 }
 
+fn tool_icon_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    tooltip: &str,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    option_button(id, selected, cx)
+        .icon(capture_icon(icon_name, 15.0))
+        .tooltip(tooltip)
+        .accessibility_label(tooltip)
+}
+
+fn option_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
+    let tokens = design_tokens(cx);
+    let radius = ButtonRounded::Size(px(tokens.button_radius));
+    let button = if selected {
+        let theme = cx.theme();
+        let variant = ButtonCustomVariant::new(cx)
+            .color(theme.primary)
+            .foreground(theme.accent_foreground)
+            .hover(theme.secondary_hover)
+            .active(theme.secondary_active);
+        Button::new(id).custom(variant).rounded(radius)
+    } else {
+        Button::new(id).ghost().rounded(radius)
+    };
+    button.small().compact()
+}
+
+fn swatch_hsla([r, g, b]: [u8; 3]) -> Hsla {
+    rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)).into()
+}
+
 impl OverlayView {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "only transient presentation state"
-    )]
-    fn toolbar(
-        &self,
-        selection: ScreenRect,
-        tool: Tool,
-        busy: bool,
-        typing: bool,
-        undo: bool,
-        redo: bool,
-        feedback: Option<String>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let monitor = self.monitor;
+    fn size_badge(&self, selection: ScreenRect, cx: &App) -> impl IntoElement {
         let tokens = design_tokens(cx);
-        let radius = tokens.button_radius;
-        let surface = cx.theme().background;
-        let border = cx.theme().border;
-        let fg = cx.theme().foreground;
-        let toolbar_size = window.viewport_size();
-        let font_scale = (f32::from(cx.theme().font_size) / 14.0).clamp(0.85, 1.85);
-        let max_width = (toolbar_size.width.as_f32() - 16.0).max(1.0);
-        let ideal_width = TOOLBAR_BASE_WIDTH * font_scale;
-        let width = ideal_width.min(max_width);
-        let wrapped_rows = (ideal_width / width).ceil().max(1.0);
-        let coords = logical_bounds(selection, monitor, point(px(0.0), px(0.0)));
-        let x = (coords.center().x.as_f32() - width / 2.0)
-            .clamp(8.0, (max_width - width + 8.0).max(8.0));
-        let height = wrapped_rows * (TOOLBAR_ROW_HEIGHT * font_scale)
-            + 12.0
-            + if typing { 42.0 * font_scale } else { 0.0 }
-            + if feedback.is_some() {
-                28.0 * font_scale
-            } else {
-                0.0
-            };
-        let below = coords.bottom().as_f32() + 8.0;
-        let limit = (toolbar_size.height.as_f32() - height - 8.0).max(8.0);
-        let y = if below <= limit {
-            below.max(8.0)
+        let theme = cx.theme();
+        let label = format!("{} × {}", selection.width, selection.height);
+        let width = (label.chars().count() as f32 * 8.0 + 18.0).max(68.0);
+        let height = 22.0;
+        let viewport = window_viewport_logical(self.monitor);
+        let coords = logical_bounds(selection, self.monitor, point(px(0.0), px(0.0)));
+        let x = coords
+            .left()
+            .as_f32()
+            .clamp(2.0, (viewport.0 - width - 2.0).max(2.0));
+        let above_y = coords.top().as_f32() - height - 6.0;
+        let y = if above_y >= 2.0 {
+            above_y
         } else {
-            (coords.top().as_f32() - height - 8.0).clamp(8.0, limit)
+            (coords.top().as_f32() + 6.0).min((viewport.1 - height - 2.0).max(2.0))
         };
-        let mute = busy || typing;
-        let buttons = Tool::EDITORS
-            .into_iter()
-            .enumerate()
-            .map(|(index, (candidate, label))| {
-                let id = ("capture-tool", index);
-                let button = if tool == candidate {
-                    tonal_button(id, label, cx)
-                } else {
-                    ghost_button(id, label, cx)
-                };
-                button
-                    .small()
-                    .disabled(mute)
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.set_tool(candidate, win, cx);
-                    }))
-            })
-            .collect::<Vec<_>>();
-        let undo_button = ghost_button("capture-undo", "撤销", cx)
-            .small()
-            .disabled(mute || !undo)
-            .on_click(cx.listener(|this, _, _, cx| this.history(false, cx)));
-        let redo_button = ghost_button("capture-redo", "重做", cx)
-            .small()
-            .disabled(mute || !redo)
-            .on_click(cx.listener(|this, _, _, cx| this.history(true, cx)));
-        let copy = ghost_button("capture-copy", "复制", cx)
-            .small()
-            .disabled(mute)
-            .on_click(
-                cx.listener(|this, _, _, cx| this.owner.export(ExportDestination::Clipboard, cx)),
-            );
-        let save = primary_button("capture-save", "保存", cx)
-            .small()
-            .accessibility_label("保存")
-            .disabled(mute)
-            .on_click(cx.listener(|this, _, _, cx| this.owner.export(ExportDestination::Save, cx)));
-        let pin = ghost_button("capture-pin", "贴图", cx)
-            .small()
-            .accessibility_label("贴图")
-            .disabled(mute)
-            .on_click(cx.listener(|this, _, _, cx| this.owner.pin_selection(cx)));
-        let cancel = ghost_button("capture-cancel", "取消", cx).small().on_click(
-            cx.listener(|this, _, _, cx| this.owner.close_overlay(Some(this.session.id), cx)),
-        );
         div()
-            .id(("capture-toolbar", monitor.id))
-            .role(Role::Toolbar)
+            .id(("capture-size-badge", self.monitor.id))
             .absolute()
             .left(px(x))
             .top(px(y))
             .w(px(width))
+            .h(px(height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(tokens.chip_radius))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.foreground)
+            .text_xs()
+            .child(label)
+    }
+
+    fn toolbar(
+        &self,
+        state: ToolbarState,
+        placement: ToolbarPlacement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let monitor = self.monitor;
+        let tokens = design_tokens(cx);
+        let radius = tokens.input_radius;
+        let (surface, border, fg, muted_fg) = {
+            let theme = cx.theme();
+            (
+                theme.popover,
+                theme.border,
+                theme.foreground,
+                theme.muted_foreground,
+            )
+        };
+        let mute = state.busy || state.typing;
+
+        let tool_specs = [
+            (Tool::Select, IconName::Crop, "调整选区"),
+            (Tool::Rect, IconName::Square, "矩形"),
+            (Tool::Arrow, IconName::ArrowUpRight, "箭头"),
+            (Tool::Brush, IconName::Pencil, "画笔"),
+            (Tool::Mosaic, IconName::Grid3x3, "马赛克"),
+            (Tool::Text, IconName::Type, "文字"),
+        ];
+        let mut tools_group = ToolbarGroup::new(("capture-tools", monitor.id))
+            .label("标注工具")
+            .small();
+        for (index, (candidate, icon_name, label)) in tool_specs.into_iter().enumerate() {
+            let button = tool_icon_button(
+                ("capture-tool", index),
+                icon_name,
+                label,
+                state.tool == candidate,
+                cx,
+            )
+            .disabled(mute)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_tool(candidate, window, cx);
+            }));
+            tools_group = tools_group.content(button);
+        }
+
+        let mut history_group = ToolbarGroup::new(("capture-history", monitor.id))
+            .label("历史记录")
+            .small();
+        let undo_button =
+            tool_icon_button("capture-undo", IconName::Undo2, "撤销 (Ctrl+Z)", false, cx)
+                .disabled(mute || !state.undo)
+                .on_click(cx.listener(|this, _, _, cx| this.history(false, cx)));
+        let redo_button =
+            tool_icon_button("capture-redo", IconName::Redo2, "重做 (Ctrl+Y)", false, cx)
+                .disabled(mute || !state.redo)
+                .on_click(cx.listener(|this, _, _, cx| this.history(true, cx)));
+        history_group = history_group.content(undo_button).content(redo_button);
+
+        let pin_button = tool_icon_button(
+            "capture-pin",
+            IconName::Pin,
+            "贴图到桌面 (Alt+P)",
+            false,
+            cx,
+        )
+        .disabled(mute)
+        .on_click(cx.listener(|this, _, _, cx| this.owner.pin_selection(cx)));
+        let save_button = Button::new("capture-save")
+            .primary()
+            .rounded(ButtonRounded::Size(px(tokens.button_radius)))
+            .small()
+            .compact()
+            .icon(capture_icon(IconName::Save, 15.0))
+            .tooltip("保存为 PNG")
+            .accessibility_label("保存")
+            .disabled(mute)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.owner.export(ExportDestination::Save, cx);
+            }));
+        let copy_button =
+            tool_icon_button("capture-copy", IconName::Copy, "复制到剪贴板", false, cx)
+                .disabled(mute)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.owner.export(ExportDestination::Clipboard, cx);
+                }));
+        let cancel_button =
+            tool_icon_button("capture-cancel", IconName::X, "取消 (Esc)", false, cx).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.owner.close_overlay(Some(this.session.id), cx);
+                }),
+            );
+        let actions_group = ToolbarGroup::new(("capture-actions", monitor.id))
+            .label("导出操作")
+            .small()
+            .content(pin_button)
+            .content(save_button)
+            .content(copy_button)
+            .content(cancel_button);
+
+        let main_bar = Toolbar::new(("capture-main-toolbar", monitor.id))
+            .small()
+            .child(tools_group)
+            .content(Separator::vertical().h(px(18.0)))
+            .child(history_group)
+            .content(Separator::vertical().h(px(18.0)))
+            .child(actions_group)
+            .into_any_element();
+
+        let context_bar = self.context_bar(state.tool, state.options, mute, cx);
+        let input_row = state.typing.then(|| {
+            let confirm = Button::new("capture-confirm-text")
+                .primary()
+                .rounded(ButtonRounded::Size(px(tokens.button_radius)))
+                .small()
+                .compact()
+                .label("确定")
+                .tooltip("确认标注文字")
+                .accessibility_label("确认标注文字")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let value = this.input.read(cx).value();
+                    this.finish_text(Some(value.as_ref()), window, cx);
+                }));
+            let cancel_text = Button::new("capture-cancel-text")
+                .ghost()
+                .rounded(ButtonRounded::Size(px(tokens.button_radius)))
+                .small()
+                .compact()
+                .label("取消")
+                .tooltip("取消文字输入")
+                .accessibility_label("取消文字输入")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.finish_text(None, window, cx);
+                }));
+            div()
+                .flex()
+                .gap_1()
+                .items_center()
+                .px_2()
+                .pt_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.input).small()),
+                )
+                .child(confirm)
+                .child(cancel_text)
+                .into_any_element()
+        });
+        let feedback_row = state.feedback.map(|message| {
+            div()
+                .px_2()
+                .pt_1()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(message)
+                .into_any_element()
+        });
+
+        let hsep = || Separator::horizontal().h(px(1.0)).into_any_element();
+        let mut children = Vec::new();
+        if placement.above_selection {
+            if let Some(context_bar) = context_bar {
+                children.push(context_bar);
+                children.push(hsep());
+            }
+            if let Some(input_row) = input_row {
+                children.push(input_row);
+            }
+            if let Some(feedback_row) = feedback_row {
+                children.push(feedback_row);
+            }
+            children.push(main_bar);
+        } else {
+            children.push(main_bar);
+            if let Some(context_bar) = context_bar {
+                children.push(hsep());
+                children.push(context_bar);
+            }
+            if let Some(input_row) = input_row {
+                children.push(input_row);
+            }
+            if let Some(feedback_row) = feedback_row {
+                children.push(feedback_row);
+            }
+        }
+
+        div()
+            .id(("capture-toolbar", monitor.id))
+            .role(Role::Group)
+            .absolute()
+            .left(px(placement.x))
+            .top(px(placement.y))
+            .w(px(placement.width))
+            .flex()
+            .flex_col()
             .px_1()
             .py_1()
             .block_mouse_except_scroll()
@@ -800,49 +1404,179 @@ impl OverlayView {
             .bg(surface)
             .text_color(fg)
             .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_wrap()
-                    .gap(px(1.0))
-                    .children(buttons)
-                    .children([undo_button, redo_button, copy, save, pin, cancel]),
-            )
-            .when(typing, |view| {
-                let confirm = primary_button("capture-confirm-text", "确定", cx)
-                    .small()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let value = this.input.read(cx).value();
-                        this.finish_text(Some(value.as_ref()), window, cx);
-                    }));
-                let cancel_text = ghost_button("capture-cancel-text", "取消", cx)
-                    .small()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.finish_text(None, window, cx)),
-                    );
-                view.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .items_center()
-                        .pt_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.input).small()),
-                        )
-                        .child(confirm)
-                        .child(cancel_text),
-                )
-            })
-            .when_some(feedback, |view, message| {
-                view.child(div().px_2().text_sm().child(message))
-            })
+            .children(children)
             .into_any_element()
     }
+
+    fn context_bar(
+        &self,
+        tool: Tool,
+        options: ToolOptions,
+        mute: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if tool == Tool::Select {
+            return None;
+        }
+        let (primary, border_color, foreground) = {
+            let theme = cx.theme();
+            (theme.primary, theme.border, theme.foreground)
+        };
+        let mut items: Vec<AnyElement> = Vec::new();
+        if tool == Tool::Rect {
+            let fills = [
+                (RectFill::Outline, "描边"),
+                (RectFill::Translucent, "高亮"),
+                (RectFill::Solid, "实心"),
+            ];
+            for (index, (fill_mode, label)) in fills.into_iter().enumerate() {
+                let button = option_button(
+                    ("capture-rect-fill", index),
+                    options.rect_fill == fill_mode,
+                    cx,
+                )
+                .label(label)
+                .tooltip(label)
+                .accessibility_label(label)
+                .disabled(mute)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_options(cx, |options| options.rect_fill = fill_mode);
+                }));
+                items.push(button.into_any_element());
+            }
+            items.push(Separator::vertical().h(px(16.0)).into_any_element());
+        }
+
+        if matches!(tool, Tool::Rect | Tool::Arrow | Tool::Brush) {
+            for (index, (label, width)) in STROKE_WIDTH_PRESETS.iter().enumerate() {
+                let width = *width;
+                let selected = options.stroke_width == width;
+                let dot_px = 5.0 + f32::from(width) * 0.8;
+                let dot_color = if selected {
+                    primary
+                } else {
+                    Hsla {
+                        a: 0.78,
+                        ..foreground
+                    }
+                };
+                let tooltip = format!("粗细：{label} ({width}px)");
+                let button = option_button(("capture-stroke", index), selected, cx)
+                    .tooltip(tooltip.clone())
+                    .accessibility_label(tooltip)
+                    .disabled(mute)
+                    .child(
+                        div()
+                            .w(px(dot_px))
+                            .h(px(dot_px))
+                            .rounded(px(dot_px / 2.0))
+                            .bg(dot_color)
+                            .border_1()
+                            .border_color(if selected { primary } else { border_color }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_options(cx, |options| options.stroke_width = width);
+                    }));
+                items.push(button.into_any_element());
+            }
+        }
+
+        if tool == Tool::Mosaic {
+            for (index, (label, block_size)) in MOSAIC_BLOCK_PRESETS.iter().enumerate() {
+                let block_size = *block_size;
+                let tooltip = format!("马赛克粒度：{label} ({block_size}px)");
+                let button = option_button(
+                    ("capture-mosaic-size", index),
+                    options.mosaic_block == block_size,
+                    cx,
+                )
+                .label(*label)
+                .tooltip(tooltip.clone())
+                .accessibility_label(tooltip)
+                .disabled(mute)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_options(cx, |options| options.mosaic_block = block_size);
+                }));
+                items.push(button.into_any_element());
+            }
+        }
+
+        if tool == Tool::Text {
+            for (index, (label, font_size)) in TEXT_SIZE_PRESETS.iter().enumerate() {
+                let font_size = *font_size;
+                let button = option_button(
+                    ("capture-text-size", index),
+                    options.font_size == font_size,
+                    cx,
+                )
+                .label(*label)
+                .tooltip(format!("字号：{label}"))
+                .accessibility_label(format!("字号{label}"))
+                .disabled(mute)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_options(cx, |options| options.font_size = font_size);
+                }));
+                items.push(button.into_any_element());
+            }
+        }
+
+        if matches!(tool, Tool::Rect | Tool::Arrow | Tool::Brush | Tool::Text) {
+            items.push(Separator::vertical().h(px(16.0)).into_any_element());
+            for (index, (label, color)) in ANNOTATION_COLORS.iter().enumerate() {
+                let color = *color;
+                let selected = options.color == color;
+                let is_mono = color == [0xff, 0xff, 0xff] || color == [0x18, 0x18, 0x1b];
+                let outline = if selected {
+                    primary
+                } else if is_mono {
+                    border_color
+                } else {
+                    Hsla {
+                        a: 0.5,
+                        ..border_color
+                    }
+                };
+                let button = option_button(("capture-color", index), selected, cx)
+                    .tooltip(format!("颜色：{label}"))
+                    .accessibility_label(format!("颜色{label}"))
+                    .disabled(mute)
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(7.0))
+                            .bg(swatch_hsla(color))
+                            .border_1()
+                            .border_color(outline),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_options(cx, |options| options.color = color);
+                    }));
+                items.push(button.into_any_element());
+            }
+        }
+
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_wrap()
+                .gap_1()
+                .px_1()
+                .pt_1()
+                .children(items)
+                .into_any_element(),
+        )
+    }
+}
+
+fn window_viewport_logical(monitor: ScreenMonitor) -> (f32, f32) {
+    let scale = dpi_scale(monitor).max(0.01);
+    (
+        monitor.bounds.width as f32 / scale,
+        monitor.bounds.height as f32 / scale,
+    )
 }
 
 fn logical_bounds(
@@ -924,64 +1658,173 @@ fn paint_shade(
     window.paint_quad(outline(hole, accent, BorderStyle::Solid));
 }
 
+fn paint_selection_handles(
+    selection: ScreenRect,
+    monitor: ScreenMonitor,
+    bounds: Bounds<Pixels>,
+    surface: Hsla,
+    accent: Hsla,
+    window: &mut Window,
+) {
+    // Only draw handles whose selection rect overlaps this monitor's canvas.
+    if !contains_overlap(selection, monitor.bounds) {
+        return;
+    }
+    let area = logical_bounds(selection, monitor, bounds.origin);
+    let (left, right) = (area.left(), area.right());
+    let (top, bottom) = (area.top(), area.bottom());
+    let (center_x, center_y) = (area.center().x, area.center().y);
+    for (x, y) in [
+        (left, top),
+        (center_x, top),
+        (right, top),
+        (right, center_y),
+        (right, bottom),
+        (center_x, bottom),
+        (left, bottom),
+        (left, center_y),
+    ] {
+        let outer = Bounds::new(point(x - px(4.5), y - px(4.5)), size(px(9.0), px(9.0)));
+        window.paint_quad(fill(outer, accent).corner_radii(px(4.5)));
+        let inner = Bounds::new(point(x - px(3.25), y - px(3.25)), size(px(6.5), px(6.5)));
+        window.paint_quad(fill(inner, surface).corner_radii(px(3.25)));
+    }
+}
+
 fn paint_draft(
     selection: ScreenRect,
     annotation: &Annotation,
     monitor: ScreenMonitor,
     bounds: Bounds<Pixels>,
+    accent: Hsla,
     window: &mut Window,
 ) {
     let origin = logical_bounds(selection, monitor, bounds.origin).origin;
     let scale = dpi_scale(monitor);
     let to_pixel =
         |pos: ScreenPoint| origin + point(px(pos.x as f32 / scale), px(pos.y as f32 / scale));
-    let color = rgb(0xe0655f);
     let clip = logical_bounds(selection, monitor, bounds.origin);
     window.with_content_mask(
         Some(ContentMask { bounds: clip }),
         |window| match annotation {
-            Annotation::Rect { bounds } | Annotation::Mosaic { bounds } => {
-                let top = to_pixel(ScreenPoint {
+            Annotation::Rect {
+                bounds,
+                color,
+                stroke_width,
+                fill: rect_fill,
+            } => {
+                let top_left = to_pixel(ScreenPoint {
                     x: bounds.x,
                     y: bounds.y,
                 });
-                let area = size(
-                    px(bounds.width as f32 / scale),
-                    px(bounds.height as f32 / scale),
+                let area = Bounds::new(
+                    top_left,
+                    size(
+                        px(bounds.width as f32 / scale),
+                        px(bounds.height as f32 / scale),
+                    ),
                 );
-                window.paint_quad(outline(Bounds::new(top, area), color, BorderStyle::Solid));
+                let color = swatch_hsla(*color);
+                match rect_fill {
+                    RectFill::Outline => {}
+                    RectFill::Translucent => {
+                        window.paint_quad(fill(area, Hsla { a: 0.28, ..color }));
+                    }
+                    RectFill::Solid => {
+                        window.paint_quad(fill(area, color));
+                        return;
+                    }
+                }
+                let line_width = px((f32::from((*stroke_width).max(1)) / scale).max(1.0));
+                let mut path = PathBuilder::stroke(line_width);
+                path.move_to(point(area.left(), area.top()));
+                path.line_to(point(area.right(), area.top()));
+                path.line_to(point(area.right(), area.bottom()));
+                path.line_to(point(area.left(), area.bottom()));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
             }
-            Annotation::Arrow { start, end } => {
+            Annotation::Mosaic { bounds, .. } => {
+                let top_left = to_pixel(ScreenPoint {
+                    x: bounds.x,
+                    y: bounds.y,
+                });
+                let area = Bounds::new(
+                    top_left,
+                    size(
+                        px(bounds.width as f32 / scale),
+                        px(bounds.height as f32 / scale),
+                    ),
+                );
+                let white: Hsla = rgb(0xffffff).into();
+                window.paint_quad(outline(area, white, BorderStyle::Solid).border_widths(px(2.5)));
+                let mut path = PathBuilder::stroke(px(1.5)).dash_array(&[px(6.0), px(4.0)]);
+                path.move_to(point(area.left(), area.top()));
+                path.line_to(point(area.right(), area.top()));
+                path.line_to(point(area.right(), area.bottom()));
+                path.line_to(point(area.left(), area.bottom()));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, accent);
+                }
+            }
+            Annotation::Arrow {
+                start,
+                end,
+                color,
+                stroke_width,
+            } => {
                 let (a, b) = (start.x as f32, start.y as f32);
                 let (x, y) = (end.x as f32, end.y as f32);
                 let dx = x - a;
                 let dy = y - b;
                 let length = dx.hypot(dy);
                 if length > 0.0 {
-                    let head = (length * 0.42).min(12.0);
+                    let stroke_width = (*stroke_width).max(1);
+                    let head = arrow_head_size(length, f32::from(stroke_width));
                     let (ux, uy) = (dx / length * head, dy / length * head);
                     let to_f32 =
                         |px_x: f32, px_y: f32| origin + point(px(px_x / scale), px(px_y / scale));
-                    let mut path = PathBuilder::stroke(px(3.0 / scale));
+                    let line_width = px((f32::from(stroke_width) / scale).max(1.0));
+                    let mut path = PathBuilder::stroke(line_width);
                     path.move_to(to_f32(a, b));
                     path.line_to(to_f32(x, y));
                     path.move_to(to_f32(x - ux - uy * 0.55, y - uy + ux * 0.55));
                     path.line_to(to_f32(x, y));
                     path.line_to(to_f32(x - ux + uy * 0.55, y - uy - ux * 0.55));
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, color);
+                        window.paint_path(path, swatch_hsla(*color));
                     }
                 }
             }
-            Annotation::Brush { points } => {
-                if let Some((first, rest)) = points.split_first() {
-                    let mut path = PathBuilder::stroke(px(3.0 / scale));
-                    path.move_to(to_pixel(*first));
-                    for point in rest {
-                        path.line_to(to_pixel(*point));
-                    }
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, color);
+            Annotation::Brush {
+                points,
+                color,
+                stroke_width,
+            } => {
+                if let Some(first) = points.first() {
+                    let stroke_width = (*stroke_width).max(1);
+                    let color = swatch_hsla(*color);
+                    if points.iter().all(|point| point == first) {
+                        let radius = ((f32::from(stroke_width) / scale) * 0.5).max(0.5);
+                        let center = to_pixel(*first);
+                        let dot = Bounds::new(
+                            point(center.x - px(radius), center.y - px(radius)),
+                            size(px(radius * 2.0), px(radius * 2.0)),
+                        );
+                        window.paint_quad(fill(dot, color).corner_radii(px(radius)));
+                    } else {
+                        let mut path =
+                            PathBuilder::stroke(px((f32::from(stroke_width) / scale).max(1.0)));
+                        path.move_to(to_pixel(*first));
+                        for point in &points[1..] {
+                            path.line_to(to_pixel(*point));
+                        }
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
                     }
                 }
             }
@@ -993,6 +1836,7 @@ fn paint_draft(
 fn paint_text_marker(
     selection: ScreenRect,
     text_origin: ScreenPoint,
+    options: ToolOptions,
     monitor: ScreenMonitor,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -1005,15 +1849,42 @@ fn paint_text_marker(
             px(text_origin.y as f32 / scale),
         );
     let clip = logical_bounds(selection, monitor, bounds.origin);
-    let caret = Bounds::new(caret_origin, size(px(2.0), px((22.0 / scale).max(14.0))));
+    let caret = Bounds::new(
+        caret_origin,
+        size(
+            px(2.0),
+            px((f32::from(options.font_size) / scale).max(14.0)),
+        ),
+    );
     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-        window.paint_quad(fill(caret, rgb(0xe0655f)));
+        window.paint_quad(fill(caret, swatch_hsla(options.color)));
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{OverlayEdit, ScreenPoint, ScreenRect};
+    use std::collections::BTreeSet;
+
+    use gpui_kit::{AssetSource as _, Bounds, point, px, size};
+
+    use super::{
+        CaptureIconAssets, Drag, DragKind, OverlayEdit, RectFill, ScreenPoint, ScreenRect,
+        SelectionHandle, SelectionHit, TOOLBAR_ICON_NAMES, Tool, ToolOptions,
+        compute_toolbar_placement, hit_test_selection, should_show_toolbar,
+    };
+    use crate::DEFAULT_ANNOTATION_COLOR;
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<gpui_kit::Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    fn annotate_drag(tool: Tool, options: ToolOptions) -> DragKind {
+        DragKind::Annotate {
+            tool,
+            brush: Vec::new(),
+            options,
+        }
+    }
 
     #[test]
     fn another_monitor_can_cancel_but_cannot_commit_a_text_edit() {
@@ -1033,5 +1904,330 @@ mod tests {
         assert_eq!(edit.take_text_edit(None), Some(ScreenPoint { x: 12, y: 8 }));
         assert!(edit.text_at.is_none());
         assert!(edit.editor().unwrap().annotations().is_empty());
+    }
+
+    #[test]
+    fn capture_icon_assets_embed_every_toolbar_icon() {
+        assert_eq!(TOOLBAR_ICON_NAMES.len(), 13);
+        let mut paths = BTreeSet::new();
+        for icon_name in TOOLBAR_ICON_NAMES {
+            let path = icon_name.path();
+            let path_str: &str = path.as_ref();
+            assert!(
+                paths.insert(path_str.to_owned()),
+                "duplicate toolbar icon path {path_str}"
+            );
+            let bytes = CaptureIconAssets
+                .load(path_str)
+                .unwrap_or_else(|err| panic!("failed to load embedded icon {path_str}: {err}"))
+                .unwrap_or_else(|| panic!("toolbar icon {path_str} is not embedded"));
+            assert!(!bytes.is_empty(), "embedded icon {path_str} has no bytes");
+            let svg = std::str::from_utf8(&bytes)
+                .unwrap_or_else(|err| panic!("icon {path_str} is not valid UTF-8: {err}"));
+            assert!(
+                svg.contains("<svg"),
+                "icon {path_str} does not contain an <svg> root: {svg}"
+            );
+        }
+        assert_eq!(paths.len(), 13);
+        assert!(
+            CaptureIconAssets
+                .load("icons/definitely-not-embedded.svg")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn toolbar_placement_and_auto_hide_predicate() {
+        let viewport = size(px(800.0), px(600.0));
+        let toolbar_width = 200.0;
+        let toolbar_height = 40.0;
+
+        // 1. Enough space below the selection: external placement below, above_selection=false.
+        let below = compute_toolbar_placement(
+            bounds(100.0, 100.0, 200.0, 100.0),
+            viewport,
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(below.x, 100.0);
+        assert_eq!(below.y, 208.0);
+        assert_eq!(below.width, toolbar_width);
+        assert_eq!(below.height, toolbar_height);
+        assert!(!below.above_selection);
+        assert!(!below.inside_selection);
+
+        // 2. Not enough space below, fits above: external placement above, above_selection=true.
+        let above = compute_toolbar_placement(
+            bounds(100.0, 500.0, 200.0, 80.0),
+            viewport,
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(above.x, 100.0);
+        assert_eq!(above.y, 452.0);
+        assert!(above.above_selection);
+        assert!(!above.inside_selection);
+
+        // 3. Neither above nor below fits: falls back inside the bottom of the selection.
+        let inside = compute_toolbar_placement(
+            bounds(100.0, 10.0, 200.0, 180.0),
+            size(px(800.0), px(200.0)),
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(inside.x, 100.0);
+        assert_eq!(inside.y, 142.0);
+        assert!(!inside.above_selection);
+        assert!(inside.inside_selection);
+
+        // 4. Fallback placement edge exactly flush with the selection boundary does NOT count
+        // as inside (overlap requires strictly positive intersection area).
+        let flush = compute_toolbar_placement(
+            bounds(100.0, 48.0, 200.0, 8.0),
+            size(px(800.0), px(100.0)),
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(flush.y, 8.0);
+        assert_eq!(flush.y + flush.height, 48.0); // bottom touches selection top at 48
+        assert!(!flush.above_selection);
+        assert!(!flush.inside_selection);
+
+        // Horizontal clamping keeps the toolbar within viewport margins.
+        let clamped_left = compute_toolbar_placement(
+            bounds(0.0, 100.0, 20.0, 40.0),
+            viewport,
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(clamped_left.x, 8.0);
+        let clamped_right = compute_toolbar_placement(
+            bounds(780.0, 100.0, 20.0, 40.0),
+            viewport,
+            toolbar_width,
+            toolbar_height,
+        );
+        assert_eq!(clamped_right.x, 800.0 - toolbar_width - 8.0);
+
+        // Auto-hide predicate across drag kinds and placement inside/outside selection.
+        assert!(should_show_toolbar(None, false));
+        assert!(should_show_toolbar(None, true));
+
+        let initial = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 30,
+        };
+        for drag in [
+            DragKind::NewSelection,
+            DragKind::ResizeSelection {
+                initial,
+                handle: SelectionHandle::BottomRight,
+            },
+            DragKind::MoveSelection { initial },
+        ] {
+            assert!(!should_show_toolbar(Some(&drag), false));
+            assert!(!should_show_toolbar(Some(&drag), true));
+        }
+
+        let annotate = annotate_drag(Tool::Rect, ToolOptions::default());
+        assert!(should_show_toolbar(Some(&annotate), false));
+        assert!(!should_show_toolbar(Some(&annotate), true));
+    }
+
+    #[test]
+    fn handle_hit_test_prioritizes_corners_and_respects_dpi() {
+        use crate::editor::SelectionHandle as H;
+
+        let selection = ScreenRect {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 100,
+        };
+        let handle = |x, y, dpi| hit_test_selection(selection, ScreenPoint { x, y }, dpi);
+
+        assert_eq!(
+            handle(100, 100, 144),
+            Some(SelectionHit::Handle(H::TopLeft))
+        );
+        assert_eq!(
+            handle(300, 100, 144),
+            Some(SelectionHit::Handle(H::TopRight))
+        );
+        assert_eq!(
+            handle(100, 200, 144),
+            Some(SelectionHit::Handle(H::BottomLeft))
+        );
+        assert_eq!(
+            handle(300, 200, 144),
+            Some(SelectionHit::Handle(H::BottomRight))
+        );
+
+        // Corners beat edges and interior even when well inside or along a border.
+        assert_eq!(
+            handle(111, 100, 144),
+            Some(SelectionHit::Handle(H::TopLeft))
+        );
+        assert_eq!(
+            handle(100, 111, 144),
+            Some(SelectionHit::Handle(H::TopLeft))
+        );
+        assert_eq!(
+            handle(108, 108, 144),
+            Some(SelectionHit::Handle(H::TopLeft))
+        );
+        assert_eq!(
+            handle(292, 105, 144),
+            Some(SelectionHit::Handle(H::TopRight))
+        );
+        assert_eq!(
+            handle(106, 194, 144),
+            Some(SelectionHit::Handle(H::BottomLeft))
+        );
+        assert_eq!(
+            handle(294, 194, 144),
+            Some(SelectionHit::Handle(H::BottomRight))
+        );
+
+        // Edge midpoints and edge lines (both inside and outside).
+        assert_eq!(handle(200, 100, 144), Some(SelectionHit::Handle(H::Top)));
+        assert_eq!(handle(200, 200, 144), Some(SelectionHit::Handle(H::Bottom)));
+        assert_eq!(handle(100, 150, 144), Some(SelectionHit::Handle(H::Left)));
+        assert_eq!(handle(300, 150, 144), Some(SelectionHit::Handle(H::Right)));
+
+        // At dpi=144 (1.5x of 96), 8dp radius equals 12 physical pixels.
+        // Exact 12px radius boundary vs 13px outside/inside.
+        assert_eq!(handle(200, 88, 144), Some(SelectionHit::Handle(H::Top)));
+        assert_eq!(handle(200, 87, 144), None);
+        assert_eq!(handle(200, 112, 144), Some(SelectionHit::Handle(H::Top)));
+        assert_eq!(handle(200, 113, 144), Some(SelectionHit::Interior));
+
+        assert_eq!(handle(200, 212, 144), Some(SelectionHit::Handle(H::Bottom)));
+        assert_eq!(handle(200, 213, 144), None);
+        assert_eq!(handle(88, 150, 144), Some(SelectionHit::Handle(H::Left)));
+        assert_eq!(handle(87, 150, 144), None);
+        assert_eq!(handle(112, 150, 144), Some(SelectionHit::Handle(H::Left)));
+        assert_eq!(handle(113, 150, 144), Some(SelectionHit::Interior));
+        assert_eq!(handle(312, 150, 144), Some(SelectionHit::Handle(H::Right)));
+        assert_eq!(handle(313, 150, 144), None);
+
+        // Same physical offset of 10px (8dp at 120dpi, 6.67dp at 144dpi) behaves differently
+        // depending on DPI: within 8dp at dpi=144, outside 8dp at dpi=96.
+        assert_eq!(handle(200, 90, 96), None);
+        assert_eq!(handle(200, 90, 144), Some(SelectionHit::Handle(H::Top)));
+        assert_eq!(handle(200, 92, 96), Some(SelectionHit::Handle(H::Top)));
+        assert_eq!(handle(200, 91, 96), None);
+
+        // Deep interior and far outside points.
+        assert_eq!(handle(200, 150, 144), Some(SelectionHit::Interior));
+        assert_eq!(handle(150, 150, 96), Some(SelectionHit::Interior));
+        assert_eq!(handle(50, 50, 144), None);
+    }
+
+    #[test]
+    fn session_tool_options_default_and_do_not_mutate_committed_annotations() {
+        let sel = ScreenRect {
+            x: 100,
+            y: 100,
+            width: 120,
+            height: 90,
+        };
+        let defaults = ToolOptions::default();
+        assert_eq!(defaults.color, DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(defaults.stroke_width, 3);
+        assert_eq!(defaults.rect_fill, RectFill::Outline);
+        assert_eq!(defaults.mosaic_block, 12);
+        assert_eq!(defaults.font_size, 22);
+
+        let mut edit = OverlayEdit::default();
+        assert_eq!(edit.options, defaults);
+        edit.set_selection(sel, 1);
+        assert_eq!(edit.options, defaults);
+
+        // Configure session options and commit a rect plus a text annotation.
+        edit.options.color = [10, 20, 30];
+        edit.options.stroke_width = 6;
+        edit.options.rect_fill = RectFill::Translucent;
+        edit.options.mosaic_block = 20;
+        edit.options.font_size = 30;
+        let committed_options = edit.options;
+
+        let rect_drag = Drag {
+            kind: annotate_drag(Tool::Rect, edit.options),
+            monitor: 1,
+            start: ScreenPoint { x: 110, y: 110 },
+            end: ScreenPoint { x: 160, y: 150 },
+        };
+        let rect_annotation = rect_drag.annotation(sel).expect("rect drag produces rect");
+        assert_eq!(
+            rect_annotation,
+            crate::Annotation::Rect {
+                bounds: ScreenRect {
+                    x: 10,
+                    y: 10,
+                    width: 50,
+                    height: 40,
+                },
+                color: [10, 20, 30],
+                stroke_width: 6,
+                fill: RectFill::Translucent,
+            }
+        );
+        assert!(edit.push_annotation(rect_annotation));
+        assert!(edit.commit_text(ScreenPoint { x: 12, y: 14 }, "first"));
+
+        let committed_snapshot = edit.editor().unwrap().annotations().to_vec();
+        assert_eq!(committed_snapshot.len(), 2);
+
+        // Mutating session options afterwards must NOT alter committed style snapshots.
+        edit.options.color = [200, 100, 50];
+        edit.options.stroke_width = 10;
+        edit.options.rect_fill = RectFill::Solid;
+        edit.options.mosaic_block = 8;
+        edit.options.font_size = 40;
+
+        assert_eq!(
+            edit.editor().unwrap().annotations(),
+            committed_snapshot.as_slice()
+        );
+
+        // Subsequent commits capture the new options without touching earlier ones.
+        assert!(edit.commit_text(ScreenPoint { x: 30, y: 40 }, "second"));
+        let annotations = edit.editor().unwrap().annotations();
+        assert_eq!(annotations.len(), 3);
+        assert_eq!(annotations[0..2], committed_snapshot[..]);
+        assert!(matches!(
+            &annotations[2],
+            crate::Annotation::Text { value, color, font_size, .. }
+                if value == "second" && *color == [200, 100, 50] && *font_size == 40
+        ));
+
+        // Moving the selection shifts geometry while retaining the original styles.
+        edit.update_selection(
+            ScreenRect {
+                x: 130,
+                y: 120,
+                ..sel
+            },
+            2,
+        );
+        assert_eq!(edit.toolbar_monitor, 2);
+        let moved = edit.editor().unwrap().annotations();
+        assert!(matches!(
+            &moved[0],
+            crate::Annotation::Rect { bounds, color, stroke_width, fill }
+                if *bounds == ScreenRect { x: -20, y: -10, width: 50, height: 40 }
+                    && *color == committed_options.color
+                    && *stroke_width == 6
+                    && *fill == RectFill::Translucent
+        ));
+
+        // A brand-new session starts again with default tool options.
+        let fresh_session_edit = OverlayEdit::default();
+        assert_eq!(fresh_session_edit.options, ToolOptions::default());
     }
 }
