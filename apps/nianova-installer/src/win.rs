@@ -284,7 +284,122 @@ pub fn is_safe_purge_data_dir(path: &Path) -> bool {
 }
 
 /// Deletes the user data directory ONLY when [`is_safe_purge_data_dir`] passes.
+#[allow(dead_code)] // Retained for callers and unit tests that do not need to preserve a file.
 pub fn purge_user_data_dir(path: &Path) -> Result<bool> {
+    purge_user_data_dir_preserving(path, None)
+}
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` flag (junctions, symlinks, mount points).
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[allow(clippy::permissions_set_readonly_false)] // Windows-only read-only attribute clearing.
+fn clear_readonly(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = fs::metadata(path)
+        && meta.permissions().readonly()
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
+fn is_transient_remove_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Retries transient Windows lock/access errors at most 10 times within a 1-second budget.
+fn retry_transient_remove<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::Result<T> {
+    const MAX_ATTEMPTS: usize = 10;
+    let deadline = std::time::Instant::now() + Duration::from_millis(1000);
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || !is_transient_remove_error(&err) {
+                    return Err(err);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(60)));
+            }
+        }
+    }
+}
+
+/// Deletes a single file, symlink/junction, or directory tree without following reparse points,
+/// clearing read-only attributes and retrying transient locks.
+fn remove_path_robust(path: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() && !is_reparse_or_symlink(&meta) {
+        for entry in fs::read_dir(path)? {
+            remove_path_robust(&entry?.path())?;
+        }
+        retry_transient_remove(|| {
+            clear_readonly(path);
+            fs::remove_dir(path)
+        })
+    } else {
+        retry_transient_remove(|| {
+            clear_readonly(path);
+            match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(err) => match fs::remove_dir(path) {
+                    Ok(()) => Ok(()),
+                    Err(_) => Err(err),
+                },
+            }
+        })
+    }
+}
+
+/// Deletes every entry inside `dir` except `keep` itself and `keep`'s ancestor directories.
+fn remove_dir_children_preserving(dir: &Path, keep: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        // `path_is_inside_dir(keep, entry)` holds iff `entry` equals `keep` or is an ancestor
+        // directory of `keep` (case-insensitive, separator-normalized).
+        if path_is_inside_dir(keep, &entry_path) {
+            let meta = fs::symlink_metadata(&entry_path)?;
+            if meta.is_dir() && !is_reparse_or_symlink(&meta) {
+                remove_dir_children_preserving(&entry_path, keep)?;
+            }
+        } else {
+            remove_path_robust(&entry_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the user data directory ONLY when [`is_safe_purge_data_dir`] passes.
+///
+/// When `preserve_file` is inside `path` (for example the running installer located in
+/// `cache\updates\`), every entry except `preserve_file` and its parent directory chain is
+/// removed so the running process image stays readable and deletable later.
+pub fn purge_user_data_dir_preserving(path: &Path, preserve_file: Option<&Path>) -> Result<bool> {
     if !is_safe_purge_data_dir(path) {
         bail!(
             "refusing to purge directory that does not end with nookloom\\nianova: {}",
@@ -294,9 +409,70 @@ pub fn purge_user_data_dir(path: &Path) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    fs::remove_dir_all(path)
-        .with_context(|| format!("failed to purge user data dir {}", path.display()))?;
+    let preserve = preserve_file
+        .filter(|keep| path_is_inside_dir(keep, path) && !paths_equal_case_insensitive(keep, path));
+    match preserve {
+        Some(keep) => remove_dir_children_preserving(path, keep),
+        None => remove_path_robust(path),
+    }
+    .with_context(|| format!("failed to purge user data dir {}", path.display()))?;
     Ok(true)
+}
+
+/// Schedules deletion of a temporary installer `.exe` inside `data_dir` (and its empty parent
+/// folder via plain `rmdir`, never `rmdir /s`) after the installer process exits.
+pub fn schedule_cleanup_temp_installer(exe_path: &Path, data_dir: &Path) -> Result<()> {
+    if !is_safe_purge_data_dir(data_dir)
+        || !path_is_inside_dir(exe_path, data_dir)
+        || paths_equal_case_insensitive(exe_path, data_dir)
+    {
+        bail!(
+            "refusing to schedule temp installer cleanup outside data dir: {}",
+            exe_path.display()
+        );
+    }
+    let Some(parent) = exe_path.parent() else {
+        bail!(
+            "temp installer path has no parent directory: {}",
+            exe_path.display()
+        );
+    };
+    if !path_is_inside_dir(parent, data_dir) {
+        bail!(
+            "refusing to schedule temp installer cleanup with parent outside data dir: {}",
+            parent.display()
+        );
+    }
+    if !is_safe_cmd_arg_path(exe_path)
+        || !is_safe_cmd_arg_path(parent)
+        || !is_safe_cmd_arg_path(data_dir)
+    {
+        bail!(
+            "refusing to schedule temp installer cleanup for unsafe shell path: {}",
+            exe_path.display()
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let raw = format!(
+            "/C ping 127.0.0.1 -n 3 >nul & del /f /q \"{}\" & rmdir \"{}\"",
+            exe_path.display(),
+            parent.display()
+        );
+        Command::new("cmd.exe")
+            .raw_arg(raw)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to schedule temp installer cleanup")?;
+    }
+    Ok(())
 }
 
 pub fn desktop_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
@@ -1780,5 +1956,295 @@ mod tests {
         assert!(!parse_sc_query_is_running(
             "        STATE              : 1  STOPPED\n"
         ));
+    }
+
+    fn make_fake_data_dir(root: &Path) -> PathBuf {
+        let data_dir = root.join("nookloom").join("nianova");
+        for sub in [
+            "data",
+            "config",
+            "extensions",
+            "logs",
+            "temp",
+            "cache/index",
+            "cache/thumbnails",
+            "cache/app-icons",
+            "cache/updates",
+        ] {
+            let dir = data_dir.join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("sample.bin"), format!("payload:{sub}")).unwrap();
+        }
+        data_dir
+    }
+
+    #[test]
+    fn purge_preserving_keeps_running_installer_and_removes_personal_data() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = make_fake_data_dir(tmp.path());
+        let updates_dir = data_dir.join("cache").join("updates");
+        let setup_exe = updates_dir.join("nianova-0.4.0-x64-setup.exe");
+        let old_exe = updates_dir.join("nianova-0.3.0-x64-setup.exe");
+        let payload = b"MZ-running-installer-image-payload";
+        fs::write(&setup_exe, payload).unwrap();
+        fs::write(&old_exe, b"old-installer").unwrap();
+        fs::write(updates_dir.join("download.partial"), b"partial").unwrap();
+
+        let ro_file = data_dir.join("data").join("readonly.db");
+        fs::write(&ro_file, b"readonly").unwrap();
+        let mut ro_perms = fs::metadata(&ro_file).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&ro_file, ro_perms).unwrap();
+
+        // Hold an open read handle to simulate the running process image usage.
+        let open_image = fs::File::open(&setup_exe).unwrap();
+        assert!(purge_user_data_dir_preserving(&data_dir, Some(&setup_exe)).unwrap());
+        drop(open_image);
+
+        for removed in [
+            "data",
+            "config",
+            "extensions",
+            "logs",
+            "temp",
+            "cache/index",
+            "cache/thumbnails",
+            "cache/app-icons",
+        ] {
+            assert!(
+                !data_dir.join(removed).exists(),
+                "expected {removed} to be purged"
+            );
+        }
+        assert!(!old_exe.exists(), "sibling old installer must be removed");
+        assert!(!updates_dir.join("download.partial").exists());
+
+        assert!(data_dir.is_dir());
+        assert!(updates_dir.is_dir());
+        assert_eq!(fs::read(&setup_exe).unwrap(), payload);
+
+        let cache_entries: Vec<PathBuf> = fs::read_dir(data_dir.join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(cache_entries, vec![updates_dir.clone()]);
+        let update_entries: Vec<PathBuf> = fs::read_dir(&updates_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(update_entries, vec![setup_exe.clone()]);
+    }
+
+    #[test]
+    fn purge_preserving_normalizes_case_slashes_and_verbatim_prefix() {
+        for verbatim in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let data_dir = make_fake_data_dir(tmp.path());
+            let setup_exe = data_dir
+                .join("cache")
+                .join("updates")
+                .join("nianova-0.4.0-x64-setup.exe");
+            fs::write(&setup_exe, b"installer-bytes").unwrap();
+
+            let keep_arg = if verbatim {
+                PathBuf::from(format!(r"\\?\{}", setup_exe.display()))
+            } else {
+                PathBuf::from(
+                    setup_exe
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .to_uppercase(),
+                )
+            };
+            assert!(purge_user_data_dir_preserving(&data_dir, Some(&keep_arg)).unwrap());
+            assert!(
+                setup_exe.is_file(),
+                "setup exe must survive (verbatim={verbatim})"
+            );
+            assert_eq!(fs::read(&setup_exe).unwrap(), b"installer-bytes");
+            assert!(!data_dir.join("data").exists());
+            assert!(!data_dir.join("config").exists());
+            assert!(!data_dir.join("cache").join("index").exists());
+        }
+    }
+
+    #[test]
+    fn purge_preserving_none_or_external_purges_whole_dir_and_missing_returns_false() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside-setup.exe");
+        fs::write(&outside, b"outside").unwrap();
+
+        let dir1 = make_fake_data_dir(tmp.path());
+        assert!(purge_user_data_dir_preserving(&dir1, None).unwrap());
+        assert!(!dir1.exists());
+        assert!(!purge_user_data_dir_preserving(&dir1, None).unwrap());
+        assert!(!purge_user_data_dir_preserving(&dir1, Some(&outside)).unwrap());
+
+        let dir2 = make_fake_data_dir(tmp.path());
+        assert!(purge_user_data_dir_preserving(&dir2, Some(&outside)).unwrap());
+        assert!(!dir2.exists());
+        assert!(outside.exists());
+
+        let dir3 = make_fake_data_dir(tmp.path());
+        assert!(purge_user_data_dir_preserving(&dir3, Some(&dir3)).unwrap());
+        assert!(!dir3.exists());
+    }
+
+    #[test]
+    fn purge_preserving_safety_guard_rejects_non_data_dirs_without_touching_files() {
+        let tmp = TempDir::new().unwrap();
+        let existing_unsafe = [
+            tmp.path().to_path_buf(),
+            tmp.path().join("other").join("nianova"),
+            tmp.path().join("nookloom").join("other"),
+        ];
+        for dir in existing_unsafe {
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("do-not-delete.txt");
+            fs::write(&marker, b"sentinel").unwrap();
+            assert!(purge_user_data_dir_preserving(&dir, None).is_err());
+            assert!(purge_user_data_dir_preserving(&dir, Some(&marker)).is_err());
+            assert!(
+                marker.exists(),
+                "guard must not delete {}",
+                marker.display()
+            );
+        }
+
+        for lexical_unsafe in [
+            PathBuf::from("nookloom/nianova"),
+            PathBuf::from(r"\\server\share\nookloom\nianova"),
+            PathBuf::from(r"\\?\C:\Temp\nookloom\nianova"),
+            PathBuf::from(r"C:\a\..\nookloom\nianova"),
+            tmp.path().join("nookloom").join("nianova").join("child"),
+        ] {
+            assert!(purge_user_data_dir_preserving(&lexical_unsafe, None).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn purge_preserving_does_not_follow_junctions_outside_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let outside_target = tmp.path().join("outside-target");
+        fs::create_dir_all(&outside_target).unwrap();
+        let sentinel = outside_target.join("sentinel.txt");
+        fs::write(&sentinel, b"keep-me").unwrap();
+
+        let data_dir = make_fake_data_dir(tmp.path());
+        let junction_root = data_dir.join("linked-junction");
+        let junction_in_data = data_dir.join("data").join("nested-junction");
+        for junction in [&junction_root, &junction_in_data] {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(junction)
+                .arg(&outside_target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to create test junction");
+        }
+
+        let setup_exe = data_dir.join("cache").join("updates").join("setup.exe");
+        fs::write(&setup_exe, b"exe").unwrap();
+        assert!(purge_user_data_dir_preserving(&data_dir, Some(&setup_exe)).unwrap());
+
+        assert!(!junction_root.exists());
+        assert!(!data_dir.join("data").exists());
+        assert!(sentinel.exists(), "junction target must NOT be deleted");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&setup_exe).unwrap(), b"exe");
+    }
+
+    #[test]
+    fn schedule_cleanup_temp_installer_rejects_unsafe_paths() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("nookloom").join("nianova");
+
+        // data_dir not ending in nookloom\nianova.
+        assert!(
+            schedule_cleanup_temp_installer(
+                &tmp.path().join("other").join("setup.exe"),
+                &tmp.path().join("other"),
+            )
+            .is_err()
+        );
+
+        // exe_path outside data_dir (including sibling with shared string prefix).
+        assert!(schedule_cleanup_temp_installer(&tmp.path().join("setup.exe"), &data_dir).is_err());
+        assert!(
+            schedule_cleanup_temp_installer(
+                &tmp.path()
+                    .join("nookloom")
+                    .join("nianova2")
+                    .join("setup.exe"),
+                &data_dir,
+            )
+            .is_err()
+        );
+
+        // exe_path == data_dir must be rejected without spawning cmd.exe.
+        assert!(
+            schedule_cleanup_temp_installer(&data_dir, &data_dir).is_err(),
+            "exe_path == data_dir must return Err instead of scheduling cmd.exe"
+        );
+
+        // Shell metacharacters / control characters in exe_path or parent.
+        for bad in [
+            "a&b.exe", "a|b.exe", "a%b.exe", "a\"b.exe", "a^b.exe", "a>b.exe", "a<b.exe",
+            "a\nb.exe", "a\rb.exe",
+        ] {
+            assert!(
+                schedule_cleanup_temp_installer(&data_dir.join("cache").join(bad), &data_dir)
+                    .is_err(),
+                "expected Err for dangerous component {bad:?}"
+            );
+        }
+
+        // Dangerous char in an upper ancestor of data_dir (passes suffix guard, hits cmd check).
+        let bad_parent_dir = tmp.path().join("p&x").join("nookloom").join("nianova");
+        assert!(
+            schedule_cleanup_temp_installer(
+                &bad_parent_dir.join("cache").join("setup.exe"),
+                &bad_parent_dir,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn schedule_cleanup_temp_installer_removes_exe_and_only_empty_parent() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("nookloom").join("nianova");
+        let updates_dir = data_dir.join("cache").join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let setup_exe = updates_dir.join("nianova-0.4.0-x64-setup.exe");
+        fs::write(&setup_exe, b"temp installer").unwrap();
+
+        schedule_cleanup_temp_installer(&setup_exe, &data_dir).unwrap();
+
+        // Simulate files recreated by a newly launched app during the ping delay window.
+        let recreated = updates_dir.join("recreated-by-new-app.txt");
+        fs::write(&recreated, b"new data").unwrap();
+        let app_data = data_dir.join("data");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::write(app_data.join("fresh.db"), b"fresh").unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while setup_exe.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !setup_exe.exists(),
+            "delayed cleanup should delete temp setup exe"
+        );
+        assert!(
+            recreated.exists() && updates_dir.is_dir(),
+            "rmdir without /s must not delete recreated files or non-empty parent"
+        );
+        assert!(app_data.join("fresh.db").exists());
     }
 }

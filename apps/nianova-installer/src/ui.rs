@@ -1,6 +1,6 @@
 //! Native `gpui-kit` + `nianova-design` GUI install and uninstall wizards.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -29,9 +29,10 @@ use crate::win::{
     default_data_dir, default_install_dir_for_scope, desktop_shortcut_path,
     detect_existing_installs, detect_install_in_dir, install_or_replace_indexd_service,
     is_elevated, is_protected_system_path, launch_app, launch_app_de_elevated, path_is_inside_dir,
-    paths_equal_case_insensitive, purge_user_data_dir, query_indexd_service, recommended_scope,
-    relaunch_elevated, remove_shortcuts, remove_uninstall_registry, requires_elevation_for_dir,
-    schedule_self_delete, set_autolaunch, set_window_icon_from_exe, start_menu_shortcut_path,
+    paths_equal_case_insensitive, purge_user_data_dir_preserving, query_indexd_service,
+    recommended_scope, relaunch_elevated, remove_shortcuts, remove_uninstall_registry,
+    requires_elevation_for_dir, schedule_cleanup_temp_installer, schedule_self_delete,
+    set_autolaunch, set_window_icon_from_exe, start_menu_shortcut_path,
     stop_indexd_service_and_wait, stop_running_app, uninstall_indexd_service, validate_install_dir,
     wait_for_pid_exit, write_uninstall_registry,
 };
@@ -226,6 +227,9 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
                 Some("已检测并结束旧进程（如存在）"),
             );
             stop_running_app(APP_EXE_NAME);
+            // Give a terminated nianova-app.exe extra time to release SQLite/log handles
+            // before purging data (purge itself also retries transient locks).
+            std::thread::sleep(Duration::from_millis(300));
         }
 
         let elevated = is_elevated();
@@ -268,7 +272,7 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             if opts.purge_data_on_incompatible {
                 send_progress(32.0, "正在清除旧版本本地数据…", None);
                 if let Some(data_dir) = default_data_dir() {
-                    purged_data = purge_user_data_dir(&data_dir)?;
+                    purged_data = purge_user_data_dir_preserving(&data_dir, Some(&opts.exe_path))?;
                 }
             }
         }
@@ -441,6 +445,7 @@ pub fn run_uninstall_worker(opts: UninstallOptions, tx: &async_channel::Sender<W
     let result = (|| -> Result<(Option<(String, bool)>, bool)> {
         send_progress(15.0, "正在关闭运行中的 Nianova…", None);
         stop_running_app(APP_EXE_NAME);
+        std::thread::sleep(Duration::from_millis(300));
 
         let mut service_note = None;
         if !opts.no_service {
@@ -487,7 +492,7 @@ pub fn run_uninstall_worker(opts: UninstallOptions, tx: &async_channel::Sender<W
         if opts.purge_data {
             send_progress(92.0, "正在清理本地配置与缓存…", None);
             if let Some(data_dir) = default_data_dir() {
-                purged_data = purge_user_data_dir(&data_dir)?;
+                purged_data = purge_user_data_dir_preserving(&data_dir, Some(&opts.exe_path))?;
             }
         }
 
@@ -510,6 +515,17 @@ pub fn run_uninstall_worker(opts: UninstallOptions, tx: &async_channel::Sender<W
         Err(err) => {
             let _ = tx.try_send(WorkerEvent::Failed(format!("{err:#}")));
         }
+    }
+}
+
+/// When the running installer lives inside the default data dir (e.g. downloaded to
+/// `cache\updates\` by the in-app updater), schedules best-effort cleanup of its `.exe`
+/// after this installer process exits.
+fn schedule_temp_installer_cleanup_if_needed(exe_path: &Path) {
+    if let Some(data_dir) = default_data_dir()
+        && path_is_inside_dir(exe_path, &data_dir)
+    {
+        let _ = schedule_cleanup_temp_installer(exe_path, &data_dir);
     }
 }
 
@@ -1776,16 +1792,19 @@ impl InstallWizardView {
         };
 
         let footer = if success {
+            let cleanup_exe_for_done = self.exe_path.clone();
+            let cleanup_exe_for_launch = self.exe_path.clone();
             div()
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .child(
-                    secondary_button("install-done-btn", "完成", cx).on_click(|_, _, cx| {
+                .child(secondary_button("install-done-btn", "完成", cx).on_click(
+                    move |_, _, cx| {
+                        schedule_temp_installer_cleanup_if_needed(&cleanup_exe_for_done);
                         cx.quit();
-                    }),
-                )
+                    },
+                ))
                 .child(
                     primary_button("install-launch-btn", "立即启动 Nianova", cx).on_click(
                         move |_, _, cx| {
@@ -1793,6 +1812,7 @@ impl InstallWizardView {
                             if app_exe.is_file() {
                                 let _ = launch_app(&app_exe);
                             }
+                            schedule_temp_installer_cleanup_if_needed(&cleanup_exe_for_launch);
                             cx.quit();
                         },
                     ),
@@ -2424,6 +2444,9 @@ impl UninstallWizardView {
                     primary_button("uninstall-done-btn", "完成", cx).on_click(move |_, _, cx| {
                         if success && should_self_delete {
                             let _ = schedule_self_delete(&exe_path, &install_dir);
+                        }
+                        if !should_self_delete {
+                            schedule_temp_installer_cleanup_if_needed(&exe_path);
                         }
                         cx.quit();
                     }),
