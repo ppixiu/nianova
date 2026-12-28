@@ -176,6 +176,12 @@ impl AskpassSession {
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Winsock2 `accept` inherits the listener's nonblocking flag,
+                            // which `set_read_timeout` alone does not clear.
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
+                            let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
                             handle_client(&mut stream, &thread_token, &thread_cache);
@@ -306,6 +312,7 @@ impl AskpassClientConfig {
 
     fn connect(&self) -> Result<TcpStream> {
         let stream = TcpStream::connect(&self.addr)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         Ok(stream)
@@ -424,5 +431,45 @@ mod tests {
             good.try_get_cached("Prompt A:"),
             CacheLookup::Hit("secret-a".into())
         );
+    }
+
+    #[test]
+    fn accepted_stream_waits_for_delayed_client_payload_on_windows() {
+        let session = AskpassSession::start().unwrap();
+        let prompt = "Prompt Delayed:";
+        let secret = "secret-delayed";
+
+        // Connect first and delay the payload past the 10ms accept poll interval so the
+        // server has already accepted the socket and entered `read_bounded_line`.
+        let mut put_stream = TcpStream::connect(session.addr()).unwrap();
+        put_stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+        let put_req = Request::Put {
+            token: session.token().to_owned(),
+            prompt: prompt.to_owned(),
+            secret: secret.to_owned(),
+        };
+        write_json_line(&mut put_stream, &put_req).unwrap();
+        let put_line = read_bounded_line(&mut put_stream).unwrap();
+        let ack: AckResponse = serde_json::from_str(&put_line).unwrap();
+        assert!(ack.ok);
+        drop(put_stream);
+
+        // Start a new command so `served_in_cmd` does not treat the read as a retry.
+        session.begin_command();
+
+        let mut get_stream = TcpStream::connect(session.addr()).unwrap();
+        get_stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        std::thread::sleep(Duration::from_millis(35));
+        let get_req = Request::Get {
+            token: session.token().to_owned(),
+            prompt: prompt.to_owned(),
+        };
+        write_json_line(&mut get_stream, &get_req).unwrap();
+        let get_line = read_bounded_line(&mut get_stream).unwrap();
+        let resp: GetResponse = serde_json::from_str(&get_line).unwrap();
+        assert!(resp.hit);
+        assert!(!resp.retry);
+        assert_eq!(resp.secret.as_deref(), Some(secret));
     }
 }
