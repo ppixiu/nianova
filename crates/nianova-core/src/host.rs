@@ -13,8 +13,9 @@ use nianova_ext_sdk::{
     CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
     ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
     FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
-    HostFileExporter, HostFileReader, HostNotifier, HostScreenCapture, HostThumbnailProvider,
-    HotkeyContribution, HotkeySlotInfo, HotkeySpec, NianovaError, NianovaExtension, Permission,
+    HostFileExporter, HostFileReader, HostNotifier, HostOcr, HostScreenCapture,
+    HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo, HotkeySpec, NianovaError,
+    NianovaExtension, OcrEngineInfo, OcrRequest, OcrResult, OcrStatusSubscription, Permission,
     PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
     ResolvedContextAction, Result, ScreenSnapshot, SearchProvider, SettingField,
     TrayEntryContribution, validate_namespaced_id,
@@ -115,6 +116,95 @@ fn checked_screen_capture_for(
     let inner = backend
         .ok_or_else(|| NianovaError::Platform("screen capture service unavailable".into()))?;
     Ok(Arc::new(PermissionCheckedScreenCapture {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
+        inner: Arc::clone(inner),
+    }))
+}
+
+struct PermissionCheckedOcr {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+    inner: Arc<dyn HostOcr>,
+}
+
+impl PermissionCheckedOcr {
+    fn ensure_active(&self) -> Result<()> {
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(NianovaError::PermissionDenied(format!(
+            "extension {} is not active",
+            self.ext_id
+        )))
+    }
+}
+
+impl HostOcr for PermissionCheckedOcr {
+    fn list_engines(&self) -> Vec<OcrEngineInfo> {
+        if !self.active.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.inner.list_engines()
+    }
+
+    fn recognize(&self, request: OcrRequest) -> Result<OcrResult> {
+        self.ensure_active()?;
+        let result = self.inner.recognize(request);
+        self.ensure_active()?;
+        result
+    }
+
+    fn start_model_download(&self, engine_id: &str) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.start_model_download(engine_id);
+        self.ensure_active()?;
+        result
+    }
+
+    fn cancel_model_download(&self, engine_id: &str) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.cancel_model_download(engine_id);
+        self.ensure_active()?;
+        result
+    }
+
+    fn delete_model(&self, engine_id: &str) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.delete_model(engine_id);
+        self.ensure_active()?;
+        result
+    }
+
+    fn subscribe_status(
+        &self,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<OcrStatusSubscription> {
+        self.ensure_active()?;
+        let subscription = self.inner.subscribe_status(on_change);
+        self.ensure_active()?;
+        subscription
+    }
+}
+
+fn checked_ocr_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+    backend: Option<&Arc<dyn HostOcr>>,
+) -> Result<Arc<dyn HostOcr>> {
+    if !permissions.contains(&Permission::Ocr) {
+        return Err(NianovaError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::Ocr"
+        )));
+    }
+    if !active.load(Ordering::Acquire) {
+        return Err(NianovaError::PermissionDenied(format!(
+            "extension {ext_id} is not active"
+        )));
+    }
+    let inner = backend.ok_or_else(|| NianovaError::Platform("ocr service unavailable".into()))?;
+    Ok(Arc::new(PermissionCheckedOcr {
         ext_id: ext_id.to_owned(),
         active: Arc::clone(active),
         inner: Arc::clone(inner),
@@ -605,6 +695,7 @@ struct ScopedExtensionHost<'a> {
     file_reader: &'a Arc<dyn HostFileReader>,
     thumbnail_provider: &'a Arc<dyn HostThumbnailProvider>,
     screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
+    ocr: Option<&'a Arc<dyn HostOcr>>,
     notifier: &'a Arc<dyn HostNotifier>,
     registries: &'a mut ContributionRegistries,
     hotkeys: &'a mut HotkeyManager,
@@ -858,6 +949,10 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
         )
     }
 
+    fn ocr(&self) -> Result<Arc<dyn HostOcr>> {
+        checked_ocr_for(self.ext_id, self.permissions, self.active_flag, self.ocr)
+    }
+
     fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
         checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
     }
@@ -882,6 +977,7 @@ struct ReadOnlyExtensionHost<'a> {
     file_reader: Option<&'a Arc<dyn HostFileReader>>,
     thumbnail_provider: Option<&'a Arc<dyn HostThumbnailProvider>>,
     screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
+    ocr: Option<&'a Arc<dyn HostOcr>>,
     notifier: &'a Arc<dyn HostNotifier>,
     commands: &'a BTreeMap<String, (String, CommandContribution)>,
     storage: Arc<PermissionCheckedStorage>,
@@ -1008,6 +1104,10 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
         )
     }
 
+    fn ocr(&self) -> Result<Arc<dyn HostOcr>> {
+        checked_ocr_for(self.ext_id, self.permissions, self.active_flag, self.ocr)
+    }
+
     fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
         checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
     }
@@ -1058,6 +1158,7 @@ pub struct ExtensionManager {
     file_reader: Arc<dyn HostFileReader>,
     thumbnail_provider: Arc<dyn HostThumbnailProvider>,
     screen_capture: Option<Arc<dyn HostScreenCapture>>,
+    ocr: Option<Arc<dyn HostOcr>>,
     notifier: Arc<dyn HostNotifier>,
     hotkeys: HotkeyManager,
     hotkey_overrides: BTreeMap<String, HotkeySpec>,
@@ -1125,6 +1226,7 @@ impl ExtensionManager {
             file_reader: Arc::new(LocalHostFileReader),
             thumbnail_provider,
             screen_capture: None,
+            ocr: None,
             notifier,
             hotkeys: HotkeyManager::new(),
             hotkey_overrides: BTreeMap::new(),
@@ -1139,6 +1241,11 @@ impl ExtensionManager {
     /// Configures the desktop capture service used by ScreenCapture extensions.
     pub fn set_screen_capture_backend(&mut self, backend: Arc<dyn HostScreenCapture>) {
         self.screen_capture = Some(backend);
+    }
+
+    /// Configures the OCR service used by `Permission::Ocr` extensions.
+    pub fn set_ocr_backend(&mut self, backend: Arc<dyn HostOcr>) {
+        self.ocr = Some(backend);
     }
 
     /// Configures the clipboard change monitor used by `ExtensionHost::subscribe_clipboard`.
@@ -1295,6 +1402,7 @@ impl ExtensionManager {
                 file_reader: &self.file_reader,
                 thumbnail_provider: &self.thumbnail_provider,
                 screen_capture: self.screen_capture.as_ref(),
+                ocr: self.ocr.as_ref(),
                 notifier: &self.notifier,
                 registries: &mut self.registries,
                 hotkeys: &mut self.hotkeys,
@@ -1354,6 +1462,7 @@ impl ExtensionManager {
                 file_reader: None,
                 thumbnail_provider: None,
                 screen_capture: None,
+                ocr: None,
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),
@@ -1384,6 +1493,7 @@ impl ExtensionManager {
                 file_reader: Some(&self.file_reader),
                 thumbnail_provider: Some(&self.thumbnail_provider),
                 screen_capture: self.screen_capture.as_ref(),
+                ocr: self.ocr.as_ref(),
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),

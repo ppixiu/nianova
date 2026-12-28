@@ -386,4 +386,5 @@ mod contributions;
 mod events_settings;
 mod hotkeys;
 mod lifecycle;
+mod ocr;
 mod permissions;

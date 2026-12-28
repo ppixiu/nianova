@@ -10,6 +10,7 @@ use crate::contributions::{
 };
 use crate::error::{NianovaError, Result};
 use crate::manifest::ExtensionManifest;
+use crate::ocr::HostOcr;
 use crate::storage::ExtensionStorage;
 
 /// Controlled host interface passed to extensions during activation and deactivation.
@@ -64,6 +65,12 @@ pub trait ExtensionHost {
     fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
         Err(NianovaError::PermissionDenied(
             "file export service unavailable".into(),
+        ))
+    }
+    /// Returns a generation-scoped OCR service when `Permission::Ocr` is granted.
+    fn ocr(&self) -> Result<Arc<dyn HostOcr>> {
+        Err(NianovaError::PermissionDenied(
+            "ocr service unavailable".into(),
         ))
     }
     /// Returns a feedback handle scoped to this extension's active generation.

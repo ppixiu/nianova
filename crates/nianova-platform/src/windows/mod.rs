@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod ipc;
+pub mod ocr;
 pub mod usn;
 pub(crate) mod volumes;
 

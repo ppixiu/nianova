@@ -4,6 +4,7 @@ pub mod autolaunch;
 pub mod capture;
 pub mod hotkey;
 pub mod ipc;
+pub mod ocr;
 pub mod thumbnail;
 pub mod traits;
 pub mod tray;
@@ -26,6 +27,10 @@ pub use hotkey::{GlobalHotkeyBackend, hotkey_spec_to_native};
 pub use ipc::{
     PlatformIpcListener, PlatformIpcStream, build_pipe_sddl, current_user_sid_string,
     validate_pipe_name, validate_sid_string,
+};
+pub use ocr::{
+    PlatformSystemOcr, PreparedOcrImage, SystemOcrBackend, clean_winrt_line_words,
+    preprocess_ocr_image,
 };
 pub use traits::{
     AppDirsBackend, AppDiscoveryBatch, AppDiscoveryOptions, AppDiscoveryPath, AppDiscoverySource,

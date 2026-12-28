@@ -7,6 +7,7 @@ pub mod extension;
 pub mod file;
 pub mod hotkey;
 pub mod manifest;
+pub mod ocr;
 pub mod storage;
 pub mod validation;
 
@@ -28,6 +29,11 @@ pub use extension::{ExtensionHost, NianovaExtension};
 pub use file::{FileCategory, FileEntry, FilePredicate};
 pub use hotkey::HotkeySpec;
 pub use manifest::{EXT_API_VERSION, ExtensionKind, ExtensionManifest, Permission};
+pub use ocr::{
+    HostOcr, OCR_ENGINE_PPOCR_V6_SMALL, OCR_ENGINE_PPOCR_V6_TINY, OCR_ENGINE_SYSTEM,
+    OCR_LANGUAGE_AUTO, OcrEngineInfo, OcrEngineStatus, OcrImage, OcrLanguageInfo, OcrLine, OcrRect,
+    OcrRequest, OcrResult, OcrStatusSubscription, OcrWord,
+};
 pub use storage::{BlobRef, ExtBlobBucket, ExtensionStorage, StorageBucket};
 pub use validation::{is_windows_reserved_name, validate_namespaced_id, validate_safe_segment};
 

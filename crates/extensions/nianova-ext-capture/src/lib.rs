@@ -6,14 +6,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nianova_ext_sdk::{
     ActionGroup, CommandContribution, CommandHandler, ContextActionContribution, EXT_API_VERSION,
     ExtensionHost, ExtensionKind, ExtensionManifest, FilePredicate, HostClipboard,
-    HostFileExporter, HostFileReader, HostNotifier, HostScreenCapture, HotkeyContribution,
-    HotkeySpec, NianovaExtension, Permission, Result, TrayEntryContribution,
+    HostFileExporter, HostFileReader, HostNotifier, HostOcr, HostScreenCapture, HotkeyContribution,
+    HotkeySpec, NianovaExtension, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, Permission, Result,
+    TrayEntryContribution,
 };
 use parking_lot::RwLock;
 
 mod compose;
 mod editor;
+mod ocr_text;
 
+#[cfg(feature = "ui-gpui")]
+mod ocr_window;
 #[cfg(feature = "ui-gpui")]
 mod overlay;
 #[cfg(feature = "ui-gpui")]
@@ -22,13 +26,15 @@ mod pin;
 pub mod ui;
 
 pub use compose::{
-    AnnotationLayer, CaptureImage, compose_png, load_image_png, render_annotation_layer,
+    AnnotationLayer, CaptureImage, compose_png, crop_for_ocr, decode_png_for_ocr, load_image_png,
+    render_annotation_layer,
 };
 pub use editor::{
     ANNOTATION_COLORS, Annotation, DEFAULT_ANNOTATION_COLOR, Editor, MOSAIC_BLOCK_PRESETS,
     RectFill, STROKE_WIDTH_PRESETS, SelectionHandle, TEXT_SIZE_PRESETS, ToolOptions,
     move_selection, resize_selection, selection_from_drag,
 };
+pub use ocr_text::merge_line_breaks;
 
 pub const EXT_CAPTURE_ID: &str = "official.capture";
 pub const CMD_CAPTURE_START: &str = "official.capture.start";
@@ -39,6 +45,9 @@ pub const HOTKEY_CAPTURE_PIN: &str = "official.capture.pin_hotkey";
 pub const TRAY_CAPTURE_ENTRY: &str = "official.capture.tray";
 pub const ACTION_CAPTURE_PIN_IMAGE: &str = "official.capture.pin_image_action";
 pub const SETTING_HIDE_OWN_WINDOWS_KEY: &str = "hide_own_windows";
+pub const SETTING_OCR_ENGINE_KEY: &str = "ocr_engine";
+pub const SETTING_OCR_LANGUAGE_KEY: &str = "ocr_language";
+pub const SETTING_OCR_AUTO_COPY_KEY: &str = "ocr_auto_copy";
 
 const DISPLAY_NAME: &str = "截图编辑贴图";
 const DEFAULT_START_HOTKEY: &str = "Alt+A";
@@ -46,12 +55,29 @@ const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
 
 /// Persisted user configuration for the capture extension.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureConfig {
     /// When `true`, exclude/hide Nianova's own windows from desktop capture frames.
     /// Defaults to `false` so pressing the screenshot hotkey freezes the screen as-is without
     /// Nianova windows disappearing from the frozen view.
     pub hide_own_windows: bool,
+    /// Default OCR engine identifier used for recognition.
+    pub ocr_engine: String,
+    /// Default OCR language tag used for recognition.
+    pub ocr_language: String,
+    /// When `true`, automatically copy recognized text to the clipboard on success.
+    pub ocr_auto_copy: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            hide_own_windows: false,
+            ocr_engine: OCR_ENGINE_SYSTEM.to_owned(),
+            ocr_language: OCR_LANGUAGE_AUTO.to_owned(),
+            ocr_auto_copy: false,
+        }
+    }
 }
 
 impl CaptureConfig {
@@ -63,7 +89,35 @@ impl CaptureConfig {
             .flatten()
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        Self { hide_own_windows }
+        let ocr_engine = host
+            .storage()
+            .get_setting_json(SETTING_OCR_ENGINE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OCR_ENGINE_SYSTEM.to_owned());
+        let ocr_language = host
+            .storage()
+            .get_setting_json(SETTING_OCR_LANGUAGE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OCR_LANGUAGE_AUTO.to_owned());
+        let ocr_auto_copy = host
+            .storage()
+            .get_setting_json(SETTING_OCR_AUTO_COPY_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        Self {
+            hide_own_windows,
+            ocr_engine,
+            ocr_language,
+            ocr_auto_copy,
+        }
     }
 }
 
@@ -75,6 +129,7 @@ pub struct CaptureRuntime {
     pub file_reader: Arc<dyn HostFileReader>,
     pub file_exporter: Arc<dyn HostFileExporter>,
     pub notifier: Arc<dyn HostNotifier>,
+    pub ocr: Arc<dyn HostOcr>,
 }
 
 impl CaptureRuntime {
@@ -96,7 +151,7 @@ impl CaptureService {
     }
 
     pub fn config(&self) -> CaptureConfig {
-        *self.config.read()
+        self.config.read().clone()
     }
 
     pub fn hide_own_windows(&self) -> bool {
@@ -129,6 +184,7 @@ impl CaptureExtension {
                 icon_key: Some("capture".into()),
                 permissions: vec![
                     Permission::ScreenCapture,
+                    Permission::Ocr,
                     Permission::ClipboardWrite,
                     Permission::FileRead,
                     Permission::FileOps,
@@ -193,6 +249,7 @@ impl NianovaExtension for CaptureExtension {
         let file_reader = host.file_reader()?;
         let file_exporter = host.file_exporter()?;
         let notifier = host.notifier();
+        let ocr = host.ocr()?;
 
         for (id, title, description) in [
             (CMD_CAPTURE_START, "开始截图", "选取、标注或导出桌面区域"),
@@ -238,6 +295,7 @@ impl NianovaExtension for CaptureExtension {
             file_reader,
             file_exporter,
             notifier,
+            ocr,
         }));
         Ok(())
     }

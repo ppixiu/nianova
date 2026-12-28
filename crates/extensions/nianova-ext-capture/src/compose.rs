@@ -7,7 +7,7 @@ use image::metadata::Orientation;
 use image::{GenericImageView as _, ImageDecoder, ImageFormat, ImageReader, Limits};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use nianova_ext_sdk::{
-    HostFileReader, MAX_CAPTURE_PIXELS, NianovaError, Result, ScreenPoint, ScreenRect,
+    HostFileReader, MAX_CAPTURE_PIXELS, NianovaError, OcrImage, Result, ScreenPoint, ScreenRect,
     ScreenSnapshot,
 };
 use parking_lot::Mutex;
@@ -193,6 +193,54 @@ pub fn compose_png(desktop: &ScreenSnapshot, editor: &Editor) -> Result<CaptureI
         selection.height,
         &output.take_demultiplied(),
     )
+}
+
+/// Crops the frozen selection for OCR, compositing only privacy-preserving mosaic layers so
+/// annotation strokes and labels never interfere with text recognition.
+pub fn crop_for_ocr(desktop: &ScreenSnapshot, editor: &Editor) -> Result<OcrImage> {
+    let selection = editor.selection();
+    selection.checked_capture_pixels()?;
+    let mut output = crop(desktop, selection)?;
+    for annotation in editor.annotations() {
+        if !matches!(annotation, Annotation::Mosaic { .. }) {
+            continue;
+        }
+        if let Some(layer) = render_layer(desktop, selection, annotation)? {
+            output.draw_pixmap(
+                layer.bounds.x,
+                layer.bounds.y,
+                layer.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+    OcrImage::new(
+        selection.width,
+        selection.height,
+        output.take_demultiplied(),
+    )
+}
+
+/// Decodes a pinned PNG image into straight-alpha RGBA8 pixels for OCR.
+pub fn decode_png_for_ocr(image: &CaptureImage) -> Result<OcrImage> {
+    ScreenRect {
+        x: 0,
+        y: 0,
+        width: image.width,
+        height: image.height,
+    }
+    .checked_capture_pixels()?;
+    let decoded = image::load_from_memory_with_format(&image.png_bytes, ImageFormat::Png)
+        .map_err(image_error)?
+        .into_rgba8();
+    if decoded.dimensions() != (image.width, image.height) {
+        return Err(NianovaError::InvalidInput(
+            "贴图尺寸与图像数据不一致".into(),
+        ));
+    }
+    OcrImage::new(image.width, image.height, decoded.into_raw())
 }
 
 fn paint_annotations(desktop: &ScreenSnapshot, editor: &Editor, output: &mut Pixmap) -> Result<()> {
@@ -710,9 +758,18 @@ mod phase_m3_font_tests {
                 "round {round}: compose_png must populate font cache"
             );
 
-            let layer = render_annotations(&snapshot, &editor)
-                .unwrap()
-                .expect("text annotations produce an annotation layer");
+            // Use the feature-independent layer renderer so default-feature tests also run.
+            let mut preview = pixmap(320, 80).unwrap();
+            paint_annotations(&snapshot, &editor, &mut preview).unwrap();
+            let layer = AnnotationLayer {
+                bounds: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 320,
+                    height: 80,
+                },
+                rgba: preview.take_demultiplied(),
+            };
 
             if let Some(ref expected) = baseline_png {
                 assert_eq!(

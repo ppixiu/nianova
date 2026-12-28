@@ -41,6 +41,7 @@ pub enum Permission {
     GlobalHotkey,
     AutoLaunch,
     Storage,
+    Ocr,
 }
 
 impl Permission {
@@ -56,6 +57,7 @@ impl Permission {
             Self::GlobalHotkey => "全局快捷键",
             Self::AutoLaunch => "开机自启动",
             Self::Storage => "本地存储",
+            Self::Ocr => "文字识别 (OCR)",
         }
     }
 }

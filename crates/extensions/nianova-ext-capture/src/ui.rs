@@ -2,31 +2,51 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonRounded};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId,
-    IntoElement as _, ParentElement as _, SharedString, Styled as _, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, open_window, point,
-    px, size,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, DisplayId,
+    ElementId, IntoElement as _, ParentElement as _, Pixels, Point, SharedString, Styled as _,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, open_window,
+    point, px, size,
 };
 use nianova_ext_sdk::{
-    ClipboardPayload, HostFileExporter, NianovaError, Result, ScreenMonitor, ScreenPoint,
+    ClipboardPayload, HostFileExporter, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO,
+    OcrEngineStatus, OcrStatusSubscription, Result, ScreenMonitor, ScreenPoint, ScreenRect,
     ScreenSnapshot,
 };
-use nianova_ui_sdk::design::setting_row;
+use nianova_ui_sdk::design::{
+    design_tokens, ghost_button, outlined_card, progress_bar, secondary_button, section_header,
+    separator, setting_row, status_badge, tonal_button,
+};
 use nianova_ui_sdk::{
-    ExtensionUiContext, SettingsPanelFactory, WindowCornerPreference, WindowSlotContext,
-    WindowSlotFactory, prompt_save_png,
+    ExtensionUiContext, HostWindowActions, SettingsPanelFactory, WindowCornerPreference,
+    WindowSlotContext, WindowSlotFactory, prompt_save_png,
 };
 use parking_lot::Mutex;
 
+use crate::ocr_window::{
+    ModelAction, OcrWindowAnchor, download_progress_percent, format_mb, ocr_engine_status_label,
+    open_ocr_window,
+};
 use crate::overlay::{OverlaySession, OverlayView, display_images};
-use crate::pin::{PinAnchor, PreparedPin, open_pin};
+use crate::pin::{
+    PinAnchor, PinMenuTarget, PinMenuView, PreparedPin, fallback_pin_menu_bounds, open_pin,
+    pin_menu_size_dp,
+};
 use crate::{
     CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureRuntime, CaptureService,
-    EXT_CAPTURE_ID, Editor, SETTING_HIDE_OWN_WINDOWS_KEY, compose_png, load_image_png,
+    EXT_CAPTURE_ID, Editor, SETTING_HIDE_OWN_WINDOWS_KEY, SETTING_OCR_AUTO_COPY_KEY,
+    SETTING_OCR_ENGINE_KEY, SETTING_OCR_LANGUAGE_KEY, compose_png, crop_for_ocr,
+    decode_png_for_ocr, load_image_png,
 };
 
 /// Shared coordinator for the plugin's capture windows and active selection.
@@ -34,6 +54,8 @@ pub struct CaptureWindows {
     service: Arc<CaptureService>,
     state: Mutex<WindowState>,
     pins: Mutex<PinState<AnyWindowHandle>>,
+    ocr_windows: Mutex<PinState<AnyWindowHandle>>,
+    pin_menu: Mutex<PinMenuState>,
 }
 
 #[derive(Default)]
@@ -118,6 +140,54 @@ impl<T> PinState<T> {
     }
 }
 
+/// Single active pin context menu window with monotonic generation guards so a
+/// late async `open_window` completion or stale release cannot clobber a newer menu.
+struct PinMenuState<T = AnyWindowHandle> {
+    generation: u64,
+    pin_id: u64,
+    handle: Option<T>,
+}
+
+impl<T> Default for PinMenuState<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            pin_id: 0,
+            handle: None,
+        }
+    }
+}
+
+impl<T: PartialEq> PinMenuState<T> {
+    fn begin_open(&mut self, pin_id: u64) -> (u64, Option<T>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pin_id = pin_id;
+        let previous = self.handle.take();
+        (self.generation, previous)
+    }
+
+    /// Stores the opened handle only if its generation still matches; otherwise
+    /// returns `handle` so the caller immediately closes the stale window.
+    fn complete_open(&mut self, generation: u64, pin_id: u64, handle: T) -> Option<T> {
+        if self.generation != generation || self.pin_id != pin_id {
+            return Some(handle);
+        }
+        self.handle = Some(handle);
+        None
+    }
+
+    fn begin_close(&mut self) -> Option<T> {
+        self.generation = self.generation.wrapping_add(1);
+        self.handle.take()
+    }
+
+    fn clear_released(&mut self, generation: u64, handle: T) {
+        if self.generation == generation && self.handle.as_ref() == Some(&handle) {
+            self.handle = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct RequestLifetime {
     next: u64,
@@ -192,6 +262,8 @@ impl CaptureWindows {
             service,
             state: Mutex::new(WindowState::default()),
             pins: Mutex::new(PinState::default()),
+            ocr_windows: Mutex::new(PinState::default()),
+            pin_menu: Mutex::new(PinMenuState::default()),
         })
     }
 
@@ -372,7 +444,7 @@ impl CaptureWindows {
                 return Ok(());
             }
         }
-        cx.update(|cx| cx.refresh_windows());
+        cx.update(|cx| self.refresh_overlays(cx));
         Ok(())
     }
 
@@ -417,6 +489,43 @@ impl CaptureWindows {
         }
     }
 
+    pub(crate) fn refresh_overlays(&self, cx: &mut App) {
+        let handles = self.state.lock().windows.clone();
+        let mut leased = Vec::new();
+        for handle in handles {
+            if handle.update(cx, |_, window, _| window.refresh()).is_err() {
+                leased.push(handle);
+            }
+        }
+        if !leased.is_empty() {
+            cx.defer(move |cx| {
+                for handle in leased {
+                    let _ = handle.update(cx, |_, window, _| window.refresh());
+                }
+            });
+        }
+    }
+
+    pub(crate) fn refresh_other_overlays(&self, skip: AnyWindowHandle, cx: &mut App) {
+        let handles = self.state.lock().windows.clone();
+        let mut leased = Vec::new();
+        for handle in handles {
+            if handle == skip {
+                continue;
+            }
+            if handle.update(cx, |_, window, _| window.refresh()).is_err() {
+                leased.push(handle);
+            }
+        }
+        if !leased.is_empty() {
+            cx.defer(move |cx| {
+                for handle in leased {
+                    let _ = handle.update(cx, |_, window, _| window.refresh());
+                }
+            });
+        }
+    }
+
     pub fn begin_selection_export(&self) -> Option<SelectionExport> {
         let mut state = self.state.lock();
         let session = state.session.as_ref()?.clone();
@@ -450,11 +559,12 @@ impl CaptureWindows {
         match result {
             ExportResult::Stale => {}
             ExportResult::Close => self.close_overlay(Some(session.id), cx),
-            ExportResult::KeepOpen => cx.refresh_windows(),
+            ExportResult::KeepOpen => self.refresh_overlays(cx),
         }
     }
 
     fn close_pins(&self, cx: &mut App) {
+        self.close_pin_menu(cx);
         let handles: Vec<_> = self.pins.lock().close_all().collect();
         cx.defer(move |cx| {
             for handle in handles {
@@ -464,8 +574,148 @@ impl CaptureWindows {
         self.release_fonts_if_idle();
     }
 
+    pub(crate) fn close_pin_menu(&self, cx: &mut App) {
+        let handle = self.pin_menu.lock().begin_close();
+        if let Some(handle) = handle {
+            close_window_handle(handle, cx);
+        }
+    }
+
+    pub(crate) fn close_pin_menu_for(&self, pin_id: u64, cx: &mut App) {
+        if self.pin_menu.lock().pin_id != pin_id {
+            return;
+        }
+        self.close_pin_menu(cx);
+    }
+
+    pub(crate) fn clear_pin_menu_handle(&self, generation: u64, handle: AnyWindowHandle) {
+        self.pin_menu.lock().clear_released(generation, handle);
+    }
+
+    pub(crate) fn open_pin_menu(
+        self: &Arc<Self>,
+        pin_id: u64,
+        target: PinMenuTarget,
+        window_actions: Arc<dyn HostWindowActions>,
+        position: Point<Pixels>,
+        pin_window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (generation, previous) = self.pin_menu.lock().begin_open(pin_id);
+        if let Some(previous) = previous {
+            close_window_handle(previous, cx);
+        }
+
+        let rem = f32::from(cx.theme().font_size).clamp(10.0, 32.0);
+        let (width_dp, height_dp) = pin_menu_size_dp(rem);
+        let (bounds, display_id, physical_bounds) = if let Some(placement) =
+            window_actions.cursor_popup_placement(width_dp, height_dp, cx)
+        {
+            (
+                placement.logical_bounds,
+                placement.display_id,
+                Some(placement.physical_bounds),
+            )
+        } else {
+            let display = pin_window.display(cx).or_else(|| cx.primary_display());
+            let display_id = display.as_ref().map(|display| display.id());
+            let work_area = display.map_or_else(
+                || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
+                |display| display.visible_bounds(),
+            );
+            (
+                fallback_pin_menu_bounds(
+                    pin_window.bounds(),
+                    position,
+                    width_dp,
+                    height_dp,
+                    work_area,
+                ),
+                display_id,
+                None,
+            )
+        };
+
+        let menu_owner = Arc::clone(self);
+        let actions_for_window = Arc::clone(&window_actions);
+        let opened = open_window(
+            WindowOptions {
+                kind: WindowKind::PopUp,
+                titlebar: None,
+                show: true,
+                focus: true,
+                display_id,
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Opaque,
+                ..Default::default()
+            },
+            cx,
+            move |menu_window, cx| {
+                if let Some(physical_bounds) = physical_bounds {
+                    actions_for_window.place_and_focus_window(
+                        menu_window,
+                        physical_bounds,
+                        true,
+                        cx,
+                    );
+                } else {
+                    actions_for_window.force_foreground_window(menu_window, cx);
+                }
+                let rounded_corners = actions_for_window.apply_window_corner_preference(
+                    menu_window,
+                    WindowCornerPreference::Round,
+                    cx,
+                );
+                cx.new(|cx| {
+                    PinMenuView::new(
+                        target,
+                        width_dp,
+                        rounded_corners,
+                        generation,
+                        menu_owner,
+                        menu_window,
+                        cx,
+                    )
+                })
+            },
+        );
+        let owner = Arc::clone(self);
+        cx.spawn(async move |cx| {
+            if let Ok((handle, _)) = opened.await {
+                cx.update(|cx| {
+                    let stale = owner
+                        .pin_menu
+                        .lock()
+                        .complete_open(generation, pin_id, handle)
+                        .is_some();
+                    if stale {
+                        close_window_handle(handle, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn forget_pin(&self, id: u64) {
         self.pins.lock().remove(id);
+    }
+
+    pub(crate) fn forget_ocr_window(&self, request: u64) {
+        self.ocr_windows.lock().remove(request);
+    }
+
+    pub(crate) fn close_ocr_windows(&self, cx: &mut App) {
+        self.close_pin_menu(cx);
+        let handles: Vec<_> = self.ocr_windows.lock().close_all().collect();
+        cx.defer(move |cx| {
+            for handle in handles {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        });
     }
 
     async fn show_prepared_pin(
@@ -542,7 +792,7 @@ impl CaptureWindows {
         let Some(session) = self.state.lock().session.clone() else {
             return;
         };
-        cx.refresh_windows();
+        self.refresh_overlays(cx);
         let selection = snapshot.editor.selection();
         let toolbar_monitor = session.edit.lock().toolbar_monitor;
         let anchor = session
@@ -600,6 +850,131 @@ impl CaptureWindows {
         .detach();
     }
 
+    pub(crate) fn ocr_selection(self: &Arc<Self>, cx: &mut App) {
+        let Some(snapshot) = self.begin_selection_export() else {
+            return;
+        };
+        let Some(session) = self.state.lock().session.clone() else {
+            return;
+        };
+        let selection = snapshot.editor.selection();
+        let runtime = Arc::clone(&session.runtime);
+        let service = Arc::clone(&self.service);
+        let anchor = ocr_selection_anchor(&session, selection, cx);
+        let owner = Arc::clone(self);
+        let export_id = snapshot.request_id;
+        let request = self.ocr_windows.lock().start();
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crop_for_ocr(&snapshot.desktop, &snapshot.editor) })
+                .await;
+            if !owner.is_current_selection_export(export_id) || !runtime.is_active() {
+                owner.forget_ocr_window(request);
+                cx.update(|cx| owner.complete_selection_export(export_id, Ok(false), cx));
+                return;
+            }
+            match result {
+                Ok(image) => {
+                    cx.update(|cx| owner.complete_selection_export(export_id, Ok(true), cx));
+                    owner
+                        .present_ocr_image(image, anchor, runtime, service, request, cx)
+                        .await;
+                }
+                Err(error) => {
+                    owner.forget_ocr_window(request);
+                    let message = format!("OCR 图像裁剪失败：{error}");
+                    runtime.notifier.notify(&message);
+                    cx.update(|cx| {
+                        owner.complete_selection_export(
+                            export_id,
+                            Err(NianovaError::InvalidInput(message)),
+                            cx,
+                        )
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn ocr_pin_image(
+        self: &Arc<Self>,
+        image: crate::CaptureImage,
+        window: &Window,
+        cx: &mut App,
+    ) {
+        let Some(runtime) = self.service.runtime().filter(|runtime| runtime.is_active()) else {
+            return;
+        };
+        let wb = window.bounds();
+        let origin = point(wb.left(), wb.bottom() + px(8.0));
+        let display_id = window.display(cx).map(|display| display.id());
+        let anchor = Some(OcrWindowAnchor { origin, display_id });
+        let request = self.ocr_windows.lock().start();
+        let owner = Arc::clone(self);
+        let service = Arc::clone(&self.service);
+        cx.spawn(async move |cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { decode_png_for_ocr(&image) })
+                .await;
+            match result {
+                Ok(ocr_image) => {
+                    owner
+                        .present_ocr_image(ocr_image, anchor, runtime, service, request, cx)
+                        .await;
+                }
+                Err(error) => {
+                    owner.forget_ocr_window(request);
+                    if runtime.is_active() {
+                        runtime
+                            .notifier
+                            .notify(&format!("OCR 图像解码失败：{error}"));
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    async fn present_ocr_image(
+        self: &Arc<Self>,
+        image: nianova_ext_sdk::OcrImage,
+        anchor: Option<OcrWindowAnchor>,
+        runtime: Arc<CaptureRuntime>,
+        service: Arc<CaptureService>,
+        request: u64,
+        cx: &mut AsyncApp,
+    ) {
+        if !runtime.is_active() {
+            self.forget_ocr_window(request);
+            return;
+        }
+        let owner = Arc::clone(self);
+        let rt_for_open = Arc::clone(&runtime);
+        let task = cx.update(move |cx| {
+            open_ocr_window(image, anchor, owner, rt_for_open, service, request, cx)
+        });
+        match task.await {
+            Ok(handle) => {
+                if runtime.is_active() && self.ocr_windows.lock().open(request, handle) {
+                    return;
+                }
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                self.forget_ocr_window(request);
+            }
+            Err(error) => {
+                self.forget_ocr_window(request);
+                if runtime.is_active() {
+                    runtime
+                        .notifier
+                        .notify(&format!("文字识别窗口打开失败：{error}"));
+                }
+            }
+        }
+    }
+
     pub(crate) fn export(self: &Arc<Self>, destination: ExportDestination, cx: &mut App) {
         let Some(snapshot) = self.begin_selection_export() else {
             return;
@@ -611,7 +986,7 @@ impl CaptureWindows {
         let runtime = Arc::clone(&session.runtime);
         let owner = Arc::clone(self);
         let id = snapshot.request_id;
-        cx.refresh_windows();
+        self.refresh_overlays(cx);
         cx.spawn(async move |cx| {
             let _guard = guard;
             let image = cx
@@ -712,18 +1087,556 @@ impl WindowSlotFactory for CaptureWindowFactory {
             CMD_CAPTURE_PIN | CMD_CAPTURE_PIN_IMAGE => self.windows.close_pins(cx),
             _ => {}
         }
+        self.windows.close_ocr_windows(cx);
         self.windows.release_fonts_if_idle();
     }
 }
 
 /// Plugin-owned settings panel for `official.capture`.
-#[derive(Default)]
-pub struct CaptureSettingsPanel;
+pub struct CaptureSettingsPanel {
+    service: Arc<CaptureService>,
+}
 
 impl CaptureSettingsPanel {
-    pub fn new() -> Self {
-        Self
+    pub fn new(service: Arc<CaptureService>) -> Self {
+        Self { service }
     }
+}
+
+struct OcrSettingsMonitor {
+    runtime: Weak<CaptureRuntime>,
+    dirty: Arc<AtomicBool>,
+    last_render: Instant,
+    _subscription: Option<OcrStatusSubscription>,
+    running: bool,
+}
+
+static OCR_SETTINGS_MONITOR: OnceLock<Mutex<Option<OcrSettingsMonitor>>> = OnceLock::new();
+
+fn ensure_ocr_settings_monitor(runtime: &Arc<CaptureRuntime>, cx: &mut App) {
+    let slot = OCR_SETTINGS_MONITOR.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock();
+    let same_runtime = guard
+        .as_ref()
+        .and_then(|m| m.runtime.upgrade())
+        .is_some_and(|current| Arc::ptr_eq(&current, runtime));
+    if same_runtime {
+        if let Some(m) = guard.as_mut() {
+            m.last_render = Instant::now();
+        }
+    } else {
+        let dirty = Arc::new(AtomicBool::new(false));
+        let subscription = runtime
+            .ocr
+            .subscribe_status({
+                let dirty = Arc::clone(&dirty);
+                Arc::new(move || {
+                    dirty.store(true, Ordering::SeqCst);
+                })
+            })
+            .ok();
+        *guard = Some(OcrSettingsMonitor {
+            runtime: Arc::downgrade(runtime),
+            dirty,
+            last_render: Instant::now(),
+            _subscription: subscription,
+            running: false,
+        });
+    }
+    let should_spawn = guard.as_ref().is_some_and(|m| !m.running);
+    if !should_spawn {
+        return;
+    }
+    if let Some(m) = guard.as_mut() {
+        m.running = true;
+    }
+    drop(guard);
+
+    cx.spawn(async move |cx| {
+        let mut last_dirty = Instant::now();
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let outcome = {
+                let Some(slot) = OCR_SETTINGS_MONITOR.get() else {
+                    break;
+                };
+                let mut guard = slot.lock();
+                let Some(m) = guard.as_mut() else {
+                    break;
+                };
+                let runtime = m.runtime.upgrade();
+                if !runtime.as_ref().is_some_and(|rt| rt.is_active()) {
+                    m.running = false;
+                    (false, true)
+                } else {
+                    let dirty_now = m.dirty.swap(false, Ordering::SeqCst);
+                    if dirty_now {
+                        last_dirty = Instant::now();
+                    }
+                    let idle_expired = m.last_render.elapsed() >= Duration::from_secs(15)
+                        && last_dirty.elapsed() >= Duration::from_secs(15);
+                    if idle_expired {
+                        m.running = false;
+                        (false, true)
+                    } else {
+                        (dirty_now, false)
+                    }
+                }
+            };
+            if outcome.0 {
+                cx.update(|cx| cx.refresh_windows());
+            }
+            if outcome.1 {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn save_ocr_setting(ctx: &ExtensionUiContext, key: &str, value: serde_json::Value, cx: &mut App) {
+    if let Err(err) = ctx.storage.set_setting_json(key, value) {
+        if let Some(notifier) = &ctx.notifier {
+            notifier.notify(&format!("保存 OCR 设置失败：{err}"));
+        }
+        return;
+    }
+    ctx.notify_settings_changed(cx);
+    cx.refresh_windows();
+}
+
+fn run_settings_model_action(
+    runtime: Arc<CaptureRuntime>,
+    ctx: ExtensionUiContext,
+    action: ModelAction,
+    engine_id: String,
+    cx: &mut App,
+) {
+    let ocr = Arc::clone(&runtime.ocr);
+    let task = cx.background_executor().spawn(async move {
+        match action {
+            ModelAction::Download => ocr.start_model_download(&engine_id),
+            ModelAction::Cancel => ocr.cancel_model_download(&engine_id),
+            ModelAction::Delete => ocr.delete_model(&engine_id),
+        }
+    });
+    cx.spawn(async move |cx| {
+        let result = task.await;
+        cx.update(|cx| {
+            if let Err(err) = result {
+                if let Some(notifier) = &ctx.notifier {
+                    notifier.notify(&format!("OCR 模型操作失败：{err}"));
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+    cx.refresh_windows();
+}
+
+fn read_setting_string(ctx: &ExtensionUiContext, key: &str, fallback: &str) -> String {
+    ctx.storage
+        .get_setting_json(key)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub(crate) fn dropdown_select_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    accessibility_label: impl Into<SharedString>,
+    width: f32,
+    build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let tokens = design_tokens(cx);
+    let label = label.into();
+    Button::new(id)
+        .outline()
+        .rounded(ButtonRounded::Size(px(tokens.button_radius)))
+        .h(px(32.0))
+        .w(px(width))
+        .min_w(px(width))
+        .accessibility_label(accessibility_label)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                ),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, build)
+        .into_any_element()
+}
+
+fn render_ocr_settings(
+    service: &Arc<CaptureService>,
+    ctx: &ExtensionUiContext,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let fg = theme.foreground;
+    let muted = theme.muted_foreground;
+
+    let mut section = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(section_header("文字识别 (OCR)", cx));
+
+    let Some(runtime) = service.runtime().filter(|runtime| runtime.is_active()) else {
+        return section
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("文字识别服务当前未启用，请启用截图插件后管理 OCR 引擎与模型。"),
+            )
+            .into_any_element();
+    };
+    ensure_ocr_settings_monitor(&runtime, cx);
+
+    let default_engine = read_setting_string(ctx, SETTING_OCR_ENGINE_KEY, OCR_ENGINE_SYSTEM);
+    let default_language = read_setting_string(ctx, SETTING_OCR_LANGUAGE_KEY, OCR_LANGUAGE_AUTO);
+    let auto_copy = ctx
+        .storage
+        .get_setting_json(SETTING_OCR_AUTO_COPY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    let engines = runtime.ocr.list_engines();
+
+    let engine_control: AnyElement = if engines.is_empty() {
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child("暂无可用 OCR 引擎")
+            .into_any_element()
+    } else {
+        let selected_label = engines
+            .iter()
+            .find(|engine| engine.id == default_engine)
+            .map(|engine| engine.display_name.clone())
+            .unwrap_or_else(|| default_engine.clone());
+        let options = engines.clone();
+        let engine_menu_ctx = ctx.clone();
+        dropdown_select_button(
+            "capture-ocr-engine-select",
+            selected_label,
+            "选择默认识别引擎",
+            220.0,
+            move |menu, _, _| {
+                let mut menu = menu.min_w(px(240.0));
+                for engine in &options {
+                    let selected = engine.id == default_engine;
+                    let item_label = match &engine.status {
+                        OcrEngineStatus::Ready => engine.display_name.clone(),
+                        OcrEngineStatus::MissingModel { .. } => {
+                            format!("{}（未下载）", engine.display_name)
+                        }
+                        _ => format!(
+                            "{}（{}）",
+                            engine.display_name,
+                            ocr_engine_status_label(&engine.status)
+                        ),
+                    };
+                    let id = engine.id.clone();
+                    let item_ctx = engine_menu_ctx.clone();
+                    menu = menu.item(PopupMenuItem::new(item_label).checked(selected).on_click(
+                        move |_, _, cx| {
+                            save_ocr_setting(
+                                &item_ctx,
+                                SETTING_OCR_ENGINE_KEY,
+                                serde_json::json!(id),
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                menu
+            },
+            cx,
+        )
+        .into_any_element()
+    };
+    section = section.child(setting_row(
+        "capture-setting-ocr-engine",
+        "默认识别引擎",
+        Some(SharedString::from("截图与贴图触发文字识别时默认使用的引擎")),
+        engine_control,
+        cx,
+    ));
+
+    let system_languages = engines
+        .iter()
+        .find(|engine| engine.id == OCR_ENGINE_SYSTEM)
+        .map(|engine| engine.languages.clone())
+        .unwrap_or_default();
+    let language_control: AnyElement = if system_languages.is_empty() {
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child("无可用语言（请在 Windows 设置中安装 OCR 语言包）")
+            .into_any_element()
+    } else {
+        let selected_label = system_languages
+            .iter()
+            .find(|lang| lang.tag == default_language)
+            .or_else(|| system_languages.first())
+            .map(|lang| lang.display_name.clone())
+            .unwrap_or_else(|| "自动（跟随系统）".to_owned());
+        let lang_menu_ctx = ctx.clone();
+        dropdown_select_button(
+            "capture-ocr-language-select",
+            selected_label,
+            "选择系统 OCR 识别语言",
+            220.0,
+            move |menu, _, _| {
+                let mut menu = menu.min_w(px(240.0)).max_h(px(320.0));
+                for lang in &system_languages {
+                    let tag = lang.tag.clone();
+                    let selected = lang.tag == default_language;
+                    let item_ctx = lang_menu_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(lang.display_name.clone())
+                            .checked(selected)
+                            .on_click(move |_, _, cx| {
+                                save_ocr_setting(
+                                    &item_ctx,
+                                    SETTING_OCR_LANGUAGE_KEY,
+                                    serde_json::json!(tag),
+                                    cx,
+                                );
+                            }),
+                    );
+                }
+                menu
+            },
+            cx,
+        )
+        .into_any_element()
+    };
+    section = section.child(setting_row(
+        "capture-setting-ocr-language",
+        "系统 OCR 识别语言",
+        Some(SharedString::from(
+            "用于 Windows 系统原生 OCR（离线模型自动支持中英等 50 种语言）",
+        )),
+        language_control,
+        cx,
+    ));
+
+    let ctx_auto_copy = ctx.clone();
+    let auto_copy_switch = Switch::new("capture-ocr-auto-copy-switch")
+        .accessibility_label("识别后自动复制全文")
+        .checked(auto_copy)
+        .on_change(move |checked: &bool, _, cx| {
+            save_ocr_setting(
+                &ctx_auto_copy,
+                SETTING_OCR_AUTO_COPY_KEY,
+                serde_json::json!(*checked),
+                cx,
+            );
+        });
+    section = section.child(setting_row(
+        "capture-setting-ocr-auto-copy",
+        "识别后自动复制全文",
+        Some(SharedString::from("识别成功且文本非空时自动写入系统剪贴板")),
+        auto_copy_switch,
+        cx,
+    ));
+
+    let local_models: Vec<_> = engines
+        .iter()
+        .filter(|engine| engine.requires_model)
+        .collect();
+    let mut card_body = div().w_full().flex().flex_col().gap_3().child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_medium()
+                    .text_color(fg)
+                    .child("离线高精度模型"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("按需下载 · 多模型共享推理运行时"),
+            ),
+    );
+
+    if local_models.is_empty() {
+        card_body = card_body.child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("当前暂无本地离线模型。"),
+        );
+    } else {
+        for (index, engine) in local_models.iter().enumerate() {
+            if index > 0 {
+                card_body = card_body.child(separator());
+            }
+            let badge: AnyElement = match &engine.status {
+                OcrEngineStatus::Ready => status_badge(
+                    format!(
+                        "已安装 · {} MB",
+                        format_mb(engine.installed_bytes.unwrap_or(0))
+                    ),
+                    cx,
+                )
+                .into_any_element(),
+                OcrEngineStatus::MissingModel { required_bytes } => div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("约 {} MB", format_mb(*required_bytes)))
+                    .into_any_element(),
+                OcrEngineStatus::Downloading {
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    let percent = download_progress_percent(*downloaded_bytes, *total_bytes);
+                    status_badge(format!("下载中 {percent}%"), cx).into_any_element()
+                }
+                OcrEngineStatus::Unavailable { .. } => div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("不可用")
+                    .into_any_element(),
+            };
+
+            let action_button: Option<Button> = match &engine.status {
+                OcrEngineStatus::MissingModel { .. } => Some(tonal_button(
+                    ("capture-ocr-model-action", index),
+                    "下载",
+                    cx,
+                )),
+                OcrEngineStatus::Downloading { .. } => Some(secondary_button(
+                    ("capture-ocr-model-action", index),
+                    "取消",
+                    cx,
+                )),
+                OcrEngineStatus::Ready => Some(ghost_button(
+                    ("capture-ocr-model-action", index),
+                    "删除",
+                    cx,
+                )),
+                OcrEngineStatus::Unavailable { .. } => None,
+            };
+            let action = match &engine.status {
+                OcrEngineStatus::MissingModel { .. } => ModelAction::Download,
+                OcrEngineStatus::Downloading { .. } => ModelAction::Cancel,
+                _ => ModelAction::Delete,
+            };
+
+            let action_runtime = Arc::clone(&runtime);
+            let action_ctx = ctx.clone();
+            let engine_id = engine.id.clone();
+            let mut item_col = div().w_full().flex().flex_col().gap_2().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(fg)
+                                            .child(engine.display_name.clone()),
+                                    )
+                                    .child(badge),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(engine.description.clone()),
+                            ),
+                    )
+                    .when_some(action_button, |row, button| {
+                        row.child(button.small().on_click(move |_, _, cx| {
+                            run_settings_model_action(
+                                Arc::clone(&action_runtime),
+                                action_ctx.clone(),
+                                action,
+                                engine_id.clone(),
+                                cx,
+                            );
+                        }))
+                    }),
+            );
+            if let OcrEngineStatus::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } = &engine.status
+            {
+                let percent = download_progress_percent(*downloaded_bytes, *total_bytes);
+                item_col = item_col.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(progress_bar(("capture-ocr-dl-bar", index), percent as f32).w_full())
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "{} MB / {} MB ({percent}%)",
+                            format_mb(*downloaded_bytes),
+                            format_mb(*total_bytes)
+                        ))),
+                );
+            }
+            card_body = card_body.child(item_col);
+        }
+    }
+
+    section
+        .child(
+            outlined_card(cx)
+                .id("capture-ocr-models-card")
+                .child(card_body),
+        )
+        .into_any_element()
 }
 
 impl SettingsPanelFactory for CaptureSettingsPanel {
@@ -777,8 +1690,54 @@ impl SettingsPanelFactory for CaptureSettingsPanel {
                 control,
                 cx,
             ))
+            .child(render_ocr_settings(&self.service, ctx, cx))
             .into_any_element()
     }
+}
+
+fn ocr_selection_anchor(
+    session: &OverlaySession,
+    selection: ScreenRect,
+    cx: &App,
+) -> Option<OcrWindowAnchor> {
+    let center_x = i64::from(selection.x) + i64::from(selection.width) / 2;
+    let center_y = i64::from(selection.y) + i64::from(selection.height) / 2;
+    let monitor = session
+        .desktop
+        .frames()
+        .iter()
+        .find(|frame| {
+            let b = frame.monitor().bounds;
+            center_x >= i64::from(b.x)
+                && center_x < i64::from(b.x) + i64::from(b.width)
+                && center_y >= i64::from(b.y)
+                && center_y < i64::from(b.y) + i64::from(b.height)
+        })
+        .or_else(|| session.desktop.frames().first())
+        .map(|frame| frame.monitor())?;
+    let display_id = session
+        .context
+        .window_actions
+        .capture_display_id(monitor, cx);
+    let scale = dpi_scale(monitor).max(0.5);
+    let origin = match display_id
+        .and_then(|id| cx.displays().into_iter().find(|display| display.id() == id))
+    {
+        Some(display) => {
+            let display_origin = display.bounds().origin;
+            let rel_x = (i64::from(selection.x) - i64::from(monitor.bounds.x)) as f32 / scale + 8.0;
+            let rel_y = (i64::from(selection.y) - i64::from(monitor.bounds.y)
+                + i64::from(selection.height)) as f32
+                / scale
+                + 8.0;
+            point(display_origin.x + px(rel_x), display_origin.y + px(rel_y))
+        }
+        None => point(
+            px(selection.x as f32 / scale + 8.0),
+            px((i64::from(selection.y) + i64::from(selection.height)) as f32 / scale + 8.0),
+        ),
+    };
+    Some(OcrWindowAnchor { origin, display_id })
 }
 
 pub(crate) fn dpi_scale(monitor: ScreenMonitor) -> f32 {
@@ -790,6 +1749,17 @@ pub(crate) fn point_in_desktop(monitor: ScreenMonitor, x: f32, y: f32) -> Screen
     ScreenPoint {
         x: monitor.bounds.x.saturating_add((x * scale).round() as i32),
         y: monitor.bounds.y.saturating_add((y * scale).round() as i32),
+    }
+}
+
+fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
+    if handle
+        .update(cx, |_, window, _| window.remove_window())
+        .is_err()
+    {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        });
     }
 }
 
@@ -823,8 +1793,47 @@ mod tests {
         NianovaError, ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
     };
 
-    use super::{ExportResult, RequestLifetime, point_in_desktop};
+    use super::{ExportResult, PinMenuState, RequestLifetime, dpi_scale, point_in_desktop};
     use crate::overlay::OverlayEdit;
+
+    #[test]
+    fn pin_menu_state_guards_generation_and_stale_handle_cleanup() {
+        let mut menu = PinMenuState::<u32>::default();
+        let (gen1, prev) = menu.begin_open(10);
+        assert_eq!(prev, None);
+        assert_eq!(menu.complete_open(gen1, 10, 101), None);
+        assert_eq!(menu.handle, Some(101));
+
+        // Opening for another pin closes the previous handle and invalidates gen1.
+        let (gen2, prev) = menu.begin_open(20);
+        assert_eq!(prev, Some(101));
+        assert!(gen2 > gen1);
+        // Late completion from gen1 must be handed back for immediate removal,
+        // without overwriting the pending gen2 slot.
+        assert_eq!(menu.complete_open(gen1, 10, 199), Some(199));
+        assert_eq!(menu.handle, None);
+        // Wrong pin for current generation is also rejected.
+        assert_eq!(menu.complete_open(gen2, 10, 198), Some(198));
+        assert_eq!(menu.complete_open(gen2, 20, 202), None);
+        assert_eq!(menu.handle, Some(202));
+
+        // A stale release event from an old menu must not clear the live handle.
+        menu.clear_released(gen1, 101);
+        assert_eq!(menu.handle, Some(202));
+        // Nor should a stale release carrying a matching handle after re-open.
+        let (gen3, prev) = menu.begin_open(20);
+        assert_eq!(prev, Some(202));
+        assert_eq!(menu.complete_open(gen3, 20, 101), None);
+        menu.clear_released(gen1, 101);
+        assert_eq!(menu.handle, Some(101));
+
+        // Explicit close invalidates in-flight opens and releases the handle once.
+        assert_eq!(menu.begin_close(), Some(101));
+        assert_eq!(menu.handle, None);
+        assert!(menu.begin_close().is_none());
+        assert!(menu.complete_open(gen3, 20, 303).is_some());
+        assert_eq!(menu.handle, None);
+    }
 
     fn desktop() -> ScreenSnapshot {
         let bounds = ScreenRect {
@@ -956,6 +1965,46 @@ mod tests {
         }
         assert!(edit.begin_export(4).is_some());
         assert_eq!(edit.finish_export(4, Ok(true)), ExportResult::Close);
+    }
+
+    #[test]
+    fn ocr_windows_support_concurrent_requests_and_generation_scoped_cleanup() {
+        // OCR result windows use PinState so selection OCR and pin-image OCR stay concurrent
+        // instead of cancelling one another like single-slot selection exports do.
+        let mut ocr_windows = super::PinState::<u32>::default();
+        let first = ocr_windows.start();
+        let second = ocr_windows.start();
+        assert_ne!(first, second);
+        assert!(ocr_windows.is_pending(first));
+        assert!(ocr_windows.is_pending(second));
+        assert!(ocr_windows.open(first, 201));
+        assert!(ocr_windows.open(second, 202));
+        assert!(ocr_windows.windows.len() == 2);
+
+        ocr_windows.remove(first);
+        assert!(!ocr_windows.is_pending(first));
+        assert_eq!(ocr_windows.windows.len(), 1);
+
+        // close_all closes open windows AND invalidates still-pending OCR crops/decodes.
+        let pending = ocr_windows.start();
+        assert_eq!(ocr_windows.close_all().collect::<Vec<_>>(), vec![202]);
+        assert!(ocr_windows.windows.is_empty());
+        assert!(!ocr_windows.open(pending, 203));
+
+        assert!(
+            (dpi_scale(ScreenMonitor {
+                id: 1,
+                bounds: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10,
+                },
+                dpi: 120,
+            }) - 1.25)
+                .abs()
+                < f32::EPSILON
+        );
     }
 
     #[test]

@@ -47,13 +47,14 @@ const MAX_BRUSH_POINTS: usize = 8192;
 icon_assets!(
     pub(crate) CaptureIconAssets,
     [
-        Crop, Square, ArrowUpRight, Pencil, Grid3x3, Type, Undo2, Redo2, Copy, Save, Pin, X, Check,
+        Crop, Square, ArrowUpRight, Pencil, Grid3x3, Type, Undo2, Redo2, Copy, Save, Pin, ScanText, X,
+        Check,
     ]
 );
 
 // Exposed for unit tests verifying that every toolbar icon SVG is embedded.
 #[allow(dead_code)]
-pub(crate) const TOOLBAR_ICON_NAMES: [IconName; 13] = [
+pub(crate) const TOOLBAR_ICON_NAMES: [IconName; 14] = [
     IconName::Crop,
     IconName::Square,
     IconName::ArrowUpRight,
@@ -65,6 +66,7 @@ pub(crate) const TOOLBAR_ICON_NAMES: [IconName; 13] = [
     IconName::Copy,
     IconName::Save,
     IconName::Pin,
+    IconName::ScanText,
     IconName::X,
     IconName::Check,
 ];
@@ -110,6 +112,7 @@ impl OverlaySession {
     }
 
     fn rebuild_preview(self: &Arc<Self>, owner: &Arc<CaptureWindows>, cx: &mut App) {
+        let owner = Arc::clone(owner);
         let mut edit = self.edit.lock();
         if edit.preview_running || edit.closed {
             return;
@@ -117,7 +120,7 @@ impl OverlaySession {
         edit.preview_running = true;
         drop(edit);
         let session = Arc::clone(self);
-        let guard = crate::ui::FontRenderGuard::new(owner);
+        let guard = crate::ui::FontRenderGuard::new(&owner);
         cx.spawn(async move |cx| {
             let _guard = guard;
             loop {
@@ -171,7 +174,7 @@ impl OverlaySession {
                     for image in old {
                         cx.drop_image(image.image, None);
                     }
-                    cx.refresh_windows();
+                    owner.refresh_overlays(cx);
                     false
                 });
                 if !stale {
@@ -644,10 +647,10 @@ pub(crate) fn estimate_toolbar_dimensions(
     let bar_gap = TOOLBAR_BAR_GAP * rem_scale;
     let sep_w = 1.0;
 
-    // 12 icon buttons across 3 groups (5 + 1 + 3 inner gaps), 2 separators,
+    // 13 icon buttons across 3 groups (6 + 2 + 5 -> 5 + 1 + 4 inner gaps), 2 separators,
     // 4 inter-group gaps and Toolbar horizontal padding (2 * 6*rs).
     let main_bar_width =
-        12.0 * icon_btn + 9.0 * group_gap + 2.0 * sep_w + 4.0 * bar_gap + 12.0 * rem_scale;
+        13.0 * icon_btn + 10.0 * group_gap + 2.0 * sep_w + 4.0 * bar_gap + 12.0 * rem_scale;
 
     // Text option buttons: 15px per CJK glyph + 16px padding + 6px metric slack.
     let text_btn = |chars: f32| (15.0 * chars + 22.0) * rem_scale;
@@ -800,7 +803,7 @@ impl OverlayView {
                     input.set_value("", window, cx);
                     input.focus(window, cx);
                 });
-                cx.refresh_windows();
+                self.notify_overlays(window, cx);
             }
             return;
         }
@@ -850,10 +853,10 @@ impl OverlayView {
         edit.feedback = None;
         drop(edit);
         self.focus.focus(window, cx);
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pos = self.screen_point(event.position);
         let mut next_cursor = None;
         let mut drag_redraw = false;
@@ -893,13 +896,14 @@ impl OverlayView {
             cursor_changed = true;
         }
         if drag_redraw {
-            cx.refresh_windows();
+            self.notify_overlays(window, cx);
         } else if cursor_changed {
+            window.refresh();
             cx.notify();
         }
     }
 
-    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.button != MouseButton::Left {
             return;
         }
@@ -961,7 +965,7 @@ impl OverlayView {
         if changed {
             self.session.rebuild_preview(&self.owner, cx);
         }
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
     }
 
     fn finish_text(&mut self, value: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
@@ -975,7 +979,7 @@ impl OverlayView {
         if changed {
             self.session.rebuild_preview(&self.owner, cx);
         }
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -990,17 +994,17 @@ impl OverlayView {
             }
             cx.stop_propagation();
         } else if !text_active && modifiers.control && matches!(key, "y" | "z") {
-            self.history(key == "y" || modifiers.shift, cx);
+            self.history(key == "y" || modifiers.shift, window, cx);
             cx.stop_propagation();
         }
     }
 
-    fn history(&mut self, redo: bool, cx: &mut Context<Self>) {
+    fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
         let changed = self.session.edit.lock().history(redo);
         if changed {
             self.session.rebuild_preview(&self.owner, cx);
         }
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
     }
 
     fn set_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1017,15 +1021,27 @@ impl OverlayView {
         self.hover_cursor = CursorStyle::Crosshair;
         drop(edit);
         self.focus.focus(window, cx);
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
     }
 
-    fn update_options(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut ToolOptions)) {
+    fn update_options(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut ToolOptions),
+    ) {
         {
             let mut edit = self.session.edit.lock();
             update(&mut edit.options);
         }
-        cx.refresh_windows();
+        self.notify_overlays(window, cx);
+    }
+
+    fn notify_overlays(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.refresh();
+        cx.notify();
+        self.owner
+            .refresh_other_overlays(window.window_handle(), cx);
     }
 }
 
@@ -1179,14 +1195,14 @@ impl Render for OverlayView {
                     paint_selection_handles(selection, monitor, bounds, surface, accent, window);
                 }
                 let motion = view.clone();
-                window.on_mouse_event(move |ev, phase, _, cx| {
+                window.on_mouse_event(move |ev, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let _ = motion.update(cx, |this, cx| this.mouse_move(ev, cx));
+                        let _ = motion.update(cx, |this, cx| this.mouse_move(ev, window, cx));
                     }
                 });
-                window.on_mouse_event(move |ev, phase, _, cx| {
+                window.on_mouse_event(move |ev, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let _ = view.update(cx, |this, cx| this.mouse_up(ev, cx));
+                        let _ = view.update(cx, |this, cx| this.mouse_up(ev, window, cx));
                     }
                 });
             },
@@ -1357,11 +1373,11 @@ impl OverlayView {
         let undo_button =
             tool_icon_button("capture-undo", IconName::Undo2, "撤销 (Ctrl+Z)", false, cx)
                 .disabled(mute || !state.undo)
-                .on_click(cx.listener(|this, _, _, cx| this.history(false, cx)));
+                .on_click(cx.listener(|this, _, window, cx| this.history(false, window, cx)));
         let redo_button =
             tool_icon_button("capture-redo", IconName::Redo2, "重做 (Ctrl+Y)", false, cx)
                 .disabled(mute || !state.redo)
-                .on_click(cx.listener(|this, _, _, cx| this.history(true, cx)));
+                .on_click(cx.listener(|this, _, window, cx| this.history(true, window, cx)));
         history_group = history_group.content(undo_button).content(redo_button);
 
         let pin_button = tool_icon_button(
@@ -1373,6 +1389,15 @@ impl OverlayView {
         )
         .disabled(mute)
         .on_click(cx.listener(|this, _, _, cx| this.owner.pin_selection(cx)));
+        let ocr_button = tool_icon_button(
+            "capture-ocr",
+            IconName::ScanText,
+            "识别文字 (OCR)",
+            false,
+            cx,
+        )
+        .disabled(mute)
+        .on_click(cx.listener(|this, _, _, cx| this.owner.ocr_selection(cx)));
         let save_btn_size = TOOLBAR_ICON_BUTTON_SIZE * rem_scale;
         let save_button = Button::new("capture-save")
             .primary()
@@ -1404,6 +1429,7 @@ impl OverlayView {
             .with_size(Size::Medium)
             .gap(px(group_gap))
             .content(pin_button)
+            .content(ocr_button)
             .content(save_button)
             .content(copy_button)
             .content(cancel_button);
@@ -1613,8 +1639,8 @@ impl OverlayView {
                 .tooltip(label)
                 .accessibility_label(label)
                 .disabled(mute)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_options(cx, |options| options.rect_fill = fill_mode);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_options(window, cx, |options| options.rect_fill = fill_mode);
                 }));
                 items.push(button.into_any_element());
             }
@@ -1651,8 +1677,8 @@ impl OverlayView {
                             .border_1()
                             .border_color(if selected { primary } else { border_color }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_options(cx, |options| options.stroke_width = width);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.update_options(window, cx, |options| options.stroke_width = width);
                     }));
                 items.push(button.into_any_element());
             }
@@ -1674,8 +1700,8 @@ impl OverlayView {
                 .tooltip(tooltip.clone())
                 .accessibility_label(tooltip)
                 .disabled(mute)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_options(cx, |options| options.mosaic_block = block_size);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_options(window, cx, |options| options.mosaic_block = block_size);
                 }));
                 items.push(button.into_any_element());
             }
@@ -1696,8 +1722,8 @@ impl OverlayView {
                 .tooltip(format!("字号：{label}"))
                 .accessibility_label(format!("字号{label}"))
                 .disabled(mute)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_options(cx, |options| options.font_size = font_size);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.update_options(window, cx, |options| options.font_size = font_size);
                 }));
                 items.push(button.into_any_element());
             }
@@ -1736,8 +1762,8 @@ impl OverlayView {
                             .border_1()
                             .border_color(outline),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_options(cx, |options| options.color = color);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.update_options(window, cx, |options| options.color = color);
                     }));
                 items.push(button.into_any_element());
             }
@@ -2063,8 +2089,8 @@ mod tests {
     use gpui_kit::{AssetSource as _, Bounds, point, px, size};
 
     use super::{
-        CaptureIconAssets, Drag, DragKind, OverlayEdit, RectFill, ScreenPoint, ScreenRect,
-        SelectionHandle, SelectionHit, TOOLBAR_ICON_NAMES, Tool, ToolOptions,
+        CaptureIconAssets, Drag, DragKind, IconName, OverlayEdit, RectFill, ScreenPoint,
+        ScreenRect, SelectionHandle, SelectionHit, TOOLBAR_ICON_NAMES, Tool, ToolOptions,
         compute_toolbar_placement, estimate_toolbar_dimensions, hit_test_selection,
         should_show_toolbar,
     };
@@ -2104,7 +2130,8 @@ mod tests {
 
     #[test]
     fn capture_icon_assets_embed_every_toolbar_icon() {
-        assert_eq!(TOOLBAR_ICON_NAMES.len(), 13);
+        assert_eq!(TOOLBAR_ICON_NAMES.len(), 14);
+        assert!(TOOLBAR_ICON_NAMES.contains(&IconName::ScanText));
         let mut paths = BTreeSet::new();
         for icon_name in TOOLBAR_ICON_NAMES {
             let path = icon_name.path();
@@ -2125,7 +2152,7 @@ mod tests {
                 "icon {path_str} does not contain an <svg> root: {svg}"
             );
         }
-        assert_eq!(paths.len(), 13);
+        assert_eq!(paths.len(), 14);
         assert!(
             CaptureIconAssets
                 .load("icons/definitely-not-embedded.svg")
@@ -2278,12 +2305,24 @@ mod tests {
                         prev_w = w;
                         prev_h = h;
 
-                        // Main toolbar is 12 icon buttons (384*rs) + 9 group gaps (36*rs)
-                        // + 4 bar gaps (24*rs) + 2 separators (2px) + Toolbar px (12*rs).
-                        let main_bar_min_w = 456.0 * scale + 2.0;
+                        // Main toolbar is 13 icon buttons (416*rs: groups of 6 + 2 + 5)
+                        // + 10 inner group gaps (40*rs) + 4 inter-item bar gaps (24*rs)
+                        // + 2 separators (2px) + Toolbar px (12*rs).
+                        let main_bar_min_w = 492.0 * scale + 2.0;
                         assert!(
                             w >= main_bar_min_w + 8.0 * scale + 2.0 - 1e-3,
                             "outer estimate width {w} must fit main bar at scale {scale} for {tool:?}"
+                        );
+                        // Only the Rect context bar (3 fill labels + 4 stroke dots + 1 separator
+                        // + 1 separator + 6 color dots) is wider than the 13-button main bar.
+                        let expected_content_w = match tool {
+                            Tool::Rect => 504.0 * scale + 2.0,
+                            _ => main_bar_min_w.max(if typing { 316.0 * scale } else { 0.0 }),
+                        };
+                        let expected_w = expected_content_w + 8.0 * scale + 2.0;
+                        assert!(
+                            (w - expected_w).abs() < 1e-3,
+                            "estimate width {w} vs expected {expected_w} for {tool:?} at scale {scale}"
                         );
 
                         let expected_h = 48.0 * scale

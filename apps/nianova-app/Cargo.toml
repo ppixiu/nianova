@@ -10,6 +10,7 @@ nianova-ext-sdk.workspace = true
 nianova-store.workspace = true
 nianova-platform.workspace = true
 nianova-index.workspace = true
+nianova-ocr.workspace = true
 nianova-core.workspace = true
 nianova-updater.workspace = true
 nianova-ui-sdk.workspace = true

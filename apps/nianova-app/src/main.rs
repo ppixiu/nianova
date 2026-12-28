@@ -23,10 +23,13 @@ use nianova_core::{
 };
 use nianova_ext_sdk::{
     BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
-    HostClipboard, HostClipboardMonitor, HostNotifier, HostScreenCapture, HostThumbnailProvider,
-    NianovaError, ScreenFrame, ScreenSnapshot, StorageBucket,
+    HostClipboard, HostClipboardMonitor, HostNotifier, HostOcr, HostScreenCapture,
+    HostThumbnailProvider, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo,
+    OcrEngineStatus, OcrLanguageInfo, OcrRequest, OcrResult, OcrStatusSubscription, ScreenFrame,
+    ScreenSnapshot, StorageBucket,
 };
 use nianova_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
+use nianova_ocr::{OcrManager, OcrStorageDirs};
 use nianova_platform::{
     AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
     ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
@@ -100,6 +103,56 @@ impl HostScreenCapture for SmokeScreenCapture {
             })
             .collect::<nianova_ext_sdk::Result<Vec<_>>>()?;
         ScreenSnapshot::new(frames, cursor)
+    }
+}
+
+struct SmokeOcrBackend;
+
+impl HostOcr for SmokeOcrBackend {
+    fn list_engines(&self) -> Vec<OcrEngineInfo> {
+        vec![OcrEngineInfo {
+            id: OCR_ENGINE_SYSTEM.to_owned(),
+            display_name: "Smoke 系统 OCR".into(),
+            description: "确定性 smoke-test OCR 后端，不访问系统 OCR 服务".into(),
+            requires_model: false,
+            installed_bytes: None,
+            status: OcrEngineStatus::Ready,
+            languages: vec![OcrLanguageInfo {
+                tag: OCR_LANGUAGE_AUTO.to_owned(),
+                display_name: "自动".into(),
+            }],
+        }]
+    }
+
+    fn recognize(&self, request: OcrRequest) -> nianova_ext_sdk::Result<OcrResult> {
+        Ok(OcrResult {
+            engine_id: request
+                .engine_id
+                .unwrap_or_else(|| OCR_ENGINE_SYSTEM.to_owned()),
+            language: request.language,
+            text: String::new(),
+            lines: Vec::new(),
+            elapsed_ms: 0,
+        })
+    }
+
+    fn start_model_download(&self, _engine_id: &str) -> nianova_ext_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn cancel_model_download(&self, _engine_id: &str) -> nianova_ext_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn delete_model(&self, _engine_id: &str) -> nianova_ext_sdk::Result<()> {
+        Ok(())
+    }
+
+    fn subscribe_status(
+        &self,
+        _on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> nianova_ext_sdk::Result<OcrStatusSubscription> {
+        Ok(OcrStatusSubscription::noop())
     }
 }
 
@@ -966,6 +1019,18 @@ fn run(cli: CliArgs) -> Result<()> {
         Arc::new(NativeScreenCapture(PlatformScreenCapture))
     };
     manager.set_screen_capture_backend(host_capture);
+    let host_ocr: Arc<dyn HostOcr> = if cli.smoke_test {
+        Arc::new(SmokeOcrBackend)
+    } else {
+        let data_dir = storage.info().bucket_dir(StorageBucket::Data);
+        let temp_dir = storage.info().bucket_dir(StorageBucket::Temp);
+        Arc::new(OcrManager::with_platform_system(OcrStorageDirs {
+            models_dir: data_dir.join("ocr-models"),
+            runtime_dir: data_dir.join("ocr-runtime"),
+            temp_dir: temp_dir.join("ocr-downloads"),
+        }))
+    };
+    manager.set_ocr_backend(host_ocr);
     manager.set_clipboard_monitor(host_clipboard_monitor);
     manager.set_context_menu_policy(settings.context_menu_policy.clone());
     manager.set_preview_routes(settings.preview_routes.clone());
@@ -1437,6 +1502,7 @@ mod tests {
         );
         let mut manager = ExtensionManager::new(storage, EventBus::new());
         manager.set_screen_capture_backend(Arc::new(SmokeScreenCapture));
+        manager.set_ocr_backend(Arc::new(SmokeOcrBackend));
         let mut ui = UiContributionRegistry::new();
         registry::register_builtin_extensions(&mut manager, &mut ui, Arc::new(|_, _| Ok(())))
             .unwrap();
@@ -1452,6 +1518,7 @@ mod tests {
             capture.manifest.permissions,
             [
                 Permission::ScreenCapture,
+                Permission::Ocr,
                 Permission::ClipboardWrite,
                 Permission::FileRead,
                 Permission::FileOps,

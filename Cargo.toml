@@ -8,6 +8,7 @@ members = [
     "crates/nianova-index",
     "crates/nianova-core",
     "crates/nianova-updater",
+    "crates/nianova-ocr",
     "crates/nianova-design",
     "crates/nianova-ui-sdk",
     "crates/nianova-ui",
@@ -37,6 +38,7 @@ nianova-ipc = { path = "crates/nianova-ipc" }
 nianova-index = { path = "crates/nianova-index" }
 nianova-core = { path = "crates/nianova-core" }
 nianova-updater = { path = "crates/nianova-updater" }
+nianova-ocr = { path = "crates/nianova-ocr" }
 nianova-design = { path = "crates/nianova-design" }
 nianova-ui-sdk = { path = "crates/nianova-ui-sdk" }
 nianova-ui = { path = "crates/nianova-ui" }
@@ -86,9 +88,21 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 tokio = { version = "1", features = ["rt"] }
 futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24", "std"] }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.tiny-skia]
+opt-level = 2
+[profile.dev.package.moxcms]
+opt-level = 2

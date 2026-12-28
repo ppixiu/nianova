@@ -51,8 +51,8 @@ pub fn register_builtin_extensions(
     ))?;
     let capture = CaptureExtension::new();
     let capture_windows = CaptureWindows::new(capture.service());
+    ui_registry.register_settings_panel(Arc::new(CaptureSettingsPanel::new(capture.service())))?;
     manager.register(Box::new(capture))?;
-    ui_registry.register_settings_panel(Arc::new(CaptureSettingsPanel::new()))?;
     for command in [CMD_CAPTURE_START, CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE] {
         ui_registry.register_window_factory(Arc::new(CaptureWindowFactory::new(
             command,

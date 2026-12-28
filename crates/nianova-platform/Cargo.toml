@@ -20,8 +20,13 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 half.workspace = true
 windows = { workspace = true, features = [
+    "Foundation_Collections",
+    "Globalization",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

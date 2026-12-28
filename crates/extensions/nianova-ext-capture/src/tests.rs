@@ -2,13 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nianova_core::{CMD_SEARCH_TOGGLE, CoreExtension, EventBus, ExtensionManager};
 use nianova_ext_sdk::{
     EXT_API_VERSION, ExtensionHost, ExtensionKind, ExtensionManifest, FileCategory, FileChunkRead,
-    FileEntry, FilePrefixRead, HostCapability, HostFileReader, HostScreenCapture, HotkeySpec,
-    NianovaError, NianovaExtension, Permission, Result, ScreenFrame, ScreenMonitor, ScreenPoint,
-    ScreenRect, ScreenSnapshot,
+    FileEntry, FilePrefixRead, HostCapability, HostFileReader, HostOcr, HostScreenCapture,
+    HotkeySpec, NianovaError, NianovaExtension, OcrEngineInfo, OcrEngineStatus, OcrImage,
+    OcrRequest, OcrResult, OcrStatusSubscription, Permission, Result, ScreenFrame, ScreenMonitor,
+    ScreenPoint, ScreenRect, ScreenSnapshot,
 };
 use nianova_store::{AppDataPaths, RunMode, SqliteAppStorage, StorageScope};
 use tempfile::TempDir;
@@ -391,7 +393,72 @@ impl HostScreenCapture for TestScreenCapture {
     }
 }
 
+struct TestOcrBackend {
+    recognize_calls: AtomicUsize,
+}
+
+impl Default for TestOcrBackend {
+    fn default() -> Self {
+        Self {
+            recognize_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HostOcr for TestOcrBackend {
+    fn list_engines(&self) -> Vec<OcrEngineInfo> {
+        vec![OcrEngineInfo {
+            id: OCR_ENGINE_SYSTEM.into(),
+            display_name: "Mock OCR".into(),
+            description: "test OCR backend".into(),
+            requires_model: false,
+            installed_bytes: None,
+            status: OcrEngineStatus::Ready,
+            languages: vec![nianova_ext_sdk::OcrLanguageInfo {
+                tag: OCR_LANGUAGE_AUTO.into(),
+                display_name: "Auto".into(),
+            }],
+        }]
+    }
+
+    fn recognize(&self, request: OcrRequest) -> Result<OcrResult> {
+        self.recognize_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(OcrResult {
+            engine_id: request
+                .engine_id
+                .unwrap_or_else(|| OCR_ENGINE_SYSTEM.to_owned()),
+            language: request.language,
+            text: "mock text".into(),
+            lines: Vec::new(),
+            elapsed_ms: 3,
+        })
+    }
+
+    fn start_model_download(&self, _engine_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn cancel_model_download(&self, _engine_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn delete_model(&self, _engine_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn subscribe_status(
+        &self,
+        _on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<OcrStatusSubscription> {
+        Ok(OcrStatusSubscription::noop())
+    }
+}
+
 fn manager(dir: &TempDir) -> ExtensionManager {
+    manager_with_ocr(dir, Arc::new(TestOcrBackend::default()))
+}
+
+fn manager_with_ocr(dir: &TempDir, ocr: Arc<TestOcrBackend>) -> ExtensionManager {
     let storage = SqliteAppStorage::open(AppDataPaths {
         mode: RunMode::Custom,
         scope: StorageScope::User,
@@ -400,6 +467,7 @@ fn manager(dir: &TempDir) -> ExtensionManager {
     .unwrap();
     let mut manager = ExtensionManager::new(Arc::new(storage), EventBus::new());
     manager.set_screen_capture_backend(Arc::new(TestScreenCapture));
+    manager.set_ocr_backend(ocr);
     manager.register(Box::new(CoreExtension::new())).unwrap();
     manager
         .register(Box::new(ContextGate(ExtensionManifest {
@@ -446,6 +514,7 @@ fn capture_contributions_follow_lifecycle() {
         extension.manifest().permissions,
         [
             Permission::ScreenCapture,
+            Permission::Ocr,
             Permission::ClipboardWrite,
             Permission::FileRead,
             Permission::FileOps,
@@ -1236,4 +1305,295 @@ fn m3_capture_deactivate_releases_fonts_and_reactivate_renders_identically() {
 
     manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
     assert!(!compose::fonts_cache_loaded());
+}
+
+#[test]
+fn capture_config_defaults_and_ocr_settings_sync_on_change() {
+    let defaults = CaptureConfig::default();
+    assert_eq!(defaults.ocr_engine, "system");
+    assert_eq!(defaults.ocr_language, "auto");
+    assert!(!defaults.ocr_auto_copy);
+    assert!(!defaults.hide_own_windows);
+
+    let dir = TempDir::new().unwrap();
+    let mut manager = manager(&dir);
+    let extension = CaptureExtension::new();
+    let service = extension.service();
+    manager.register(Box::new(extension)).unwrap();
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+    let initial = service.config();
+    assert_eq!(initial.ocr_engine, OCR_ENGINE_SYSTEM);
+    assert_eq!(initial.ocr_language, OCR_LANGUAGE_AUTO);
+    assert!(!initial.ocr_auto_copy);
+
+    let storage = manager.ui_storage_for(EXT_CAPTURE_ID).unwrap();
+    storage
+        .set_setting_json(SETTING_OCR_ENGINE_KEY, serde_json::json!("ppocr-v6-tiny"))
+        .unwrap();
+    storage
+        .set_setting_json(SETTING_OCR_LANGUAGE_KEY, serde_json::json!("zh-Hans-CN"))
+        .unwrap();
+    storage
+        .set_setting_json(SETTING_OCR_AUTO_COPY_KEY, serde_json::json!(true))
+        .unwrap();
+    manager.notify_settings_changed(EXT_CAPTURE_ID);
+
+    let updated = service.config();
+    assert_eq!(updated.ocr_engine, "ppocr-v6-tiny");
+    assert_eq!(updated.ocr_language, "zh-Hans-CN");
+    assert!(updated.ocr_auto_copy);
+
+    // Values are trimmed on load, and empty/non-string values fall back to defaults.
+    storage
+        .set_setting_json(
+            SETTING_OCR_ENGINE_KEY,
+            serde_json::json!("  custom-engine  "),
+        )
+        .unwrap();
+    storage
+        .set_setting_json(SETTING_OCR_LANGUAGE_KEY, serde_json::json!("   "))
+        .unwrap();
+    manager.notify_settings_changed(EXT_CAPTURE_ID);
+    assert_eq!(service.config().ocr_engine, "custom-engine");
+    assert_eq!(service.config().ocr_language, OCR_LANGUAGE_AUTO);
+
+    storage
+        .set_setting_json(SETTING_OCR_ENGINE_KEY, serde_json::json!(42))
+        .unwrap();
+    storage
+        .set_setting_json(SETTING_OCR_AUTO_COPY_KEY, serde_json::json!("yes"))
+        .unwrap();
+    manager.notify_settings_changed(EXT_CAPTURE_ID);
+    assert_eq!(service.config().ocr_engine, OCR_ENGINE_SYSTEM);
+    assert!(!service.config().ocr_auto_copy);
+}
+
+#[test]
+fn ocr_handle_is_permission_checked_and_revoked_permanently_on_deactivate() {
+    let dir = TempDir::new().unwrap();
+    let backend = Arc::new(TestOcrBackend::default());
+    let mut manager = manager_with_ocr(&dir, Arc::clone(&backend));
+    let extension = CaptureExtension::new();
+    let service = extension.service();
+    manager.register(Box::new(extension)).unwrap();
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+    let runtime = service.runtime().expect("capture activates");
+    let ocr = Arc::clone(&runtime.ocr);
+    let request = OcrRequest {
+        image: OcrImage::new(2, 2, vec![255; 16]).unwrap(),
+        engine_id: None,
+        language: None,
+    };
+    assert!(!ocr.list_engines().is_empty());
+    assert_eq!(ocr.recognize(request.clone()).unwrap().text, "mock text");
+    assert_eq!(backend.recognize_calls.load(Ordering::SeqCst), 1);
+
+    manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    assert!(!runtime.is_active());
+    assert!(service.runtime().is_none());
+    assert!(ocr.list_engines().is_empty());
+    assert!(matches!(
+        ocr.recognize(request.clone()),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ocr.start_model_download("system"),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ocr.cancel_model_download("system"),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ocr.delete_model("system"),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        ocr.subscribe_status(Arc::new(|| {})),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+    assert_eq!(
+        backend.recognize_calls.load(Ordering::SeqCst),
+        1,
+        "revoked handle must never reach the host backend"
+    );
+
+    // A fresh activation yields a working runtime, but the previously held handle stays revoked.
+    manager.set_enabled(EXT_CAPTURE_ID, true).unwrap();
+    let new_runtime = service.runtime().unwrap();
+    assert!(new_runtime.is_active());
+    assert!(!Arc::ptr_eq(&runtime.ocr, &new_runtime.ocr));
+    assert!(new_runtime.ocr.recognize(request.clone()).is_ok());
+    assert!(matches!(
+        ocr.recognize(request),
+        Err(NianovaError::PermissionDenied(_))
+    ));
+}
+
+#[test]
+fn crop_for_ocr_drops_non_mosaic_annotations_and_keeps_mosaic() {
+    let monitor_rect = rect(40, -20, 120, 100);
+    let mut rgba = Vec::with_capacity(120 * 100 * 4);
+    for y in 0..100_u32 {
+        for x in 0..120_u32 {
+            let value: u8 = if (x / 2 + y / 2) % 2 == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[value, value.wrapping_add((y % 7) as u8), value, 255]);
+        }
+    }
+    let snapshot = desktop(vec![frame(1, monitor_rect, 96, rgba.clone())]);
+    let selection = rect(50, -10, 80, 60);
+    let plain = crop_for_ocr(&snapshot, &Editor::new(selection)).unwrap();
+    assert_eq!((plain.width, plain.height), (80, 60));
+    assert_eq!(plain.rgba.len(), 80 * 60 * 4);
+
+    // Verify physical crop origin against raw frozen monitor pixels (checkerboard values 0/255).
+    let raw_at = |mx: usize, my: usize| -> [u8; 4] {
+        let offset = (my * 120 + mx) * 4;
+        rgba[offset..offset + 4].try_into().unwrap()
+    };
+    for (lx, ly) in [(0_usize, 0_usize), (7, 9), (30, 40), (79, 59)] {
+        let mx = (selection.x - monitor_rect.x) as usize + lx;
+        let my = (selection.y - monitor_rect.y) as usize + ly;
+        let actual = &plain.rgba[((ly * 80 + lx) * 4) as usize..][..4];
+        assert_eq!(actual, &raw_at(mx, my), "frozen crop pixel ({lx},{ly})");
+    }
+
+    let mut editor = Editor::new(selection);
+    editor.push(Annotation::Rect {
+        bounds: rect(0, 0, 20, 15),
+        color: [230, 20, 40],
+        stroke_width: 4,
+        fill: RectFill::Solid,
+    });
+    editor.push(Annotation::Arrow {
+        start: point(2, 20),
+        end: point(26, 24),
+        color: [20, 220, 40],
+        stroke_width: 4,
+    });
+    editor.push(Annotation::Brush {
+        points: vec![point(4, 30), point(16, 34), point(28, 30)],
+        color: [30, 40, 230],
+        stroke_width: 6,
+    });
+    editor.push(Annotation::Text {
+        origin: point(2, 38),
+        value: "注记 XYZ".into(),
+        color: [240, 30, 200],
+        font_size: 14,
+    });
+    let mosaic_rect = rect(40, 30, 32, 24);
+    editor.push(Annotation::Mosaic {
+        bounds: mosaic_rect,
+        block_size: 8,
+    });
+
+    // Sanity check: regular export is visibly polluted by annotations outside the mosaic area.
+    let exported = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
+    assert_ne!(
+        exported.get_pixel(5, 5).0,
+        raw_at(
+            (selection.x - monitor_rect.x) as usize + 5,
+            (selection.y - monitor_rect.y) as usize + 5
+        ),
+        "sanity: solid rect annotation paints over composed PNG"
+    );
+
+    let ocr_image = crop_for_ocr(&snapshot, &editor).unwrap();
+    assert_eq!((ocr_image.width, ocr_image.height), (80, 60));
+    assert_eq!(ocr_image.rgba.len(), 80 * 60 * 4);
+
+    for ly in 0..60_usize {
+        for lx in 0..80_usize {
+            let offset = (ly * 80 + lx) * 4;
+            let in_mosaic = (40..72).contains(&(lx as i32)) && (30..54).contains(&(ly as i32));
+            if in_mosaic {
+                assert_ne!(
+                    &ocr_image.rgba[offset..offset + 4],
+                    &plain.rgba[offset..offset + 4],
+                    "mosaic region pixel ({lx},{ly}) must be anonymized"
+                );
+            } else {
+                assert_eq!(
+                    &ocr_image.rgba[offset..offset + 4],
+                    &plain.rgba[offset..offset + 4],
+                    "non-mosaic pixel ({lx},{ly}) must equal untouched frozen frame"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_png_for_ocr_decodes_rgba8_and_rejects_bad_or_mismatched_input() {
+    let width = 4_u32;
+    let height = 3_u32;
+    let mut pixels = Vec::new();
+    for i in 0..(width * height) {
+        pixels.extend_from_slice(&[
+            (i * 17 % 256) as u8,
+            (255 - i * 11 % 256) as u8,
+            (i * 31 % 256) as u8,
+            (255 - i * 37 % 256) as u8,
+        ]);
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+    }
+    let image = CaptureImage {
+        png_bytes: png_bytes.clone().into(),
+        width,
+        height,
+    };
+    let decoded = decode_png_for_ocr(&image).unwrap();
+    assert_eq!((decoded.width, decoded.height), (width, height));
+    assert_eq!(decoded.rgba, pixels);
+
+    let corrupted = CaptureImage {
+        png_bytes: b"not a png payload at all".to_vec().into(),
+        width,
+        height,
+    };
+    assert!(matches!(
+        decode_png_for_ocr(&corrupted),
+        Err(NianovaError::InvalidInput(_))
+    ));
+
+    let truncated = CaptureImage {
+        png_bytes: png_bytes[..png_bytes.len() / 2].to_vec().into(),
+        width,
+        height,
+    };
+    assert!(decode_png_for_ocr(&truncated).is_err());
+
+    let wrong_width = CaptureImage {
+        png_bytes: png_bytes.clone().into(),
+        width: width + 1,
+        height,
+    };
+    assert!(matches!(
+        decode_png_for_ocr(&wrong_width),
+        Err(NianovaError::InvalidInput(_))
+    ));
+    let wrong_height = CaptureImage {
+        png_bytes: png_bytes.clone().into(),
+        width,
+        height: height + 1,
+    };
+    assert!(decode_png_for_ocr(&wrong_height).is_err());
+
+    let zero_width = CaptureImage {
+        png_bytes: png_bytes.into(),
+        width: 0,
+        height,
+    };
+    assert!(decode_png_for_ocr(&zero_width).is_err());
 }
