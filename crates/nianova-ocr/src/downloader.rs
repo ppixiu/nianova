@@ -524,6 +524,7 @@ impl CancelRef<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // download context params kept explicit for job callers
 async fn download_single_url(
     client: &Client,
     raw_url: &str,
@@ -996,6 +997,7 @@ pub(crate) fn compute_missing_download_bytes_with_runtime(
     runtime_missing_bytes.saturating_add(model_missing_bytes)
 }
 
+#[allow(clippy::too_many_arguments)] // public job entry point; keep parameter list stable
 pub async fn run_model_download_job(
     client: &Client,
     dirs: &OcrStorageDirs,
@@ -1019,6 +1021,7 @@ pub async fn run_model_download_job(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors run_model_download_job with CancelSignal
 pub(crate) async fn run_model_download_job_signal(
     client: &Client,
     dirs: &OcrStorageDirs,
@@ -1042,6 +1045,7 @@ pub(crate) async fn run_model_download_job_signal(
     .await
 }
 
+#[allow(clippy::too_many_arguments)] // shared inner implementation of the job entry points
 async fn run_model_download_job_inner(
     client: &Client,
     dirs: &OcrStorageDirs,

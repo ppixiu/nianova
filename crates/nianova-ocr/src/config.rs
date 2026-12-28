@@ -140,8 +140,8 @@ fn item_child_range(lines: &[Line<'_>], list_idx: usize, block_end: usize) -> (u
 /// Unquoted scalars preserve non-ASCII whitespace (e.g. U+3000) and ignore anchors/tags.
 fn decode_scalar(raw_value: &str) -> String {
     let trimmed_start = raw_value.trim_start_matches([' ', '\t']);
-    if trimmed_start.starts_with('\'') {
-        let mut chars = trimmed_start[1..].chars().peekable();
+    if let Some(rest) = trimmed_start.strip_prefix('\'') {
+        let mut chars = rest.chars().peekable();
         let mut out = String::new();
         while let Some(ch) = chars.next() {
             if ch == '\'' {
@@ -157,8 +157,8 @@ fn decode_scalar(raw_value: &str) -> String {
         }
         return out;
     }
-    if trimmed_start.starts_with('"') {
-        let mut chars = trimmed_start[1..].chars().peekable();
+    if let Some(rest) = trimmed_start.strip_prefix('"') {
+        let mut chars = rest.chars().peekable();
         let mut out = String::new();
         while let Some(ch) = chars.next() {
             match ch {

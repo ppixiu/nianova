@@ -1792,12 +1792,11 @@ fn corrupted_runtime_hash_required_bytes_matches_download_total() {
         .subscribe_status({
             let seen_totals = Arc::clone(&seen_totals);
             Arc::new(move || {
-                if let Some(m) = mgr_weak.upgrade() {
-                    if let OcrEngineStatus::Downloading { total_bytes, .. } =
+                if let Some(m) = mgr_weak.upgrade()
+                    && let OcrEngineStatus::Downloading { total_bytes, .. } =
                         model_status(&m, model_b.spec.id)
-                    {
-                        seen_totals.lock().unwrap().push(total_bytes);
-                    }
+                {
+                    seen_totals.lock().unwrap().push(total_bytes);
                 }
             })
         })

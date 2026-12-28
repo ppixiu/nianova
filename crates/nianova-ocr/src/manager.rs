@@ -246,18 +246,18 @@ impl Drop for InferenceGuard {
                 pending_unload,
                 idle_gen,
             } = &mut *slot
+                && *slot_gen == self.slot_gen
+                && engine_id == &self.engine_id
             {
-                if *slot_gen == self.slot_gen && engine_id == &self.engine_id {
-                    *active_jobs = active_jobs.saturating_sub(1);
-                    if *pending_unload {
-                        let replaced = std::mem::replace(&mut *slot, SessionSlot::Unloaded);
-                        if let SessionSlot::Loaded { session: s, .. } = replaced {
-                            removed_session = Some(s);
-                        }
-                    } else {
-                        *idle_gen = idle_gen.wrapping_add(1);
-                        schedule_deadline = true;
+                *active_jobs = active_jobs.saturating_sub(1);
+                if *pending_unload {
+                    let replaced = std::mem::replace(&mut *slot, SessionSlot::Unloaded);
+                    if let SessionSlot::Loaded { session: s, .. } = replaced {
+                        removed_session = Some(s);
                     }
+                } else {
+                    *idle_gen = idle_gen.wrapping_add(1);
+                    schedule_deadline = true;
                 }
             }
         }
@@ -688,20 +688,20 @@ impl OcrManager {
                 pending_unload,
                 ..
             } = &mut *slot
+                && *engine_id == spec.id
+                && !*pending_unload
             {
-                if *engine_id == spec.id && !*pending_unload {
-                    *active_jobs += 1;
-                    let guard = InferenceGuard {
-                        lifecycle: Arc::downgrade(&self.lifecycle),
-                        engine_id: spec.id.to_owned(),
-                        slot_gen: *slot_gen,
-                        session: Arc::clone(session),
-                    };
-                    drop(slot);
-                    drop(load_guard);
-                    self.lifecycle.idle_timer.clear();
-                    return Ok(guard);
-                }
+                *active_jobs += 1;
+                let guard = InferenceGuard {
+                    lifecycle: Arc::downgrade(&self.lifecycle),
+                    engine_id: spec.id.to_owned(),
+                    slot_gen: *slot_gen,
+                    session: Arc::clone(session),
+                };
+                drop(slot);
+                drop(load_guard);
+                self.lifecycle.idle_timer.clear();
+                return Ok(guard);
             }
         }
 
@@ -874,13 +874,13 @@ impl HostOcr for OcrManager {
                     let mut entry_found = false;
                     {
                         let mut map = progress_downloads.lock();
-                        if let Some(entry) = map.get_mut(&progress_engine_id) {
-                            if entry.job_id == progress_job_id {
-                                entry_found = true;
-                                total_changed = entry.total_bytes != total;
-                                entry.downloaded_bytes = downloaded;
-                                entry.total_bytes = total;
-                            }
+                        if let Some(entry) = map.get_mut(&progress_engine_id)
+                            && entry.job_id == progress_job_id
+                        {
+                            entry_found = true;
+                            total_changed = entry.total_bytes != total;
+                            entry.downloaded_bytes = downloaded;
+                            entry.total_bytes = total;
                         }
                     }
                     let mut last = match last_notify.lock() {

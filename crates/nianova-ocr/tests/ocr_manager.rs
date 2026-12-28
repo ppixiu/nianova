@@ -373,7 +373,7 @@ fn model_mutations_reject_system_and_traversal_ids_without_touching_files() {
         REQUIRED_MODEL_FILES
             .iter()
             .map(|rel| ArtifactSpec {
-                relative_path: *rel,
+                relative_path: rel,
                 urls,
                 expected_size: 128,
                 sha256: sha256_hex(&[0u8; 128]),

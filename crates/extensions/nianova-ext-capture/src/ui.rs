@@ -1225,10 +1225,10 @@ fn run_settings_model_action(
     cx.spawn(async move |cx| {
         let result = task.await;
         cx.update(|cx| {
-            if let Err(err) = result {
-                if let Some(notifier) = &ctx.notifier {
-                    notifier.notify(&format!("OCR 模型操作失败：{err}"));
-                }
+            if let Err(err) = result
+                && let Some(notifier) = &ctx.notifier
+            {
+                notifier.notify(&format!("OCR 模型操作失败：{err}"));
             }
             cx.refresh_windows();
         });

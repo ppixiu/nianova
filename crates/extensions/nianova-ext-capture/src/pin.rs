@@ -203,6 +203,8 @@ pub(crate) struct PinView {
 }
 
 impl PinView {
+    // gpui view constructors take view params plus window/cx context.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pin: PreparedPin,
         initial_scale: f32,

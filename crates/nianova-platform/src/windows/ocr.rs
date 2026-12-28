@@ -138,18 +138,18 @@ fn create_engine(language: Option<&str>) -> Result<OcrEngine> {
         };
         // Fallback: user profile languages may lack a matching OCR pack (e.g. display language vs
         // installed OCR language pack). Try each installed, supported recognizer language in order.
-        if let Ok(languages) = OcrEngine::AvailableRecognizerLanguages() {
-            if let Ok(count) = languages.Size() {
-                for index in 0..count {
-                    let Ok(lang) = languages.GetAt(index) else {
-                        continue;
-                    };
-                    if !OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
-                        continue;
-                    }
-                    if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
-                        return Ok(engine);
-                    }
+        if let Ok(languages) = OcrEngine::AvailableRecognizerLanguages()
+            && let Ok(count) = languages.Size()
+        {
+            for index in 0..count {
+                let Ok(lang) = languages.GetAt(index) else {
+                    continue;
+                };
+                if !OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+                    continue;
+                }
+                if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                    return Ok(engine);
                 }
             }
         }
@@ -176,7 +176,8 @@ fn create_engine(language: Option<&str>) -> Result<OcrEngine> {
 
 fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
     let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    let (pixels, _rem) = rgba.as_chunks::<4>();
+    for px in pixels {
         let alpha = u32::from(px[3]);
         let r = (u32::from(px[0]) * alpha + 127) / 255;
         let g = (u32::from(px[1]) * alpha + 127) / 255;

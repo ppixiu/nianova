@@ -1456,7 +1456,7 @@ fn crop_for_ocr_drops_non_mosaic_annotations_and_keeps_mosaic() {
     for (lx, ly) in [(0_usize, 0_usize), (7, 9), (30, 40), (79, 59)] {
         let mx = (selection.x - monitor_rect.x) as usize + lx;
         let my = (selection.y - monitor_rect.y) as usize + ly;
-        let actual = &plain.rgba[((ly * 80 + lx) * 4) as usize..][..4];
+        let actual = &plain.rgba[((ly * 80 + lx) * 4)..][..4];
         assert_eq!(actual, &raw_at(mx, my), "frozen crop pixel ({lx},{ly})");
     }
 

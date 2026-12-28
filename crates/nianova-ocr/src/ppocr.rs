@@ -86,10 +86,10 @@ pub fn init_ort_runtime(dll_path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        if !rest.starts_with("UNC\\") {
-            return PathBuf::from(rest);
-        }
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        return PathBuf::from(rest);
     }
     path.to_path_buf()
 }
@@ -539,7 +539,13 @@ pub fn postprocess_dbnet_heatmap(
     ];
 
     for start in 0..total {
-        if visited[start] || !(prob[start] >= cfg.thresh) {
+        // Preserve `!(prob >= thresh)` semantics for NaN (incomparable => skip).
+        if visited[start]
+            || !matches!(
+                prob[start].partial_cmp(&cfg.thresh),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            )
+        {
             continue;
         }
         visited[start] = true;

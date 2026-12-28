@@ -23,7 +23,7 @@ fn tiny_spec() -> &'static ModelSpec {
 
 #[test]
 fn official_det_fixture_parses_with_hpi_anchors() {
-    assert_fixture_sha256(OFFICIAL_DET_YML, &tiny_spec().files[1].sha256);
+    assert_fixture_sha256(OFFICIAL_DET_YML, tiny_spec().files[1].sha256);
     assert!(OFFICIAL_DET_YML.contains("Hpi:"));
     assert!(OFFICIAL_DET_YML.contains("&id001"));
     assert!(OFFICIAL_DET_YML.contains("*id001"));
@@ -121,7 +121,7 @@ PreProcess:
 
 #[test]
 fn official_rec_fixture_parses_full_dict_with_special_characters() {
-    assert_fixture_sha256(OFFICIAL_REC_YML, &tiny_spec().files[3].sha256);
+    assert_fixture_sha256(OFFICIAL_REC_YML, tiny_spec().files[3].sha256);
     assert!(OFFICIAL_REC_YML.contains("Hpi:"));
     assert!(OFFICIAL_REC_YML.contains("&id001"));
     assert!(OFFICIAL_REC_YML.contains("*id001"));

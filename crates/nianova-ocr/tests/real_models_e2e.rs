@@ -228,7 +228,8 @@ fn render_lines_rgba(
 
         let bgra = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize);
         let mut rgba = Vec::with_capacity(bgra.len());
-        for px in bgra.chunks_exact(4) {
+        let (pixels, _rem) = bgra.as_chunks::<4>();
+        for px in pixels {
             rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
 
