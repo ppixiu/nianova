@@ -222,6 +222,8 @@ impl Drop for MockHttpServer {
 
 fn handle_connection(mut stream: TcpStream, shared: Arc<ServerShared>) {
     shared.active_handlers.fetch_add(1, Ordering::SeqCst);
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 

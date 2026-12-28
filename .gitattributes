@@ -1,0 +1,2 @@
+# Keep SHA-256-verified official test fixtures byte-exact across all OS and autocrlf configs.
+crates/nianova-ocr/tests/fixtures/** -text

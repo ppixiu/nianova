@@ -9,7 +9,8 @@ const OFFICIAL_DET_YML: &str = include_str!("fixtures/ppocrv6_tiny_det_inference
 const OFFICIAL_REC_YML: &str = include_str!("fixtures/ppocrv6_tiny_rec_inference.yml");
 
 fn assert_fixture_sha256(yml: &str, expected_hex: &str) {
-    let digest = Sha256::digest(yml.as_bytes());
+    let canonical = yml.replace("\r\n", "\n");
+    let digest = Sha256::digest(canonical.as_bytes());
     let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(
         actual, expected_hex,
@@ -28,7 +29,10 @@ fn official_det_fixture_parses_with_hpi_anchors() {
     assert!(OFFICIAL_DET_YML.contains("&id001"));
     assert!(OFFICIAL_DET_YML.contains("*id001"));
 
-    let cfg = parse_det_config(OFFICIAL_DET_YML).unwrap();
+    let lf = OFFICIAL_DET_YML.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let cfg = parse_det_config(&lf).unwrap();
+    assert_eq!(parse_det_config(&crlf).unwrap(), cfg);
     assert_eq!(cfg.thresh, 0.2);
     assert_eq!(cfg.box_thresh, 0.4);
     assert_eq!(cfg.unclip_ratio, 1.4);
@@ -126,7 +130,10 @@ fn official_rec_fixture_parses_full_dict_with_special_characters() {
     assert!(OFFICIAL_REC_YML.contains("&id001"));
     assert!(OFFICIAL_REC_YML.contains("*id001"));
 
-    let cfg = parse_rec_config(OFFICIAL_REC_YML).unwrap();
+    let lf = OFFICIAL_REC_YML.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    let cfg = parse_rec_config(&lf).unwrap();
+    assert_eq!(parse_rec_config(&crlf).unwrap(), cfg);
     assert_eq!(cfg.image_shape, [3, 48, 320]);
     assert_eq!(cfg.character_dict.len(), 6904);
     assert!(cfg.character_dict.iter().all(|c| !c.is_empty()));
