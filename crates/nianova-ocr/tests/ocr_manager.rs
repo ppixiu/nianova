@@ -590,3 +590,186 @@ fn subscription_drop_stops_callbacks_and_reentrant_callbacks_do_not_deadlock() {
 
     drop(_reentrant_sub);
 }
+
+/// Mock backend whose language list can change at runtime and counts `available_languages` calls.
+struct MutableCountingSystemOcr {
+    state: std::sync::Mutex<(Vec<OcrLanguageInfo>, usize)>,
+}
+
+impl MutableCountingSystemOcr {
+    fn new(tags: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((Self::langs(tags), 0)),
+        })
+    }
+
+    fn langs(tags: &[&str]) -> Vec<OcrLanguageInfo> {
+        tags.iter()
+            .map(|tag| OcrLanguageInfo {
+                tag: (*tag).to_owned(),
+                display_name: format!("Lang {tag}"),
+            })
+            .collect()
+    }
+
+    fn set_languages(&self, tags: &[&str]) {
+        self.state.lock().unwrap().0 = Self::langs(tags);
+    }
+
+    fn available_calls(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+}
+
+impl SystemOcrBackend for MutableCountingSystemOcr {
+    fn available_languages(&self) -> Vec<OcrLanguageInfo> {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        state.0.clone()
+    }
+
+    fn recognize(
+        &self,
+        image: &OcrImage,
+        language: Option<&str>,
+    ) -> nianova_ext_sdk::Result<OcrResult> {
+        Ok(OcrResult {
+            engine_id: "system".into(),
+            language: language.map(str::to_owned),
+            text: format!("counting-{}x{}", image.width, image.height),
+            lines: Vec::new(),
+            elapsed_ms: 1,
+        })
+    }
+}
+
+fn system_lang_tags(manager: &OcrManager) -> Vec<String> {
+    manager
+        .list_engines()
+        .into_iter()
+        .find(|e| e.id == "system")
+        .map(|e| e.languages.into_iter().map(|l| l.tag).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn system_languages_cache_hits_within_window_and_invalidate_refreshes_new_pack() {
+    let root = TempRoot::new();
+    let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
+    let manager = OcrManager::new(mock.clone(), root.dirs());
+
+    assert_eq!(system_lang_tags(&manager), vec!["auto", "zh-Hans"]);
+    let _ = system_lang_tags(&manager);
+    let _ = manager.list_engines();
+    assert_eq!(
+        mock.available_calls(),
+        1,
+        "repeated queries inside TTL must only call available_languages once"
+    );
+
+    // Simulate installing an en-US OCR pack while running: cached window still serves old list.
+    mock.set_languages(&["auto", "zh-Hans", "en-US"]);
+    let cached = system_lang_tags(&manager);
+    assert!(!cached.iter().any(|t| t == "en-US"));
+    assert_eq!(mock.available_calls(), 1);
+
+    // Explicit invalidation picks up en-US immediately without waiting for TTL expiry.
+    manager.invalidate_system_languages_cache();
+    let refreshed = system_lang_tags(&manager);
+    assert!(refreshed.iter().any(|t| t == "en-US"));
+    assert_eq!(mock.available_calls(), 2);
+}
+
+#[test]
+fn system_languages_custom_ttl_expiry_and_zero_ttl_behavior() {
+    let root = TempRoot::new();
+    let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
+    let manager = OcrManager::new(mock.clone(), root.dirs())
+        .with_system_languages_cache_ttl(Duration::from_millis(250));
+
+    assert_eq!(manager.list_engines().len(), 3);
+    assert_eq!(mock.available_calls(), 1);
+    mock.set_languages(&["auto", "zh-Hans", "en-US"]);
+
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = manager.list_engines();
+    assert_eq!(mock.available_calls(), 1, "must still be cached inside TTL");
+
+    std::thread::sleep(Duration::from_millis(250));
+    let tags: Vec<String> = engine_by_id(&manager.list_engines(), "system")
+        .languages
+        .iter()
+        .map(|l| l.tag.clone())
+        .collect();
+    assert_eq!(
+        mock.available_calls(),
+        2,
+        "expired TTL must re-query backend"
+    );
+    assert!(tags.iter().any(|t| t == "en-US"));
+
+    // TTL = 0 disables caching.
+    manager.set_system_languages_cache_ttl(Duration::ZERO);
+    let _ = manager.list_engines();
+    let _ = manager.list_engines();
+    assert_eq!(mock.available_calls(), 4);
+}
+
+#[test]
+fn system_languages_default_ttl_expires_after_five_seconds() {
+    let root = TempRoot::new();
+    let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
+    let manager = OcrManager::new(mock.clone(), root.dirs());
+
+    let _ = manager.list_engines();
+    assert_eq!(mock.available_calls(), 1);
+
+    std::thread::sleep(Duration::from_millis(1000));
+    let _ = manager.list_engines();
+    assert_eq!(
+        mock.available_calls(),
+        1,
+        "default cache must not expire after only 1s (expected ~5s TTL)"
+    );
+
+    std::thread::sleep(Duration::from_millis(4300));
+    let _ = manager.list_engines();
+    assert_eq!(
+        mock.available_calls(),
+        2,
+        "default cache should have expired after ~5.3s"
+    );
+}
+
+#[test]
+fn model_specs_stay_two_and_offline_languages_advertise_zh_en_auto() {
+    assert_eq!(
+        nianova_ocr::MODEL_SPECS.len(),
+        2,
+        "must not add extra offline models"
+    );
+    assert_eq!(builtin_model_specs().len(), 2);
+
+    let root = TempRoot::new();
+    let manager = OcrManager::new(
+        MutableCountingSystemOcr::new(&["auto", "zh-Hans"]),
+        root.dirs(),
+    );
+    let engines = manager.list_engines();
+    let local: Vec<_> = engines.iter().filter(|e| e.requires_model).collect();
+    assert_eq!(local.len(), 2);
+    for model in local {
+        assert_eq!(
+            model.languages.len(),
+            1,
+            "offline model has single auto tag"
+        );
+        assert_eq!(model.languages[0].tag, "auto");
+        assert_eq!(model.languages[0].display_name, "自动（中文 / 英文）");
+        assert!(
+            model.description.contains("中文") && model.description.contains("英文"),
+            "model description should advertise zh/en support: {}",
+            model.description
+        );
+    }
+}

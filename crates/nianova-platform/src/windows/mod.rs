@@ -1540,12 +1540,77 @@ pub fn wait_for_pid_exit(pid: u32, timeout: std::time::Duration) -> Result<bool>
     }
 }
 
+fn is_transient_spawn_lock_error(err: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32) from AV/indexer scans.
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+/// Runs `ShellExecuteExW` synchronously with respect to process creation (`SEE_MASK_NOASYNC`)
+/// and closes the returned process handle (`SEE_MASK_NOCLOSEPROCESS`).
+fn shell_execute_detached_sync(
+    exe: &Path,
+    args: &[String],
+    workdir: Option<&Path>,
+    verb: &str,
+    n_show: i32,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+
+    let params = args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let to_wide_io = |s: &str| {
+        to_wide_null(s)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))
+    };
+    let verb_w = to_wide_io(verb)?;
+    let file_w = to_wide_io(&exe.to_string_lossy())?;
+    let params_w = to_wide_io(&params)?;
+    let dir_w = match workdir.or_else(|| exe.parent()) {
+        Some(dir) => Some(to_wide_io(&dir.to_string_lossy())?),
+        None => None,
+    };
+
+    // SAFETY: `SHELLEXECUTEINFOW` is zero-initializable; all string buffers live through the call.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb_w.as_ptr();
+    info.lpFile = file_w.as_ptr();
+    info.lpParameters = if params.is_empty() {
+        ptr::null()
+    } else {
+        params_w.as_ptr()
+    };
+    info.lpDirectory = dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
+    info.nShow = n_show;
+
+    // SAFETY: `info` and its string buffers are valid for the duration of the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if !info.hProcess.is_null() {
+        // SAFETY: `SEE_MASK_NOCLOSEPROCESS` gives the caller ownership of `hProcess`.
+        unsafe { CloseHandle(info.hProcess) };
+    }
+    Ok(())
+}
+
 /// Spawns `exe` detached from the current process console/job without waiting for it.
 pub fn spawn_detached(exe: &Path, args: &[String], workdir: Option<&Path>) -> Result<()> {
     use std::os::windows::process::CommandExt as _;
     use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::ERROR_ELEVATION_REQUIRED;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    // Up to 5 attempts; cumulative backoff of 100+200+400+800 = 1.5s.
+    const BACKOFF_MS: [u64; 4] = [100, 200, 400, 800];
 
     let build = |flags: u32| {
         let mut cmd = Command::new(exe);
@@ -1560,16 +1625,51 @@ pub fn spawn_detached(exe: &Path, args: &[String], workdir: Option<&Path>) -> Re
         cmd
     };
 
-    if build(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
+    let mut attempt = 0usize;
+    loop {
+        let result = match build(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS).spawn() {
+            Ok(_) => Ok(()),
+            Err(first_err) => match build(DETACHED_PROCESS).spawn() {
+                Ok(_) => Ok(()),
+                Err(second_err) => {
+                    if first_err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) {
+                        Err(first_err)
+                    } else {
+                        Err(second_err)
+                    }
+                }
+            },
+        };
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) {
+                    return shell_execute_detached_sync(
+                        exe,
+                        args,
+                        workdir,
+                        "open",
+                        SW_SHOWNORMAL,
+                    )
+                    .map_err(|shell_err| {
+                        NianovaError::Platform(format!(
+                            "failed to spawn {}: {err} (ShellExecute open fallback failed: {shell_err})",
+                            exe.display()
+                        ))
+                    });
+                }
+                if attempt >= BACKOFF_MS.len() || !is_transient_spawn_lock_error(&err) {
+                    return Err(NianovaError::Platform(format!(
+                        "failed to spawn {}: {err}",
+                        exe.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+        }
     }
-    build(DETACHED_PROCESS)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| NianovaError::Platform(format!("failed to spawn {}: {err}", exe.display())))
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -1615,45 +1715,30 @@ pub fn spawn_elevated_detached(
     args: &[String],
     workdir: Option<&Path>,
 ) -> Result<bool> {
-    use std::mem::size_of;
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
-    use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let params = args
-        .iter()
-        .map(|a| quote_win_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let verb_w = to_wide_null("runas")?;
-    let file_w = to_wide_null(&exe.to_string_lossy())?;
-    let params_w = to_wide_null(&params)?;
-    let dir_w = match workdir.or_else(|| exe.parent()) {
-        Some(dir) => Some(to_wide_null(&dir.to_string_lossy())?),
-        None => None,
-    };
-
-    // SAFETY: `SHELLEXECUTEINFOW` is zero-initializable; all string buffers live through the call.
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.lpVerb = verb_w.as_ptr();
-    info.lpFile = file_w.as_ptr();
-    info.lpParameters = params_w.as_ptr();
-    info.lpDirectory = dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr);
-    info.nShow = SW_HIDE;
-
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok == 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-            return Ok(false);
+    // Up to 5 attempts; cumulative backoff of 100+200+400+800 = 1.5s.
+    const BACKOFF_MS: [u64; 4] = [100, 200, 400, 800];
+    let mut attempt = 0usize;
+    loop {
+        match shell_execute_detached_sync(exe, args, workdir, "runas", SW_HIDE) {
+            Ok(()) => return Ok(true),
+            Err(err) => {
+                if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                    return Ok(false);
+                }
+                if attempt >= BACKOFF_MS.len() || !is_transient_spawn_lock_error(&err) {
+                    return Err(NianovaError::Platform(format!(
+                        "failed to launch {} elevated: {err}",
+                        exe.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
         }
-        return Err(NianovaError::Platform(format!(
-            "failed to launch {} elevated: {err}",
-            exe.display()
-        )));
     }
-    Ok(true)
 }
 
 /// Checks whether `dir` is currently writable by creating and removing a probe file.

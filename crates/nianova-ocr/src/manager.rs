@@ -25,6 +25,8 @@ use crate::registry::{MODEL_SPECS, ModelSpec, RUNTIME_SPEC, RuntimeSpec};
 
 /// Default idle lifetime for a loaded local ONNX session (120 seconds).
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(120);
+/// Short TTL for cached system OCR language packs so newly installed packs appear at runtime.
+pub const SYSTEM_LANGUAGES_CACHE_TTL: Duration = Duration::from_secs(5);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(100);
 
 type StatusCallback = Arc<dyn Fn() + Send + Sync>;
@@ -281,7 +283,8 @@ pub struct OcrManager {
     specs: RwLock<SpecsState>,
     downloads: Arc<Mutex<BTreeMap<String, ActiveDownload>>>,
     lifecycle: Arc<SessionLifecycle>,
-    system_languages: OnceLock<Vec<OcrLanguageInfo>>,
+    system_languages: Mutex<Option<(Instant, Vec<OcrLanguageInfo>)>>,
+    system_languages_ttl: RwLock<Duration>,
 }
 
 fn notify_subscribers_of(subscribers: &Mutex<BTreeMap<u64, StatusCallback>>) {
@@ -380,7 +383,7 @@ fn inspect_installed_model(model_dir: &Path, spec: &ModelSpec) -> Option<u64> {
 fn model_languages() -> Vec<OcrLanguageInfo> {
     vec![OcrLanguageInfo {
         tag: OCR_LANGUAGE_AUTO.to_owned(),
-        display_name: "自动（中英文多语言）".into(),
+        display_name: "自动（中文 / 英文）".into(),
     }]
 }
 
@@ -425,7 +428,8 @@ impl OcrManager {
             }),
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             lifecycle,
-            system_languages: OnceLock::new(),
+            system_languages: Mutex::new(None),
+            system_languages_ttl: RwLock::new(SYSTEM_LANGUAGES_CACHE_TTL),
         }
     }
 
@@ -599,10 +603,7 @@ impl OcrManager {
     }
 
     fn system_engine_info(&self) -> OcrEngineInfo {
-        let languages = self
-            .system_languages
-            .get_or_init(|| self.system.available_languages())
-            .clone();
+        let languages = self.system_languages();
         let status = if languages.is_empty() {
             OcrEngineStatus::Unavailable {
                 reason: "未检测到可用的系统 OCR 语言包，请在 Windows 设置中安装 OCR 语言包".into(),
@@ -619,6 +620,36 @@ impl OcrManager {
             status,
             languages,
         }
+    }
+
+    /// Overrides the system OCR language cache TTL (`0` disables caching; default is 5s).
+    pub fn set_system_languages_cache_ttl(&self, ttl: Duration) {
+        *self.system_languages_ttl.write() = ttl;
+    }
+
+    /// Builder-style override of the system OCR language cache TTL.
+    pub fn with_system_languages_cache_ttl(self, ttl: Duration) -> Self {
+        self.set_system_languages_cache_ttl(ttl);
+        self
+    }
+
+    /// Clears the cached system OCR language list so the next query re-reads the backend.
+    pub fn invalidate_system_languages_cache(&self) {
+        *self.system_languages.lock() = None;
+    }
+
+    fn system_languages(&self) -> Vec<OcrLanguageInfo> {
+        let ttl = *self.system_languages_ttl.read();
+        let now = Instant::now();
+        if ttl > Duration::ZERO
+            && let Some((fetched_at, languages)) = self.system_languages.lock().as_ref()
+            && now.saturating_duration_since(*fetched_at) < ttl
+        {
+            return languages.clone();
+        }
+        let languages = self.system.available_languages();
+        *self.system_languages.lock() = Some((Instant::now(), languages.clone()));
+        languages
     }
 
     fn local_model_info(

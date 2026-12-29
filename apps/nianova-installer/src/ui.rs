@@ -25,16 +25,17 @@ use crate::payload::{
 };
 use crate::win::{
     APP_DISPLAY_NAME, APP_EXE_NAME, ExistingInstall, ExistingServiceInfo, INDEXD_EXE_NAME,
-    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, create_shortcut, current_user_sid_string,
-    default_data_dir, default_install_dir_for_scope, desktop_shortcut_path,
-    detect_existing_installs, detect_install_in_dir, install_or_replace_indexd_service,
-    is_elevated, is_protected_system_path, launch_app, launch_app_de_elevated, path_is_inside_dir,
-    paths_equal_case_insensitive, purge_user_data_dir_preserving, query_indexd_service,
-    recommended_scope, relaunch_elevated, remove_shortcuts, remove_uninstall_registry,
-    requires_elevation_for_dir, schedule_cleanup_temp_installer, schedule_self_delete,
-    set_autolaunch, set_window_icon_from_exe, start_menu_shortcut_path,
-    stop_indexd_service_and_wait, stop_running_app, uninstall_indexd_service, validate_install_dir,
-    wait_for_pid_exit, write_uninstall_registry,
+    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, append_installer_log, create_shortcut,
+    current_user_sid_string, default_data_dir, default_install_dir_for_scope,
+    desktop_shortcut_path, detect_existing_installs, detect_install_in_dir,
+    install_or_replace_indexd_service, is_elevated, is_protected_system_path,
+    launch_app_de_elevated, path_is_inside_dir, paths_equal_case_insensitive,
+    purge_user_data_dir_preserving, query_indexd_service, recommended_scope, relaunch_elevated,
+    remove_shortcuts, remove_uninstall_registry, requires_elevation_for_dir,
+    schedule_cleanup_temp_installer, schedule_self_delete, set_autolaunch,
+    set_window_icon_from_exe, start_menu_shortcut_path, stop_indexd_service_and_wait,
+    stop_running_app, uninstall_indexd_service, validate_install_dir, wait_for_pid_exit,
+    write_uninstall_registry,
 };
 
 const NIANOVA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/nianova.png");
@@ -166,6 +167,11 @@ struct InstallOutcome {
 }
 
 pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<WorkerEvent>) {
+    let log_diag = |msg: &str| {
+        if opts.update_mode {
+            append_installer_log(msg);
+        }
+    };
     let send_progress = |percent: f32, step: &str, log: Option<&str>| {
         let _ = tx.try_send(WorkerEvent::Progress {
             percent,
@@ -173,6 +179,17 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             log: log.map(str::to_owned),
         });
     };
+
+    log_diag(&format!(
+        "install worker starting: install_dir={} scope={} update_mode={} wait_pid={:?} relaunch={} service_decision={:?} upgrade_kind={:?}",
+        opts.install_dir.display(),
+        opts.scope.as_str(),
+        opts.update_mode,
+        opts.wait_pid,
+        opts.relaunch,
+        opts.service_decision,
+        opts.upgrade_kind
+    ));
 
     let result = (|| -> Result<InstallOutcome> {
         send_progress(5.0, "正在校验安装目录…", None);
@@ -217,7 +234,14 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
 
         if let Some(pid) = opts.wait_pid {
             send_progress(20.0, "正在等待现有 Nianova 进程退出…", None);
-            if !wait_for_pid_exit(pid, Duration::from_secs(30))? {
+            log_diag(&format!("waiting up to 45s for PID {pid} to exit"));
+            let exited = wait_for_pid_exit(pid, Duration::from_secs(45))?;
+            // Allow the kernel image mapping and AV handles on nianova-app.exe to be released.
+            std::thread::sleep(Duration::from_millis(150));
+            log_diag(&format!(
+                "wait_for_pid_exit({pid}) returned exited={exited}"
+            ));
+            if !exited {
                 bail!("等待现有 Nianova 进程退出超时（PID {pid}）");
             }
         } else {
@@ -278,6 +302,11 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
         }
 
         let file_total = archive.files.len().max(1);
+        log_diag(&format!(
+            "extracting {} payload files (elevated={elevated}, indexd_mode={indexd_mode:?}) to {}",
+            archive.files.len(),
+            install_dir.display()
+        ));
         extract_archive_with_options(&archive, &install_dir, indexd_mode, |rel, idx, total| {
             let pct = 34.0 + 42.0 * (idx as f32 / file_total as f32);
             let log_msg = if indexd_mode == IndexdExtractMode::StageNew
@@ -297,25 +326,42 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
                 Some(&log_msg),
             );
         })?;
+        log_diag("payload extraction completed");
 
         send_progress(79.0, "正在生成卸载程序…", Some("正在写入 uninstall.exe"));
         let uninstall_exe = install_dir.join(UNINSTALL_EXE_NAME);
         extract_stub_to(&opts.exe_path, &uninstall_exe)?;
+        log_diag("uninstall.exe stub extracted");
 
         let app_exe = install_dir.join(APP_EXE_NAME);
+        let mut shortcut_warnings: Vec<String> = Vec::new();
         if !opts.no_shortcuts {
             send_progress(84.0, "正在更新快捷方式…", None);
             if opts.create_desktop_shortcut
                 && let Some(lnk) = desktop_shortcut_path(opts.scope)
                 && (!opts.update_mode || lnk.is_file())
+                && let Err(err) =
+                    create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)
             {
-                create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)?;
+                let warn = format!("桌面快捷方式刷新失败（{}）：{err:#}", lnk.display());
+                append_installer_log(&format!("WARN {warn}"));
+                if !opts.update_mode {
+                    return Err(err);
+                }
+                shortcut_warnings.push(warn);
             }
             if opts.create_start_menu_shortcut
                 && let Some(lnk) = start_menu_shortcut_path(opts.scope)
                 && (!opts.update_mode || lnk.is_file())
+                && let Err(err) =
+                    create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)
             {
-                create_shortcut(&lnk, &app_exe, &install_dir, &app_exe, APP_DISPLAY_NAME)?;
+                let warn = format!("开始菜单快捷方式刷新失败（{}）：{err:#}", lnk.display());
+                append_installer_log(&format!("WARN {warn}"));
+                if !opts.update_mode {
+                    return Err(err);
+                }
+                shortcut_warnings.push(warn);
             }
         }
 
@@ -386,15 +432,33 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
         };
 
         let mut service_note = service_note;
-        if opts.relaunch
-            && let Err(err) =
-                launch_app_de_elevated(&app_exe, &["--cleanup-update-artifacts".to_owned()])
-        {
-            let warn = format!("更新已完成，但自动重启失败：{err:#}，请手动启动 Nianova");
+        if !shortcut_warnings.is_empty() {
+            let warn = shortcut_warnings.join("；");
             service_note = Some(match service_note {
                 Some((prev, _)) => (format!("{prev}；{warn}"), true),
                 None => (warn, true),
             });
+        }
+        log_diag(&format!(
+            "service/registry stage finished (service_note={service_note:?})"
+        ));
+        if opts.relaunch {
+            log_diag(&format!(
+                "launching de-elevated relaunch for {}",
+                app_exe.display()
+            ));
+            if let Err(err) =
+                launch_app_de_elevated(&app_exe, &["--cleanup-update-artifacts".to_owned()])
+            {
+                let warn = format!("更新已完成，但自动重启失败：{err:#}，请手动启动 Nianova");
+                log_diag(&format!("relaunch failed: {err:#}"));
+                service_note = Some(match service_note {
+                    Some((prev, _)) => (format!("{prev}；{warn}"), true),
+                    None => (warn, true),
+                });
+            } else {
+                log_diag("relaunch succeeded");
+            }
         }
 
         send_progress(100.0, "安装完成", Some("所有安装步骤已执行完成"));
@@ -418,6 +482,10 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             });
         }
         Err(err) => {
+            append_installer_log(&format!(
+                "install worker failed (update_mode={}): {err:#}",
+                opts.update_mode
+            ));
             let _ = tx.try_send(WorkerEvent::Failed(format!("{err:#}")));
         }
     }
@@ -1810,7 +1878,7 @@ impl InstallWizardView {
                         move |_, _, cx| {
                             let app_exe = install_dir.join(APP_EXE_NAME);
                             if app_exe.is_file() {
-                                let _ = launch_app(&app_exe);
+                                let _ = launch_app_de_elevated(&app_exe, &[]);
                             }
                             schedule_temp_installer_cleanup_if_needed(&cleanup_exe_for_launch);
                             cx.quit();

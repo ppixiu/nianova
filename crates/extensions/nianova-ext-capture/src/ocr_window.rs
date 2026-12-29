@@ -19,7 +19,9 @@ use nianova_ext_sdk::{
     NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo, OcrEngineStatus, OcrImage,
     OcrRequest, OcrResult, OcrStatusSubscription, Result,
 };
-use nianova_ui_sdk::design::{design_tokens, primary_button, progress_bar, secondary_button};
+use nianova_ui_sdk::design::{
+    design_tokens, primary_button, progress_bar, secondary_button, status_badge,
+};
 
 use crate::ui::{CaptureWindows, dropdown_select_button};
 use crate::{CaptureRuntime, CaptureService, merge_line_breaks};
@@ -411,6 +413,12 @@ impl OcrResultView {
             return;
         }
         self.selected_engine = engine_id;
+        // Re-query host engines so system OCR language changes (5s cache TTL) are reflected
+        // when switching back to the system engine.
+        let next_engines = self.runtime.ocr.list_engines();
+        if !next_engines.is_empty() {
+            self.engines = next_engines;
+        }
         if let Some(engine) = self
             .engines
             .iter()
@@ -675,7 +683,7 @@ impl Render for OcrResultView {
             label_text(&current_engine_label, true),
             195.0,
             move |menu, _, _| {
-                let mut menu = menu.min_w(px(220.0));
+                let mut menu = menu.min_w(px(220.0)).max_h(px(320.0));
                 for engine in &engines {
                     let selected = engine.id == selected_engine_id;
                     let item_label = match &engine.status {
@@ -716,6 +724,28 @@ impl Render for OcrResultView {
             .map(|engine| engine.languages.clone())
             .unwrap_or_default();
         let show_languages = selected_langs.len() > 1;
+        let language_badge = if !show_languages
+            && self
+                .engines
+                .iter()
+                .find(|engine| engine.id == self.selected_engine)
+                .is_some_and(|engine| engine.requires_model)
+        {
+            let badge_label = selected_langs
+                .first()
+                .map(|lang| lang.display_name.as_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("自动（中文 / 英文）");
+            Some(
+                div()
+                    .id("ocr-offline-lang-badge")
+                    .flex_shrink_0()
+                    .child(status_badge(badge_label, cx))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let current_lang = self.language.clone();
         let lang_select = show_languages.then(|| {
             let lang_label = selected_langs
@@ -731,7 +761,7 @@ impl Render for OcrResultView {
                 "选择识别语言",
                 150.0,
                 move |menu, _, _| {
-                    let mut menu = menu.min_w(px(170.0));
+                    let mut menu = menu.min_w(px(170.0)).max_h(px(320.0));
                     for lang in &langs {
                         let selected = lang.tag == current_lang;
                         let tag = lang.tag.clone();
@@ -769,7 +799,8 @@ impl Render for OcrResultView {
                     .gap_2()
                     .min_w_0()
                     .child(engine_select)
-                    .when_some(lang_select, |this, select| this.child(select)),
+                    .when_some(lang_select, |this, select| this.child(select))
+                    .when_some(language_badge, |this, badge| this.child(badge)),
             )
             .child(
                 div()
@@ -1020,5 +1051,40 @@ mod tests {
 
         assert_eq!(label_text("系统 OCR", true), "系统 OCR（当前引擎）");
         assert_eq!(label_text("系统 OCR", false), "系统 OCR");
+    }
+
+    #[test]
+    fn offline_model_language_linkage_falls_back_to_auto_zh_en_label() {
+        let sys = engine(
+            "system",
+            OcrEngineStatus::Ready,
+            &["auto", "zh-Hans", "en-US"],
+        );
+        let mut offline = engine("local", OcrEngineStatus::Ready, &["auto"]);
+        offline.requires_model = true;
+        offline.languages[0].display_name = "自动（中文 / 英文）".to_owned();
+
+        // Switching from system engine with a concrete tag to an offline model normalizes to auto.
+        assert_eq!(
+            initial_language(&[sys.clone(), offline.clone()], "local", "zh-Hans"),
+            "auto"
+        );
+        assert_eq!(
+            initial_language(&[sys, offline.clone()], "local", "en-US"),
+            "auto"
+        );
+        assert_eq!(preferred_language_tag(&offline.languages), "auto");
+        assert_eq!(offline.languages[0].display_name, "自动（中文 / 英文）");
+
+        // A system language list that gained en-US after refresh is respected as a configured tag.
+        let sys_refreshed = engine(
+            "system",
+            OcrEngineStatus::Ready,
+            &["auto", "zh-Hans", "en-US"],
+        );
+        assert_eq!(
+            initial_language(&[sys_refreshed], "system", "en-US"),
+            "en-US"
+        );
     }
 }

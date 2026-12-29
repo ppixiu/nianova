@@ -14,9 +14,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, DisplayId,
-    ElementId, IntoElement as _, ParentElement as _, Pixels, Point, SharedString, Styled as _,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, open_window,
-    point, px, size,
+    ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point,
+    SharedString, Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, div, open_window, point, px, size,
 };
 use nianova_ext_sdk::{
     ClipboardPayload, HostFileExporter, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO,
@@ -1292,6 +1292,8 @@ fn render_ocr_settings(
     let theme = cx.theme();
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
+    let hint_bg = theme.secondary;
+    let hint_border = theme.border;
 
     let mut section = div()
         .w_full()
@@ -1338,15 +1340,16 @@ fn render_ocr_settings(
             .unwrap_or_else(|| default_engine.clone());
         let options = engines.clone();
         let engine_menu_ctx = ctx.clone();
+        let default_engine_for_menu = default_engine.clone();
         dropdown_select_button(
             "capture-ocr-engine-select",
             selected_label,
             "选择默认识别引擎",
             220.0,
             move |menu, _, _| {
-                let mut menu = menu.min_w(px(240.0));
+                let mut menu = menu.min_w(px(240.0)).max_h(px(320.0));
                 for engine in &options {
-                    let selected = engine.id == default_engine;
+                    let selected = engine.id == default_engine_for_menu;
                     let item_label = match &engine.status {
                         OcrEngineStatus::Ready => engine.display_name.clone(),
                         OcrEngineStatus::MissingModel { .. } => {
@@ -1385,64 +1388,133 @@ fn render_ocr_settings(
         cx,
     ));
 
-    let system_languages = engines
-        .iter()
-        .find(|engine| engine.id == OCR_ENGINE_SYSTEM)
-        .map(|engine| engine.languages.clone())
-        .unwrap_or_default();
-    let language_control: AnyElement = if system_languages.is_empty() {
-        div()
-            .text_xs()
-            .text_color(muted)
-            .child("无可用语言（请在 Windows 设置中安装 OCR 语言包）")
-            .into_any_element()
-    } else {
-        let selected_label = system_languages
+    let is_system_engine = default_engine == OCR_ENGINE_SYSTEM;
+    let (language_description, language_control): (SharedString, AnyElement) = if is_system_engine {
+        let system_languages = engines
             .iter()
-            .find(|lang| lang.tag == default_language)
-            .or_else(|| system_languages.first())
-            .map(|lang| lang.display_name.clone())
-            .unwrap_or_else(|| "自动（跟随系统）".to_owned());
-        let lang_menu_ctx = ctx.clone();
-        dropdown_select_button(
-            "capture-ocr-language-select",
-            selected_label,
-            "选择系统 OCR 识别语言",
-            220.0,
-            move |menu, _, _| {
-                let mut menu = menu.min_w(px(240.0)).max_h(px(320.0));
-                for lang in &system_languages {
-                    let tag = lang.tag.clone();
-                    let selected = lang.tag == default_language;
-                    let item_ctx = lang_menu_ctx.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(lang.display_name.clone())
-                            .checked(selected)
-                            .on_click(move |_, _, cx| {
-                                save_ocr_setting(
-                                    &item_ctx,
-                                    SETTING_OCR_LANGUAGE_KEY,
-                                    serde_json::json!(tag),
-                                    cx,
-                                );
-                            }),
-                    );
-                }
-                menu
-            },
-            cx,
+            .find(|engine| engine.id == OCR_ENGINE_SYSTEM)
+            .map(|engine| engine.languages.clone())
+            .unwrap_or_default();
+        let control: AnyElement = if system_languages.is_empty() {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("无可用语言（请在 Windows 设置中安装 OCR 语言包）")
+                .into_any_element()
+        } else {
+            let selected_label = system_languages
+                .iter()
+                .find(|lang| lang.tag == default_language)
+                .or_else(|| system_languages.first())
+                .map(|lang| lang.display_name.clone())
+                .unwrap_or_else(|| "自动（跟随系统）".to_owned());
+            let lang_menu_ctx = ctx.clone();
+            dropdown_select_button(
+                "capture-ocr-language-select",
+                selected_label,
+                "选择系统 OCR 识别语言",
+                220.0,
+                move |menu, _, _| {
+                    let mut menu = menu.min_w(px(240.0)).max_h(px(320.0));
+                    for lang in &system_languages {
+                        let tag = lang.tag.clone();
+                        let selected = lang.tag == default_language;
+                        let item_ctx = lang_menu_ctx.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(lang.display_name.clone())
+                                .checked(selected)
+                                .on_click(move |_, _, cx| {
+                                    save_ocr_setting(
+                                        &item_ctx,
+                                        SETTING_OCR_LANGUAGE_KEY,
+                                        serde_json::json!(tag),
+                                        cx,
+                                    );
+                                }),
+                        );
+                    }
+                    menu
+                },
+                cx,
+            )
+            .into_any_element()
+        };
+        (
+            SharedString::from("用于 Windows 系统原生 OCR（仅列出已安装的中文与英文语言包）"),
+            control,
         )
-        .into_any_element()
+    } else {
+        let model_lang_label = engines
+            .iter()
+            .find(|engine| engine.id == default_engine)
+            .and_then(|engine| engine.languages.first())
+            .map(|lang| lang.display_name.as_str())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("自动（中文 / 英文）");
+        let control: AnyElement = div()
+            .id("capture-ocr-model-lang-badge")
+            .flex()
+            .items_center()
+            .child(status_badge(model_lang_label, cx))
+            .into_any_element();
+        (
+            SharedString::from("离线模型原生同时支持中文与英文，无需手动切换语言包"),
+            control,
+        )
     };
     section = section.child(setting_row(
         "capture-setting-ocr-language",
-        "系统 OCR 识别语言",
-        Some(SharedString::from(
-            "用于 Windows 系统原生 OCR（离线模型自动支持中英等 50 种语言）",
-        )),
+        "识别语言",
+        Some(language_description),
         language_control,
         cx,
     ));
+
+    if is_system_engine {
+        let system_languages = engines
+            .iter()
+            .find(|engine| engine.id == OCR_ENGINE_SYSTEM)
+            .map(|engine| engine.languages.as_slice())
+            .unwrap_or(&[]);
+        let has_zh = system_languages.iter().any(|lang| {
+            lang.tag
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("zh"))
+        });
+        let has_en = system_languages.iter().any(|lang| {
+            lang.tag
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("en"))
+        });
+        let missing_hint = match (has_zh, has_en) {
+            (true, false) => Some(
+                "当前 Windows 未安装英文 OCR 语言包，可在 Windows 设置 → 时间和语言 → 语言和区域添加英语语言包，或切换下方离线模型（原生支持中文与英文）",
+            ),
+            (false, true) => Some(
+                "当前 Windows 未安装中文 OCR 语言包，可在 Windows 设置 → 时间和语言 → 语言和区域添加中文语言包，或切换下方离线模型（原生支持中文与英文）",
+            ),
+            (false, false) if !system_languages.is_empty() => Some(
+                "当前 Windows 未安装中文或英文 OCR 语言包，可在 Windows 设置 → 时间和语言 → 语言和区域添加中文或英语语言包，或切换下方离线模型（原生支持中文与英文）",
+            ),
+            _ => None,
+        };
+        if let Some(hint) = missing_hint {
+            let tokens = design_tokens(cx);
+            section = section.child(
+                div()
+                    .id("capture-ocr-lang-pack-hint")
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(tokens.chip_radius.min(8.0)))
+                    .bg(hint_bg)
+                    .border_1()
+                    .border_color(hint_border)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(hint),
+            );
+        }
+    }
 
     let ctx_auto_copy = ctx.clone();
     let auto_copy_switch = Switch::new("capture-ocr-auto-copy-switch")

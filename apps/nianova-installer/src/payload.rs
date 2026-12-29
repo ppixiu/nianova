@@ -279,6 +279,51 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+fn is_transient_persist_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(183))
+}
+
+/// Atomically persists `tmp` to `target`, retrying transient lock/sharing failures
+/// (Windows `ERROR_ACCESS_DENIED` 5, `ERROR_SHARING_VIOLATION` 32, `ERROR_ALREADY_EXISTS` 183,
+/// and `ErrorKind::PermissionDenied`) with backoff for up to ~5 seconds.
+/// Reuses `PersistError::file` on each retry so the temporary file handle is never dropped.
+pub fn persist_with_retry(tmp: NamedTempFile, target: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(target).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "cannot persist file over existing directory: {}",
+                target.display()
+            ),
+        ));
+    }
+    let mut tmp = tmp;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut backoff = std::time::Duration::from_millis(50);
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(persist_err) => {
+                let tempfile::PersistError { error, file } = persist_err;
+                tmp = file;
+                if !is_transient_persist_error(&error)
+                    || fs::symlink_metadata(target).is_ok_and(|m| m.is_dir())
+                {
+                    return Err(error);
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(error);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -627,8 +672,7 @@ pub fn extract_stub_to(exe_path: &Path, out_stub: &Path) -> Result<()> {
     tmp.as_file_mut()
         .sync_all()
         .context("failed to sync stub")?;
-    tmp.persist(out_stub)
-        .map_err(|e| e.error)
+    persist_with_retry(tmp, out_stub)
         .with_context(|| format!("failed to persist stub to {}", out_stub.display()))?;
     Ok(())
 }
@@ -705,8 +749,7 @@ pub fn extract_archive_with_options(
             .write_all(&file.bytes)
             .with_context(|| format!("failed to write {}", target.display()))?;
         tmp.as_file_mut().flush().context("failed to flush file")?;
-        tmp.persist(&target)
-            .map_err(|e| e.error)
+        persist_with_retry(tmp, &target)
             .with_context(|| format!("failed to replace {}", target.display()))?;
 
         manifest_files.push(valid_rel.clone());
@@ -729,8 +772,7 @@ pub fn extract_archive_with_options(
     tmp.as_file_mut()
         .flush()
         .context("failed to flush manifest")?;
-    tmp.persist(&manifest_path)
-        .map_err(|e| e.error)
+    persist_with_retry(tmp, &manifest_path)
         .with_context(|| format!("failed to persist manifest {}", manifest_path.display()))?;
 
     Ok(extracted_paths)
@@ -1052,6 +1094,100 @@ mod tests {
                 to: "0.3.0".into(),
                 reason: "版本号格式无法识别".into()
             }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_with_retry_succeeds_after_brief_exclusive_share_lock() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("nianova-app.exe");
+        fs::write(&target, b"old-binary").unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let target_for_thread = target.clone();
+        let locker = std::thread::spawn(move || {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&target_for_thread)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            drop(file);
+        });
+
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"new-binary").unwrap();
+        tmp.flush().unwrap();
+        persist_with_retry(tmp, &target).expect("persist should succeed after 200ms lock release");
+        let elapsed = started.elapsed();
+        locker.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "persist returned before lock release: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "persist took too long: {elapsed:?}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_with_retry_target_directory_fails_fast() {
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let target_dir = dir.path().join("existing-directory");
+        fs::create_dir(&target_dir).unwrap();
+        fs::write(target_dir.join("sentinel.txt"), b"keep").unwrap();
+
+        let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"new-binary").unwrap();
+        tmp.flush().unwrap();
+
+        let started = Instant::now();
+        let err = persist_with_retry(tmp, &target_dir)
+            .expect_err("persisting a file onto an existing directory must fail");
+        let elapsed = started.elapsed();
+
+        assert!(target_dir.is_dir());
+        assert_eq!(fs::read(target_dir.join("sentinel.txt")).unwrap(), b"keep");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "target-directory error must fail fast, but took {elapsed:?} (err={err:?}, raw_os_error={:?})",
+            err.raw_os_error()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_with_retry_invalid_target_name_fails_fast() {
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("bad<name>.exe");
+        let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"data").unwrap();
+        tmp.flush().unwrap();
+
+        let started = Instant::now();
+        let err = persist_with_retry(tmp, &target).expect_err("invalid target name must fail");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "non-retryable invalid name must fail fast, took {elapsed:?} (err={err:?})"
         );
     }
 }

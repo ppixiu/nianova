@@ -86,6 +86,30 @@ fn ocr_err(context: &str, err: windows::core::Error) -> NianovaError {
     NianovaError::Platform(format!("{context}：{err}"))
 }
 
+/// Filters installed OCR languages down to Chinese (`zh*`) and English (`en*`) packs,
+/// with Chinese first and English second (preserving relative order within each family).
+/// Falls back to the original list when no `zh*` or `en*` pack is installed so system OCR
+/// is not misreported as unavailable on non-zh/en systems.
+pub fn filter_zh_en_languages(installed: Vec<OcrLanguageInfo>) -> Vec<OcrLanguageInfo> {
+    let mut zh = Vec::new();
+    let mut en = Vec::new();
+    for lang in &installed {
+        let Some(prefix) = lang.tag.get(..2) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case("zh") {
+            zh.push(lang.clone());
+        } else if prefix.eq_ignore_ascii_case("en") {
+            en.push(lang.clone());
+        }
+    }
+    if zh.is_empty() && en.is_empty() {
+        return installed;
+    }
+    zh.extend(en);
+    zh
+}
+
 pub fn available_languages() -> Vec<OcrLanguageInfo> {
     let Ok(_com) = ComInitGuard::init_mta() else {
         return Vec::new();
@@ -125,7 +149,7 @@ pub fn available_languages() -> Vec<OcrLanguageInfo> {
         tag: OCR_LANGUAGE_AUTO.to_owned(),
         display_name: "自动（跟随系统）".into(),
     });
-    result.extend(installed);
+    result.extend(filter_zh_en_languages(installed));
     result
 }
 

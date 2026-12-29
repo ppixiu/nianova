@@ -22,11 +22,11 @@ use crate::ui::{
     run_install_worker, run_uninstall_gui, run_uninstall_worker,
 };
 use crate::win::{
-    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, attach_parent_console_if_cli,
-    default_install_dir_for_scope, detect_existing_installs, detect_install_in_dir,
-    is_protected_system_path, paths_equal_case_insensitive, query_indexd_service,
-    recommended_scope, replace_staged_indexd_and_reinstall, schedule_self_delete,
-    validate_install_dir,
+    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, append_installer_log,
+    attach_parent_console_if_cli, default_install_dir_for_scope, detect_existing_installs,
+    detect_install_in_dir, is_protected_system_path, paths_equal_case_insensitive,
+    query_indexd_service, recommended_scope, replace_staged_indexd_and_reinstall,
+    schedule_self_delete, validate_install_dir,
 };
 
 const USAGE: &str = "\
@@ -358,6 +358,11 @@ fn run() -> Result<ExitCode> {
     }
 
     if cli.silent {
+        append_installer_log(&format!(
+            "silent installer starting: pid={} exe={} args={raw_args:?}",
+            std::process::id(),
+            exe_path.display()
+        ));
         let scope = cli.scope.unwrap_or_else(|| {
             cli.install_dir
                 .as_deref()
@@ -385,6 +390,9 @@ fn run() -> Result<ExitCode> {
             )
         {
             eprintln!("error: 检测到不兼容版本或降级安装，请通过安装向导确认");
+            append_installer_log(
+                "silent update rejected: incompatible version or downgrade (exit 2)",
+            );
             return Ok(ExitCode::from(2));
         }
         let service_decision = if cli.no_service {
@@ -438,10 +446,18 @@ fn run() -> Result<ExitCode> {
                     println!("Installed Nianova v{version}");
                     if let Some((note, _)) = service_note {
                         println!("Note: {note}");
+                        if cli.update_mode {
+                            append_installer_log(&format!(
+                                "silent install finished with note: {note}"
+                            ));
+                        }
                     }
                     return Ok(ExitCode::SUCCESS);
                 }
-                WorkerEvent::Failed(err) => bail!("{err}"),
+                WorkerEvent::Failed(err) => {
+                    append_installer_log(&format!("silent install failed: {err}"));
+                    bail!("{err}");
+                }
             }
         }
         return Ok(ExitCode::SUCCESS);
@@ -517,6 +533,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
+            append_installer_log(&format!("installer exited with error: {err:#}"));
             eprintln!("error: {err:#}");
             ExitCode::FAILURE
         }

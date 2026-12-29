@@ -764,3 +764,86 @@ mod winrt_tests {
         sta_result.expect("STA thread panicked");
     }
 }
+
+#[cfg(target_os = "windows")]
+mod filter_zh_en_tests {
+    use nianova_ext_sdk::OcrLanguageInfo;
+    use nianova_platform::windows::ocr::filter_zh_en_languages;
+
+    fn langs(tags: &[&str]) -> Vec<OcrLanguageInfo> {
+        tags.iter()
+            .map(|tag| OcrLanguageInfo {
+                tag: (*tag).to_owned(),
+                display_name: format!("Display {tag}"),
+            })
+            .collect()
+    }
+
+    fn tags(list: &[OcrLanguageInfo]) -> Vec<&str> {
+        list.iter().map(|l| l.tag.as_str()).collect()
+    }
+
+    #[test]
+    fn mixed_case_prefixes_match_and_preserve_original_tags() {
+        let filtered = filter_zh_en_languages(langs(&["ZH-Hans", "EN-us"]));
+        assert_eq!(tags(&filtered), vec!["ZH-Hans", "EN-us"]);
+        assert_eq!(filtered[0].display_name, "Display ZH-Hans");
+        assert_eq!(filtered[1].display_name, "Display EN-us");
+    }
+
+    #[test]
+    fn zh_first_en_second_stable_within_family_and_other_languages_filtered() {
+        let filtered = filter_zh_en_languages(langs(&[
+            "en-US",
+            "ja-JP",
+            "zh-Hant-TW",
+            "ko-KR",
+            "zh-Hans-CN",
+            "ru-RU",
+            "en-GB",
+            "fr-FR",
+        ]));
+        assert_eq!(
+            tags(&filtered),
+            vec!["zh-Hant-TW", "zh-Hans-CN", "en-US", "en-GB"]
+        );
+
+        // Only English installed -> English packs returned without Chinese.
+        let en_only = filter_zh_en_languages(langs(&["ja-JP", "en-GB", "en-US"]));
+        assert_eq!(tags(&en_only), vec!["en-GB", "en-US"]);
+
+        // Bare 2-char prefixes also match zh* / en*.
+        let bare = filter_zh_en_languages(langs(&["en", "zh"]));
+        assert_eq!(tags(&bare), vec!["zh", "en"]);
+    }
+
+    #[test]
+    fn all_non_zh_en_or_empty_falls_back_to_original_list_unchanged() {
+        let original = langs(&["ja-JP", "ko-KR", "fr-FR", "de-DE"]);
+        assert_eq!(filter_zh_en_languages(original.clone()), original);
+        assert!(filter_zh_en_languages(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn non_ascii_multibyte_and_single_char_tags_never_panic() {
+        let input = langs(&[
+            "",
+            "z",
+            "e",
+            "é",
+            "中",
+            "中文字",
+            "中文测试",
+            "😀",
+            "😀😀",
+            "é😀x",
+            "a😀",
+            "z中",
+            "e英",
+            "zh-CN",
+            "EN",
+        ]);
+        let filtered = filter_zh_en_languages(input);
+        assert_eq!(tags(&filtered), vec!["zh-CN", "EN"]);
+    }
+}

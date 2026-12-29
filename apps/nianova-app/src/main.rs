@@ -34,9 +34,10 @@ use nianova_platform::{
     AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
     ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
     GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
-    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, ThumbnailProvider,
-    TrayBackend, TrayEvent, TrayMouseButton, current_pid, desktop_monitor_layout,
-    query_installed_app_info, spawn_detached, try_acquire_single_instance, wait_for_pid_exit,
+    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, SingleInstanceGuard,
+    ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton, current_pid,
+    desktop_monitor_layout, query_installed_app_info, spawn_detached, try_acquire_single_instance,
+    wait_for_pid_exit,
 };
 use nianova_store::{
     AppStorage, BlobStore, RunMode, SqliteAppStorage, StorageScope, resolve_app_data_paths,
@@ -850,15 +851,31 @@ fn run(cli: CliArgs) -> Result<()> {
         StorageScope::User,
     )
     .map_err(|err| anyhow!("{err}"))?;
-    let Some(_single_instance_guard) =
+    let is_update_restart = cli.wait_pid.is_some() || cli.cleanup_update_artifacts;
+    let mut single_instance_guard: Option<SingleInstanceGuard> = if is_update_restart {
+        // Update relaunches can race the old process's mutex handle teardown; retry briefly.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(guard) =
+                try_acquire_single_instance(&paths.root).map_err(|err| anyhow!("{err}"))?
+            {
+                break Some(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    } else {
         try_acquire_single_instance(&paths.root).map_err(|err| anyhow!("{err}"))?
-    else {
+    };
+    if single_instance_guard.is_none() {
         eprintln!(
             "Nianova is already running for data directory: {}",
             paths.root.display()
         );
         return Ok(());
-    };
+    }
     paths.ensure_dirs().map_err(|err| anyhow!("{err}"))?;
 
     init_logging(&paths.bucket_dir(StorageBucket::Logs))?;
@@ -1353,6 +1370,9 @@ fn run(cli: CliArgs) -> Result<()> {
 
     if let Some(pending) = updater_for_exit.take_pending_apply() {
         let cache_updates_dir = updater_for_exit.target_context().updates_cache_dir();
+        // Release the single-instance mutex before launching installers or the updated app
+        // so the next instance never sees this exiting process as a live owner.
+        drop(single_instance_guard.take());
         match pending {
             PendingUpdateApply::AlreadyLaunched => {
                 tracing::info!("elevated installer already launched; exiting for update handoff");
@@ -1361,18 +1381,36 @@ fn run(cli: CliArgs) -> Result<()> {
                 installer_path,
                 args,
             } => {
-                tracing::info!(installer = %installer_path.display(), "launching silent updater");
-                if let Err(err) = spawn_detached(&installer_path, &args, Some(&cache_updates_dir)) {
-                    tracing::error!(error = %err, "failed to launch silent updater");
+                if installer_path.is_file() {
+                    tracing::info!(installer = %installer_path.display(), "launching silent updater");
+                    if let Err(err) =
+                        spawn_detached(&installer_path, &args, Some(&cache_updates_dir))
+                    {
+                        tracing::error!(error = %err, "failed to launch silent updater");
+                    }
+                } else {
+                    tracing::error!(
+                        installer = %installer_path.display(),
+                        "silent updater installer file does not exist; cannot launch"
+                    );
                 }
             }
             PendingUpdateApply::InstalledGui {
                 installer_path,
                 args,
             } => {
-                tracing::info!(installer = %installer_path.display(), "launching GUI updater");
-                if let Err(err) = spawn_detached(&installer_path, &args, Some(&cache_updates_dir)) {
-                    tracing::error!(error = %err, "failed to launch GUI updater");
+                if installer_path.is_file() {
+                    tracing::info!(installer = %installer_path.display(), "launching GUI updater");
+                    if let Err(err) =
+                        spawn_detached(&installer_path, &args, Some(&cache_updates_dir))
+                    {
+                        tracing::error!(error = %err, "failed to launch GUI updater");
+                    }
+                } else {
+                    tracing::error!(
+                        installer = %installer_path.display(),
+                        "GUI updater installer file does not exist; cannot launch"
+                    );
                 }
             }
             PendingUpdateApply::PortableStaged {

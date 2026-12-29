@@ -100,7 +100,7 @@ pub const MODEL_SPECS: [ModelSpec; 2] = [
     ModelSpec {
         id: OCR_ENGINE_PPOCR_V6_TINY,
         display_name: "PaddleOCR PP-OCRv6 Tiny",
-        description: "轻量级本地 OCR 模型，体积小、速度快，适合常规中英文截图识别（49 种语言）",
+        description: "轻量中英文截图识别，体积小、速度快，原生同时支持中文与英文",
         estimated_bytes: 6_299_683,
         files: &[
             ArtifactSpec {
@@ -144,7 +144,7 @@ pub const MODEL_SPECS: [ModelSpec; 2] = [
     ModelSpec {
         id: OCR_ENGINE_PPOCR_V6_SMALL,
         display_name: "PaddleOCR PP-OCRv6 Small",
-        description: "更高精度的本地 OCR 模型，适合复杂排版与小字号文字识别（50 种语言）",
+        description: "高精度复杂排版与小字号中英文识别，原生同时支持中文与英文",
         estimated_bytes: 31_191_354,
         files: &[
             ArtifactSpec {

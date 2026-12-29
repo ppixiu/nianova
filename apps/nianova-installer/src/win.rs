@@ -95,6 +95,49 @@ pub fn default_data_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("nookloom").join("nianova"))
 }
 
+/// Best-effort append-only diagnostic log written to
+/// `%LOCALAPPDATA%\nookloom\nianova\logs\nianova-installer.log`.
+/// Any directory or file error is silently ignored so it can never block an install.
+pub fn append_installer_log(message: &str) {
+    let Some(log_dir) = default_data_dir().map(|d| d.join("logs")) else {
+        return;
+    };
+    if fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    let path = log_dir.join("nianova-installer.log");
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write as _;
+        let line = format!("[{}] {message}\n", installer_log_timestamp());
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn installer_log_timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = now.as_secs();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    // Civil date from days since 1970-01-01 (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    let millis = now.subsec_millis();
+    format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+}
+
 /// Validates an installation directory before writing files or registering uninstall entries.
 ///
 /// Rejects empty, relative, UNC/device, traversal (`..`), drive root, and exact OS system
@@ -669,7 +712,8 @@ mod platform {
         RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, GetCurrentProcess, GetExitCodeProcess,
+        OpenProcessToken, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -1576,6 +1620,7 @@ mod platform {
         run_elevated_and_wait(&exe, &["--uninstall".to_owned()], false)
     }
 
+    #[allow(dead_code)]
     pub fn launch_app(exe_path: &Path) -> Result<()> {
         let mut cmd = Command::new(exe_path);
         if let Some(parent) = exe_path.parent() {
@@ -1617,122 +1662,226 @@ mod platform {
         }
     }
 
-    /// Launches `exe_path` with `args`. When the installer is elevated, drops privileges by
-    /// duplicating Explorer's desktop shell token so `nianova-app.exe` stays standard-user.
-    pub fn launch_app_de_elevated(exe_path: &Path, args: &[String]) -> Result<()> {
-        if !is_elevated() {
-            let mut cmd = Command::new(exe_path);
-            cmd.args(args);
+    fn is_transient_launch_error(err: &std::io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(5) | Some(32))
+    }
+
+    /// Spawns via `build(flags)` trying breakaway-from-job flags first and falling back to
+    /// `CREATE_NEW_PROCESS_GROUP`, retrying transient lock errors (5/32) for up to ~1.5s.
+    fn spawn_with_job_breakaway_retry<F>(label: &Path, mut build: F) -> Result<()>
+    where
+        F: FnMut(u32) -> Command,
+    {
+        const FLAGS_OPTIONS: [u32; 2] = [
+            CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+            CREATE_NEW_PROCESS_GROUP,
+        ];
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            let mut last_err = None;
+            for flags in FLAGS_OPTIONS {
+                match build(flags).spawn() {
+                    Ok(_child) => return Ok(()),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            let Some(err) = last_err else {
+                bail!("no spawn flags configured");
+            };
+            if !is_transient_launch_error(&err) || Instant::now() >= deadline {
+                return Err(err).with_context(|| format!("failed to launch {}", label.display()));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(backoff.min(remaining));
+            backoff = (backoff * 2).min(Duration::from_millis(300));
+        }
+    }
+
+    fn launch_via_explorer(exe_path: &Path, args: &[String]) -> Result<()> {
+        let windir = std::env::var_os("WINDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let candidate = windir.join("explorer.exe");
+        let explorer = if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from("explorer.exe")
+        };
+        spawn_with_job_breakaway_retry(exe_path, |flags| {
+            let mut cmd = Command::new(&explorer);
+            cmd.arg(exe_path).args(args);
             if let Some(parent) = exe_path.parent() {
                 cmd.current_dir(parent);
             }
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("failed to relaunch {}", exe_path.display()))?;
-            return Ok(());
+                .creation_flags(flags);
+            cmd
+        })
+    }
+
+    /// Launches `exe_path` with `args`. When the installer is elevated, drops privileges by
+    /// duplicating Explorer's desktop shell token so `nianova-app.exe` stays standard-user,
+    /// falling back to launching through Explorer's desktop shell when token launch fails.
+    pub fn launch_app_de_elevated(exe_path: &Path, args: &[String]) -> Result<()> {
+        if !is_elevated() {
+            return spawn_with_job_breakaway_retry(exe_path, |flags| {
+                let mut cmd = Command::new(exe_path);
+                cmd.args(args);
+                if let Some(parent) = exe_path.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags);
+                cmd
+            });
         }
 
-        use windows_sys::Win32::Security::{
-            DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-            TOKEN_QUERY, TokenPrimary,
-        };
-        use windows_sys::Win32::System::Threading::{
-            CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetShellWindow, GetWindowThreadProcessId,
-        };
+        let token_channel = (|| -> Result<()> {
+            use windows_sys::Win32::Security::{
+                DuplicateTokenEx, SecurityImpersonation, TOKEN_ADJUST_DEFAULT,
+                TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TokenPrimary,
+            };
+            use windows_sys::Win32::System::Threading::{
+                CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess, PROCESS_INFORMATION,
+                PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetShellWindow, GetWindowThreadProcessId,
+            };
 
-        // SAFETY: Querying desktop shell window owned by Explorer.
-        let shell_hwnd = unsafe { GetShellWindow() };
-        if shell_hwnd.is_null() {
-            bail!("未找到桌面 Shell 窗口，无法降权重启 Nianova，请手动启动");
-        }
-        let mut shell_pid: u32 = 0;
-        unsafe {
-            let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
-        }
-        if shell_pid == 0 {
-            bail!("无法获取 Explorer 进程 ID，无法降权重启 Nianova，请手动启动");
-        }
+            // SAFETY: Querying desktop shell window owned by Explorer.
+            let shell_hwnd = unsafe { GetShellWindow() };
+            if shell_hwnd.is_null() {
+                bail!("未找到桌面 Shell 窗口");
+            }
+            let mut shell_pid: u32 = 0;
+            unsafe {
+                let _ = GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+            }
+            if shell_pid == 0 {
+                bail!("无法获取 Explorer 进程 ID");
+            }
 
-        let shell_proc_raw =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
-        let shell_proc = OwnedHandle::from_raw(shell_proc_raw)
-            .ok_or_else(|| anyhow::anyhow!("无法打开 Explorer 进程句柄，请手动启动 Nianova"))?;
+            let shell_proc_raw =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
+            let shell_proc = OwnedHandle::from_raw(shell_proc_raw)
+                .ok_or_else(|| anyhow::anyhow!("无法打开 Explorer 进程句柄"))?;
 
-        let mut shell_tok_raw: HANDLE = ptr::null_mut();
-        if unsafe {
-            OpenProcessToken(
-                shell_proc.0,
-                TOKEN_DUPLICATE | TOKEN_QUERY,
-                &mut shell_tok_raw,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error())
-                .context("OpenProcessToken(Explorer) failed");
-        }
-        let shell_tok = OwnedHandle::from_raw(shell_tok_raw)
-            .ok_or_else(|| anyhow::anyhow!("Explorer token handle was null"))?;
+            let mut shell_tok_raw: HANDLE = ptr::null_mut();
+            if unsafe {
+                OpenProcessToken(
+                    shell_proc.0,
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut shell_tok_raw,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context("OpenProcessToken(Explorer) failed");
+            }
+            let shell_tok = OwnedHandle::from_raw(shell_tok_raw)
+                .ok_or_else(|| anyhow::anyhow!("Explorer token handle was null"))?;
 
-        let mut primary_tok_raw: HANDLE = ptr::null_mut();
-        let dup_ok = unsafe {
-            DuplicateTokenEx(
-                shell_tok.0,
-                TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
-                ptr::null(),
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut primary_tok_raw,
-            )
-        };
-        if dup_ok == 0 {
-            return Err(std::io::Error::last_os_error()).context("DuplicateTokenEx failed");
-        }
-        let primary_tok = OwnedHandle::from_raw(primary_tok_raw)
-            .ok_or_else(|| anyhow::anyhow!("duplicated primary token handle was null"))?;
+            let mut primary_tok_raw: HANDLE = ptr::null_mut();
+            let dup_ok = unsafe {
+                DuplicateTokenEx(
+                    shell_tok.0,
+                    TOKEN_ASSIGN_PRIMARY
+                        | TOKEN_DUPLICATE
+                        | TOKEN_QUERY
+                        | TOKEN_ADJUST_DEFAULT
+                        | TOKEN_ADJUST_SESSIONID,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut primary_tok_raw,
+                )
+            };
+            if dup_ok == 0 {
+                return Err(std::io::Error::last_os_error()).context("DuplicateTokenEx failed");
+            }
+            let primary_tok = OwnedHandle::from_raw(primary_tok_raw)
+                .ok_or_else(|| anyhow::anyhow!("duplicated primary token handle was null"))?;
 
-        let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
-        for arg in args {
-            cmdline.push(' ');
-            cmdline.push_str(&quote_win_arg(arg));
-        }
-        let mut cmdline_w = to_wide_null(&cmdline);
-        let dir_w = exe_path
-            .parent()
-            .map(|p| to_wide_null(&p.to_string_lossy()));
-        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-        startup.cb = size_of::<STARTUPINFOW>() as u32;
-        let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut cmdline = quote_win_arg(&exe_path.to_string_lossy());
+            for arg in args {
+                cmdline.push(' ');
+                cmdline.push_str(&quote_win_arg(arg));
+            }
+            let mut cmdline_w = to_wide_null(&cmdline);
+            let app_w = to_wide_null(&exe_path.to_string_lossy());
+            let dir_w = exe_path
+                .parent()
+                .map(|p| to_wide_null(&p.to_string_lossy()));
+            let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+            startup.cb = size_of::<STARTUPINFOW>() as u32;
 
-        let ok = unsafe {
-            CreateProcessWithTokenW(
-                primary_tok.0,
-                LOGON_WITH_PROFILE,
-                ptr::null(),
-                cmdline_w.as_mut_ptr(),
-                0,
-                ptr::null(),
-                dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
-                &startup,
-                &mut proc_info,
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("CreateProcessWithTokenW failed while relaunching de-elevated");
+            let creation_flags_options = [
+                CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
+                CREATE_NEW_PROCESS_GROUP,
+            ];
+            let logon_flags_options = [0u32, LOGON_WITH_PROFILE];
+            let mut last_err = None;
+
+            for logon_flags in logon_flags_options {
+                for creation_flags in creation_flags_options {
+                    let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+                    let ok = unsafe {
+                        CreateProcessWithTokenW(
+                            primary_tok.0,
+                            logon_flags,
+                            app_w.as_ptr(),
+                            cmdline_w.as_mut_ptr(),
+                            creation_flags,
+                            ptr::null(),
+                            dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
+                            &startup,
+                            &mut proc_info,
+                        )
+                    };
+                    if ok != 0 {
+                        if !proc_info.hThread.is_null() {
+                            unsafe { CloseHandle(proc_info.hThread) };
+                        }
+                        if !proc_info.hProcess.is_null() {
+                            unsafe { CloseHandle(proc_info.hProcess) };
+                        }
+                        return Ok(());
+                    }
+                    last_err = Some(std::io::Error::last_os_error());
+                }
+            }
+
+            match last_err {
+                Some(err) => Err(err).context("CreateProcessWithTokenW failed"),
+                None => bail!("CreateProcessWithTokenW did not run"),
+            }
+        })();
+
+        match token_channel {
+            Ok(()) => Ok(()),
+            Err(token_err) => {
+                append_installer_log(&format!(
+                    "launch_app_de_elevated token channel failed ({token_err:#}); falling back to explorer.exe for {}",
+                    exe_path.display()
+                ));
+                eprintln!(
+                    "de-elevated token launch failed ({token_err:#}); falling back to explorer.exe"
+                );
+                launch_via_explorer(exe_path, args).with_context(|| {
+                    format!(
+                        "de-elevated launch failed (token: {token_err:#}); explorer fallback for {} failed",
+                        exe_path.display()
+                    )
+                })
+            }
         }
-        if !proc_info.hThread.is_null() {
-            unsafe { CloseHandle(proc_info.hThread) };
-        }
-        if !proc_info.hProcess.is_null() {
-            unsafe { CloseHandle(proc_info.hProcess) };
-        }
-        Ok(())
     }
 
     pub fn schedule_self_delete(uninstall_exe: &Path, install_dir: &Path) -> Result<()> {
@@ -1826,6 +1975,7 @@ mod platform {
     pub fn uninstall_indexd_service(_install_dir: &Path) -> ServiceOpOutcome {
         ServiceOpOutcome::NotInstalled
     }
+    #[allow(dead_code)]
     pub fn launch_app(_exe_path: &Path) -> Result<()> {
         Ok(())
     }
@@ -1840,6 +1990,7 @@ mod platform {
     }
 }
 
+#[allow(unused_imports)]
 pub use platform::{
     attach_parent_console_if_cli, create_shortcut, current_user_sid_string,
     detect_existing_installs, install_or_replace_indexd_service, is_elevated, launch_app,
@@ -2246,5 +2397,37 @@ mod tests {
             "rmdir without /s must not delete recreated files or non-empty parent"
         );
         assert!(app_data.join("fresh.db").exists());
+    }
+
+    #[test]
+    fn append_installer_log_never_panics_and_timestamp_format_valid() {
+        append_installer_log("unit-test: normal diagnostic message");
+        append_installer_log("");
+        append_installer_log("多语言日志：中文 / English / emoji 🚀 / 换行\n第二行\t制表符");
+        let long_msg = "x".repeat(16 * 1024);
+        append_installer_log(&long_msg);
+
+        let ts = installer_log_timestamp();
+        assert_eq!(ts.len(), 24, "unexpected timestamp format: {ts:?}");
+        assert_eq!(ts.as_bytes()[4], b'-');
+        assert_eq!(ts.as_bytes()[7], b'-');
+        assert_eq!(ts.as_bytes()[10], b' ');
+        assert_eq!(ts.as_bytes()[13], b':');
+        assert_eq!(ts.as_bytes()[16], b':');
+        assert_eq!(ts.as_bytes()[19], b'.');
+        assert_eq!(ts.as_bytes()[23], b'Z');
+        assert!(ts[..4].bytes().all(|b| b.is_ascii_digit()));
+        assert!(ts[5..7].bytes().all(|b| b.is_ascii_digit()));
+        assert!(ts[8..10].bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_app_de_elevated_runs_simple_child_without_uac() {
+        let cmd = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        launch_app_de_elevated(&cmd, &["/C".to_owned(), "exit 0".to_owned()])
+            .expect("launch_app_de_elevated should launch cmd.exe without UAC prompt");
     }
 }
