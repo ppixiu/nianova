@@ -163,7 +163,6 @@ fn m4_full_stack_blob_store_and_engine_stream_round_trip() {
     engine_c.stop();
 }
 
-#[cfg(windows)]
 fn process_mem_bytes() -> (u64, u64) {
     #[repr(C)]
     struct ProcessMemoryCounters {
@@ -206,7 +205,6 @@ struct MemTrace {
     elapsed: Duration,
 }
 
-#[cfg(windows)]
 fn measure_with_peaks<T>(f: impl FnOnce() -> T) -> (T, MemTrace) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,6 +240,16 @@ fn measure_with_peaks<T>(f: impl FnOnce() -> T) -> (T, MemTrace) {
             elapsed,
         },
     )
+}
+
+fn load_blob_measured(
+    engine: &FallbackIndexEngine,
+    blobs: &dyn BlobStore,
+    blob: &BlobRef,
+    roots: &[PathBuf],
+) -> (SnapshotLoadStatus, MemTrace) {
+    let reader = blobs.open_read(blob).unwrap().unwrap();
+    measure_with_peaks(|| engine.load_snapshot_reader(reader, roots).unwrap())
 }
 
 fn build_1m_v4_bytes(real_root: &Path) -> Vec<u8> {
@@ -334,7 +342,6 @@ fn build_1m_v4_bytes(real_root: &Path) -> Vec<u8> {
     out
 }
 
-#[cfg(windows)]
 #[test]
 #[ignore = "1M-entry release benchmark; run explicitly with --release --ignored"]
 fn m4_million_stream_snapshot_release_benchmark() {
@@ -368,10 +375,7 @@ fn m4_million_stream_snapshot_release_benchmark() {
     // 2) Cold load #1 via open_read + load_snapshot_reader (also populates engine_a).
     let engine_a = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
     let roots_a = vec![root.clone()];
-    let (st_a, trace_seed) = {
-        let reader = blobs.open_read(&seed_blob).unwrap().unwrap();
-        measure_with_peaks(|| engine_a.load_snapshot_reader(reader, &roots_a).unwrap())
-    };
+    let (st_a, trace_seed) = load_blob_measured(&engine_a, &blobs, &seed_blob, &roots_a);
     assert!(
         matches!(st_a, SnapshotLoadStatus::Loaded { .. }),
         "seed load: {st_a:?}"
@@ -384,12 +388,11 @@ fn m4_million_stream_snapshot_release_benchmark() {
 
     // 3) Dirty engine_a without changing live entries, then save via persist_snapshot_stream
     //    into FsBlobStore::put_streaming and measure time and peak memory.
-    engine_a
-        .apply_exclusion_config(ExclusionConfig {
-            exclude_hidden: true,
-            ..ExclusionConfig::default()
-        })
-        .unwrap();
+    let dirty_cfg = ExclusionConfig {
+        exclude_hidden: true,
+        ..ExclusionConfig::default()
+    };
+    engine_a.apply_exclusion_config(dirty_cfg.clone()).unwrap();
     assert!(engine_a.is_snapshot_dirty());
     let (file_pre_save, dir_pre_save, est_pre_save) =
         engine_a.with_store(|s| (s.file_count(), s.dir_count(), s.estimated_bytes()));
@@ -414,16 +417,9 @@ fn m4_million_stream_snapshot_release_benchmark() {
     let file_bytes = fs::metadata(&blob_path).unwrap().len();
 
     // 4) Cold load #2 into a brand-new engine from the persisted production blob.
-    let engine_b = FallbackIndexEngine::new(ExclusionConfig {
-        exclude_hidden: true,
-        ..ExclusionConfig::default()
-    })
-    .unwrap();
+    let engine_b = FallbackIndexEngine::new(dirty_cfg).unwrap();
     let roots_b = vec![root.clone()];
-    let (st_b, trace_load) = {
-        let reader = blobs.open_read(&snap_ref()).unwrap().unwrap();
-        measure_with_peaks(|| engine_b.load_snapshot_reader(reader, &roots_b).unwrap())
-    };
+    let (st_b, trace_load) = load_blob_measured(&engine_b, &blobs, &snap_ref(), &roots_b);
     let loaded_file_count = match st_b {
         SnapshotLoadStatus::Loaded {
             file_count,

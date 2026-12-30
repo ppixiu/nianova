@@ -185,35 +185,31 @@ fn arena_drive_root_materializes_and_ensures_dir_chain_cleanly() {
         format!(r"D:\Work{sep}b.txt")
     );
 
-    #[cfg(windows)]
-    {
-        let mut chain_store = IndexStore::new();
-        let root_id = chain_store.ensure_dir_chain(Path::new(r"D:\"));
-        assert_eq!(chain_store.materialize_dir(root_id), r"D:\");
-        assert_eq!(chain_store.materialize_path(root_id, "a.txt"), r"D:\a.txt");
+    let mut chain_store = IndexStore::new();
+    let root_id = chain_store.ensure_dir_chain(Path::new(r"D:\"));
+    assert_eq!(chain_store.materialize_dir(root_id), r"D:\");
+    assert_eq!(chain_store.materialize_path(root_id, "a.txt"), r"D:\a.txt");
 
-        let work_id = chain_store.ensure_dir_chain(Path::new(r"D:\Work"));
-        assert_eq!(chain_store.materialize_dir(work_id), r"D:\Work");
-        assert_eq!(
-            chain_store.materialize_path(work_id, "b.txt"),
-            r"D:\Work\b.txt"
-        );
-        assert!(
-            !chain_store
-                .materialize_path(work_id, "b.txt")
-                .contains(r"\\")
-        );
-        assert_ne!(chain_store.materialize_dir(root_id), "D:");
+    let work_id = chain_store.ensure_dir_chain(Path::new(r"D:\Work"));
+    assert_eq!(chain_store.materialize_dir(work_id), r"D:\Work");
+    assert_eq!(
+        chain_store.materialize_path(work_id, "b.txt"),
+        r"D:\Work\b.txt"
+    );
+    assert!(
+        !chain_store
+            .materialize_path(work_id, "b.txt")
+            .contains(r"\\")
+    );
+    assert_ne!(chain_store.materialize_dir(root_id), "D:");
 
-        // Upserting a root-level file with empty parent_dir keeps D:\ intact.
-        let root_file = make_entry(r"D:\a.txt", "a.txt", "", "txt", false);
-        chain_store.upsert_entry(&root_file);
-        assert_eq!(chain_store.materialize_entry(0).parent_dir, r"D:\");
-        assert_eq!(chain_store.materialize_entry(0).path, r"D:\a.txt");
-    }
+    // Upserting a root-level file with empty parent_dir keeps D:\ intact.
+    let root_file = make_entry(r"D:\a.txt", "a.txt", "", "txt", false);
+    chain_store.upsert_entry(&root_file);
+    assert_eq!(chain_store.materialize_entry(0).parent_dir, r"D:\");
+    assert_eq!(chain_store.materialize_entry(0).path, r"D:\a.txt");
 }
 
-#[cfg(windows)]
 #[test]
 fn case_only_rename_refreshes_directory_and_file_spelling() {
     let mut store = IndexStore::new();

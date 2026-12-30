@@ -1,5 +1,11 @@
 use super::*;
 
+fn open_manager() -> (TempDir, Arc<SqliteAppStorage>, ExtensionManager) {
+    let (dir, storage) = open_test_storage();
+    let mgr = ExtensionManager::new(Arc::clone(&storage) as Arc<dyn AppStorage>, EventBus::new());
+    (dir, storage, mgr)
+}
+
 #[test]
 fn file_export_checks_permission_and_activation() {
     use nianova_ext_sdk::HostFileExporter;
@@ -24,17 +30,17 @@ fn file_export_checks_permission_and_activation() {
         fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
     }
 
-    let (dir, storage) = open_test_storage();
-    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let (dir, _storage, mut manager) = open_manager();
     let mut register_probe = |id, permitted| {
-        let mut manifest = make_manifest(id, ExtensionKind::OfficialExtension);
-        if permitted {
-            manifest.permissions.push(Permission::FileOps);
-        }
-        let slot = Arc::new(Mutex::new(None));
+        let extra: &[Permission] = if permitted {
+            &[Permission::FileOps]
+        } else {
+            &[]
+        };
+        let slot = ExportSlot::default();
         manager
             .register(Box::new(ExportProbe {
-                manifest,
+                manifest: manifest_with_extra_perms(id, extra),
                 slot: Arc::clone(&slot),
             }))
             .unwrap();
@@ -52,16 +58,10 @@ fn file_export_checks_permission_and_activation() {
     assert!(original.write_export(dir.path(), b"bad target").is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     manager.set_enabled("export.permitted", false).unwrap();
-    assert!(matches!(
-        original.write_export(&path, b"revoked"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(original.write_export(&path, b"revoked"));
     assert_eq!(std::fs::read(&path).unwrap(), b"first");
     manager.set_enabled("export.permitted", true).unwrap();
-    assert!(matches!(
-        original.write_export(&path, b"old generation"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(original.write_export(&path, b"old generation"));
     permitted
         .lock()
         .as_ref()
@@ -81,25 +81,25 @@ fn clipboard_permission_check_and_handle_revocation() {
         Arc::new(RecordingClipboard(Arc::clone(&writes))),
     );
 
-    let mut no_perm = make_manifest("official.noperm", ExtensionKind::OfficialExtension);
-    no_perm.permissions = vec![Permission::Storage];
-    mgr.register(Box::new(ClipboardProbeExtension {
-        manifest: no_perm,
-        captured: Arc::new(Mutex::new(None)),
-        settings_reloads: Arc::new(AtomicUsize::new(0)),
-    }))
-    .unwrap();
-
-    let mut with_perm = make_manifest("official.withperm", ExtensionKind::OfficialExtension);
-    with_perm.permissions = vec![Permission::ClipboardWrite, Permission::Storage];
-    let captured = Arc::new(Mutex::new(None));
-    let reloads = Arc::new(AtomicUsize::new(0));
-    mgr.register(Box::new(ClipboardProbeExtension {
-        manifest: with_perm,
-        captured: Arc::clone(&captured),
-        settings_reloads: Arc::clone(&reloads),
-    }))
-    .unwrap();
+    let mut register_clip_probe = |manifest: ExtensionManifest| {
+        let captured = Arc::new(Mutex::new(None));
+        let reloads = Arc::new(AtomicUsize::new(0));
+        mgr.register(Box::new(ClipboardProbeExtension {
+            manifest,
+            captured: Arc::clone(&captured),
+            settings_reloads: Arc::clone(&reloads),
+        }))
+        .unwrap();
+        (captured, reloads)
+    };
+    let (_no_perm_cap, _) = register_clip_probe(official_manifest_exact(
+        "official.noperm",
+        &[Permission::Storage],
+    ));
+    let (captured, reloads) = register_clip_probe(official_manifest_exact(
+        "official.withperm",
+        &[Permission::ClipboardWrite, Permission::Storage],
+    ));
 
     mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
     assert!(!mgr.list_statuses()[0].active);
@@ -115,17 +115,11 @@ fn clipboard_permission_check_and_handle_revocation() {
     assert_eq!(*writes.lock(), vec!["42"]);
 
     mgr.set_enabled("official.withperm", false).unwrap();
-    assert!(matches!(
-        old_handle.write_text("stale"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(old_handle.write_text("stale"));
 
     // Even after re-enabling, the handle from the previous activation remains revoked.
     mgr.set_enabled("official.withperm", true).unwrap();
-    assert!(matches!(
-        old_handle.write_text("still-stale"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(old_handle.write_text("still-stale"));
     let fresh_handle = captured.lock().clone().unwrap();
     fresh_handle.write_text("99").unwrap();
     assert_eq!(*writes.lock(), vec!["42", "99"]);
@@ -196,114 +190,78 @@ fn capability_conflict_sort_policy_file_read_permission_and_notifier() {
         Arc::new(RecordingNotifier(events)),
         Arc::new(RecordingThumbs(Arc::clone(&thumb_calls))),
     );
-    mgr.register(Box::new(GateExtension {
-        manifest: make_manifest(TEST_CONTEXT_GATE_ID, ExtensionKind::OfficialExtension),
-        capability: Some(HostCapability::AdvancedContextMenu),
-    }))
-    .unwrap();
-    // Second extension trying to claim the same capability must fail with Conflict.
-    mgr.register(Box::new(GateExtension {
-        manifest: make_manifest("official.dup-gate", ExtensionKind::OfficialExtension),
-        capability: Some(HostCapability::AdvancedContextMenu),
-    }))
-    .unwrap();
-    mgr.register(Box::new(GateExtension {
-        manifest: make_manifest(TEST_PREVIEW_GATE_ID, ExtensionKind::OfficialExtension),
-        capability: Some(HostCapability::PreviewPanel),
-    }))
-    .unwrap();
+    for (id, cap) in [
+        (TEST_CONTEXT_GATE_ID, HostCapability::AdvancedContextMenu),
+        ("official.dup-gate", HostCapability::AdvancedContextMenu),
+        (TEST_PREVIEW_GATE_ID, HostCapability::PreviewPanel),
+    ] {
+        mgr.register(Box::new(gate_extension(id, Some(cap))))
+            .unwrap();
+    }
 
-    let mut fs_denied = make_manifest("official.fs-denied", ExtensionKind::OfficialExtension);
-    fs_denied.permissions = vec![Permission::Storage];
-    mgr.register(Box::new(FsProbeExtension {
-        manifest: fs_denied,
-        reader: Arc::new(Mutex::new(None)),
-        thumbs: Arc::new(Mutex::new(None)),
-        notifier: Arc::new(Mutex::new(None)),
-    }))
-    .unwrap();
+    let mut register_fs_probe = |manifest: ExtensionManifest| {
+        let slots = (
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        mgr.register(Box::new(FsProbeExtension {
+            manifest,
+            reader: Arc::clone(&slots.0),
+            thumbs: Arc::clone(&slots.1),
+            notifier: Arc::clone(&slots.2),
+        }))
+        .unwrap();
+        slots
+    };
+    let _denied_fs = register_fs_probe(official_manifest_exact(
+        "official.fs-denied",
+        &[Permission::Storage],
+    ));
+    let (reader_slot, thumb_slot, notifier_slot) = register_fs_probe(official_manifest_exact(
+        "official.fs-ok",
+        &[Permission::FileRead, Permission::Storage],
+    ));
 
-    let mut fs_ok = make_manifest("official.fs-ok", ExtensionKind::OfficialExtension);
-    fs_ok.permissions = vec![Permission::FileRead, Permission::Storage];
-    let reader_slot = Arc::new(Mutex::new(None));
-    let thumb_slot = Arc::new(Mutex::new(None));
-    let notifier_slot = Arc::new(Mutex::new(None));
-    mgr.register(Box::new(FsProbeExtension {
-        manifest: fs_ok,
-        reader: Arc::clone(&reader_slot),
-        thumbs: Arc::clone(&thumb_slot),
-        notifier: Arc::clone(&notifier_slot),
-    }))
-    .unwrap();
-
+    let preview = |id: &'static str, priority, text: &'static str| -> Arc<dyn PreviewProvider> {
+        Arc::new(PrioritizedPreviewProvider { id, priority, text })
+    };
     mgr.register(Box::new(MultiPreviewExtension {
         manifest: make_manifest("official.prev_a", ExtensionKind::OfficialExtension),
         providers: vec![
-            Arc::new(PrioritizedPreviewProvider {
-                id: "official.prev_a.low",
-                priority: 0,
-                text: "base",
-            }),
-            Arc::new(PrioritizedPreviewProvider {
-                id: "official.prev_a.high",
-                priority: 10,
-                text: "override",
-            }),
+            preview("official.prev_a.low", 0, "base"),
+            preview("official.prev_a.high", 10, "override"),
         ],
     }))
     .unwrap();
+    let action = |id: &str, label: &str, source: &str, order| ContextActionContribution {
+        id: id.into(),
+        command_id: id.into(),
+        label: label.into(),
+        group: ActionGroup::Advanced,
+        source_name: source.into(),
+        predicate: FilePredicate::Any,
+        order,
+    };
     mgr.register(Box::new(ActionListExtension {
         manifest: make_manifest("official.acts", ExtensionKind::OfficialExtension),
         actions: vec![
-            ContextActionContribution {
-                id: "official.acts.first".into(),
-                command_id: "official.acts.first".into(),
-                label: "B动作".into(),
-                group: ActionGroup::Advanced,
-                source_name: "B来源".into(),
-                predicate: FilePredicate::Any,
-                order: 10,
-            },
-            ContextActionContribution {
-                id: "official.acts.second".into(),
-                command_id: "official.acts.second".into(),
-                label: "A动作".into(),
-                group: ActionGroup::Advanced,
-                source_name: "A来源".into(),
-                predicate: FilePredicate::Any,
-                order: 20,
-            },
+            action("official.acts.first", "B动作", "B来源", 10),
+            action("official.acts.second", "A动作", "A来源", 20),
         ],
     }))
     .unwrap();
 
     mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
     let statuses = mgr.list_statuses();
-    let dup_status = statuses
-        .iter()
-        .find(|s| s.manifest.id == "official.dup-gate")
-        .unwrap();
-    assert!(!dup_status.active);
-    assert!(
-        dup_status
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("already claimed")
-    );
-
-    let denied_status = statuses
-        .iter()
-        .find(|s| s.manifest.id == "official.fs-denied")
-        .unwrap();
-    assert!(!denied_status.active);
-    assert!(
-        denied_status
-            .last_error
-            .as_deref()
-            .unwrap()
-            .contains("FileRead")
-    );
+    for (id, needle) in [
+        ("official.dup-gate", "already claimed"),
+        ("official.fs-denied", "FileRead"),
+    ] {
+        let st = statuses.iter().find(|s| s.manifest.id == id).unwrap();
+        assert!(!st.active);
+        assert!(st.last_error.as_deref().unwrap().contains(needle));
+    }
 
     // File reader & thumbnail provider work while active and revoke permanently on deactivation.
     let old_reader = reader_slot.lock().clone().unwrap();
@@ -313,31 +271,25 @@ fn capability_conflict_sort_policy_file_read_permission_and_notifier() {
     assert!(prefix.truncated);
     assert!(old_reader.file_size(dir.path()).is_err());
 
-    let c0 = old_reader.read_chunk(&sample, 0, 4).unwrap();
-    assert_eq!(c0.bytes, b"abcd");
-    assert_eq!(c0.offset, 0);
-    assert_eq!(c0.total_size, 6);
-    assert!(!c0.eof);
-
-    let c1 = old_reader.read_chunk(&sample, 4, 4).unwrap();
-    assert_eq!(c1.bytes, b"ef");
-    assert_eq!(c1.offset, 4);
-    assert_eq!(c1.total_size, 6);
-    assert!(c1.eof);
-
-    let c_empty = old_reader.read_chunk(&sample, 0, 0).unwrap();
-    assert!(c_empty.bytes.is_empty());
-    assert!(!c_empty.eof);
-
-    let c_past = old_reader.read_chunk(&sample, 6, 4).unwrap();
-    assert!(c_past.bytes.is_empty());
-    assert_eq!(c_past.offset, 6);
-    assert_eq!(c_past.total_size, 6);
-    assert!(c_past.eof);
-
-    let c_over = old_reader.read_chunk(&sample, 99, 4).unwrap();
-    assert!(c_over.bytes.is_empty());
-    assert!(c_over.eof);
+    struct ChunkCase(u64, usize, &'static [u8], Option<u64>, bool, bool);
+    let chunk_cases = [
+        ChunkCase(0, 4, b"abcd", Some(0), true, false),
+        ChunkCase(4, 4, b"ef", Some(4), true, true),
+        ChunkCase(0, 0, b"", Some(0), false, false),
+        ChunkCase(6, 4, b"", Some(6), true, true),
+        ChunkCase(99, 4, b"", None, false, true),
+    ];
+    for ChunkCase(offset, max, bytes, check_off, check_total, eof) in chunk_cases {
+        let c = old_reader.read_chunk(&sample, offset, max).unwrap();
+        assert_eq!(c.bytes, bytes, "offset={offset} max={max}");
+        if let Some(exp_off) = check_off {
+            assert_eq!(c.offset, exp_off);
+        }
+        if check_total {
+            assert_eq!(c.total_size, 6);
+        }
+        assert_eq!(c.eof, eof, "eof mismatch at offset={offset} max={max}");
+    }
     assert!(old_reader.read_chunk(dir.path(), 0, 4).is_err());
 
     let old_thumb = thumb_slot.lock().clone().unwrap();
@@ -353,30 +305,19 @@ fn capability_conflict_sort_policy_file_read_permission_and_notifier() {
     assert_eq!(*messages.lock(), vec!["hi"]);
 
     mgr.set_enabled("official.fs-ok", false).unwrap();
-    assert!(matches!(
+    assert_permission_denied!(
         old_reader.read_prefix(&sample, 4),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         old_reader.read_chunk(&sample, 0, 4),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         old_thumb.thumbnail_png(&sample, 64),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
     old_notifier.notify("muted");
     assert_eq!(*messages.lock(), vec!["hi"]);
 
     mgr.set_enabled("official.fs-ok", true).unwrap();
-    assert!(matches!(
+    assert_permission_denied!(
         old_reader.file_size(&sample),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         old_thumb.thumbnail_png(&sample, 64),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
     let fresh_thumb = thumb_slot.lock().clone().unwrap();
     assert!(fresh_thumb.thumbnail_png(&sample, 96).unwrap().is_some());
     assert_eq!(thumb_calls.lock().len(), 2);
@@ -390,46 +331,34 @@ fn capability_conflict_sort_policy_file_read_permission_and_notifier() {
             language: None,
         })
     );
-    let default_ids: Vec<_> = mgr
-        .context_actions_for(&txt)
-        .1
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
+    let action_ids = |m: &ExtensionManager| {
+        m.context_actions_for(&txt)
+            .1
+            .into_iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        default_ids,
+        action_ids(&mgr),
         vec!["official.acts.first", "official.acts.second"]
     );
 
-    mgr.set_context_menu_policy(ContextMenuPolicy {
-        pinned_action_ids: Vec::new(),
-        sort_mode: ContextActionSort::Source,
-    });
-    let source_ids: Vec<_> = mgr
-        .context_actions_for(&txt)
-        .1
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    assert_eq!(
-        source_ids,
-        vec!["official.acts.second", "official.acts.first"]
-    );
-
-    mgr.set_context_menu_policy(ContextMenuPolicy {
-        pinned_action_ids: Vec::new(),
-        sort_mode: ContextActionSort::Label,
-    });
-    let label_ids: Vec<_> = mgr
-        .context_actions_for(&txt)
-        .1
-        .into_iter()
-        .map(|a| a.id)
-        .collect();
-    assert_eq!(
-        label_ids,
-        vec!["official.acts.second", "official.acts.first"]
-    );
+    for (sort_mode, expected) in [
+        (
+            ContextActionSort::Source,
+            vec!["official.acts.second", "official.acts.first"],
+        ),
+        (
+            ContextActionSort::Label,
+            vec!["official.acts.second", "official.acts.first"],
+        ),
+    ] {
+        mgr.set_context_menu_policy(ContextMenuPolicy {
+            pinned_action_ids: Vec::new(),
+            sort_mode,
+        });
+        assert_eq!(action_ids(&mgr), expected);
+    }
 
     // Disabling capability holder hides Advanced actions cleanly.
     mgr.set_enabled(TEST_CONTEXT_GATE_ID, false).unwrap();
@@ -493,15 +422,39 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
         }
     }
 
+    #[derive(Clone, Default)]
+    struct ClipSlots {
+        writer: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
+        reader: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
+        storage: Arc<Mutex<Option<Arc<dyn ExtensionStorage>>>>,
+        sub: Arc<Mutex<Option<ClipboardSubscription>>>,
+        events: Arc<Mutex<Vec<u32>>>,
+    }
+
     struct ClipExt {
         manifest: ExtensionManifest,
-        writer_slot: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
-        reader_slot: Arc<Mutex<Option<Arc<dyn HostClipboard>>>>,
-        storage_slot: Arc<Mutex<Option<Arc<dyn ExtensionStorage>>>>,
-        sub_slot: Arc<Mutex<Option<ClipboardSubscription>>>,
-        events: Arc<Mutex<Vec<u32>>>,
-        fail_activate: Arc<AtomicBool>,
+        slots: ClipSlots,
+        fail_activate: bool,
         hotkey: Option<HotkeyContribution>,
+    }
+    impl ClipExt {
+        fn register(
+            mgr: &mut ExtensionManager,
+            id: &str,
+            permissions: &[Permission],
+            fail_activate: bool,
+            hotkey: Option<HotkeyContribution>,
+        ) -> ClipSlots {
+            let ext = Self {
+                manifest: official_manifest_exact(id, permissions),
+                slots: ClipSlots::default(),
+                fail_activate,
+                hotkey,
+            };
+            let slots = ext.slots.clone();
+            mgr.register(Box::new(ext)).unwrap();
+            slots
+        }
     }
     impl NianovaExtension for ClipExt {
         fn manifest(&self) -> &ExtensionManifest {
@@ -512,10 +465,10 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
         }
         fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
             if let Ok(w) = host.clipboard() {
-                *self.writer_slot.lock() = Some(w);
+                *self.slots.writer.lock() = Some(w);
             }
             if let Ok(r) = host.clipboard_reader() {
-                *self.reader_slot.lock() = Some(r);
+                *self.slots.reader.lock() = Some(r);
             }
             if !self.manifest.permissions.contains(&Permission::Storage) {
                 assert!(matches!(
@@ -524,15 +477,15 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
                 ));
             }
             if let Ok(s) = host.storage_handle() {
-                *self.storage_slot.lock() = Some(s);
+                *self.slots.storage.lock() = Some(s);
             }
             if let Some(hk) = &self.hotkey {
-                host.register_command(CommandContribution {
-                    id: hk.command_id.clone(),
-                    title: "Clip".into(),
-                    description: "".into(),
-                    handler: Arc::new(FnCommand(Arc::new(Mutex::new(Vec::new())))),
-                })?;
+                host.register_command(command_contrib(
+                    hk.command_id.clone(),
+                    "Clip",
+                    "",
+                    Arc::new(Mutex::new(Vec::new())),
+                ))?;
                 host.register_hotkey(hk.clone())?;
             }
             if self
@@ -540,13 +493,13 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
                 .permissions
                 .contains(&Permission::ClipboardRead)
             {
-                let events = Arc::clone(&self.events);
+                let events = Arc::clone(&self.slots.events);
                 let sub = host.subscribe_clipboard(Arc::new(move |seq| {
                     events.lock().push(seq);
                 }))?;
-                *self.sub_slot.lock() = Some(sub);
+                *self.slots.sub.lock() = Some(sub);
             }
-            if self.fail_activate.load(Ordering::SeqCst) {
+            if self.fail_activate {
                 return Err(NianovaError::Other("partial clip failure".into()));
             }
             Ok(())
@@ -569,82 +522,49 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
         cancels: Arc::clone(&cancels),
     }));
 
-    // Writer-only extension
-    let mut w_manifest = make_manifest("official.clip-writer", ExtensionKind::OfficialExtension);
-    w_manifest.permissions = vec![Permission::ClipboardWrite];
-    let w_slot = Arc::new(Mutex::new(None));
-    let w_reader_slot = Arc::new(Mutex::new(None));
-    let w_storage_slot = Arc::new(Mutex::new(None));
-    mgr.register(Box::new(ClipExt {
-        manifest: w_manifest,
-        writer_slot: Arc::clone(&w_slot),
-        reader_slot: Arc::clone(&w_reader_slot),
-        storage_slot: Arc::clone(&w_storage_slot),
-        sub_slot: Arc::new(Mutex::new(None)),
-        events: Arc::new(Mutex::new(Vec::new())),
-        fail_activate: Arc::new(AtomicBool::new(false)),
-        hotkey: None,
-    }))
-    .unwrap();
-
-    // Reader + Storage extension with hotkey
-    let mut r_manifest = make_manifest("official.clip-reader", ExtensionKind::OfficialExtension);
-    r_manifest.permissions = vec![
-        Permission::ClipboardRead,
-        Permission::Storage,
-        Permission::GlobalHotkey,
-    ];
-    let r_writer_slot = Arc::new(Mutex::new(None));
-    let r_slot = Arc::new(Mutex::new(None));
-    let r_storage_slot = Arc::new(Mutex::new(None));
-    let r_sub_slot = Arc::new(Mutex::new(None));
-    let r_events = Arc::new(Mutex::new(Vec::new()));
-    mgr.register(Box::new(ClipExt {
-        manifest: r_manifest,
-        writer_slot: Arc::clone(&r_writer_slot),
-        reader_slot: Arc::clone(&r_slot),
-        storage_slot: Arc::clone(&r_storage_slot),
-        sub_slot: Arc::clone(&r_sub_slot),
-        events: Arc::clone(&r_events),
-        fail_activate: Arc::new(AtomicBool::new(false)),
-        hotkey: Some(HotkeyContribution {
+    let w = ClipExt::register(
+        &mut mgr,
+        "official.clip-writer",
+        &[Permission::ClipboardWrite],
+        false,
+        None,
+    );
+    let r = ClipExt::register(
+        &mut mgr,
+        "official.clip-reader",
+        &[
+            Permission::ClipboardRead,
+            Permission::Storage,
+            Permission::GlobalHotkey,
+        ],
+        false,
+        Some(HotkeyContribution {
             id: "official.clip-reader.toggle".into(),
             command_id: "official.clip-reader.open".into(),
             default_hotkey: HotkeySpec::parse("Alt+V").unwrap(),
             description: "打开剪贴板测试".into(),
         }),
-    }))
-    .unwrap();
-
-    // Flaky extension that fails activate after subscribing
-    let mut f_manifest = make_manifest("official.clip-flaky", ExtensionKind::OfficialExtension);
-    f_manifest.permissions = vec![Permission::ClipboardRead];
-    let f_events = Arc::new(Mutex::new(Vec::new()));
-    let f_sub_slot = Arc::new(Mutex::new(None));
-    mgr.register(Box::new(ClipExt {
-        manifest: f_manifest,
-        writer_slot: Arc::new(Mutex::new(None)),
-        reader_slot: Arc::new(Mutex::new(None)),
-        storage_slot: Arc::new(Mutex::new(None)),
-        sub_slot: Arc::clone(&f_sub_slot),
-        events: Arc::clone(&f_events),
-        fail_activate: Arc::new(AtomicBool::new(true)),
-        hotkey: None,
-    }))
-    .unwrap();
+    );
+    let f = ClipExt::register(
+        &mut mgr,
+        "official.clip-flaky",
+        &[Permission::ClipboardRead],
+        true,
+        None,
+    );
 
     mgr.activate_all(&BTreeSet::new(), &BTreeMap::new());
 
     // Flaky activate rolled back and cancelled its subscription immediately even though guard is held.
     assert_eq!(cancels.load(Ordering::SeqCst), 1);
-    assert!(f_sub_slot.lock().is_some());
+    assert!(f.sub.lock().is_some());
     (callbacks.lock()[1])(100);
-    assert!(f_events.lock().is_empty());
+    assert!(f.events.lock().is_empty());
 
     // Least-privilege separation: writer-only cannot read or use storage_handle
-    let writer = w_slot.lock().clone().unwrap();
-    assert!(w_reader_slot.lock().is_none());
-    assert!(w_storage_slot.lock().is_none());
+    let writer = w.writer.lock().clone().unwrap();
+    assert!(w.reader.lock().is_none());
+    assert!(w.storage.lock().is_none());
     assert!(mgr.clipboard_reader_for("official.clip-writer").is_none());
     writer.write_text("hi").unwrap();
     assert_eq!(
@@ -655,17 +575,14 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
     );
     assert_eq!(writer.capture_foreground_window(), Some(0x1234));
     assert!(writer.paste_to_target(Some(0x1234)).unwrap());
-    assert!(matches!(
-        writer.read_current(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(writer.read_current());
     assert_eq!(writer.sequence_number(), 0);
     assert_eq!(writes.lock().len(), 2);
     assert_eq!(*pastes.lock(), vec![Some(0x1234)]);
 
     // Least-privilege separation: reader-only cannot write or capture/paste
-    let reader = r_slot.lock().clone().unwrap();
-    assert!(r_writer_slot.lock().is_none());
+    let reader = r.reader.lock().clone().unwrap();
+    assert!(r.writer.lock().is_none());
     assert!(mgr.clipboard_for("official.clip-reader").is_none());
     assert!(mgr.clipboard_reader_for("official.clip-reader").is_some());
     assert_eq!(reader.sequence_number(), 9);
@@ -676,30 +593,22 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
             sequence: 9,
         }
     );
-    assert!(matches!(
+    assert_permission_denied!(
         reader.write_text("nope"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         reader.write_payload(&ClipboardPayload::Text("nope".into())),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert_eq!(reader.capture_foreground_window(), None);
-    assert!(matches!(
         reader.paste_to_target(Some(1)),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
+    assert_eq!(reader.capture_foreground_window(), None);
 
     let ui_handle = mgr.ui_storage_for("official.clip-reader").unwrap();
     assert!(ui_handle.get_setting_json("test").is_ok());
-    assert!(matches!(
+    assert_permission_denied!(
         mgr.ui_storage_for("official.clip-writer")
             .unwrap()
             .get_setting_json("test"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
     // Active storage handle works
-    let store_handle = r_storage_slot.lock().clone().unwrap();
+    let store_handle = r.storage.lock().clone().unwrap();
     store_handle
         .set_setting_json("k", serde_json::json!(123))
         .unwrap();
@@ -715,65 +624,39 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
     // Active subscription delivers events
     let reader_cb = Arc::clone(&callbacks.lock()[0]);
     reader_cb(1);
-    assert_eq!(*r_events.lock(), vec![1]);
+    assert_eq!(*r.events.lock(), vec![1]);
     assert_eq!(mgr.hotkeys().list().len(), 1);
 
     // Deactivate revokes writer, reader, storage_handle, hotkey, and cancels subscription
     // even while old returned ClipboardSubscription guard is still retained.
     mgr.set_enabled("official.clip-writer", false).unwrap();
-    assert!(matches!(
+    assert_permission_denied!(
         writer.write_text("after"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         writer.write_payload(&ClipboardPayload::Text("after".into())),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert_eq!(writer.capture_foreground_window(), None);
-    assert!(matches!(
         writer.paste_to_target(None),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
+    assert_eq!(writer.capture_foreground_window(), None);
 
     mgr.set_enabled("official.clip-reader", false).unwrap();
     assert_eq!(cancels.load(Ordering::SeqCst), 2);
     assert!(mgr.hotkeys().list().is_empty());
-    assert!(matches!(
-        reader.read_current(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(reader.read_current());
     assert_eq!(reader.sequence_number(), 0);
     let dummy_blob = BlobRef {
         bucket: StorageBucket::Data,
         namespace: "official.clip-reader".into(),
         key: "item.bin".into(),
     };
-    assert!(matches!(
+    assert_permission_denied!(
         store_handle.get_setting_json("k"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         store_handle.set_setting_json("k", serde_json::json!(1)),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         store_handle.remove_setting("k"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         store_handle.put_blob(ExtBlobBucket::Data, "x.bin", b"x"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         store_handle.get_blob(&dummy_blob),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
         store_handle.delete_blob(&dummy_blob),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    );
     reader_cb(2);
-    assert_eq!(*r_events.lock(), vec![1]);
+    assert_eq!(*r.events.lock(), vec![1]);
 
     // Re-enable mints a fresh generation: old handles remain revoked, new subscription & hotkey work without duplicates.
     mgr.set_enabled("official.clip-reader", true).unwrap();
@@ -785,38 +668,25 @@ fn clipboard_least_privilege_generation_revocation_and_subscription_lifecycle() 
             .count(),
         1
     );
-    assert!(matches!(
-        reader.read_current(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        store_handle.get_setting_json("k"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(reader.read_current(), store_handle.get_setting_json("k"));
     reader_cb(3);
     let fresh_cb = Arc::clone(&callbacks.lock()[2]);
     fresh_cb(4);
-    assert_eq!(*r_events.lock(), vec![1, 4]);
+    assert_eq!(*r.events.lock(), vec![1, 4]);
 
     // Dropping the caller's returned ClipboardSubscription immediately cancels the underlying OS subscription.
-    let held_sub = r_sub_slot.lock().take().unwrap();
+    let held_sub = r.sub.lock().take().unwrap();
     drop(held_sub);
     assert_eq!(cancels.load(Ordering::SeqCst), 3);
-    assert!(matches!(
-        ui_handle.get_setting_json("test"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(ui_handle.get_setting_json("test"));
 }
 
 #[test]
 fn undeclared_global_hotkey_rolls_back_the_staged_command() {
-    let (_dir, storage) = open_test_storage();
-    let mut mgr = ExtensionManager::new(storage, EventBus::new());
+    let (_dir, _storage, mut mgr) = open_manager();
     let id = "official.denied";
-    let mut manifest = make_manifest(id, ExtensionKind::OfficialExtension);
-    manifest.permissions.clear();
     mgr.register(Box::new(FullContractExtension {
-        manifest,
+        manifest: official_manifest_exact(id, &[]),
         hotkey: HotkeySpec::parse("Alt+S").unwrap(),
         calls: Default::default(),
         deactivate_count: Default::default(),
@@ -861,14 +731,15 @@ fn screen_probe(
     permitted: bool,
     fail_activation: bool,
 ) -> Arc<Mutex<Option<Arc<dyn nianova_ext_sdk::HostScreenCapture>>>> {
-    let mut manifest = make_manifest(id, ExtensionKind::OfficialExtension);
-    if permitted {
-        manifest.permissions.push(Permission::ScreenCapture);
-    }
+    let extra: &[Permission] = if permitted {
+        &[Permission::ScreenCapture]
+    } else {
+        &[]
+    };
     let handle = Arc::new(Mutex::new(None));
     manager
         .register(Box::new(ScreenProbe {
-            manifest,
+            manifest: manifest_with_extra_perms(id, extra),
             handle: Arc::clone(&handle),
             fail_activation,
         }))
@@ -903,8 +774,7 @@ fn screen_capture_is_permission_and_generation_scoped() {
         }
     }
 
-    let (_dir, storage) = open_test_storage();
-    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let (_dir, _storage, mut manager) = open_manager();
     let count = Arc::new(AtomicUsize::new(0));
     manager.set_screen_capture_backend(Arc::new(CountingCapture(Arc::clone(&count))));
     let denied = screen_probe(&mut manager, "capture.denied", false, false);
@@ -925,15 +795,9 @@ fn screen_capture_is_permission_and_generation_scoped() {
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
     manager.set_enabled("capture.permitted", false).unwrap();
-    assert!(matches!(
-        old.capture_desktop(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(old.capture_desktop());
     manager.set_enabled("capture.permitted", true).unwrap();
-    assert!(matches!(
-        old.capture_desktop(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(old.capture_desktop());
     permitted
         .lock()
         .as_ref()
@@ -952,16 +816,12 @@ fn failed_activation_revokes_screen_capture() {
         }
     }
 
-    let (_dir, storage) = open_test_storage();
-    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let (_dir, _storage, mut manager) = open_manager();
     manager.set_screen_capture_backend(Arc::new(NeverCapture));
     let handle = screen_probe(&mut manager, "capture.rollback", true, true);
     manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
     let handle = handle.lock().clone().unwrap();
-    assert!(matches!(
-        handle.capture_desktop(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(handle.capture_desktop());
 }
 
 #[test]
@@ -984,8 +844,7 @@ fn screen_capture_discards_frame_after_revocation() {
         }
     }
 
-    let (_dir, storage) = open_test_storage();
-    let mut manager = ExtensionManager::new(storage, EventBus::new());
+    let (_dir, _storage, mut manager) = open_manager();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     manager.set_screen_capture_backend(Arc::new(BlockingCapture {
@@ -1003,10 +862,7 @@ fn screen_capture_discards_frame_after_revocation() {
     manager.set_enabled("capture.inflight", false).unwrap();
     manager.set_enabled("capture.inflight", true).unwrap();
     release_tx.send(()).unwrap();
-    assert!(matches!(
-        worker.join().unwrap(),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_permission_denied!(worker.join().unwrap());
     assert_eq!(
         handle
             .lock()

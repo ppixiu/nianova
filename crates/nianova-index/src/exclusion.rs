@@ -574,7 +574,6 @@ pub(crate) fn normalize_dir_key(raw: &str) -> String {
         return String::new();
     }
 
-    #[cfg(windows)]
     let trimmed = trimmed
         .strip_prefix(r"\\?\")
         .filter(|s| s.as_bytes().get(1) == Some(&b':'))
@@ -605,14 +604,7 @@ pub(crate) fn normalize_dir_key(raw: &str) -> String {
         }
     }
 
-    #[cfg(windows)]
-    {
-        collapsed.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        collapsed
-    }
+    collapsed.to_lowercase()
 }
 
 fn normalize_glob_pattern(raw: &str) -> String {

@@ -76,7 +76,6 @@ fn ranking_context(
                 row.path.clone()
             };
             let key = path.replace('\\', "/");
-            #[cfg(windows)]
             let key = key.to_lowercase();
             Some((
                 key,
@@ -123,6 +122,25 @@ pub(crate) fn should_auto_clear_query(
     }
     match (hidden_elapsed, configured_secs) {
         (Some(_), Some(0)) => true,
+        (Some(elapsed), Some(secs)) => elapsed >= Duration::from_secs(u64::from(secs)),
+        _ => false,
+    }
+}
+
+/// Returns `true` when a hidden search window should be destroyed to release render caches.
+///
+/// Unlike `should_auto_clear_query`, destruction does not depend on query/category state.
+/// Idle scheduling is now owned globally by `UiController`; kept for unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn should_destroy_search_window_on_idle(
+    hidden_elapsed: Option<Duration>,
+    configured_secs: Option<u32>,
+    smoke_mode: bool,
+) -> bool {
+    if smoke_mode {
+        return false;
+    }
+    match (hidden_elapsed, configured_secs) {
         (Some(elapsed), Some(secs)) => elapsed >= Duration::from_secs(u64::from(secs)),
         _ => false,
     }
@@ -383,7 +401,6 @@ pub struct SearchView {
     scan_poll_scheduled: bool,
     window_handle: AnyWindowHandle,
     hidden_at: Option<Instant>,
-    auto_clear_gen: u64,
     suppress_input_change_search: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -567,11 +584,12 @@ impl SearchView {
             scan_poll_scheduled: false,
             window_handle: window.window_handle(),
             hidden_at: None,
-            auto_clear_gen: 0,
             suppress_input_change_search: false,
             _subscriptions: vec![input_sub, rename_sub, activation_sub],
         };
         cx.on_release(|this, cx| {
+            this.controller
+                .clear_search_window_handle(this.window_handle);
             this.invalidate_preview(cx);
             for source in this.app_icon_cache.values().flatten() {
                 release_image(source, cx);
@@ -596,7 +614,6 @@ impl SearchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.auto_clear_gen = self.auto_clear_gen.wrapping_add(1);
         let hidden_elapsed = self.hidden_at.take().map(|t| t.elapsed());
         let configured_secs = self
             .controller
@@ -614,6 +631,7 @@ impl SearchView {
         }
         let t0 = Instant::now();
         self.visible = true;
+        self.controller.set_search_window_visible(true);
         self.shown_at = t0;
         self.anim = None;
         self.anim_gen = self.anim_gen.wrapping_add(1);
@@ -679,6 +697,7 @@ impl SearchView {
 
     pub fn hide(&mut self, reason: &str, cx: &mut Context<Self>) {
         self.visible = false;
+        self.controller.set_search_window_visible(false);
         self.hidden_at = Some(Instant::now());
         self.browse = FullSearchSession::default();
         self.controller.services().index_engine.next_query_gen();
@@ -737,58 +756,25 @@ impl SearchView {
     }
 
     pub fn reschedule_hidden_auto_clear(&mut self, cx: &mut Context<Self>) {
-        self.auto_clear_gen = self.auto_clear_gen.wrapping_add(1);
-        if self.visible || self.hidden_at.is_none() {
-            return;
+        self.controller.reschedule_idle_memory_release(cx);
+    }
+
+    /// Destroys this hidden search window so background memory (GPU/swap caches) can be reclaimed.
+    pub(crate) fn destroy_for_idle_release(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.visible {
+            return false;
         }
-        let hidden_at = self.hidden_at.unwrap();
-        let configured = self
-            .controller
-            .services()
-            .settings
-            .read()
-            .search_auto_clear_secs;
-        if let Some(secs) = configured
-            && self.has_clearable_search_state()
-        {
-            let remaining =
-                Duration::from_secs(u64::from(secs)).saturating_sub(hidden_at.elapsed());
-            let my_gen = self.auto_clear_gen;
-            let win_handle = self.window_handle;
-            let weak = cx.entity().downgrade();
-            cx.spawn(async move |_, cx| {
-                if !remaining.is_zero() {
-                    cx.background_executor().timer(remaining).await;
-                }
-                let should_clear = weak
-                    .read_with(cx, |this, _| {
-                        !this.visible
-                            && this.auto_clear_gen == my_gen
-                            && should_auto_clear_query(
-                                this.hidden_at.map(|t| t.elapsed()),
-                                this.controller
-                                    .services()
-                                    .settings
-                                    .read()
-                                    .search_auto_clear_secs,
-                                this.has_clearable_search_state(),
-                            )
-                    })
-                    .unwrap_or(false);
-                if !should_clear {
-                    return;
-                }
-                let _ = win_handle.update(cx, |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if !this.visible && this.auto_clear_gen == my_gen {
-                            this.clear_search_state(window, cx);
-                            cx.notify();
-                        }
-                    });
-                });
-            })
-            .detach();
-        }
+        self.trim_app_icon_cache(0, cx);
+        self.invalidate_preview(cx);
+        self.controller
+            .clear_search_window_handle(window.window_handle());
+        self.controller.set_search_window_visible(false);
+        window.remove_window();
+        true
     }
 
     fn invalidate_preview(&mut self, cx: &mut App) {
@@ -3336,7 +3322,10 @@ mod tests {
 
 #[cfg(test)]
 mod phase_m3_search_window_tests {
-    use super::{APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query};
+    use super::{
+        APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query,
+        should_destroy_search_window_on_idle,
+    };
     use std::time::Duration;
 
     #[test]
@@ -3367,6 +3356,52 @@ mod phase_m3_search_window_tests {
         // If the query state was already cleared (not clearable), auto-clear must not fire again.
         assert!(!should_auto_clear_query(
             Some(Duration::from_secs(60)),
+            Some(30),
+            false
+        ));
+    }
+
+    #[test]
+    fn destroy_search_window_on_idle_boundaries() {
+        // Smoke mode never destroys the window even when timeout has elapsed (or is zero).
+        assert!(!should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(600)),
+            Some(0),
+            true
+        ));
+        assert!(!should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(60)),
+            Some(30),
+            true
+        ));
+
+        // None settings or None elapsed never destroy.
+        assert!(!should_destroy_search_window_on_idle(None, Some(0), false));
+        assert!(!should_destroy_search_window_on_idle(None, Some(30), false));
+        assert!(!should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(10_000)),
+            None,
+            false
+        ));
+
+        // Zero timeout destroys immediately once hidden; other timeouts compare inclusive boundary.
+        assert!(should_destroy_search_window_on_idle(
+            Some(Duration::ZERO),
+            Some(0),
+            false
+        ));
+        assert!(!should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(30) - Duration::from_millis(1)),
+            Some(30),
+            false
+        ));
+        assert!(should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(30)),
+            Some(30),
+            false
+        ));
+        assert!(should_destroy_search_window_on_idle(
+            Some(Duration::from_secs(31)),
             Some(30),
             false
         ));

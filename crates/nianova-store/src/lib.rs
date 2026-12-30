@@ -496,6 +496,21 @@ mod tests {
             Err(NianovaError::PermissionDenied(_))
         ));
 
+        // Repeated clear cycles across rebuildable buckets must stay stable (no Error 145).
+        for round in 0..8u32 {
+            for bucket in [
+                StorageBucket::Cache,
+                StorageBucket::Temp,
+                StorageBucket::Logs,
+            ] {
+                let blobs = storage.blobs(bucket, "repeated").unwrap();
+                let key = format!("blob-{round}.bin");
+                blobs.put(&key, b"payload").unwrap();
+                assert!(storage.clear_bucket(bucket).is_ok());
+                assert_eq!(storage.clear_bucket(bucket).unwrap(), 0);
+            }
+        }
+
         // Shared KV handle across calls preserves concurrent updates
         let kv1 = storage.kv("app").unwrap();
         let kv2 = storage.kv("app").unwrap();

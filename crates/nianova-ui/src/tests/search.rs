@@ -245,66 +245,26 @@ fn should_extract_shell_icon_matches_apps_and_executables_only() {
         is_system: false,
     };
 
-    assert!(should_extract_shell_icon(&make(
-        "",
-        FileCategory::App,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "exe",
-        FileCategory::Other,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        ".LNK",
-        FileCategory::Other,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "url",
-        FileCategory::Other,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "msi",
-        FileCategory::Archive,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "cpl",
-        FileCategory::Other,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "msc",
-        FileCategory::Other,
-        false
-    )));
-    assert!(should_extract_shell_icon(&make(
-        "appref-ms",
-        FileCategory::Other,
-        false
-    )));
-    assert!(!should_extract_shell_icon(&make(
-        "exe",
-        FileCategory::App,
-        true
-    )));
-    assert!(!should_extract_shell_icon(&make(
-        "rs",
-        FileCategory::Code,
-        false
-    )));
-    assert!(!should_extract_shell_icon(&make(
-        "pdf",
-        FileCategory::Document,
-        false
-    )));
-    assert!(!should_extract_shell_icon(&make(
-        "png",
-        FileCategory::Image,
-        false
-    )));
+    for (ext, category, is_dir, expected) in [
+        ("", FileCategory::App, false, true),
+        ("exe", FileCategory::Other, false, true),
+        (".LNK", FileCategory::Other, false, true),
+        ("url", FileCategory::Other, false, true),
+        ("msi", FileCategory::Archive, false, true),
+        ("cpl", FileCategory::Other, false, true),
+        ("msc", FileCategory::Other, false, true),
+        ("appref-ms", FileCategory::Other, false, true),
+        ("exe", FileCategory::App, true, false),
+        ("rs", FileCategory::Code, false, false),
+        ("pdf", FileCategory::Document, false, false),
+        ("png", FileCategory::Image, false, false),
+    ] {
+        assert_eq!(
+            should_extract_shell_icon(&make(ext, category, is_dir)),
+            expected,
+            "ext={ext} category={category:?} is_dir={is_dir}"
+        );
+    }
 }
 
 #[test]
@@ -374,7 +334,6 @@ fn shell_app_aumid_from_item_matches_only_shell_launcher_rows() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn app_discovery_directory_exclusion_applies_to_builtin_and_manual_roots() {
     use nianova_index::{ExclusionConfig, ExclusionRule, ExclusionRuleKind, FallbackIndexEngine};

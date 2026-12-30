@@ -5,18 +5,6 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::usn_store::UsnVolumeIndex;
-use nianova_platform::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnVolumeEntry};
-
-fn usn_entry(frn: u64, parent_frn: u64, name: &str, is_dir: bool, hidden: bool) -> UsnVolumeEntry {
-    UsnVolumeEntry {
-        frn,
-        parent_frn,
-        name: name.to_owned(),
-        is_dir,
-        is_hidden: hidden,
-        is_system: false,
-    }
-}
 
 #[test]
 fn m2_1_path_separator_queries_and_generation_cancellation() {
@@ -24,75 +12,45 @@ fn m2_1_path_separator_queries_and_generation_cancellation() {
     let work = store.insert_dir(NO_PARENT, "work", false, false);
     let docs = store.insert_dir(work, "docs", false, false);
     let other = store.insert_dir(work, "other", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         docs,
-        "report_final.md",
-        "md",
-        FileCategory::Document,
-        0,
-        0,
-        false,
-        false,
+        &[("report_final.md", "md", FileCategory::Document, 0, 0)],
     );
-    store.insert_file(
+    insert_files(
+        &mut store,
         other,
-        "sample.md",
-        "md",
-        FileCategory::Document,
-        0,
-        0,
-        false,
-        false,
+        &[("sample.md", "md", FileCategory::Document, 0, 0)],
     );
-    store.insert_file(
+    insert_files(
+        &mut store,
         work,
-        "docs_overview.md",
-        "md",
-        FileCategory::Document,
-        0,
-        0,
-        false,
-        false,
+        &[("docs_overview.md", "md", FileCategory::Document, 0, 0)],
     );
 
     let engine = SearchEngine::new();
-    for q in [
-        "work/docs/report",
-        r"work\docs\report",
-        "work//docs//report",
+    for (queries, label) in [
+        (
+            [
+                "work/docs/report",
+                r"work\docs\report",
+                "work//docs//report",
+            ]
+            .as_slice(),
+            "query",
+        ),
+        (
+            ["work/docs", r"work\docs\", "WORK//DOCS//"].as_slice(),
+            "dir query",
+        ),
     ] {
-        let res = engine.search(
-            &store,
-            q,
-            FileCategory::All,
-            20,
-            &HashMap::new(),
-            &AtomicU64::new(7),
-            7,
-        );
-        let (hits, _) = res.unwrap_or_else(|| panic!("query {q} returned None"));
-        assert!(
-            hits.iter().any(|h| h.title == "report_final.md"),
-            "query {q} did not match report_final.md: {hits:?}"
-        );
-    }
-    // Directory-path style query via mixed separators.
-    for q in ["work/docs", "work\\docs\\", "WORK//DOCS//"] {
-        let (hits, _) = engine
-            .search(
-                &store,
-                q,
-                FileCategory::All,
-                20,
-                &HashMap::new(),
-                &AtomicU64::new(1),
-                1,
-            )
-            .unwrap();
-        assert!(
-            hits.iter().any(|h| h.title == "report_final.md"),
-            "dir query {q} failed: {hits:?}"
-        );
+        for q in queries {
+            let titles = search_titles(&engine, &store, q, FileCategory::All, 20);
+            assert!(
+                titles.iter().any(|t| t == "report_final.md"),
+                "{label} {q} missed report_final.md: {titles:?}"
+            );
+        }
     }
 
     // Pre-cancelled generation must return None immediately.
@@ -146,12 +104,10 @@ fn m2_3_nested_root_leaf_ops_under_excluded_ancestor_all_work() {
     let roots = [PathBuf::from(r"D:\node_modules\tool")];
     let mut store = IndexStore::new();
     let mut usn = UsnVolumeIndex::from_snapshot(
-        UsnSnapshot::from_entries(
-            r"D:\".into(),
-            UsnJournalCursor {
-                journal_id: 1,
-                next_usn: 10,
-            },
+        usn_snapshot(
+            r"D:\",
+            1,
+            10,
             vec![
                 usn_entry(10, 5, "node_modules", true, false),
                 usn_entry(11, 10, "tool", true, false),
@@ -187,14 +143,7 @@ fn m2_3_nested_root_leaf_ops_under_excluded_ancestor_all_work() {
     );
 
     assert!(usn.apply_events(
-        &[UsnRecordEvent::Rename {
-            frn: 20,
-            parent_frn: 12,
-            name: "renamed.rs".to_owned(),
-            is_dir: false,
-            is_hidden: false,
-            is_system: false,
-        }],
+        &[usn_rename(20, 12, "renamed.rs", false)],
         &matcher,
         &mut store,
     ));
@@ -365,14 +314,7 @@ fn phase_m2_release_1m_memory_and_latency_benchmark() {
     drop(dir_store);
 
     // 2. USN-mode IndexStore + UsnVolumeIndex combined steady state.
-    let snap = UsnSnapshot::from_entries(
-        r"D:\".into(),
-        UsnJournalCursor {
-            journal_id: 1,
-            next_usn: 5_000_000,
-        },
-        entries,
-    );
+    let snap = usn_snapshot(r"D:\", 1, 5_000_000, entries);
     drop(matcher);
     let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
     let roots = vec![PathBuf::from(r"D:\")];

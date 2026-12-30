@@ -651,13 +651,15 @@ impl UsnVolumeIndex {
                             matcher,
                             &mut path_buf,
                         ) {
+                            let effective_created = created_ts
+                                .or_else(|| old_idx.and_then(|i| store.created_ts(i as usize)));
                             let new_idx = insert_leaf_file(
                                 store,
                                 pid,
                                 &entry.name,
                                 entry.is_hidden,
                                 entry.is_system,
-                                created_ts,
+                                effective_created,
                             );
                             if let Some(oi) = old_idx
                                 && oi as usize != new_idx
@@ -705,7 +707,7 @@ impl UsnVolumeIndex {
                     }
 
                     if let Some(resolved) = self.resolve_allowed_entry(entry.frn, matcher) {
-                        store.upsert_entry_with_created(&resolved, created_ts);
+                        upsert_dir_entry(store, &resolved, created_ts);
                         changed = true;
                     } else if let Some(ref p) = new_path {
                         changed |= remove_path_if_present(store, Path::new(p));
@@ -1396,6 +1398,13 @@ impl UsnVolumeIndex {
             return false;
         };
 
+        if !store.has_file_lookup() {
+            // Compact stores append folder/leaf slots in O(1) without `revive_file_index`.
+            // Clear any still-alive subtree entries first so reindexing cannot duplicate
+            // live `Folder` slots or lose `file_frn_to_store` targets mid-rebuild.
+            remove_path_if_present(store, Path::new(&root_entry.path));
+        }
+
         store.upsert_entry_with_created(&root_entry, self.created_ts(root_frn));
         if !was_visible {
             self.needs_refresh = true;
@@ -1752,6 +1761,43 @@ fn insert_leaf_file(
     store.upsert_file_returning_index(
         parent_id, name, ext, category, 0, 0, is_hidden, is_system, created_ts,
     )
+}
+
+/// Inserts or updates a single directory `Folder` entry without touching its children.
+/// On stores with `FileLookup` this delegates directly to `upsert_entry_with_created`.
+/// On compact stores (where `upsert_file_returning_index` appends O(1) without reviving),
+/// an already-live `Folder` slot at the same `(parent, name)` is updated in place so
+/// repeated directory `Create` events never produce duplicate live entries.
+fn upsert_dir_entry(store: &mut IndexStore, entry: &FileEntry, created_ts: Option<u64>) {
+    if store.has_file_lookup() {
+        store.upsert_entry_with_created(entry, created_ts);
+        return;
+    }
+    let parent_id = if entry.parent_dir.is_empty() {
+        NO_PARENT
+    } else {
+        match store.dir_id_by_path(&normalize_dir_key(&entry.parent_dir)) {
+            Some(id) => id,
+            None => {
+                store.upsert_entry_with_created(entry, created_ts);
+                return;
+            }
+        }
+    };
+    if let Some(idx) = store.find_file_index(parent_id, &entry.name, true) {
+        store.update_file_node(
+            idx,
+            "",
+            FileCategory::Folder,
+            0,
+            0,
+            entry.is_hidden,
+            entry.is_system,
+        );
+        store.set_created_ts(idx, created_ts);
+    } else {
+        store.upsert_entry_with_created(entry, created_ts);
+    }
 }
 
 fn remove_path_if_present(store: &mut IndexStore, path: &Path) -> bool {

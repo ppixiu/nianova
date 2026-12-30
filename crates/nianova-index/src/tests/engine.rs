@@ -28,9 +28,7 @@ fn sync_scan_prunes_node_modules() {
 
     let base_cfg = ExclusionConfig {
         rules: preset_rule_packs(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
+        ..cfg_default()
     };
     let matcher = ExclusionMatcher::compile(&base_cfg).unwrap();
     let mut store = IndexStore::new();
@@ -135,12 +133,7 @@ fn overlapping_roots_yield_no_duplicate_counts() {
     fs::write(root.join("top.txt"), b"top").unwrap();
     fs::write(sub.join("nested.txt"), b"nested").unwrap();
 
-    let cfg = ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
+    let cfg = cfg_default();
     let matcher = ExclusionMatcher::compile(&cfg).unwrap();
 
     let mut store1 = IndexStore::new();
@@ -165,12 +158,7 @@ fn status_callback_fires_on_pause_apps_and_full_scan_completion() {
     let root = tmp.path();
     fs::write(root.join("hello.txt"), b"hello").unwrap();
 
-    let cfg = ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
+    let cfg = cfg_default();
     let engine = Arc::new(FallbackIndexEngine::new(cfg.clone()).unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_cb = Arc::clone(&hits);
@@ -239,12 +227,7 @@ fn hybrid_engine_without_pipe_runs_fallback_mode_cleanly() {
     fs::write(root.join("notes.txt"), b"hello").unwrap();
     fs::write(root.join("scratch.log"), b"log").unwrap();
 
-    let cfg = ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
+    let cfg = cfg_default();
     let engine = HybridIndexEngine::new(cfg.clone(), None).unwrap();
     assert_eq!(engine.stats().mode, IndexMode::FallbackDirIndex);
     assert!(engine.service_version().is_none());
@@ -369,12 +352,7 @@ fn fallback_pause_and_resume_scans_deferred_roots_and_changes() {
 
     // (c) Relaxing an excluded directory rule while paused rescans on resume.
     engine.set_paused(true);
-    let relaxed_cfg = ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
+    let relaxed_cfg = cfg_default();
     engine.apply_exclusion_config(relaxed_cfg).unwrap();
     let g3 = engine.next_query_gen();
     assert!(
@@ -407,12 +385,7 @@ fn hybrid_disconnect_while_paused_then_resume_triggers_fallback_scan() {
     let root = tmp.path();
     fs::write(root.join("after_resume.txt"), b"ok").unwrap();
 
-    let cfg = ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
+    let cfg = cfg_default();
     let engine = HybridIndexEngine::new(cfg, None).unwrap();
     engine.simulate_connected_paused_for_test(vec![root.to_path_buf()]);
 

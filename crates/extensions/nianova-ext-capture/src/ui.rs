@@ -14,9 +14,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, DisplayId,
-    ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point,
-    SharedString, Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, open_window, point, px, size,
+    ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    open_window, point, px, size,
 };
 use nianova_ext_sdk::{
     ClipboardPayload, HostFileExporter, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO,
@@ -28,8 +28,8 @@ use nianova_ui_sdk::design::{
     separator, setting_row, status_badge, tonal_button,
 };
 use nianova_ui_sdk::{
-    ExtensionUiContext, HostWindowActions, SettingsPanelFactory, WindowCornerPreference,
-    WindowSlotContext, WindowSlotFactory, prompt_save_png,
+    ExtensionUiContext, SettingsPanelFactory, WindowCornerPreference, WindowSlotContext,
+    WindowSlotFactory, prompt_save_png,
 };
 use parking_lot::Mutex;
 
@@ -38,10 +38,7 @@ use crate::ocr_window::{
     open_ocr_window,
 };
 use crate::overlay::{OverlaySession, OverlayView, display_images};
-use crate::pin::{
-    PinAnchor, PinMenuTarget, PinMenuView, PreparedPin, fallback_pin_menu_bounds, open_pin,
-    pin_menu_size_dp,
-};
+use crate::pin::{PinAnchor, PreparedPin, open_pin};
 use crate::{
     CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureRuntime, CaptureService,
     EXT_CAPTURE_ID, Editor, SETTING_HIDE_OWN_WINDOWS_KEY, SETTING_OCR_AUTO_COPY_KEY,
@@ -55,7 +52,6 @@ pub struct CaptureWindows {
     state: Mutex<WindowState>,
     pins: Mutex<PinState<AnyWindowHandle>>,
     ocr_windows: Mutex<PinState<AnyWindowHandle>>,
-    pin_menu: Mutex<PinMenuState>,
 }
 
 #[derive(Default)]
@@ -140,54 +136,6 @@ impl<T> PinState<T> {
     }
 }
 
-/// Single active pin context menu window with monotonic generation guards so a
-/// late async `open_window` completion or stale release cannot clobber a newer menu.
-struct PinMenuState<T = AnyWindowHandle> {
-    generation: u64,
-    pin_id: u64,
-    handle: Option<T>,
-}
-
-impl<T> Default for PinMenuState<T> {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            pin_id: 0,
-            handle: None,
-        }
-    }
-}
-
-impl<T: PartialEq> PinMenuState<T> {
-    fn begin_open(&mut self, pin_id: u64) -> (u64, Option<T>) {
-        self.generation = self.generation.wrapping_add(1);
-        self.pin_id = pin_id;
-        let previous = self.handle.take();
-        (self.generation, previous)
-    }
-
-    /// Stores the opened handle only if its generation still matches; otherwise
-    /// returns `handle` so the caller immediately closes the stale window.
-    fn complete_open(&mut self, generation: u64, pin_id: u64, handle: T) -> Option<T> {
-        if self.generation != generation || self.pin_id != pin_id {
-            return Some(handle);
-        }
-        self.handle = Some(handle);
-        None
-    }
-
-    fn begin_close(&mut self) -> Option<T> {
-        self.generation = self.generation.wrapping_add(1);
-        self.handle.take()
-    }
-
-    fn clear_released(&mut self, generation: u64, handle: T) {
-        if self.generation == generation && self.handle.as_ref() == Some(&handle) {
-            self.handle = None;
-        }
-    }
-}
-
 #[derive(Default)]
 struct RequestLifetime {
     next: u64,
@@ -263,7 +211,6 @@ impl CaptureWindows {
             state: Mutex::new(WindowState::default()),
             pins: Mutex::new(PinState::default()),
             ocr_windows: Mutex::new(PinState::default()),
-            pin_menu: Mutex::new(PinMenuState::default()),
         })
     }
 
@@ -564,7 +511,6 @@ impl CaptureWindows {
     }
 
     fn close_pins(&self, cx: &mut App) {
-        self.close_pin_menu(cx);
         let handles: Vec<_> = self.pins.lock().close_all().collect();
         cx.defer(move |cx| {
             for handle in handles {
@@ -572,132 +518,6 @@ impl CaptureWindows {
             }
         });
         self.release_fonts_if_idle();
-    }
-
-    pub(crate) fn close_pin_menu(&self, cx: &mut App) {
-        let handle = self.pin_menu.lock().begin_close();
-        if let Some(handle) = handle {
-            close_window_handle(handle, cx);
-        }
-    }
-
-    pub(crate) fn close_pin_menu_for(&self, pin_id: u64, cx: &mut App) {
-        if self.pin_menu.lock().pin_id != pin_id {
-            return;
-        }
-        self.close_pin_menu(cx);
-    }
-
-    pub(crate) fn clear_pin_menu_handle(&self, generation: u64, handle: AnyWindowHandle) {
-        self.pin_menu.lock().clear_released(generation, handle);
-    }
-
-    pub(crate) fn open_pin_menu(
-        self: &Arc<Self>,
-        pin_id: u64,
-        target: PinMenuTarget,
-        window_actions: Arc<dyn HostWindowActions>,
-        position: Point<Pixels>,
-        pin_window: &mut Window,
-        cx: &mut App,
-    ) {
-        let (generation, previous) = self.pin_menu.lock().begin_open(pin_id);
-        if let Some(previous) = previous {
-            close_window_handle(previous, cx);
-        }
-
-        let rem = f32::from(cx.theme().font_size).clamp(10.0, 32.0);
-        let (width_dp, height_dp) = pin_menu_size_dp(rem);
-        let (bounds, display_id, physical_bounds) = if let Some(placement) =
-            window_actions.cursor_popup_placement(width_dp, height_dp, cx)
-        {
-            (
-                placement.logical_bounds,
-                placement.display_id,
-                Some(placement.physical_bounds),
-            )
-        } else {
-            let display = pin_window.display(cx).or_else(|| cx.primary_display());
-            let display_id = display.as_ref().map(|display| display.id());
-            let work_area = display.map_or_else(
-                || Bounds::new(point(px(0.0), px(0.0)), size(px(1920.0), px(1080.0))),
-                |display| display.visible_bounds(),
-            );
-            (
-                fallback_pin_menu_bounds(
-                    pin_window.bounds(),
-                    position,
-                    width_dp,
-                    height_dp,
-                    work_area,
-                ),
-                display_id,
-                None,
-            )
-        };
-
-        let menu_owner = Arc::clone(self);
-        let actions_for_window = Arc::clone(&window_actions);
-        let opened = open_window(
-            WindowOptions {
-                kind: WindowKind::PopUp,
-                titlebar: None,
-                show: true,
-                focus: true,
-                display_id,
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Opaque,
-                ..Default::default()
-            },
-            cx,
-            move |menu_window, cx| {
-                if let Some(physical_bounds) = physical_bounds {
-                    actions_for_window.place_and_focus_window(
-                        menu_window,
-                        physical_bounds,
-                        true,
-                        cx,
-                    );
-                } else {
-                    actions_for_window.force_foreground_window(menu_window, cx);
-                }
-                let rounded_corners = actions_for_window.apply_window_corner_preference(
-                    menu_window,
-                    WindowCornerPreference::Round,
-                    cx,
-                );
-                cx.new(|cx| {
-                    PinMenuView::new(
-                        target,
-                        width_dp,
-                        rounded_corners,
-                        generation,
-                        menu_owner,
-                        menu_window,
-                        cx,
-                    )
-                })
-            },
-        );
-        let owner = Arc::clone(self);
-        cx.spawn(async move |cx| {
-            if let Ok((handle, _)) = opened.await {
-                cx.update(|cx| {
-                    let stale = owner
-                        .pin_menu
-                        .lock()
-                        .complete_open(generation, pin_id, handle)
-                        .is_some();
-                    if stale {
-                        close_window_handle(handle, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn forget_pin(&self, id: u64) {
@@ -709,7 +529,6 @@ impl CaptureWindows {
     }
 
     pub(crate) fn close_ocr_windows(&self, cx: &mut App) {
-        self.close_pin_menu(cx);
         let handles: Vec<_> = self.ocr_windows.lock().close_all().collect();
         cx.defer(move |cx| {
             for handle in handles {
@@ -1824,17 +1643,6 @@ pub(crate) fn point_in_desktop(monitor: ScreenMonitor, x: f32, y: f32) -> Screen
     }
 }
 
-fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
-    if handle
-        .update(cx, |_, window, _| window.remove_window())
-        .is_err()
-    {
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        });
-    }
-}
-
 fn window_options(monitor: ScreenMonitor, display: DisplayId) -> WindowOptions {
     let scale = dpi_scale(monitor);
     let bounds = monitor.bounds;
@@ -1865,47 +1673,8 @@ mod tests {
         NianovaError, ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
     };
 
-    use super::{ExportResult, PinMenuState, RequestLifetime, dpi_scale, point_in_desktop};
+    use super::{ExportResult, RequestLifetime, dpi_scale, point_in_desktop};
     use crate::overlay::OverlayEdit;
-
-    #[test]
-    fn pin_menu_state_guards_generation_and_stale_handle_cleanup() {
-        let mut menu = PinMenuState::<u32>::default();
-        let (gen1, prev) = menu.begin_open(10);
-        assert_eq!(prev, None);
-        assert_eq!(menu.complete_open(gen1, 10, 101), None);
-        assert_eq!(menu.handle, Some(101));
-
-        // Opening for another pin closes the previous handle and invalidates gen1.
-        let (gen2, prev) = menu.begin_open(20);
-        assert_eq!(prev, Some(101));
-        assert!(gen2 > gen1);
-        // Late completion from gen1 must be handed back for immediate removal,
-        // without overwriting the pending gen2 slot.
-        assert_eq!(menu.complete_open(gen1, 10, 199), Some(199));
-        assert_eq!(menu.handle, None);
-        // Wrong pin for current generation is also rejected.
-        assert_eq!(menu.complete_open(gen2, 10, 198), Some(198));
-        assert_eq!(menu.complete_open(gen2, 20, 202), None);
-        assert_eq!(menu.handle, Some(202));
-
-        // A stale release event from an old menu must not clear the live handle.
-        menu.clear_released(gen1, 101);
-        assert_eq!(menu.handle, Some(202));
-        // Nor should a stale release carrying a matching handle after re-open.
-        let (gen3, prev) = menu.begin_open(20);
-        assert_eq!(prev, Some(202));
-        assert_eq!(menu.complete_open(gen3, 20, 101), None);
-        menu.clear_released(gen1, 101);
-        assert_eq!(menu.handle, Some(101));
-
-        // Explicit close invalidates in-flight opens and releases the handle once.
-        assert_eq!(menu.begin_close(), Some(101));
-        assert_eq!(menu.handle, None);
-        assert!(menu.begin_close().is_none());
-        assert!(menu.complete_open(gen3, 20, 303).is_some());
-        assert_eq!(menu.handle, None);
-    }
 
     fn desktop() -> ScreenSnapshot {
         let bounds = ScreenRect {

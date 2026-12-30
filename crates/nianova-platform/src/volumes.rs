@@ -33,10 +33,7 @@ pub struct PlatformVolumes;
 
 impl VolumeBackend for PlatformVolumes {
     fn volumes(&self) -> io::Result<Vec<VolumeDescriptor>> {
-        #[cfg(windows)]
-        return crate::windows::volumes::volumes();
-        #[cfg(not(windows))]
-        Ok(Vec::new())
+        crate::windows::volumes::volumes()
     }
 }
 
@@ -69,7 +66,6 @@ pub fn bind_root(path: &Path, volumes: &[VolumeDescriptor]) -> Option<(VolumeIde
 }
 
 pub fn normal_drive_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
     if let Some(Component::Prefix(prefix)) = path.components().next()
         && matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
         && let Some(local) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
@@ -80,14 +76,9 @@ pub fn normal_drive_path(path: &Path) -> PathBuf {
 }
 
 fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
-    #[cfg(windows)]
-    return a.as_os_str().to_string_lossy().to_lowercase()
-        == b.as_os_str().to_string_lossy().to_lowercase();
-    #[cfg(not(windows))]
-    return a == b;
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn supports_usn(fs_name: &str, journal_supported: bool) -> bool {
     fs_name.eq_ignore_ascii_case("NTFS") && journal_supported
 }
@@ -142,7 +133,6 @@ mod tests {
         assert!(!supports_usn("exFAT", true));
     }
 
-    #[cfg(windows)]
     #[test]
     fn volume_probe_fixed_usb_is_removable() {
         assert!(crate::windows::volumes::is_removable(3, 7));

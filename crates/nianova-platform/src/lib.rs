@@ -1,4 +1,7 @@
-//! Cross-platform trait abstractions and OS-specific implementations.
+//! Cross-platform trait abstractions and Windows platform implementations.
+
+#[cfg(not(target_os = "windows"))]
+compile_error!("nianova-platform targets Windows only");
 
 pub mod autolaunch;
 pub mod capture;
@@ -12,18 +15,11 @@ pub mod types;
 pub mod usn;
 pub mod volumes;
 
-#[cfg(target_os = "windows")]
 pub mod windows;
-
-#[cfg(target_os = "macos")]
-pub mod macos;
-
-#[cfg(target_os = "linux")]
-pub mod linux;
 
 pub use autolaunch::AutoLaunchBackend;
 pub use capture::{PlatformScreenCapture, ScreenCaptureBackend, desktop_monitor_layout};
-pub use hotkey::{GlobalHotkeyBackend, hotkey_spec_to_native};
+pub use hotkey::{GlobalHotkeyBackend, NativeHotkey, hotkey_spec_to_native};
 pub use ipc::{
     PlatformIpcListener, PlatformIpcStream, build_pipe_sddl, current_user_sid_string,
     validate_pipe_name, validate_sid_string,
@@ -47,43 +43,28 @@ pub use types::{
 pub use usn::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnSnapshotRecord,
-    UsnUnavailableReason, UsnVolumeEntry, parse_usn_record_v2_buffer, read_ntfs_usn_changes,
-    snapshot_ntfs_volume, usn_record_to_event,
+    UsnUnavailableReason, UsnVolumeEntry, UsnVolumeReader, UsnWaitOutcome, UsnWakeEvent,
+    parse_usn_record_v2_buffer, read_ntfs_usn_changes, snapshot_ntfs_volume, usn_record_to_event,
 };
 pub use volumes::{PlatformVolumes, VolumeBackend, VolumeDescriptor, VolumeIdentity, bind_root};
 
-#[cfg(target_os = "windows")]
 pub use windows::{
-    WindowsAppDirs as PlatformAppDirs, WindowsClipboard as PlatformClipboard,
+    WinDirEntry, WindowsAppDirs as PlatformAppDirs, WindowsClipboard as PlatformClipboard,
     WindowsFileOps as PlatformFileOps, WindowsThumbnailProvider as PlatformThumbnails,
     WindowsWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
-    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
-    try_acquire_single_instance, wait_for_pid_exit,
-};
-
-#[cfg(target_os = "macos")]
-pub use macos::{
-    MacosAppDirs as PlatformAppDirs, MacosClipboard as PlatformClipboard,
-    MacosFileOps as PlatformFileOps, MacosThumbnailProvider as PlatformThumbnails,
-    MacosWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
-    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
-    try_acquire_single_instance, wait_for_pid_exit,
-};
-
-#[cfg(target_os = "linux")]
-pub use linux::{
-    LinuxAppDirs as PlatformAppDirs, LinuxClipboard as PlatformClipboard,
-    LinuxFileOps as PlatformFileOps, LinuxThumbnailProvider as PlatformThumbnails,
-    LinuxWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
-    requires_elevation_for_dir, spawn_detached, spawn_elevated_detached,
-    try_acquire_single_instance, wait_for_pid_exit,
+    read_dir_entries, requires_elevation_for_dir, reset_working_set_trim_throttle, spawn_detached,
+    spawn_elevated_detached, trim_current_process_working_set,
+    trim_current_process_working_set_with_cooldown, try_acquire_single_instance, wait_for_pid_exit,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use global_hotkey::hotkey::{Code, Modifiers};
     use nianova_ext_sdk::{HotkeySpec, NianovaError};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_DOWN, VK_LEFT, VK_OEM_PLUS, VK_RETURN,
+        VK_RIGHT, VK_SPACE, VK_UP,
+    };
 
     #[test]
     fn phys_rect_lerp_and_scaling() {
@@ -259,84 +240,105 @@ mod tests {
 
     #[test]
     fn hotkey_spec_conversion_cases() {
-        let alt_space = hotkey_spec_to_native(&HotkeySpec::parse("Alt+Space").unwrap()).unwrap();
-        assert_eq!(alt_space.mods, Modifiers::ALT);
-        assert_eq!(alt_space.key, Code::Space);
-
-        let ctrl_shift_p =
-            hotkey_spec_to_native(&HotkeySpec::parse("Ctrl+Shift+P").unwrap()).unwrap();
-        assert_eq!(ctrl_shift_p.mods, Modifiers::CONTROL | Modifiers::SHIFT);
-        assert_eq!(ctrl_shift_p.key, Code::KeyP);
-
-        let alt_v = hotkey_spec_to_native(&HotkeySpec::parse("Alt+V").unwrap()).unwrap();
-        assert_eq!(alt_v.mods, Modifiers::ALT);
-        assert_eq!(alt_v.key, Code::KeyV);
-
-        let return_key = hotkey_spec_to_native(&HotkeySpec::parse("Meta+Return").unwrap()).unwrap();
-        assert_eq!(return_key.mods, Modifiers::META);
-        assert_eq!(return_key.key, Code::Enter);
-
-        let plus_key = hotkey_spec_to_native(&HotkeySpec {
+        let spec_with = |key: &str| HotkeySpec {
             ctrl: false,
             alt: true,
             shift: false,
             meta: false,
-            key: "Plus".into(),
-        })
-        .unwrap();
-        assert_eq!(plus_key.mods, Modifiers::ALT);
-        assert_eq!(plus_key.key, Code::Equal);
-
-        let digit9 = hotkey_spec_to_native(&HotkeySpec::parse("Ctrl+9").unwrap()).unwrap();
-        assert_eq!(digit9.mods, Modifiers::CONTROL);
-        assert_eq!(digit9.key, Code::Digit9);
-
-        let arrow_up = hotkey_spec_to_native(&HotkeySpec::parse("Shift+ArrowUp").unwrap()).unwrap();
-        assert_eq!(arrow_up.mods, Modifiers::SHIFT);
-        assert_eq!(arrow_up.key, Code::ArrowUp);
-
-        for (raw, expected) in [
-            ("ArrowDown", Code::ArrowDown),
-            ("ArrowLeft", Code::ArrowLeft),
-            ("ArrowRight", Code::ArrowRight),
+            key: key.into(),
+        };
+        for (input, mods, vk) in [
+            ("Alt+Space", MOD_ALT, VK_SPACE),
+            ("Ctrl+Shift+P", MOD_CONTROL | MOD_SHIFT, u16::from(b'P')),
+            ("Alt+V", MOD_ALT, u16::from(b'V')),
+            ("Meta+Return", MOD_WIN, VK_RETURN),
+            ("Ctrl+9", MOD_CONTROL, u16::from(b'9')),
+            ("Alt+ArrowDown", MOD_ALT, VK_DOWN),
+            ("Alt+ArrowLeft", MOD_ALT, VK_LEFT),
+            ("Alt+ArrowRight", MOD_ALT, VK_RIGHT),
         ] {
-            let hk = hotkey_spec_to_native(&HotkeySpec {
-                ctrl: false,
-                alt: true,
-                shift: false,
-                meta: false,
-                key: raw.into(),
-            })
-            .unwrap();
-            assert_eq!(hk.key, expected);
+            let hk = hotkey_spec_to_native(&HotkeySpec::parse(input).unwrap()).unwrap();
+            assert_eq!(
+                (hk.mods, hk.vk),
+                (mods, u32::from(vk)),
+                "mapping for {input}"
+            );
         }
 
-        let bad_key = HotkeySpec {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            meta: false,
-            key: "NoSuchKeyXYZ".into(),
-        };
-        assert!(matches!(
-            hotkey_spec_to_native(&bad_key),
-            Err(NianovaError::InvalidInput(_))
-        ));
+        for key in ["Plus", "="] {
+            let hk = hotkey_spec_to_native(&spec_with(key)).unwrap();
+            assert_eq!((hk.mods, hk.vk), (MOD_ALT, u32::from(VK_OEM_PLUS)));
+        }
 
-        let plus_injected = HotkeySpec {
-            ctrl: false,
-            alt: true,
-            shift: false,
-            meta: false,
-            key: "A+B".into(),
+        for (long, short, vk) in [
+            ("Shift+ArrowUp", "Shift+Up", VK_UP),
+            ("Shift+ArrowDown", "Shift+Down", VK_DOWN),
+            ("Shift+ArrowLeft", "Shift+Left", VK_LEFT),
+            ("Shift+ArrowRight", "Shift+Right", VK_RIGHT),
+        ] {
+            let a = hotkey_spec_to_native(&HotkeySpec::parse(long).unwrap()).unwrap();
+            let b = hotkey_spec_to_native(&HotkeySpec::parse(short).unwrap()).unwrap();
+            assert_eq!(a, b, "{long} should equal {short}");
+            assert_eq!((a.mods, a.vk), (MOD_SHIFT, u32::from(vk)));
+        }
+
+        let vk_of = |s: &str| {
+            hotkey_spec_to_native(&HotkeySpec::parse(s).unwrap())
+                .unwrap()
+                .vk
         };
-        assert!(matches!(
-            hotkey_spec_to_native(&plus_injected),
-            Err(NianovaError::InvalidInput(_))
-        ));
+        assert_eq!((vk_of("F1"), vk_of("f24")), (0x70, 0x87));
+
+        for ch in ['0', '9', 'a', 'z', 'A', 'Z'] {
+            let hk = hotkey_spec_to_native(&HotkeySpec {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                meta: true,
+                key: ch.to_string(),
+            })
+            .unwrap();
+            assert_eq!(hk.mods, MOD_CONTROL | MOD_SHIFT | MOD_WIN);
+            assert_eq!(hk.vk, ch.to_ascii_uppercase() as u32);
+        }
+
+        for sample in [
+            "Alt+Space",
+            "Ctrl+Shift+P",
+            "Meta+Return",
+            "F1",
+            "F24",
+            "Plus",
+            "=",
+            "7",
+            "q",
+        ] {
+            let parsed = HotkeySpec::parse(sample).unwrap();
+            let a = hotkey_spec_to_native(&parsed).unwrap();
+            assert_eq!(a.id, hotkey_spec_to_native(&parsed).unwrap().id);
+            assert!((1..=0xBFFF).contains(&a.id), "id out of range: {}", a.id);
+            assert_eq!(a.mods & !(MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN), 0);
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "A+B",
+            "NoSuchKeyXYZ",
+            "f0",
+            "f01",
+            "f25",
+            "F-1",
+            "f1x",
+        ] {
+            let res = hotkey_spec_to_native(&spec_with(bad));
+            assert!(
+                matches!(res, Err(NianovaError::InvalidInput(_))),
+                "expected InvalidInput for {bad:?}, got {res:?}"
+            );
+        }
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_rename_validation_and_tempdir_rename() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -383,7 +385,6 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"hello");
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_rename_refuses_to_overwrite_existing_target() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -403,7 +404,6 @@ mod tests {
         assert_eq!(std::fs::read(&existing).unwrap(), b"original content");
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_move_to_trash_rejects_relative_and_drive_root() {
         let ops = PlatformFileOps;
@@ -420,7 +420,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_single_instance_mutex_scopes_by_data_root() {
         let dir_a = tempfile::TempDir::new().unwrap();
@@ -447,7 +446,6 @@ mod tests {
         assert!(guard_a2.is_some());
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_process_and_writability_helpers() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -459,7 +457,6 @@ mod tests {
         assert!(!wait_for_pid_exit(current_pid(), std::time::Duration::from_millis(10)).unwrap());
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn windows_app_dirs_and_thumbnail_provider() {
         let dirs = PlatformAppDirs;
@@ -497,7 +494,6 @@ mod tests {
         assert!(thumbs.file_icon_png(missing, 32).unwrap().is_none());
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires a Windows desktop with Notepad and Shell icon extraction"]
     fn windows_file_icon_png_extracts_notepad_icon() {

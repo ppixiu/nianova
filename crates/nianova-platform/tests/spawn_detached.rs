@@ -1,7 +1,5 @@
 //! Tests for `spawn_detached` on normal, missing, and transiently locked executables.
 
-#![cfg(target_os = "windows")]
-
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};

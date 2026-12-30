@@ -76,17 +76,12 @@ fn mascot_source() -> ImageSource {
 }
 
 fn apply_window_icon(window: &Window) {
-    #[cfg(windows)]
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
     {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(handle) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            set_window_icon_from_exe(win32.hwnd.get());
-        }
+        set_window_icon_from_exe(win32.hwnd.get());
     }
-    #[cfg(not(windows))]
-    let _ = window;
 }
 
 fn init_theme_and_design(cx: &mut App) {

@@ -1,12 +1,14 @@
 //! Windows implementations of Nianova platform traits.
 
 pub mod clipboard;
+pub mod dir_walk;
 pub mod ipc;
 pub mod ocr;
 pub mod usn;
 pub(crate) mod volumes;
 
 pub use clipboard::WindowsClipboard;
+pub use dir_walk::{WinDirEntry, read_dir_entries};
 
 use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
@@ -16,6 +18,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr;
 use std::slice;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use nianova_ext_sdk::FileCategory;
@@ -43,6 +47,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, CreateMutexW, GetCurrentProcess, GetCurrentThreadId,
+    SetProcessWorkingSetSize,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
@@ -52,7 +57,8 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows_sys::Win32::UI::Shell::{
-    ExtractIconExW, FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_ProgramData,
+    ExtractIconExW, FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOLDERID_Desktop,
+    FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_ProgramData,
     ILCreateFromPathW, ILFree, SHCreateItemFromParsingName, SHFILEINFOW, SHFILEOPSTRUCTW,
     SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SHGetKnownFolderPath,
     SHOpenFolderAndSelectItems, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
@@ -77,6 +83,47 @@ use crate::traits::{
 use crate::types::PhysRect;
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// Minimum interval between successful working-set trims to avoid high-frequency churn.
+const MIN_WORKING_SET_TRIM_INTERVAL: Duration = Duration::from_secs(5);
+
+static WORKING_SET_TRIM_LAST: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn working_set_trim_throttle() -> &'static Mutex<Option<Instant>> {
+    WORKING_SET_TRIM_LAST.get_or_init(|| Mutex::new(None))
+}
+
+/// Trims this process's working set via `SetProcessWorkingSetSize` with a 5-second cooldown.
+pub fn trim_current_process_working_set() -> bool {
+    trim_current_process_working_set_with_cooldown(MIN_WORKING_SET_TRIM_INTERVAL)
+}
+
+/// Trims this process's working set when `cooldown` has elapsed since the last successful trim.
+///
+/// Concurrent callers are serialized so only one trim can execute per cooldown window.
+pub fn trim_current_process_working_set_with_cooldown(cooldown: Duration) -> bool {
+    let mut last = working_set_trim_throttle()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if last.is_some_and(|when| when.elapsed() < cooldown) {
+        return false;
+    }
+    // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle to the current process, and
+    // `usize::MAX` (`SIZE_T` -1) for both bounds requests trimming to the minimum working set.
+    let ok = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) != 0 };
+    if ok {
+        *last = Some(Instant::now());
+    }
+    ok
+}
+
+/// Resets the shared working-set trim throttle timestamp (intended for tests).
+#[doc(hidden)]
+pub fn reset_working_set_trim_throttle() {
+    *working_set_trim_throttle()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 mod app_discovery;
 pub(crate) mod capture;
 mod capture_color;
@@ -179,7 +226,11 @@ pub struct WindowsAppDirs;
 
 impl AppDirsBackend for WindowsAppDirs {
     fn user_data_base_dir(&self) -> Option<PathBuf> {
-        dirs::data_local_dir()
+        known_folder(&FOLDERID_LocalAppData).or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
     }
 
     fn machine_data_base_dir(&self) -> Option<PathBuf> {
@@ -192,9 +243,9 @@ impl AppDirsBackend for WindowsAppDirs {
 
     fn default_index_roots(&self) -> Vec<PathBuf> {
         dedup_existing_dirs([
-            dirs::desktop_dir(),
-            dirs::document_dir(),
-            dirs::download_dir(),
+            known_folder(&FOLDERID_Desktop),
+            known_folder(&FOLDERID_Documents),
+            known_folder(&FOLDERID_Downloads),
         ])
     }
     fn default_search_locations(&self) -> crate::DefaultSearchLocations {
@@ -638,6 +689,10 @@ impl PlatformWindowShim for WindowsWindowShim {
             return None;
         }
         Some(counters.WorkingSetSize as f64 / (1024.0 * 1024.0))
+    }
+
+    fn trim_working_set() -> bool {
+        trim_current_process_working_set()
     }
 
     fn set_window_icon_from_exe(hwnd: isize) {

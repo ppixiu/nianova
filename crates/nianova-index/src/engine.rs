@@ -27,11 +27,8 @@ use crate::snapshot::{
     write_snapshot_stream,
 };
 
-#[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-#[cfg(windows)]
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 struct ScannedFile {
@@ -1649,65 +1646,57 @@ fn walk_dir<'scope>(
         return;
     }
 
-    let read_dir = match fs::read_dir(&dir_path) {
-        Ok(rd) => rd,
-        Err(err) => {
-            if let Some(failed) = failed {
-                failed.store(true, Ordering::Relaxed);
-            }
-            debug!("skipping unreadable dir {}: {err}", dir_path.display());
-            return;
-        }
-    };
-
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
 
-    for entry_res in read_dir {
+    let walk_result = nianova_platform::read_dir_entries(&dir_path, |entry| {
         if emitter.cancelled() {
-            return;
+            return false;
         }
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let child_path = entry.path();
-        let meta = match fs::symlink_metadata(&child_path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if is_symlink_or_reparse(&meta) {
-            continue;
+        if entry.is_reparse_point {
+            return true;
         }
 
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let (child_hidden, child_system) = entry_attributes(&meta, &name);
-        let child_mtime = meta.modified().map(system_time_to_unix_secs).unwrap_or(0);
+        let child_path = dir_path.join(&entry.name);
+        let (child_hidden, child_system) = (entry.is_hidden, entry.is_system);
+        let child_mtime = entry.modified_ts;
 
-        if meta.is_dir() {
+        if entry.is_dir {
             if !skip.is_empty() && skip.contains(&normalize_root_key(&child_path)) {
-                continue;
+                return true;
             }
-            if matcher.should_exclude_child_dir(&child_path, &name, child_hidden, child_system) {
-                continue;
+            if matcher.should_exclude_child_dir(
+                &child_path,
+                &entry.name,
+                child_hidden,
+                child_system,
+            ) {
+                return true;
             }
-            subdirs.push((child_path, name, child_mtime, child_hidden, child_system));
-        } else if meta.is_file() {
-            let ext = extract_extension(&name).to_owned();
-            let size_bytes = meta.len();
+            subdirs.push((
+                child_path,
+                entry.name,
+                child_mtime,
+                child_hidden,
+                child_system,
+            ));
+        } else {
+            let ext = extract_extension(&entry.name).to_owned();
+            let size_bytes = entry.size_bytes;
             if matcher.should_exclude_leaf_file(
                 &child_path,
-                &name,
+                &entry.name,
                 &ext,
                 size_bytes,
                 child_hidden,
                 child_system,
             ) {
-                continue;
+                return true;
             }
             files.push(ScannedFile {
-                created_ts: created_timestamp(&meta),
+                created_ts: (entry.created_ts > 0).then_some(entry.created_ts as u64),
                 category: FileCategory::from_extension(&ext, false),
-                name,
+                name: entry.name,
                 ext,
                 size_bytes,
                 modified_ts: child_mtime,
@@ -1715,6 +1704,18 @@ fn walk_dir<'scope>(
                 is_system: child_system,
             });
         }
+        true
+    });
+
+    if emitter.cancelled() {
+        return;
+    }
+    if let Err(err) = walk_result {
+        if let Some(failed) = failed {
+            failed.store(true, Ordering::Relaxed);
+        }
+        debug!("skipping unreadable dir {}: {err}", dir_path.display());
+        return;
     }
 
     emitter.push(ScannedDir {
@@ -1808,7 +1809,6 @@ fn created_timestamp(meta: &Metadata) -> Option<u64> {
         .filter(|ts| *ts > 0)
 }
 
-#[cfg(windows)]
 fn entry_attributes(meta: &Metadata, _name: &str) -> (bool, bool) {
     use std::os::windows::fs::MetadataExt;
     let attrs = meta.file_attributes();
@@ -1818,20 +1818,9 @@ fn entry_attributes(meta: &Metadata, _name: &str) -> (bool, bool) {
     )
 }
 
-#[cfg(not(windows))]
-fn entry_attributes(_meta: &Metadata, name: &str) -> (bool, bool) {
-    (name.starts_with('.'), false)
-}
-
-#[cfg(windows)]
 fn is_symlink_or_reparse(meta: &Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_symlink_or_reparse(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink()
 }
 
 fn extract_extension(name: &str) -> &str {
@@ -2055,27 +2044,20 @@ mod tests {
         // tmp dir + target.txt + tracked.txt + target_dir + tracked_dir + inside.txt
         assert_eq!(store.read().len(), 6);
 
-        // Replace tracked_dir with a reparse point (Windows directory junction / Unix dir symlink)
+        // Replace tracked_dir with a reparse point (Windows directory junction)
         // which works without elevated symlink privileges on Windows.
         fs::remove_dir_all(&tracked_dir).unwrap();
-        #[cfg(windows)]
-        {
-            let status = std::process::Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &tracked_dir.to_string_lossy(),
-                    &target_dir.to_string_lossy(),
-                ])
-                .status()
-                .unwrap();
-            assert!(status.success(), "mklink /J failed with {status}");
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&target_dir, &tracked_dir).unwrap();
-        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &tracked_dir.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed with {status}");
         let dir_meta = fs::symlink_metadata(&tracked_dir).unwrap();
         assert!(is_symlink_or_reparse(&dir_meta));
 
@@ -2086,16 +2068,7 @@ mod tests {
 
         // Also test regular file replaced by file symlink when the host permits creating symlinks.
         fs::remove_file(&tracked_file).unwrap();
-        let link_res = {
-            #[cfg(windows)]
-            {
-                std::os::windows::fs::symlink_file(&target_file, &tracked_file)
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target_file, &tracked_file)
-            }
-        };
+        let link_res = std::os::windows::fs::symlink_file(&target_file, &tracked_file);
         match link_res {
             Ok(()) => {
                 let file_meta = fs::symlink_metadata(&tracked_file).unwrap();
@@ -2103,7 +2076,6 @@ mod tests {
                 assert!(worker.reconcile(&tracked_file, true));
                 assert_eq!(store.read().len(), 3);
             }
-            #[cfg(windows)]
             Err(err) if err.raw_os_error() == Some(1314) => {
                 eprintln!(
                     "note: skipped file symlink sub-assertion (ERROR_PRIVILEGE_NOT_HELD / 1314); junction reparse-point check passed"

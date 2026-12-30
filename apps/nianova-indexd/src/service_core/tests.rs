@@ -34,17 +34,11 @@ fn split_roots_groups_case_insensitively_by_volume() {
         PathBuf::from(r"\\server\share"),
     ];
     let groups = split_roots_by_volume(&roots);
-    if cfg!(windows) {
-        assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].0.as_deref(), Some("D:\\"));
-        assert_eq!(groups[0].1.len(), 2);
-        assert_eq!(groups[1].0.as_deref(), Some("C:\\"));
-        assert_eq!(groups[2].0, None);
-    } else {
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].0, None);
-        assert_eq!(groups[0].1.len(), 4);
-    }
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0.as_deref(), Some("D:\\"));
+    assert_eq!(groups[0].1.len(), 2);
+    assert_eq!(groups[1].0.as_deref(), Some("C:\\"));
+    assert_eq!(groups[2].0, None);
 }
 
 #[test]
@@ -201,6 +195,42 @@ fn titles(engine: &HybridIndexEngine, query: &str) -> Vec<String> {
         .collect()
 }
 
+fn set_paused(state: &Arc<IndexdState>, paused: bool) {
+    let _ = state.handle_request(IndexRequest::SetPaused { paused });
+}
+
+fn set_mock_usn_roots(state: &IndexdState, roots: Vec<PathBuf>) {
+    state
+        .volumes
+        .write()
+        .usn_volumes
+        .insert("mock".into(), roots);
+}
+
+fn insert_usn_doc(store: &mut nianova_index::IndexStore, parent: u32, name: &str) {
+    store.insert_file(
+        parent,
+        name,
+        "txt",
+        FileCategory::Document,
+        0,
+        0,
+        false,
+        false,
+    );
+}
+
+fn remote_engine(pipe_name: String, scan_interval_ms: u64) -> HybridIndexEngine {
+    HybridIndexEngine::with_intervals(
+        config(),
+        Some(pipe_name),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+        Duration::from_millis(scan_interval_ms),
+    )
+    .unwrap()
+}
+
 #[test]
 fn malformed_frame_disconnects_only_the_bad_client() {
     use std::io::Write;
@@ -217,6 +247,36 @@ fn malformed_frame_disconnects_only_the_bad_client() {
         request(&mut connect(&name), IndexRequest::Ping),
         IndexResponse::Pong { .. }
     ));
+}
+
+#[test]
+fn idle_client_beyond_io_timeout_stays_connected_and_stop_is_prompt() {
+    let (name, mut server) = fixture();
+    // Non-elevated indexd may use a recycled single pipe instance, so hold one client open.
+    let mut client = connect(&name);
+    assert!(matches!(
+        request(&mut client, IndexRequest::Ping),
+        IndexResponse::Pong { .. }
+    ));
+
+    // Stay idle longer than the 5s read slice (CLIENT_IO_TIMEOUT) but well below CLIENT_IDLE_TIMEOUT.
+    std::thread::sleep(Duration::from_millis(6200));
+    assert!(
+        matches!(
+            request(&mut client, IndexRequest::Ping),
+            IndexResponse::Pong { .. }
+        ),
+        "connection must survive idle longer than CLIENT_IO_TIMEOUT"
+    );
+
+    // Keep the client connected while stopping: stop() must not wait on the client's idle read slice.
+    let started = Instant::now();
+    server.stop();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "stop() took too long with an idle client connected: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -317,40 +377,29 @@ fn validate_index_root_rejects_unc_device_and_relative_paths() {
         );
     }
 
-    if cfg!(windows) {
-        assert_eq!(validate_index_root(r"D:\").unwrap(), PathBuf::from(r"D:\"));
-        assert_eq!(
-            validate_index_root(r"D:\Work").unwrap(),
-            PathBuf::from(r"D:\Work")
-        );
-        assert_eq!(
-            validate_index_root(r"\\?\D:\Work").unwrap(),
-            PathBuf::from(r"\\?\D:\Work")
-        );
-    }
+    assert_eq!(validate_index_root(r"D:\").unwrap(), PathBuf::from(r"D:\"));
+    assert_eq!(
+        validate_index_root(r"D:\Work").unwrap(),
+        PathBuf::from(r"D:\Work")
+    );
+    assert_eq!(
+        validate_index_root(r"\\?\D:\Work").unwrap(),
+        PathBuf::from(r"\\?\D:\Work")
+    );
 }
 
 #[test]
 fn query_with_usize_max_limit_is_clamped_safely() {
     let (name, server) = fixture();
     let state = &server.server.state;
-    state
-        .volumes
-        .write()
-        .usn_volumes
-        .insert("mock".into(), Vec::new());
+    set_mock_usn_roots(state, Vec::new());
     {
         let mut store = state.usn_store.write();
         for i in 0..=MAX_QUERY_LIMIT {
-            store.insert_file(
+            insert_usn_doc(
+                &mut store,
                 nianova_index::NO_PARENT,
                 &format!("notes{i}.txt"),
-                "txt",
-                FileCategory::Document,
-                0,
-                0,
-                false,
-                false,
             );
         }
     }
@@ -535,7 +584,6 @@ fn incremental_remote_local_parity() {
     service.stop_all();
 }
 
-#[cfg(windows)]
 fn incremental_service_fixture() -> Arc<IndexdState> {
     let state = Arc::new(IndexdState::new().unwrap());
     let roots = [PathBuf::from(r"R:\documents"), PathBuf::from(r"S:\work")];
@@ -552,16 +600,7 @@ fn incremental_service_fixture() -> Arc<IndexdState> {
                 false,
             )
         };
-        store.insert_file(
-            parent,
-            name,
-            "txt",
-            FileCategory::Document,
-            0,
-            0,
-            false,
-            false,
-        );
+        insert_usn_doc(&mut store, parent, name);
         state.store_usn_counts(store.file_count(), store.dir_count());
         let mut layout = state.volumes.write();
         layout
@@ -574,7 +613,6 @@ fn incremental_service_fixture() -> Arc<IndexdState> {
     state
 }
 
-#[cfg(windows)]
 fn set_service_roots(state: &Arc<IndexdState>, roots: &[&str]) {
     assert_eq!(
         state.handle_request(IndexRequest::SetRoots {
@@ -584,7 +622,6 @@ fn set_service_roots(state: &Arc<IndexdState>, roots: &[&str]) {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn incremental_service_preserves_other_volume() {
     let state = incremental_service_fixture();
@@ -612,7 +649,6 @@ fn incremental_service_preserves_other_volume() {
     state.stop_all();
 }
 
-#[cfg(windows)]
 #[test]
 fn incremental_service_root_filter_without_mft_rebuild() {
     let state = incremental_service_fixture();
@@ -629,11 +665,10 @@ fn incremental_service_root_filter_without_mft_rebuild() {
     state.stop_all();
 }
 
-#[cfg(windows)]
 #[test]
 fn incremental_service_unknown_size_stays_excluded() {
     let state = incremental_service_fixture();
-    state.handle_request(IndexRequest::SetPaused { paused: true });
+    set_paused(&state, true);
     set_service_roots(&state, &[r"R:\", r"S:\work"]);
     assert_eq!(state.status_snapshot().file_count, 2);
     let mut limits = config();
@@ -652,23 +687,14 @@ fn size_limit_invalidates_unknown_usn_lengths_and_resumes_with_metadata() {
     let state = Arc::new(IndexdState::new().unwrap());
     let roots = vec![tmp.path().to_owned()];
     *state.roots.write() = roots.clone();
-    state
-        .volumes
-        .write()
-        .usn_volumes
-        .insert("mock".into(), roots);
-    state.usn_store.write().insert_file(
+    set_mock_usn_roots(&state, roots);
+    insert_usn_doc(
+        &mut state.usn_store.write(),
         nianova_index::NO_PARENT,
         "unknown.txt",
-        "txt",
-        FileCategory::Document,
-        0,
-        0,
-        false,
-        false,
     );
     state.store_usn_counts(1, 0);
-    state.handle_request(IndexRequest::SetPaused { paused: true });
+    set_paused(&state, true);
     let mut cfg = config();
     cfg.max_file_size_bytes = Some(1);
     assert!(matches!(
@@ -688,7 +714,6 @@ fn size_limit_invalidates_unknown_usn_lengths_and_resumes_with_metadata() {
     assert_eq!(hits.len(), 1, "root={:?}, hits={hits:?}", tmp.path());
     assert_eq!(hits[0].item.title, "small.txt");
     assert_eq!(hits[0].item.file_entry.as_ref().unwrap().size_bytes, 1);
-    #[cfg(windows)]
     assert!(
         matches!(&state.status_snapshot().volumes[0], VolumeBackendStatusDto::DirFallback { reason, .. } if reason.contains("size limit"))
     );
@@ -784,12 +809,8 @@ fn relaxing_usn_rules_while_paused_schedules_rebuild_on_resume() {
     let state = Arc::new(IndexdState::new().unwrap());
     let roots = vec![tmp.path().to_owned()];
     *state.roots.write() = roots.clone();
-    state
-        .volumes
-        .write()
-        .usn_volumes
-        .insert("mock".into(), roots);
-    state.handle_request(IndexRequest::SetPaused { paused: true });
+    set_mock_usn_roots(&state, roots);
+    set_paused(&state, true);
     let mut cfg = config();
     cfg.exclude_system = false;
     state.apply_exclusions(cfg);
@@ -837,22 +858,9 @@ fn changing_rules_during_rebuild_supersedes_the_old_generation() {
 #[test]
 fn superseded_usn_query_does_not_return_stale_hits() {
     let state = Arc::new(IndexdState::new().unwrap());
-    state
-        .volumes
-        .write()
-        .usn_volumes
-        .insert("mock".into(), Vec::new());
+    set_mock_usn_roots(&state, Vec::new());
     let mut store = state.usn_store.write();
-    store.insert_file(
-        nianova_index::NO_PARENT,
-        "old.txt",
-        "txt",
-        FileCategory::Document,
-        0,
-        0,
-        false,
-        false,
-    );
+    insert_usn_doc(&mut store, nianova_index::NO_PARENT, "old.txt");
     let reader = Arc::clone(&state);
     let query =
         std::thread::spawn(move || reader.execute_query("old", FileCategory::All, 10, vec![]));
@@ -888,14 +896,7 @@ fn browse_remote_and_local_return_same_order() {
     }
     let roots = vec![tmp.path().to_owned()];
     let (name, server) = fixture();
-    let remote = HybridIndexEngine::with_intervals(
-        config(),
-        Some(name),
-        Duration::from_millis(10),
-        Duration::from_millis(20),
-        Duration::from_millis(200),
-    )
-    .unwrap();
+    let remote = remote_engine(name, 200);
     let local = HybridIndexEngine::new(config(), None).unwrap();
     remote.apply_roots(roots.clone());
     local.apply_roots(roots);
@@ -961,14 +962,7 @@ fn ranked_ipc_pages_merge_sources_without_duplicates() {
     }
     let roots = vec![tmp.path().to_owned()];
     let (name, server) = fixture();
-    let remote = HybridIndexEngine::with_intervals(
-        config(),
-        Some(name),
-        Duration::from_millis(10),
-        Duration::from_millis(20),
-        Duration::from_millis(500),
-    )
-    .unwrap();
+    let remote = remote_engine(name, 500);
     let local = HybridIndexEngine::new(config(), None).unwrap();
     remote.apply_roots(roots.clone());
     local.apply_roots(roots);
@@ -1092,7 +1086,6 @@ fn ranked_ipc_rejects_old_revision_and_invalid_page() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn m1b_off_lock_rebuild_concurrent_queries_no_deadlock_and_volume_isolation() {
     let state = incremental_service_fixture();
@@ -1334,26 +1327,18 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
             false,
             false,
         );
-        store.insert_file(
-            doc_dir,
-            "SpecialDoc.txt",
-            "txt",
-            FileCategory::Document,
-            0,
-            1_700_000_000,
-            false,
-            false,
-        );
-        store.insert_file(
-            doc_dir,
-            "SecondDoc.txt",
-            "txt",
-            FileCategory::Document,
-            0,
-            1_700_000_000,
-            false,
-            false,
-        );
+        for name in ["SpecialDoc.txt", "SecondDoc.txt"] {
+            store.insert_file(
+                doc_dir,
+                name,
+                "txt",
+                FileCategory::Document,
+                0,
+                1_700_000_000,
+                false,
+                false,
+            );
+        }
         state.store_usn_counts(store.file_count(), store.dir_count());
     }
     {
@@ -1540,4 +1525,130 @@ fn m2_4_set_app_catalog_paths_live_dedup_and_view_gen_cursor_invalidation() {
         other => panic!("unexpected Recommendations: {other:?}"),
     }
     state.stop_all();
+}
+
+fn dummy_usn_worker(wake_event: Arc<UsnWakeEvent>) -> UsnWorker {
+    let matcher = ExclusionMatcher::compile(&config()).unwrap();
+    let mut store = IndexStore::new();
+    let usn_index = UsnVolumeIndex::from_snapshot(
+        UsnSnapshot::from_entries(
+            r"Q:\".into(),
+            UsnJournalCursor {
+                journal_id: 1,
+                next_usn: 0,
+            },
+            Vec::new(),
+        ),
+        &[],
+        &matcher,
+        &mut store,
+    );
+    UsnWorker {
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        wake_event,
+        handle: None,
+        usn_index: Arc::new(Mutex::new(usn_index)),
+    }
+}
+
+#[test]
+fn ping_and_get_status_do_not_reset_idle_or_wake_trimmed_workers() {
+    let mut inner = IndexdState::new().unwrap();
+    inner.started_at = Instant::now() - Duration::from_secs(60);
+    let state = Arc::new(inner);
+    let wake_event = Arc::new(UsnWakeEvent::new().unwrap());
+    state
+        .usn_workers
+        .lock()
+        .insert(r"Q:\".to_owned(), dummy_usn_worker(Arc::clone(&wake_event)));
+
+    assert!(state.idle_duration() >= IDLE_TRIM_AFTER);
+    assert!(state.maybe_trim_working_set_if_idle());
+    assert!(state.idle_trimmed.load(Ordering::Acquire));
+    assert!(
+        !state.maybe_trim_working_set_if_idle(),
+        "idle trim must only run once per idle period"
+    );
+
+    for req in [IndexRequest::Ping, IndexRequest::GetStatus] {
+        state.handle_request(req);
+        assert_eq!(state.last_activity_ms.load(Ordering::Acquire), 0);
+        assert!(state.idle_trimmed.load(Ordering::Acquire));
+        assert!(
+            !wake_event.wait(Some(Duration::from_millis(30))),
+            "Ping/GetStatus must not wake idle-trimmed USN workers"
+        );
+    }
+
+    let resp = state.handle_request(IndexRequest::Query {
+        request_id: 7,
+        query: "report".into(),
+        category: FileCategory::All,
+        limit: 5,
+        mru_boost: Vec::new(),
+    });
+    assert!(matches!(
+        resp,
+        IndexResponse::QueryResult { request_id: 7, .. }
+    ));
+    assert!(!state.idle_trimmed.load(Ordering::Acquire));
+    assert!(state.last_activity_ms.load(Ordering::Acquire) >= 60_000);
+    assert!(
+        wake_event.wait(Some(Duration::from_secs(1))),
+        "real activity leaving idle_trimmed must wake USN workers immediately"
+    );
+    state.stop_all();
+}
+
+#[test]
+fn idle_trim_threshold_and_scanning_gate_are_enforced() {
+    // Below IDLE_TRIM_AFTER must not trim even when no USN workers exist (fallback mode).
+    let mut recent = IndexdState::new().unwrap();
+    recent.started_at = Instant::now() - Duration::from_secs(10);
+    assert!(recent.last_activity_ms.load(Ordering::Acquire) == 0);
+    assert!(!recent.maybe_trim_working_set_if_idle());
+    assert!(!recent.idle_trimmed.load(Ordering::Acquire));
+
+    // Active rebuild suppresses idle trim even past IDLE_TRIM_AFTER.
+    let mut scanning = IndexdState::new().unwrap();
+    scanning.started_at = Instant::now() - Duration::from_secs(60);
+    scanning.active_rebuilds.store(1, Ordering::Release);
+    assert!(!scanning.maybe_trim_working_set_if_idle());
+    assert!(!scanning.idle_trimmed.load(Ordering::Acquire));
+}
+
+#[test]
+fn partial_frame_client_stalls_past_io_timeout_and_is_disconnected() {
+    use std::io::Write;
+
+    let (name, _server) = fixture();
+    let mut partial = connect(&name);
+    partial
+        .set_io_timeout(Some(Duration::from_secs(12)))
+        .unwrap();
+    partial.write_all(b"NVIX").unwrap();
+    partial.flush().unwrap();
+
+    let started = Instant::now();
+    let read_res = std::io::Read::read(&mut partial, &mut [0u8; 16]);
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "server must close a stalled mid-header stream, got {read_res:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(4_500) && elapsed < Duration::from_secs(10),
+        "disconnect should come from server CLIENT_IO_TIMEOUT (~5s), got {elapsed:?}"
+    );
+    drop(partial);
+
+    let mut healthy = connect(&name);
+    assert!(matches!(
+        request(&mut healthy, IndexRequest::Ping),
+        IndexResponse::Pong { .. }
+    ));
+    assert!(matches!(
+        request(&mut healthy, IndexRequest::GetStatus),
+        IndexResponse::Status(_)
+    ));
 }

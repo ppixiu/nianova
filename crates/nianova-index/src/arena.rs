@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::io::{self, Read, Write};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use nianova_ext_sdk::{FileCategory, FileEntry, NianovaError, Result};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,9 @@ pub const FLAG_IS_DIR: u8 = 1 << 3;
 /// Internal alive bit packed into `FileNode::flags_cat` (never exposed via `flags()`).
 const FLAG_ALIVE: u8 = 1 << 4;
 const CATEGORY_MASK: u16 = 0xF;
+
+/// Process-wide monotonic store identity; never reused across `IndexStore` instances.
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Active indexing mode displayed in the search footer and settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -359,24 +363,17 @@ impl FileLookup {
     fn bucket(&self, parent: u32, name: &str) -> usize {
         let mut hasher = self.hash.build_hasher();
         parent.hash(&mut hasher);
-        #[cfg(windows)]
-        {
-            if name.is_ascii() {
-                // Stream lowercase ASCII bytes directly into the hasher without allocating.
-                for byte in name.bytes() {
-                    hasher.write_u8(byte.to_ascii_lowercase());
-                }
-            } else {
-                for byte in name.to_lowercase().bytes() {
-                    hasher.write_u8(byte);
-                }
+        if name.is_ascii() {
+            // Stream lowercase ASCII bytes directly into the hasher without allocating.
+            for byte in name.bytes() {
+                hasher.write_u8(byte.to_ascii_lowercase());
             }
-            hasher.write_u8(0xff);
+        } else {
+            for byte in name.to_lowercase().bytes() {
+                hasher.write_u8(byte);
+            }
         }
-        #[cfg(not(windows))]
-        {
-            name.hash(&mut hasher);
-        }
+        hasher.write_u8(0xff);
         hasher.finish() as usize & (self.heads.len() - 1)
     }
 
@@ -431,27 +428,20 @@ impl DirChildLookup {
     fn bucket(&self, parent: u32, name: &str) -> usize {
         let mut hasher = self.hash.build_hasher();
         parent.hash(&mut hasher);
-        #[cfg(windows)]
-        {
-            if name.is_ascii() {
-                for byte in name.bytes() {
-                    let b = if byte == b'\\' {
-                        b'/'
-                    } else {
-                        byte.to_ascii_lowercase()
-                    };
-                    hasher.write_u8(b);
-                }
-            } else {
-                let lowered = name.replace('\\', "/").to_lowercase();
-                hasher.write(lowered.as_bytes());
+        if name.is_ascii() {
+            for byte in name.bytes() {
+                let b = if byte == b'\\' {
+                    b'/'
+                } else {
+                    byte.to_ascii_lowercase()
+                };
+                hasher.write_u8(b);
             }
-            hasher.write_u8(0xff);
+        } else {
+            let lowered = name.replace('\\', "/").to_lowercase();
+            hasher.write(lowered.as_bytes());
         }
-        #[cfg(not(windows))]
-        {
-            name.hash(&mut hasher);
-        }
+        hasher.write_u8(0xff);
         hasher.finish() as usize & (self.heads.len() - 1)
     }
 
@@ -531,7 +521,10 @@ pub struct IndexStore {
     pool: String,
     dirs: Vec<DirNode>,
     files: Vec<FileNode>,
-    lookup: FileLookup,
+    lookup: Option<FileLookup>,
+    maintain_file_lookup: bool,
+    id: u64,
+    revision: u64,
     dir_lookup: DirChildLookup,
     meta: Option<FileMetaTable>,
     sparse_created: HashMap<u32, u64>,
@@ -551,13 +544,27 @@ impl Default for IndexStore {
 }
 
 impl IndexStore {
-    /// Creates an empty index store.
+    /// Creates an empty index store with `FileLookup` maintained.
     pub fn new() -> Self {
+        Self::with_file_lookup(true)
+    }
+
+    /// Creates an empty index store for USN-backed volumes without allocating or
+    /// maintaining the `(parent, name)` `FileLookup` hash chains. Incremental lookup
+    /// is served by `UsnVolumeIndex`'s FRN map plus `remove_file_by_index` instead.
+    pub fn new_compact_usn() -> Self {
+        Self::with_file_lookup(false)
+    }
+
+    fn with_file_lookup(maintain_file_lookup: bool) -> Self {
         Self {
             pool: String::new(),
             dirs: Vec::new(),
             files: Vec::new(),
-            lookup: FileLookup::default(),
+            lookup: maintain_file_lookup.then(FileLookup::default),
+            maintain_file_lookup,
+            id: NEXT_STORE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            revision: 1,
             dir_lookup: DirChildLookup::default(),
             meta: None,
             sparse_created: HashMap::new(),
@@ -571,10 +578,31 @@ impl IndexStore {
         }
     }
 
+    /// Returns `true` when the `(parent, name)` `FileLookup` is allocated and maintained.
+    pub fn has_file_lookup(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    /// Globally unique identity of this store instance (monotonic, never reused).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Monotonically increasing content revision bumped on store mutations.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Removes all directories, files, and apps from the store and releases heap capacity.
     pub fn clear(&mut self) {
-        // Replacing with a fresh store drops and frees all existing backing buffers.
-        *self = Self::new();
+        // Replacing with a fresh store drops and frees all existing backing buffers
+        // while preserving the store's `FileLookup` maintenance mode.
+        *self = Self::with_file_lookup(self.maintain_file_lookup);
     }
 
     /// Merges alive entries and explicit root keys from `other` (typically a freshly
@@ -586,6 +614,7 @@ impl IndexStore {
     /// Same as [`Self::absorb_from`], returning `other` file index -> `self` file index map
     /// (`u32::MAX` for entries skipped or not alive).
     pub fn absorb_from_with_remap(&mut self, other: &IndexStore) -> Vec<u32> {
+        self.bump_revision();
         let mut file_remap = vec![u32::MAX; other.files.len()];
         let mut dir_remap = vec![NO_PARENT; other.dirs.len()];
         for (idx, dir) in other.dirs.iter().enumerate() {
@@ -683,6 +712,7 @@ impl IndexStore {
             .max(max_app_id.saturating_add(1))
             .max(1);
         *self = fresh;
+        self.bump_revision();
     }
 
     /// Shrinks all arena and lookup containers so capacity matches live length.
@@ -690,7 +720,9 @@ impl IndexStore {
         self.pool.shrink_to_fit();
         self.dirs.shrink_to_fit();
         self.files.shrink_to_fit();
-        self.lookup.shrink_to_fit();
+        if let Some(lookup) = &mut self.lookup {
+            lookup.shrink_to_fit();
+        }
         self.dir_lookup.shrink_to_fit();
         if let Some(meta) = &mut self.meta {
             meta.shrink_to_fit();
@@ -708,6 +740,7 @@ impl IndexStore {
 
     /// Compacts and returns `old_file_idx -> new_file_idx` (`u32::MAX` for removed slots).
     pub fn compact_in_place_with_remap(&mut self) -> Vec<u32> {
+        self.bump_revision();
         let old_files_len = self.files.len();
         let mut remap = vec![u32::MAX; old_files_len];
         let dir_len = self.dirs.len();
@@ -862,7 +895,9 @@ impl IndexStore {
         self.alive_dirs = self.dirs.len();
         self.alive_files = self.files.len();
         self.alive_regular_files = self.files.iter().filter(|f| !f.is_dir()).count();
-        self.lookup.rebuild(&self.files, &self.pool);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.rebuild(&self.files, &self.pool);
+        }
         self.shrink_to_fit();
         remap
     }
@@ -906,6 +941,7 @@ impl IndexStore {
     }
 
     pub fn replace_launcher_apps(&mut self, apps: Vec<crate::LauncherApp>) {
+        self.bump_revision();
         let mut seen = HashSet::with_capacity(apps.len());
         self.apps = apps
             .into_iter()
@@ -933,6 +969,7 @@ impl IndexStore {
 
     /// Inserts (or revives) a directory node and returns its arena ID.
     pub fn insert_dir(&mut self, parent: u32, name: &str, is_hidden: bool, is_system: bool) -> u32 {
+        self.bump_revision();
         let flags = build_flags(name, is_hidden, is_system, true);
         let simple_seg = is_standard_dir_seg_name(name);
         let existing = if simple_seg {
@@ -1026,6 +1063,7 @@ impl IndexStore {
         is_hidden: bool,
         is_system: bool,
     ) -> usize {
+        self.bump_revision();
         let is_dir = category == FileCategory::Folder;
         let (name_off, name_len) = self.intern_file_name_span(parent, name, is_dir);
         let flags = build_flags(name, is_hidden, is_system, is_dir);
@@ -1048,11 +1086,12 @@ impl IndexStore {
                 meta.set_modified(idx, modified_ts);
             }
         }
-        if self.files.len() > self.lookup.heads.len() {
-            self.lookup.rebuild(&self.files, &self.pool);
-        } else {
-            self.lookup
-                .push(&self.files[self.files.len() - 1], &self.pool);
+        if let Some(lookup) = self.lookup.as_mut() {
+            if self.files.len() > lookup.heads.len() {
+                lookup.rebuild(&self.files, &self.pool);
+            } else {
+                lookup.push(&self.files[idx], &self.pool);
+            }
         }
         self.alive_files += 1;
         self.alive_regular_files += usize::from(!is_dir);
@@ -1073,6 +1112,7 @@ impl IndexStore {
         is_system: bool,
         created_ts: Option<u64>,
     ) -> usize {
+        self.bump_revision();
         let is_dir = category == FileCategory::Folder;
         if let Some(idx) = self.revive_file_index(parent, name, is_dir) {
             self.update_file_node(
@@ -1120,6 +1160,7 @@ impl IndexStore {
         if !is_dir {
             self.alive_regular_files = self.alive_regular_files.saturating_sub(1);
         }
+        self.bump_revision();
         true
     }
 
@@ -1169,6 +1210,7 @@ impl IndexStore {
         if file_idx >= self.files.len() {
             return;
         }
+        self.bump_revision();
         if let Some(meta) = &mut self.meta {
             meta.set_created(file_idx, ts);
         } else if ts != 0 {
@@ -1226,6 +1268,7 @@ impl IndexStore {
 
     /// Marks the file or directory subtree at `path` as dead.
     pub fn remove_path(&mut self, path: &Path) {
+        self.bump_revision();
         let key = normalize_path_for_match(path);
         if let Some(dir_id) = self.dir_id_by_key(&key)
             && self.dirs[dir_id as usize].alive
@@ -1249,16 +1292,32 @@ impl IndexStore {
         };
 
         let mut to_kill = Vec::new();
-        for idx in self.lookup.candidates(parent_id, &name) {
-            let node = &self.files[idx];
-            if node.is_alive()
-                && node.parent == parent_id
-                && names_equal(
-                    slice_str(&self.pool, node.name_off, node.name_len),
-                    name.as_ref(),
-                )
-            {
-                to_kill.push(idx);
+        if let Some(lookup) = &self.lookup {
+            for idx in lookup.candidates(parent_id, &name) {
+                let node = &self.files[idx];
+                if node.is_alive()
+                    && node.parent == parent_id
+                    && names_equal(
+                        slice_str(&self.pool, node.name_off, node.name_len),
+                        name.as_ref(),
+                    )
+                {
+                    to_kill.push(idx);
+                }
+            }
+        } else {
+            // Low-frequency single-file removal on compact USN stores: linear scan with
+            // identical predicate and zero extra hash-table memory.
+            for (idx, node) in self.files.iter().enumerate() {
+                if node.is_alive()
+                    && node.parent == parent_id
+                    && names_equal(
+                        slice_str(&self.pool, node.name_off, node.name_len),
+                        name.as_ref(),
+                    )
+                {
+                    to_kill.push(idx);
+                }
             }
         }
         for idx in to_kill {
@@ -1278,6 +1337,7 @@ impl IndexStore {
     /// Same as [`Self::prune`] without implicit compaction (callers holding file indices
     /// must follow up with [`Self::maybe_compact_with_remap`] and broadcast the remap).
     pub fn prune_no_compact(&mut self, matcher: &ExclusionMatcher) -> usize {
+        self.bump_revision();
         let dir_count = self.dirs.len();
         // The directory arena also stores synthetic ancestors for path reconstruction.
         // Apply user/system protections there but let an explicit root override dev presets.
@@ -1505,6 +1565,7 @@ impl IndexStore {
 
     /// Same as [`Self::retain_roots`] without implicit compaction.
     pub fn retain_roots_no_compact(&mut self, roots: &[PathBuf]) -> usize {
+        self.bump_revision();
         use crate::engine::{is_same_or_descendant, normalize_root_key};
 
         let old_len = self.len();
@@ -1575,8 +1636,9 @@ impl IndexStore {
         self.pool.capacity()
             + self.dirs.capacity() * std::mem::size_of::<DirNode>()
             + self.files.capacity() * std::mem::size_of::<FileNode>()
-            + (self.lookup.heads.capacity() + self.lookup.next.capacity())
-                * std::mem::size_of::<u32>()
+            + self.lookup.as_ref().map_or(0, |lookup| {
+                (lookup.heads.capacity() + lookup.next.capacity()) * std::mem::size_of::<u32>()
+            })
             + self.dir_lookup.estimated_bytes()
             + meta_bytes
             + self.sparse_created.capacity() * std::mem::size_of::<(u32, u64)>()
@@ -2104,7 +2166,9 @@ impl IndexStore {
         self.pool = pool;
         self.dirs = dirs;
         self.files = files;
-        self.lookup.rebuild(&self.files, &self.pool);
+        if let Some(lookup) = &mut self.lookup {
+            lookup.rebuild(&self.files, &self.pool);
+        }
         self.dir_lookup.rebuild(&self.dirs, &self.pool);
         self.meta = meta;
         self.sparse_created = sparse_created;
@@ -2115,6 +2179,7 @@ impl IndexStore {
         self.alive_files = alive_files;
         self.alive_regular_files = alive_regular_files;
         self.shrink_to_fit();
+        self.bump_revision();
 
         Ok((alive_regular_files, alive_dirs))
     }
@@ -2354,6 +2419,7 @@ impl IndexStore {
 
     /// Ensures every directory along `dir_path` exists in the arena and returns its ID.
     pub(crate) fn ensure_dir_chain(&mut self, dir_path: &Path) -> u32 {
+        self.bump_revision();
         let key = normalize_path_for_match(dir_path);
         if let Some(id) = self
             .dir_id_by_key(&key)
@@ -2407,6 +2473,7 @@ impl IndexStore {
         if idx >= self.files.len() {
             return;
         }
+        self.bump_revision();
         let name = self.pool_str(self.files[idx].name_off, self.files[idx].name_len);
         let is_dir = self.files[idx].is_dir();
         let flags = build_flags(name, is_hidden, is_system, is_dir);
@@ -2490,13 +2557,22 @@ impl IndexStore {
 
     /// Reuse a matching tombstone when a USN volume is replayed. A new file
     /// slot per rebuild would cause unbounded growth in the shared arena.
+    /// Returns `None` in O(1) on compact stores without `FileLookup`.
     pub(crate) fn revive_file_index(
         &mut self,
         parent: u32,
         name: &str,
         is_dir: bool,
     ) -> Option<usize> {
-        let index = self.matching_indices(parent, name, is_dir).next()?;
+        let lookup = self.lookup.as_ref()?;
+        let index = lookup.candidates(parent, name).find(|&idx| {
+            let Some(node) = self.files.get(idx) else {
+                return false;
+            };
+            node.parent == parent
+                && node.is_dir() == is_dir
+                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+        })?;
         let old = self.files[index];
         if self.pool_str(old.name_off, old.name_len) != name {
             let (name_off, name_len) = self.intern_file_name_span(parent, name, is_dir);
@@ -2511,12 +2587,26 @@ impl IndexStore {
             self.alive_files += 1;
             self.alive_regular_files += usize::from(!is_dir);
         }
+        self.bump_revision();
         Some(index)
     }
 
     pub(crate) fn find_file_index(&self, parent: u32, name: &str, is_dir: bool) -> Option<usize> {
-        self.matching_indices(parent, name, is_dir)
-            .find(|&i| self.files[i].is_alive())
+        if self.lookup.is_some() {
+            self.matching_indices(parent, name, is_dir)
+                .find(|&i| self.files[i].is_alive())
+        } else {
+            self.files
+                .iter()
+                .enumerate()
+                .find(|(_, node)| {
+                    node.is_alive()
+                        && node.parent == parent
+                        && node.is_dir() == is_dir
+                        && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+                })
+                .map(|(i, _)| i)
+        }
     }
 
     fn matching_indices<'a>(
@@ -2525,14 +2615,17 @@ impl IndexStore {
         name: &'a str,
         is_dir: bool,
     ) -> impl Iterator<Item = usize> + 'a {
-        self.lookup.candidates(parent, name).filter(move |&idx| {
-            let Some(node) = self.files.get(idx) else {
-                return false;
-            };
-            node.parent == parent
-                && node.is_dir() == is_dir
-                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
-        })
+        self.lookup
+            .iter()
+            .flat_map(move |lookup| lookup.candidates(parent, name))
+            .filter(move |&idx| {
+                let Some(node) = self.files.get(idx) else {
+                    return false;
+                };
+                node.parent == parent
+                    && node.is_dir() == is_dir
+                    && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+            })
     }
 
     fn ensure_meta(&mut self) {
@@ -2669,30 +2762,23 @@ fn dir_name_eq(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(windows)]
-    {
-        if a.is_ascii() && b.is_ascii() {
-            return a.len() == b.len()
-                && a.bytes().zip(b.bytes()).all(|(x, y)| {
-                    let cx = if x == b'\\' {
-                        b'/'
-                    } else {
-                        x.to_ascii_lowercase()
-                    };
-                    let cy = if y == b'\\' {
-                        b'/'
-                    } else {
-                        y.to_ascii_lowercase()
-                    };
-                    cx == cy
-                });
-        }
-        a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase()
+    if a.is_ascii() && b.is_ascii() {
+        return a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                let cx = if x == b'\\' {
+                    b'/'
+                } else {
+                    x.to_ascii_lowercase()
+                };
+                let cy = if y == b'\\' {
+                    b'/'
+                } else {
+                    y.to_ascii_lowercase()
+                };
+                cx == cy
+            });
     }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase()
 }
 
 fn write_normalized_key_into(raw: &str, out: &mut String) {
@@ -2701,7 +2787,6 @@ fn write_normalized_key_into(raw: &str, out: &mut String) {
     if trimmed.is_empty() {
         return;
     }
-    #[cfg(windows)]
     let trimmed = trimmed
         .strip_prefix(r"\\?\")
         .filter(|s| s.as_bytes().get(1) == Some(&b':'))
@@ -2728,15 +2813,12 @@ fn write_normalized_key_into(raw: &str, out: &mut String) {
             out.pop();
         }
     }
-    #[cfg(windows)]
-    {
-        if out.is_ascii() {
-            out.make_ascii_lowercase();
-        } else {
-            let lower = out.to_lowercase();
-            out.clear();
-            out.push_str(&lower);
-        }
+    if out.is_ascii() {
+        out.make_ascii_lowercase();
+    } else {
+        let lower = out.to_lowercase();
+        out.clear();
+        out.push_str(&lower);
     }
 }
 
@@ -2840,14 +2922,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 
 #[inline]
 fn names_equal(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    {
-        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
 #[cfg(test)]
@@ -2988,7 +3063,6 @@ mod phase_m1_arena_tests {
         for n in store.files().iter().filter(|n| n.is_alive() && !n.is_dir()) {
             let name = store.pool_str(n.name_off, n.name_len);
             if name.starts_with("MiXeD_") {
-                #[cfg(windows)]
                 assert!(
                     store
                         .find_file_index(n.parent, &name.to_ascii_lowercase(), false)
@@ -3064,7 +3138,6 @@ mod phase_m1_arena_tests {
             false,
         );
         assert!(store.find_file_index(r2, "HelloWorld.TXT", false).is_some());
-        #[cfg(windows)]
         assert!(store.find_file_index(r2, "helloworld.txt", false).is_some());
     }
 

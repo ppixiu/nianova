@@ -53,6 +53,25 @@ fn decode(png: &[u8]) -> image::RgbaImage {
         .into_rgba8()
 }
 
+/// Renders `editor` on `snapshot` and decodes the resulting PNG pixels.
+fn render_png_pixels(snapshot: &ScreenSnapshot, editor: &Editor) -> image::RgbaImage {
+    decode(&compose_png(snapshot, editor).unwrap().png_bytes)
+}
+
+fn render_single_annotation(
+    snapshot: &ScreenSnapshot,
+    selection: ScreenRect,
+    annotation: Annotation,
+) -> image::RgbaImage {
+    let mut editor = Editor::new(selection);
+    editor.push(annotation);
+    render_png_pixels(snapshot, &editor)
+}
+
+fn assert_perm_denied<T>(res: Result<T>) {
+    assert!(matches!(res, Err(NianovaError::PermissionDenied(_))));
+}
+
 #[test]
 fn cross_dpi_selection_composes_in_physical_pixels() {
     const LEFT: [u8; 4] = [29, 165, 67, 255];
@@ -67,8 +86,7 @@ fn cross_dpi_selection_composes_in_physical_pixels() {
         selection_from_drag(&snapshot, point(-15, 60), point(30, 80)),
         Some(selection)
     );
-    let output = compose_png(&snapshot, &Editor::new(selection)).unwrap();
-    let pixels = decode(&output.png_bytes);
+    let pixels = render_png_pixels(&snapshot, &Editor::new(selection));
     assert_eq!(pixels.dimensions(), (45, 20));
     assert_eq!(pixels.get_pixel(14, 19).0, LEFT);
     assert_eq!(pixels.get_pixel(15, 19).0, RIGHT);
@@ -81,11 +99,7 @@ fn cross_dpi_selection_composes_in_physical_pixels() {
     assert!(selection_from_drag(&with_gap, point(-1, 0), point(1, 3)).is_none());
     let selection = selection_from_drag(&with_gap, point(-5, -4), point(8, 6)).unwrap();
     assert_eq!(selection, rect(-3, 0, 6, 3));
-    let pixels = decode(
-        &compose_png(&with_gap, &Editor::new(selection))
-            .unwrap()
-            .png_bytes,
-    );
+    let pixels = render_png_pixels(&with_gap, &Editor::new(selection));
     assert_eq!(pixels.get_pixel(1, 1).0, LEFT);
     assert_eq!(pixels.get_pixel(2, 1).0, [0; 4]);
     assert_eq!(pixels.get_pixel(3, 1).0, [0; 4]);
@@ -128,26 +142,18 @@ fn overlapping_mosaic_resamples_frozen_pixels() {
         .repeat(24 * 24 / 2);
     let snapshot = desktop(vec![frame(1, rect(20, -10, 24, 24), 96, pixels)]);
     let mut editor = Editor::new(rect(20, -10, 24, 24));
-    editor.push(Annotation::Mosaic {
+    let mosaic = Annotation::Mosaic {
         bounds: rect(0, 0, 8, 10),
         block_size: 12,
-    });
-    let once = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
+    };
+    editor.push(mosaic.clone());
+    let once = render_png_pixels(&snapshot, &editor);
     assert_eq!(once.get_pixel(0, 0).0, [60, 60, 60, 255]);
-    editor.push(Annotation::Mosaic {
-        bounds: rect(0, 0, 8, 10),
-        block_size: 12,
-    });
-    assert_eq!(
-        decode(&compose_png(&snapshot, &editor).unwrap().png_bytes),
-        once
-    );
+    editor.push(mosaic);
+    assert_eq!(render_png_pixels(&snapshot, &editor), once);
     assert!(editor.undo());
     assert!(editor.redo());
-    assert_eq!(
-        decode(&compose_png(&snapshot, &editor).unwrap().png_bytes),
-        once
-    );
+    assert_eq!(render_png_pixels(&snapshot, &editor), once);
 }
 
 #[test]
@@ -167,9 +173,7 @@ fn mosaic_layers_leave_monitor_gaps_transparent() {
         .unwrap();
     assert_eq!(layer.bounds, rect(0, 0, 10, 3));
     assert_eq!(&layer.rgba[16..24], &[0; 8]);
-    let mut editor = Editor::new(selection);
-    editor.push(mosaic);
-    let png = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
+    let png = render_single_annotation(&snapshot, selection, mosaic);
     assert_eq!(png.get_pixel(3, 1).0, color);
     assert_eq!(png.get_pixel(4, 1).0, [0; 4]);
     assert_eq!(png.get_pixel(5, 1).0, [0; 4]);
@@ -209,11 +213,10 @@ fn editor_tests_cover_tools_and_stack() {
         font_size: defaults.font_size,
     });
     assert_eq!(editor.annotations().len(), 4);
-    let rgba = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
-    assert_ne!(rgba.get_pixel(0, 8).0, base);
-    assert_ne!(rgba.get_pixel(30, 20).0, base);
-    assert_ne!(rgba.get_pixel(38, 16).0, base);
-    assert_ne!(rgba.get_pixel(9, 32).0, base);
+    let rgba = render_png_pixels(&snapshot, &editor);
+    for (x, y) in [(0, 8), (30, 20), (38, 16), (9, 32)] {
+        assert_ne!(rgba.get_pixel(x, y).0, base);
+    }
     assert!((49..90).any(|x| (13..36).any(|y| rgba.get_pixel(x, y).0 != base)));
     assert_eq!(rgba.get_pixel(99, 74).0, base);
     assert!(editor.undo());
@@ -231,6 +234,22 @@ fn editor_tests_cover_tools_and_stack() {
 struct MemoryImage {
     bytes: Vec<u8>,
     truncated: bool,
+}
+
+impl MemoryImage {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            truncated: false,
+        }
+    }
+
+    fn truncated(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            truncated: true,
+        }
+    }
 }
 
 impl HostFileReader for MemoryImage {
@@ -251,6 +270,23 @@ impl HostFileReader for MemoryImage {
     }
 }
 
+/// Encodes a 1x1 RGBA PNG with the given ICC profile bytes.
+fn png_with_icc(pixel: [u8; 4], icc: Vec<u8>) -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = png::ColorType::Rgba;
+    info.icc_profile = Some(icc.into());
+    {
+        let mut encoder = png::Encoder::with_info(&mut png, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        encoder.write_image_data(&pixel).unwrap();
+        encoder.finish().unwrap();
+    }
+    png
+}
+
 #[test]
 fn pin_file_limits_and_formats() {
     let path = Path::new("image.bmp");
@@ -258,75 +294,28 @@ fn pin_file_limits_and_formats() {
     let mut bmp = Cursor::new(Vec::new());
     sample.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
     let bmp = bmp.into_inner();
-    let image = load_image_png(
-        &MemoryImage {
-            bytes: bmp.clone(),
-            truncated: false,
-        },
-        path,
-    )
-    .unwrap();
+    let image = load_image_png(&MemoryImage::new(bmp.clone()), path).unwrap();
     assert_eq!((image.width, image.height), (4, 3));
     assert_eq!(decode(&image.png_bytes), sample);
-    assert!(
-        load_image_png(
-            &MemoryImage {
-                bytes: bmp.clone(),
-                truncated: true
-            },
-            path
-        )
-        .is_err()
-    );
-    let mut oversized_bmp = bmp;
+
+    let mut oversized_bmp = bmp.clone();
     oversized_bmp[18..22].copy_from_slice(&8193_u32.to_le_bytes());
     oversized_bmp[22..26].copy_from_slice(&8193_u32.to_le_bytes());
-    assert!(
-        load_image_png(
-            &MemoryImage {
-                bytes: oversized_bmp,
-                truncated: false
-            },
-            path
-        )
-        .is_err()
-    );
-    assert!(
-        load_image_png(
-            &MemoryImage {
-                bytes: b"not image bytes".to_vec(),
-                truncated: false
-            },
-            path
-        )
-        .is_err()
-    );
+    for reader in [
+        MemoryImage::truncated(bmp),
+        MemoryImage::new(oversized_bmp),
+        MemoryImage::new(b"not image bytes".to_vec()),
+    ] {
+        assert!(load_image_png(&reader, path).is_err());
+    }
 }
 
 #[test]
 fn pin_file_converts_embedded_adobe_rgb_profile_to_srgb() {
     let profile = moxcms::ColorProfile::new_adobe_rgb().encode().unwrap();
-    let mut png = Vec::new();
-    let mut info = png::Info::with_size(1, 1);
-    info.color_type = png::ColorType::Rgba;
-    info.icc_profile = Some(profile.into());
     let adobe_rgb = [128, 64, 80, 201];
-    {
-        let mut encoder = png::Encoder::with_info(&mut png, info)
-            .unwrap()
-            .write_header()
-            .unwrap();
-        encoder.write_image_data(&adobe_rgb).unwrap();
-        encoder.finish().unwrap();
-    }
-    let normalized = load_image_png(
-        &MemoryImage {
-            bytes: png,
-            truncated: false,
-        },
-        Path::new("adobe.png"),
-    )
-    .unwrap();
+    let png = png_with_icc(adobe_rgb, profile);
+    let normalized = load_image_png(&MemoryImage::new(png), Path::new("adobe.png")).unwrap();
     let pixel = decode(&normalized.png_bytes).get_pixel(0, 0).0;
     // Adobe RGB gamma 563/256 and its standard D65-to-sRGB matrix.
     for (actual, expected) in pixel[..3].iter().zip([148_u8, 62, 80]) {
@@ -340,27 +329,9 @@ fn pin_file_converts_embedded_adobe_rgb_profile_to_srgb() {
 
 #[test]
 fn pin_file_falls_back_gracefully_on_corrupted_icc_profile() {
-    let mut png = Vec::new();
-    let mut info = png::Info::with_size(1, 1);
-    info.color_type = png::ColorType::Rgba;
-    info.icc_profile = Some(vec![0xDE, 0xAD, 0xBE, 0xEF].into());
     let srgb = [64, 128, 192, 255];
-    {
-        let mut encoder = png::Encoder::with_info(&mut png, info)
-            .unwrap()
-            .write_header()
-            .unwrap();
-        encoder.write_image_data(&srgb).unwrap();
-        encoder.finish().unwrap();
-    }
-    let normalized = load_image_png(
-        &MemoryImage {
-            bytes: png,
-            truncated: false,
-        },
-        Path::new("broken-icc.png"),
-    )
-    .unwrap();
+    let png = png_with_icc(srgb, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let normalized = load_image_png(&MemoryImage::new(png), Path::new("broken-icc.png")).unwrap();
     assert_eq!(decode(&normalized.png_bytes).get_pixel(0, 0).0, srgb);
 }
 
@@ -393,16 +364,9 @@ impl HostScreenCapture for TestScreenCapture {
     }
 }
 
+#[derive(Default)]
 struct TestOcrBackend {
     recognize_calls: AtomicUsize,
-}
-
-impl Default for TestOcrBackend {
-    fn default() -> Self {
-        Self {
-            recognize_calls: AtomicUsize::new(0),
-        }
-    }
 }
 
 impl HostOcr for TestOcrBackend {
@@ -486,6 +450,22 @@ fn manager_with_ocr(dir: &TempDir, ocr: Arc<TestOcrBackend>) -> ExtensionManager
     manager
 }
 
+fn register_capture(manager: &mut ExtensionManager) -> Arc<CaptureService> {
+    let extension = CaptureExtension::new();
+    let service = extension.service();
+    manager.register(Box::new(extension)).unwrap();
+    service
+}
+
+/// Registers capture, runs `activate_all` (enabled by default), and verifies active runtime.
+fn active_capture(dir: &TempDir) -> (ExtensionManager, Arc<CaptureService>) {
+    let mut manager = manager(dir);
+    let service = register_capture(&mut manager);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(service.runtime().is_some_and(|rt| rt.is_active()));
+    (manager, service)
+}
+
 fn test_file(extension: &str, is_dir: bool) -> FileEntry {
     FileEntry {
         id: 1,
@@ -507,7 +487,6 @@ fn capture_contributions_follow_lifecycle() {
     let dir = TempDir::new().unwrap();
     let mut manager = manager(&dir);
     let extension = CaptureExtension::new();
-    let service = extension.service();
     assert_eq!(extension.manifest().kind, ExtensionKind::OfficialFeature);
     assert_eq!(extension.manifest().display_name, "截图编辑贴图");
     assert_eq!(
@@ -522,10 +501,11 @@ fn capture_contributions_follow_lifecycle() {
             Permission::Storage,
         ]
     );
+    let service = extension.service();
     manager.register(Box::new(extension)).unwrap();
     manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(service.runtime().is_some_and(|rt| rt.is_active()));
     let initial_runtime = service.runtime().unwrap();
-    assert!(initial_runtime.is_active());
     let entries = |m: &ExtensionManager| {
         m.official_tray_entries()
             .into_iter()
@@ -601,9 +581,7 @@ fn capture_contributions_follow_lifecycle() {
 fn conflicting_alt_p_rolls_back_first_hotkey_and_other_contributions() {
     let dir = TempDir::new().unwrap();
     let mut manager = manager(&dir);
-    let extension = CaptureExtension::new();
-    let service = extension.service();
-    manager.register(Box::new(extension)).unwrap();
+    let service = register_capture(&mut manager);
     manager.activate_all(
         &BTreeSet::new(),
         &BTreeMap::from([(
@@ -645,6 +623,56 @@ fn channel_close(actual: u8, expected: u8) -> bool {
     actual.abs_diff(expected) <= 2
 }
 
+/// Verifies every full block of a 120px-wide mosaic layer averages the frozen source pixels;
+/// returns the distinct block averages and count of pixels changed from the source.
+fn verify_mosaic_block_averages(
+    rgba: &[u8],
+    grays: &[u32],
+    block_size: u16,
+) -> (BTreeSet<u8>, usize) {
+    let block = u32::from(block_size);
+    let mut block_colors = BTreeSet::new();
+    let mut changed_pixels = 0_usize;
+    for ty in (0..120_u32).step_by(block as usize) {
+        for tx in (0..120_u32).step_by(block as usize) {
+            let mut sum = 0_u32;
+            let mut count = 0_u32;
+            let mut source_min = 255_u32;
+            let mut source_max = 0_u32;
+            for y in ty..ty + block {
+                for x in tx..tx + block {
+                    let gray = grays[(y * 120 + x) as usize];
+                    sum += gray;
+                    count += 1;
+                    source_min = source_min.min(gray);
+                    source_max = source_max.max(gray);
+                }
+            }
+            assert!(
+                source_max > source_min,
+                "test pattern block ({tx},{ty}) unexpectedly lacks variance"
+            );
+            let avg = ((sum + count / 2) / count) as u8;
+            for y in ty..ty + block {
+                for x in tx..tx + block {
+                    let index = (y * 120 + x) as usize;
+                    let offset = index * 4;
+                    assert_eq!(
+                        &rgba[offset..offset + 4],
+                        &[avg, avg, avg, 255],
+                        "block ({tx},{ty}) size {block} must average frozen source pixels"
+                    );
+                    if u32::from(rgba[offset]) != grays[index] {
+                        changed_pixels += 1;
+                    }
+                }
+            }
+            block_colors.insert(avg);
+        }
+    }
+    (block_colors, changed_pixels)
+}
+
 #[test]
 fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     let defaults = ToolOptions::default();
@@ -664,27 +692,19 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     let edge_snapshot = desktop(vec![solid_frame(1, rect(0, 0, 100, 80), 96, base)]);
     let stroke_color = [230, 40, 70];
     let mut edge_editor = Editor::new(rect(0, 0, 100, 80));
-    edge_editor.push(Annotation::Brush {
-        points: vec![point(20, 0), point(80, 0)],
-        color: stroke_color,
-        stroke_width: 10,
-    });
-    edge_editor.push(Annotation::Brush {
-        points: vec![point(0, 20), point(0, 60)],
-        color: stroke_color,
-        stroke_width: 10,
-    });
-    edge_editor.push(Annotation::Brush {
-        points: vec![point(100, 20), point(100, 60)],
-        color: stroke_color,
-        stroke_width: 10,
-    });
-    edge_editor.push(Annotation::Brush {
-        points: vec![point(20, 80), point(80, 80)],
-        color: stroke_color,
-        stroke_width: 10,
-    });
-    let edge_png = decode(&compose_png(&edge_snapshot, &edge_editor).unwrap().png_bytes);
+    for points in [
+        vec![point(20, 0), point(80, 0)],
+        vec![point(0, 20), point(0, 60)],
+        vec![point(100, 20), point(100, 60)],
+        vec![point(20, 80), point(80, 80)],
+    ] {
+        edge_editor.push(Annotation::Brush {
+            points,
+            color: stroke_color,
+            stroke_width: 10,
+        });
+    }
+    let edge_png = render_png_pixels(&edge_snapshot, &edge_editor);
     for pos in [
         (50, 0),
         (50, 4),
@@ -706,37 +726,25 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     let fill_base = [100, 50, 200, 255];
     let fill_color = [200, 40, 20];
     let fill_snapshot = desktop(vec![solid_frame(1, rect(0, 0, 100, 80), 96, fill_base)]);
+    let fill_sel = rect(0, 0, 100, 80);
     let rect_bounds = rect(10, 10, 50, 40);
-    let mut outline_editor = Editor::new(rect(0, 0, 100, 80));
-    outline_editor.push(Annotation::Rect {
+    let rect_ann = |fill: RectFill| Annotation::Rect {
         bounds: rect_bounds,
         color: fill_color,
         stroke_width: 4,
-        fill: RectFill::Outline,
-    });
-    let outline_png = decode(
-        &compose_png(&fill_snapshot, &outline_editor)
-            .unwrap()
-            .png_bytes,
-    );
+        fill,
+    };
+
+    let outline_png =
+        render_single_annotation(&fill_snapshot, fill_sel, rect_ann(RectFill::Outline));
     assert_eq!(outline_png.get_pixel(8, 30).0, [200, 40, 20, 255]);
     assert_eq!(outline_png.get_pixel(10, 30).0, [200, 40, 20, 255]);
     assert_eq!(outline_png.get_pixel(11, 30).0, [200, 40, 20, 255]);
     assert_eq!(outline_png.get_pixel(7, 30).0, fill_base);
     assert_eq!(outline_png.get_pixel(35, 30).0, fill_base);
 
-    let mut translucent_editor = Editor::new(rect(0, 0, 100, 80));
-    translucent_editor.push(Annotation::Rect {
-        bounds: rect_bounds,
-        color: fill_color,
-        stroke_width: 4,
-        fill: RectFill::Translucent,
-    });
-    let translucent_png = decode(
-        &compose_png(&fill_snapshot, &translucent_editor)
-            .unwrap()
-            .png_bytes,
-    );
+    let translucent_png =
+        render_single_annotation(&fill_snapshot, fill_sel, rect_ann(RectFill::Translucent));
     assert_eq!(translucent_png.get_pixel(10, 30).0, [200, 40, 20, 255]);
     assert_eq!(translucent_png.get_pixel(11, 30).0, [200, 40, 20, 255]);
     let interior = translucent_png.get_pixel(35, 30).0;
@@ -756,18 +764,7 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     assert_ne!(interior, fill_base);
     assert_ne!(interior, [200, 40, 20, 255]);
 
-    let mut solid_editor = Editor::new(rect(0, 0, 100, 80));
-    solid_editor.push(Annotation::Rect {
-        bounds: rect_bounds,
-        color: fill_color,
-        stroke_width: 4,
-        fill: RectFill::Solid,
-    });
-    let solid_png = decode(
-        &compose_png(&fill_snapshot, &solid_editor)
-            .unwrap()
-            .png_bytes,
-    );
+    let solid_png = render_single_annotation(&fill_snapshot, fill_sel, rect_ann(RectFill::Solid));
     assert_eq!(solid_png.get_pixel(35, 30).0, [200, 40, 20, 255]);
     assert_eq!(solid_png.get_pixel(11, 11).0, [200, 40, 20, 255]);
     assert_eq!(solid_png.get_pixel(5, 5).0, fill_base);
@@ -798,46 +795,8 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
         .unwrap()
         .unwrap();
         assert_eq!(layer.bounds, rect(0, 0, 120, 120));
-        let block = u32::from(block_size);
-        let mut block_colors = BTreeSet::new();
-        let mut mosaic_changed_pixels = 0_usize;
-        for ty in (0..120_u32).step_by(block as usize) {
-            for tx in (0..120_u32).step_by(block as usize) {
-                let mut sum = 0_u32;
-                let mut count = 0_u32;
-                let mut source_min = 255_u32;
-                let mut source_max = 0_u32;
-                for y in ty..ty + block {
-                    for x in tx..tx + block {
-                        let gray = grays[(y * 120 + x) as usize];
-                        sum += gray;
-                        count += 1;
-                        source_min = source_min.min(gray);
-                        source_max = source_max.max(gray);
-                    }
-                }
-                assert!(
-                    source_max > source_min,
-                    "test pattern block ({tx},{ty}) unexpectedly lacks variance"
-                );
-                let avg = ((sum + count / 2) / count) as u8;
-                for y in ty..ty + block {
-                    for x in tx..tx + block {
-                        let index = (y * 120 + x) as usize;
-                        let offset = index * 4;
-                        assert_eq!(
-                            &layer.rgba[offset..offset + 4],
-                            &[avg, avg, avg, 255],
-                            "block ({tx},{ty}) size {block} must average frozen source pixels"
-                        );
-                        if u32::from(layer.rgba[offset]) != grays[index] {
-                            mosaic_changed_pixels += 1;
-                        }
-                    }
-                }
-                block_colors.insert(avg);
-            }
-        }
+        let (block_colors, mosaic_changed_pixels) =
+            verify_mosaic_block_averages(&layer.rgba, &grays, block_size);
         assert!(block_colors.len() > 1);
         assert!(mosaic_changed_pixels > 0);
         layers.push(layer.rgba);
@@ -863,11 +822,7 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     let mut mosaic_editor = Editor::new(mosaic_selection);
     mosaic_editor.push(base_mosaic);
     mosaic_editor.push(top_mosaic);
-    let stacked = decode(
-        &compose_png(&mosaic_snapshot, &mosaic_editor)
-            .unwrap()
-            .png_bytes,
-    );
+    let stacked = render_png_pixels(&mosaic_snapshot, &mosaic_editor);
     let mut overlap_differs = 0;
     for y in 40..104 {
         for x in 40..104 {
@@ -988,79 +943,76 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
 
 #[test]
 fn selection_resize_all_eight_handles_and_flip() {
+    use SelectionHandle::*;
     let snapshot = desktop(vec![
         solid_frame(1, rect(-200, -100, 200, 150), 96, [10, 20, 30, 255]),
         solid_frame(2, rect(0, -100, 200, 150), 96, [40, 50, 60, 255]),
     ]);
     let initial = rect(-50, -40, 80, 60);
-    for (handle, cursor, expected) in [
+    let one_px = rect(10, 10, 1, 1);
+    let cases = [
+        // All eight handles around `initial`.
         (
-            SelectionHandle::TopLeft,
+            initial,
+            TopLeft,
             point(-80, -60),
-            rect(-80, -60, 110, 80),
+            Some(rect(-80, -60, 110, 80)),
         ),
+        (initial, Top, point(-10, -70), Some(rect(-50, -70, 80, 90))),
         (
-            SelectionHandle::Top,
-            point(-10, -70),
-            rect(-50, -70, 80, 90),
-        ),
-        (
-            SelectionHandle::TopRight,
+            initial,
+            TopRight,
             point(60, -70),
-            rect(-50, -70, 110, 90),
+            Some(rect(-50, -70, 110, 90)),
         ),
+        (initial, Right, point(90, 0), Some(rect(-50, -40, 140, 60))),
         (
-            SelectionHandle::Right,
-            point(90, 0),
-            rect(-50, -40, 140, 60),
-        ),
-        (
-            SelectionHandle::BottomRight,
+            initial,
+            BottomRight,
             point(80, 40),
-            rect(-50, -40, 130, 80),
+            Some(rect(-50, -40, 130, 80)),
         ),
+        (initial, Bottom, point(0, 40), Some(rect(-50, -40, 80, 80))),
         (
-            SelectionHandle::Bottom,
-            point(0, 40),
-            rect(-50, -40, 80, 80),
-        ),
-        (
-            SelectionHandle::BottomLeft,
+            initial,
+            BottomLeft,
             point(-90, 40),
-            rect(-90, -40, 120, 80),
+            Some(rect(-90, -40, 120, 80)),
         ),
         (
-            SelectionHandle::Left,
+            initial,
+            Left,
             point(-120, 0),
-            rect(-120, -40, 150, 60),
+            Some(rect(-120, -40, 150, 60)),
         ),
-    ] {
+        // Dragging across the opposite edge flips the rectangle orientation (+ envelope clamp).
+        (initial, Left, point(80, 0), Some(rect(30, -40, 50, 60))),
+        (initial, Bottom, point(0, -90), Some(rect(-50, -90, 80, 50))),
+        (
+            initial,
+            TopLeft,
+            point(100, 100),
+            Some(rect(30, 20, 70, 30)),
+        ),
+        // Single-pixel selection: resize 1x1 within bounds, shrink to 1x1, reject zero area.
+        (one_px, Right, point(11, 10), Some(one_px)),
+        (one_px, Bottom, point(10, 11), Some(one_px)),
+        (
+            rect(0, 0, 40, 40),
+            BottomRight,
+            point(1, 1),
+            Some(rect(0, 0, 1, 1)),
+        ),
+        (one_px, Right, point(9, 10), Some(rect(9, 10, 1, 1))),
+        (one_px, Right, point(10, 10), None),
+    ];
+    for (init, handle, cursor, expected) in cases {
         assert_eq!(
-            resize_selection(&snapshot, initial, handle, cursor),
-            Some(expected),
-            "handle {handle:?}"
+            resize_selection(&snapshot, init, handle, cursor),
+            expected,
+            "handle {handle:?} init={init:?} cursor={cursor:?}"
         );
     }
-
-    // Dragging across the opposite edge flips the rectangle orientation.
-    assert_eq!(
-        resize_selection(&snapshot, initial, SelectionHandle::Left, point(80, 0)),
-        Some(rect(30, -40, 50, 60))
-    );
-    assert_eq!(
-        resize_selection(&snapshot, initial, SelectionHandle::Bottom, point(0, -90)),
-        Some(rect(-50, -90, 80, 50))
-    );
-    // Flip combined with desktop envelope clamping.
-    assert_eq!(
-        resize_selection(
-            &snapshot,
-            initial,
-            SelectionHandle::TopLeft,
-            point(100, 100)
-        ),
-        Some(rect(30, 20, 70, 30))
-    );
 
     // Negative-coordinate multi-monitor envelope clipping.
     let negative = desktop(vec![
@@ -1071,38 +1023,10 @@ fn selection_resize_all_eight_handles_and_flip() {
         resize_selection(
             &negative,
             rect(-100, 50, 200, 100),
-            SelectionHandle::TopLeft,
-            point(-5000, -50),
+            TopLeft,
+            point(-5000, -50)
         ),
         Some(rect(-3000, 0, 3100, 150))
-    );
-
-    // Single-pixel selection: resize down to 1x1, resize 1x1 within bounds, and reject zero area.
-    let one_px = rect(10, 10, 1, 1);
-    assert_eq!(
-        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(11, 10)),
-        Some(one_px)
-    );
-    assert_eq!(
-        resize_selection(&snapshot, one_px, SelectionHandle::Bottom, point(10, 11)),
-        Some(one_px)
-    );
-    assert_eq!(
-        resize_selection(
-            &snapshot,
-            rect(0, 0, 40, 40),
-            SelectionHandle::BottomRight,
-            point(1, 1)
-        ),
-        Some(rect(0, 0, 1, 1))
-    );
-    assert_eq!(
-        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(9, 10)),
-        Some(rect(9, 10, 1, 1))
-    );
-    assert_eq!(
-        resize_selection(&snapshot, one_px, SelectionHandle::Right, point(10, 10)),
-        None
     );
 
     // Selection resized entirely into a cross-monitor gap has no monitor pixels.
@@ -1110,9 +1034,8 @@ fn selection_resize_all_eight_handles_and_flip() {
         solid_frame(1, rect(-20, 0, 10, 20), 96, [10, 0, 0, 255]),
         solid_frame(2, rect(10, 0, 10, 20), 96, [0, 20, 0, 255]),
     ]);
-    let straddling = rect(-14, 0, 6, 10);
     assert_eq!(
-        resize_selection(&with_gap, straddling, SelectionHandle::Left, point(-4, 5)),
+        resize_selection(&with_gap, rect(-14, 0, 6, 10), Left, point(-4, 5)),
         None
     );
     assert!(selection_from_drag(&with_gap, point(-9, 0), point(9, 10)).is_none());
@@ -1127,13 +1050,13 @@ fn selection_resize_all_eight_handles_and_flip() {
         resize_selection(
             &sparse,
             rect(-30_000, -30_000, 60_000, 60_000),
-            SelectionHandle::BottomRight,
+            BottomRight,
             point(29_000, 29_000),
         ),
         None
     );
     assert_eq!(
-        move_selection(&sparse, rect(-30_000, -30_000, 10_000, 10_000), 0, 0,),
+        move_selection(&sparse, rect(-30_000, -30_000, 10_000, 10_000), 0, 0),
         None
     );
 }
@@ -1145,23 +1068,19 @@ fn selection_move_clamps_to_desktop_and_preserves_size() {
         solid_frame(2, rect(0, -100, 100, 120), 144, [40, 50, 60, 255]),
     ]);
     let initial = rect(-50, -40, 40, 30);
-    let moved = move_selection(&snapshot, initial, 35, -15).unwrap();
-    assert_eq!(moved, rect(-15, -55, 40, 30));
-    assert_eq!((moved.width, moved.height), (initial.width, initial.height));
-
-    let min_clamped = move_selection(&snapshot, initial, -10_000, -10_000).unwrap();
-    assert_eq!(min_clamped, rect(-200, -100, 40, 30));
-    assert_eq!((min_clamped.width, min_clamped.height), (40, 30));
-
-    let max_clamped = move_selection(&snapshot, initial, i32::MAX, i32::MAX).unwrap();
-    assert_eq!(max_clamped, rect(60, -10, 40, 30));
-    assert_eq!((max_clamped.width, max_clamped.height), (40, 30));
-
-    // Selection wider/taller than the envelope falls back to env_left / env_top.
     let oversized = rect(-50, -40, 500, 300);
-    for (dx, dy) in [(10, 20), (i32::MIN, i32::MIN), (i32::MAX, i32::MAX)] {
-        let moved = move_selection(&snapshot, oversized, dx, dy).unwrap();
-        assert_eq!(moved, rect(-200, -100, 500, 300));
+    for (init, dx, dy, expected) in [
+        (initial, 35, -15, rect(-15, -55, 40, 30)),
+        (initial, -10_000, -10_000, rect(-200, -100, 40, 30)),
+        (initial, i32::MAX, i32::MAX, rect(60, -10, 40, 30)),
+        // Selection wider/taller than the envelope falls back to env_left / env_top.
+        (oversized, 10, 20, rect(-200, -100, 500, 300)),
+        (oversized, i32::MIN, i32::MIN, rect(-200, -100, 500, 300)),
+        (oversized, i32::MAX, i32::MAX, rect(-200, -100, 500, 300)),
+    ] {
+        let moved = move_selection(&snapshot, init, dx, dy).unwrap();
+        assert_eq!(moved, expected);
+        assert_eq!((moved.width, moved.height), (init.width, init.height));
     }
     assert_eq!(move_selection(&snapshot, rect(0, 0, 0, 10), 1, 1), None);
 }
@@ -1170,33 +1089,37 @@ fn selection_move_clamps_to_desktop_and_preserves_size() {
 fn updating_selection_shifts_annotations_and_redo_stack() {
     let initial = rect(100, 200, 80, 60);
     let mut editor = Editor::new(initial);
-    editor.push(Annotation::Rect {
-        bounds: rect(10, 10, 20, 15),
-        color: [200, 10, 20],
-        stroke_width: 6,
-        fill: RectFill::Translucent,
-    });
-    editor.push(Annotation::Arrow {
-        start: point(5, 6),
-        end: point(20, 25),
-        color: [10, 200, 30],
-        stroke_width: 4,
-    });
-    editor.push(Annotation::Brush {
-        points: vec![point(1, 2), point(3, 4), point(5, 8)],
-        color: [30, 40, 200],
-        stroke_width: 10,
-    });
-    editor.push(Annotation::Mosaic {
-        bounds: rect(2, 3, 12, 14),
-        block_size: 20,
-    });
-    editor.push(Annotation::Text {
-        origin: point(7, 9),
-        value: "锚定".into(),
-        color: [11, 22, 33],
-        font_size: 30,
-    });
+    for ann in [
+        Annotation::Rect {
+            bounds: rect(10, 10, 20, 15),
+            color: [200, 10, 20],
+            stroke_width: 6,
+            fill: RectFill::Translucent,
+        },
+        Annotation::Arrow {
+            start: point(5, 6),
+            end: point(20, 25),
+            color: [10, 200, 30],
+            stroke_width: 4,
+        },
+        Annotation::Brush {
+            points: vec![point(1, 2), point(3, 4), point(5, 8)],
+            color: [30, 40, 200],
+            stroke_width: 10,
+        },
+        Annotation::Mosaic {
+            bounds: rect(2, 3, 12, 14),
+            block_size: 20,
+        },
+        Annotation::Text {
+            origin: point(7, 9),
+            value: "锚定".into(),
+            color: [11, 22, 33],
+            font_size: 30,
+        },
+    ] {
+        editor.push(ann);
+    }
     assert!(editor.undo()); // Text -> undone
     assert!(editor.undo()); // Mosaic -> undone (on top of Text)
 
@@ -1266,13 +1189,7 @@ fn updating_selection_shifts_annotations_and_redo_stack() {
 fn m3_capture_deactivate_releases_fonts_and_reactivate_renders_identically() {
     let _serial = compose::fonts_test_guard();
     let dir = TempDir::new().unwrap();
-    let mut manager = manager(&dir);
-    let extension = CaptureExtension::new();
-    let service = extension.service();
-    manager.register(Box::new(extension)).unwrap();
-    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
-    assert!(service.runtime().is_some_and(|rt| rt.is_active()));
-
+    let (mut manager, service) = active_capture(&dir);
     let selection = rect(0, 0, 280, 70);
     let snapshot = desktop(vec![solid_frame(1, selection, 96, [250, 250, 250, 255])]);
     let mut editor = Editor::new(selection);
@@ -1316,57 +1233,57 @@ fn capture_config_defaults_and_ocr_settings_sync_on_change() {
     assert!(!defaults.hide_own_windows);
 
     let dir = TempDir::new().unwrap();
-    let mut manager = manager(&dir);
-    let extension = CaptureExtension::new();
-    let service = extension.service();
-    manager.register(Box::new(extension)).unwrap();
-    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
-
+    let (mut manager, service) = active_capture(&dir);
     let initial = service.config();
     assert_eq!(initial.ocr_engine, OCR_ENGINE_SYSTEM);
     assert_eq!(initial.ocr_language, OCR_LANGUAGE_AUTO);
     assert!(!initial.ocr_auto_copy);
 
     let storage = manager.ui_storage_for(EXT_CAPTURE_ID).unwrap();
-    storage
-        .set_setting_json(SETTING_OCR_ENGINE_KEY, serde_json::json!("ppocr-v6-tiny"))
-        .unwrap();
-    storage
-        .set_setting_json(SETTING_OCR_LANGUAGE_KEY, serde_json::json!("zh-Hans-CN"))
-        .unwrap();
-    storage
-        .set_setting_json(SETTING_OCR_AUTO_COPY_KEY, serde_json::json!(true))
-        .unwrap();
-    manager.notify_settings_changed(EXT_CAPTURE_ID);
-
-    let updated = service.config();
-    assert_eq!(updated.ocr_engine, "ppocr-v6-tiny");
-    assert_eq!(updated.ocr_language, "zh-Hans-CN");
-    assert!(updated.ocr_auto_copy);
-
-    // Values are trimmed on load, and empty/non-string values fall back to defaults.
-    storage
-        .set_setting_json(
-            SETTING_OCR_ENGINE_KEY,
+    // (engine_json, lang_json, auto_copy_json, expected_engine, expected_lang, expected_auto_copy)
+    // Covers normal sync, trimming, empty-string fallback, and non-string fallback.
+    let rows = [
+        (
+            serde_json::json!("ppocr-v6-tiny"),
+            serde_json::json!("zh-Hans-CN"),
+            serde_json::json!(true),
+            "ppocr-v6-tiny",
+            "zh-Hans-CN",
+            true,
+        ),
+        (
             serde_json::json!("  custom-engine  "),
-        )
-        .unwrap();
-    storage
-        .set_setting_json(SETTING_OCR_LANGUAGE_KEY, serde_json::json!("   "))
-        .unwrap();
-    manager.notify_settings_changed(EXT_CAPTURE_ID);
-    assert_eq!(service.config().ocr_engine, "custom-engine");
-    assert_eq!(service.config().ocr_language, OCR_LANGUAGE_AUTO);
-
-    storage
-        .set_setting_json(SETTING_OCR_ENGINE_KEY, serde_json::json!(42))
-        .unwrap();
-    storage
-        .set_setting_json(SETTING_OCR_AUTO_COPY_KEY, serde_json::json!("yes"))
-        .unwrap();
-    manager.notify_settings_changed(EXT_CAPTURE_ID);
-    assert_eq!(service.config().ocr_engine, OCR_ENGINE_SYSTEM);
-    assert!(!service.config().ocr_auto_copy);
+            serde_json::json!("   "),
+            serde_json::json!(true),
+            "custom-engine",
+            OCR_LANGUAGE_AUTO,
+            true,
+        ),
+        (
+            serde_json::json!(42),
+            serde_json::json!("auto"),
+            serde_json::json!("yes"),
+            OCR_ENGINE_SYSTEM,
+            OCR_LANGUAGE_AUTO,
+            false,
+        ),
+    ];
+    for (eng_in, lang_in, auto_in, eng_out, lang_out, auto_out) in rows {
+        storage
+            .set_setting_json(SETTING_OCR_ENGINE_KEY, eng_in)
+            .unwrap();
+        storage
+            .set_setting_json(SETTING_OCR_LANGUAGE_KEY, lang_in)
+            .unwrap();
+        storage
+            .set_setting_json(SETTING_OCR_AUTO_COPY_KEY, auto_in)
+            .unwrap();
+        manager.notify_settings_changed(EXT_CAPTURE_ID);
+        let cfg = service.config();
+        assert_eq!(cfg.ocr_engine, eng_out);
+        assert_eq!(cfg.ocr_language, lang_out);
+        assert_eq!(cfg.ocr_auto_copy, auto_out);
+    }
 }
 
 #[test]
@@ -1374,9 +1291,7 @@ fn ocr_handle_is_permission_checked_and_revoked_permanently_on_deactivate() {
     let dir = TempDir::new().unwrap();
     let backend = Arc::new(TestOcrBackend::default());
     let mut manager = manager_with_ocr(&dir, Arc::clone(&backend));
-    let extension = CaptureExtension::new();
-    let service = extension.service();
-    manager.register(Box::new(extension)).unwrap();
+    let service = register_capture(&mut manager);
     manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
 
     let runtime = service.runtime().expect("capture activates");
@@ -1394,26 +1309,11 @@ fn ocr_handle_is_permission_checked_and_revoked_permanently_on_deactivate() {
     assert!(!runtime.is_active());
     assert!(service.runtime().is_none());
     assert!(ocr.list_engines().is_empty());
-    assert!(matches!(
-        ocr.recognize(request.clone()),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        ocr.start_model_download("system"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        ocr.cancel_model_download("system"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        ocr.delete_model("system"),
-        Err(NianovaError::PermissionDenied(_))
-    ));
-    assert!(matches!(
-        ocr.subscribe_status(Arc::new(|| {})),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_perm_denied(ocr.recognize(request.clone()));
+    assert_perm_denied(ocr.start_model_download("system"));
+    assert_perm_denied(ocr.cancel_model_download("system"));
+    assert_perm_denied(ocr.delete_model("system"));
+    assert_perm_denied(ocr.subscribe_status(Arc::new(|| {})));
     assert_eq!(
         backend.recognize_calls.load(Ordering::SeqCst),
         1,
@@ -1426,10 +1326,7 @@ fn ocr_handle_is_permission_checked_and_revoked_permanently_on_deactivate() {
     assert!(new_runtime.is_active());
     assert!(!Arc::ptr_eq(&runtime.ocr, &new_runtime.ocr));
     assert!(new_runtime.ocr.recognize(request.clone()).is_ok());
-    assert!(matches!(
-        ocr.recognize(request),
-        Err(NianovaError::PermissionDenied(_))
-    ));
+    assert_perm_denied(ocr.recognize(request));
 }
 
 #[test]
@@ -1461,29 +1358,33 @@ fn crop_for_ocr_drops_non_mosaic_annotations_and_keeps_mosaic() {
     }
 
     let mut editor = Editor::new(selection);
-    editor.push(Annotation::Rect {
-        bounds: rect(0, 0, 20, 15),
-        color: [230, 20, 40],
-        stroke_width: 4,
-        fill: RectFill::Solid,
-    });
-    editor.push(Annotation::Arrow {
-        start: point(2, 20),
-        end: point(26, 24),
-        color: [20, 220, 40],
-        stroke_width: 4,
-    });
-    editor.push(Annotation::Brush {
-        points: vec![point(4, 30), point(16, 34), point(28, 30)],
-        color: [30, 40, 230],
-        stroke_width: 6,
-    });
-    editor.push(Annotation::Text {
-        origin: point(2, 38),
-        value: "注记 XYZ".into(),
-        color: [240, 30, 200],
-        font_size: 14,
-    });
+    for ann in [
+        Annotation::Rect {
+            bounds: rect(0, 0, 20, 15),
+            color: [230, 20, 40],
+            stroke_width: 4,
+            fill: RectFill::Solid,
+        },
+        Annotation::Arrow {
+            start: point(2, 20),
+            end: point(26, 24),
+            color: [20, 220, 40],
+            stroke_width: 4,
+        },
+        Annotation::Brush {
+            points: vec![point(4, 30), point(16, 34), point(28, 30)],
+            color: [30, 40, 230],
+            stroke_width: 6,
+        },
+        Annotation::Text {
+            origin: point(2, 38),
+            value: "注记 XYZ".into(),
+            color: [240, 30, 200],
+            font_size: 14,
+        },
+    ] {
+        editor.push(ann);
+    }
     let mosaic_rect = rect(40, 30, 32, 24);
     editor.push(Annotation::Mosaic {
         bounds: mosaic_rect,
@@ -1491,7 +1392,7 @@ fn crop_for_ocr_drops_non_mosaic_annotations_and_keeps_mosaic() {
     });
 
     // Sanity check: regular export is visibly polluted by annotations outside the mosaic area.
-    let exported = decode(&compose_png(&snapshot, &editor).unwrap().png_bytes);
+    let exported = render_png_pixels(&snapshot, &editor);
     assert_ne!(
         exported.get_pixel(5, 5).0,
         raw_at(
@@ -1528,8 +1429,7 @@ fn crop_for_ocr_drops_non_mosaic_annotations_and_keeps_mosaic() {
 
 #[test]
 fn decode_png_for_ocr_decodes_rgba8_and_rejects_bad_or_mismatched_input() {
-    let width = 4_u32;
-    let height = 3_u32;
+    let (width, height) = (4_u32, 3_u32);
     let mut pixels = Vec::new();
     for i in 0..(width * height) {
         pixels.extend_from_slice(&[
@@ -1548,52 +1448,41 @@ fn decode_png_for_ocr_decodes_rgba8_and_rejects_bad_or_mismatched_input() {
         writer.write_image_data(&pixels).unwrap();
         writer.finish().unwrap();
     }
-    let image = CaptureImage {
+    let decoded = decode_png_for_ocr(&CaptureImage {
         png_bytes: png_bytes.clone().into(),
         width,
         height,
-    };
-    let decoded = decode_png_for_ocr(&image).unwrap();
+    })
+    .unwrap();
     assert_eq!((decoded.width, decoded.height), (width, height));
     assert_eq!(decoded.rgba, pixels);
 
-    let corrupted = CaptureImage {
-        png_bytes: b"not a png payload at all".to_vec().into(),
-        width,
-        height,
-    };
-    assert!(matches!(
-        decode_png_for_ocr(&corrupted),
-        Err(NianovaError::InvalidInput(_))
-    ));
-
-    let truncated = CaptureImage {
-        png_bytes: png_bytes[..png_bytes.len() / 2].to_vec().into(),
-        width,
-        height,
-    };
-    assert!(decode_png_for_ocr(&truncated).is_err());
-
-    let wrong_width = CaptureImage {
-        png_bytes: png_bytes.clone().into(),
-        width: width + 1,
-        height,
-    };
-    assert!(matches!(
-        decode_png_for_ocr(&wrong_width),
-        Err(NianovaError::InvalidInput(_))
-    ));
-    let wrong_height = CaptureImage {
-        png_bytes: png_bytes.clone().into(),
-        width,
-        height: height + 1,
-    };
-    assert!(decode_png_for_ocr(&wrong_height).is_err());
-
-    let zero_width = CaptureImage {
-        png_bytes: png_bytes.into(),
-        width: 0,
-        height,
-    };
-    assert!(decode_png_for_ocr(&zero_width).is_err());
+    // (png_bytes, width, height, must_be_invalid_input)
+    let bad_cases: [(Vec<u8>, u32, u32, bool); 5] = [
+        (b"not a png payload at all".to_vec(), width, height, true),
+        (
+            png_bytes[..png_bytes.len() / 2].to_vec(),
+            width,
+            height,
+            false,
+        ),
+        (png_bytes.clone(), width + 1, height, true),
+        (png_bytes.clone(), width, height + 1, false),
+        (png_bytes, 0, height, false),
+    ];
+    for (bytes, w, h, invalid_input) in bad_cases {
+        let res = decode_png_for_ocr(&CaptureImage {
+            png_bytes: bytes.into(),
+            width: w,
+            height: h,
+        });
+        if invalid_input {
+            assert!(
+                matches!(res, Err(NianovaError::InvalidInput(_))),
+                "expected InvalidInput, got {res:?}"
+            );
+        } else {
+            assert!(res.is_err(), "expected error for ({w}x{h})");
+        }
+    }
 }

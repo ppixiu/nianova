@@ -1,6 +1,6 @@
 //! Length-prefixed postcard framing for Nianova index service IPC.
 
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -65,7 +65,37 @@ pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<()
 pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T, IpcFrameError> {
     let mut header = [0u8; FRAME_HEADER_BYTES];
     reader.read_exact(&mut header)?;
+    read_frame_after_header(reader, header)
+}
 
+/// Reads a framed message, returning `Ok(None)` ONLY when an `ErrorKind::TimedOut`
+/// occurs at a clean 0-byte frame boundary before any bytes of the next frame are read.
+/// A timeout occurring mid-frame (after >= 1 byte) returns `Err(IpcFrameError::Io(TimedOut))`
+/// so callers close the stalled/desynchronized stream instead of continuing.
+pub fn read_frame_idle_aware<R: Read, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<T>, IpcFrameError> {
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => {
+                return Err(IpcFrameError::Io(io::Error::from(ErrorKind::UnexpectedEof)));
+            }
+            Ok(_) => break,
+            Err(err) if err.kind() == ErrorKind::TimedOut => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(IpcFrameError::Io(err)),
+        }
+    }
+
+    reader.read_exact(&mut header[1..])?;
+    read_frame_after_header(reader, header).map(Some)
+}
+
+fn read_frame_after_header<R: Read, T: DeserializeOwned>(
+    reader: &mut R,
+    header: [u8; FRAME_HEADER_BYTES],
+) -> Result<T, IpcFrameError> {
     let magic: [u8; 4] = [header[0], header[1], header[2], header[3]];
     if magic != PROTOCOL_MAGIC {
         return Err(IpcFrameError::InvalidMagic(magic));

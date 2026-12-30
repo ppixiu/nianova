@@ -22,6 +22,26 @@ fn pixel_at(image: &nianova_platform::PreparedOcrImage, x: u32, y: u32) -> [u8; 
     ]
 }
 
+fn rect(x: f32, y: f32, width: f32, height: f32) -> OcrRect {
+    OcrRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn assert_rect_near(actual: OcrRect, expected: OcrRect, tol: f32) {
+    for (got, want) in [
+        (actual.x, expected.x),
+        (actual.y, expected.y),
+        (actual.width, expected.width),
+        (actual.height, expected.height),
+    ] {
+        assert!((got - want).abs() <= tol, "{actual:?} != {expected:?}");
+    }
+}
+
 fn assert_rect_in_bounds(rect: &OcrRect, src_w: u32, src_h: u32) {
     assert!(
         rect.x.is_finite()
@@ -67,22 +87,14 @@ fn small_images_are_upscaled_2x_with_white_16px_padding() {
             (prepared.width * prepared.height * 4) as usize
         );
         let white = [255u8, 255, 255, 255];
-        assert_eq!(pixel_at(&prepared, 0, 0), white, "top-left corner");
-        assert_eq!(
-            pixel_at(&prepared, prepared.width - 1, 0),
-            white,
-            "top-right"
-        );
-        assert_eq!(
-            pixel_at(&prepared, 0, prepared.height - 1),
-            white,
-            "bottom-left"
-        );
-        assert_eq!(
-            pixel_at(&prepared, prepared.width - 1, prepared.height - 1),
-            white,
-            "bottom-right"
-        );
+        for (x, y) in [
+            (0, 0),
+            (prepared.width - 1, 0),
+            (0, prepared.height - 1),
+            (prepared.width - 1, prepared.height - 1),
+        ] {
+            assert_eq!(pixel_at(&prepared, x, y), white, "corner ({x}, {y})");
+        }
         // Center pixel comes from solid source color.
         assert_eq!(
             pixel_at(&prepared, prepared.width / 2, prepared.height / 2),
@@ -100,16 +112,8 @@ fn exact_160x120_threshold_is_not_upscaled_or_padded() {
     assert_eq!((prepared.pad_x, prepared.pad_y), (0, 0));
     assert_eq!(prepared.rgba, image.rgba);
 
-    let mapped = prepared.map_rect_to_source(OcrRect {
-        x: 10.0,
-        y: 20.0,
-        width: 30.0,
-        height: 40.0,
-    });
-    assert!((mapped.x - 10.0).abs() < 1e-3);
-    assert!((mapped.y - 20.0).abs() < 1e-3);
-    assert!((mapped.width - 30.0).abs() < 1e-3);
-    assert!((mapped.height - 40.0).abs() < 1e-3);
+    let mapped = prepared.map_rect_to_source(rect(10.0, 20.0, 30.0, 40.0));
+    assert_rect_near(mapped, rect(10.0, 20.0, 30.0, 40.0), 1e-3);
 }
 
 #[test]
@@ -183,176 +187,97 @@ fn map_rect_to_source_clamps_extreme_inputs_and_roundtrips_original_boxes() {
 
     let extreme_rects = [
         // Completely inside padding.
-        OcrRect {
-            x: 0.0,
-            y: 0.0,
-            width: 10.0,
-            height: 10.0,
-        },
+        rect(0.0, 0.0, 10.0, 10.0),
         // Negative origin.
-        OcrRect {
-            x: -500.0,
-            y: -500.0,
-            width: 20.0,
-            height: 20.0,
-        },
+        rect(-500.0, -500.0, 20.0, 20.0),
         // Straddling origin with negative size.
-        OcrRect {
-            x: -30.0,
-            y: -30.0,
-            width: 10.0,
-            height: 10.0,
-        },
+        rect(-30.0, -30.0, 10.0, 10.0),
         // Far out of bounds.
-        OcrRect {
-            x: 100_000.0,
-            y: 100_000.0,
-            width: 50_000.0,
-            height: 50_000.0,
-        },
+        rect(100_000.0, 100_000.0, 50_000.0, 50_000.0),
         // Negative width/height must still yield non-negative extents.
-        OcrRect {
-            x: 100.0,
-            y: 100.0,
-            width: -80.0,
-            height: -40.0,
-        },
+        rect(100.0, 100.0, -80.0, -40.0),
         // NaN / Inf fields.
-        OcrRect {
-            x: f32::NAN,
-            y: f32::INFINITY,
-            width: f32::NEG_INFINITY,
-            height: f32::NAN,
-        },
-        OcrRect {
-            x: f32::INFINITY,
-            y: f32::NEG_INFINITY,
-            width: f32::INFINITY,
-            height: f32::INFINITY,
-        },
+        rect(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN),
+        rect(
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::INFINITY,
+        ),
     ];
     for rect in extreme_rects {
         assert_rect_in_bounds(&prep.map_rect_to_source(rect), src.width, src.height);
     }
 
     // Roundtrip: original boxes -> prepared coordinates -> map_rect_to_source.
-    for (x, y, w, h) in [
-        (0.0f32, 0.0f32, 10.0f32, 5.0f32),
-        (12.0, 8.0, 50.0, 40.0),
-        (100.0, 80.0, 59.0, 39.0),
+    for orig in [
+        rect(0.0, 0.0, 10.0, 5.0),
+        rect(12.0, 8.0, 50.0, 40.0),
+        rect(100.0, 80.0, 59.0, 39.0),
     ] {
-        let in_prepared = OcrRect {
-            x: x * prep.scale + prep.pad_x as f32,
-            y: y * prep.scale + prep.pad_y as f32,
-            width: w * prep.scale,
-            height: h * prep.scale,
-        };
-        let mapped = prep.map_rect_to_source(in_prepared);
-        assert!(
-            (mapped.x - x).abs() <= 1.0,
-            "x roundtrip: {mapped:?} vs {x}"
+        let in_prepared = rect(
+            orig.x * prep.scale + prep.pad_x as f32,
+            orig.y * prep.scale + prep.pad_y as f32,
+            orig.width * prep.scale,
+            orig.height * prep.scale,
         );
-        assert!(
-            (mapped.y - y).abs() <= 1.0,
-            "y roundtrip: {mapped:?} vs {y}"
-        );
-        assert!(
-            (mapped.width - w).abs() <= 1.0,
-            "w roundtrip: {mapped:?} vs {w}"
-        );
-        assert!(
-            (mapped.height - h).abs() <= 1.0,
-            "h roundtrip: {mapped:?} vs {h}"
-        );
+        assert_rect_near(prep.map_rect_to_source(in_prepared), orig, 1.0);
     }
 
     // Downsampled large image roundtrip too.
-    let big = solid_image(4000, 2000, [0; 4]);
-    let big_prep = preprocess_ocr_image(&big, 2600).unwrap();
-    let orig = OcrRect {
-        x: 400.0,
-        y: 200.0,
-        width: 800.0,
-        height: 600.0,
-    };
-    let forward = OcrRect {
-        x: orig.x * big_prep.scale,
-        y: orig.y * big_prep.scale,
-        width: orig.width * big_prep.scale,
-        height: orig.height * big_prep.scale,
-    };
-    let back = big_prep.map_rect_to_source(forward);
-    assert!((back.x - orig.x).abs() <= 1.0);
-    assert!((back.y - orig.y).abs() <= 1.0);
-    assert!((back.width - orig.width).abs() <= 1.0);
-    assert!((back.height - orig.height).abs() <= 1.0);
+    let big_prep = preprocess_ocr_image(&solid_image(4000, 2000, [0; 4]), 2600).unwrap();
+    let orig = rect(400.0, 200.0, 800.0, 600.0);
+    let forward = rect(
+        orig.x * big_prep.scale,
+        orig.y * big_prep.scale,
+        orig.width * big_prep.scale,
+        orig.height * big_prep.scale,
+    );
+    assert_rect_near(big_prep.map_rect_to_source(forward), orig, 1.0);
 }
 
 #[test]
 fn clean_winrt_line_words_handles_chinese_punctuation_and_latin() {
-    assert_eq!(
-        clean_winrt_line_words(&["你", "好", "世", "界"]),
-        "你好世界"
-    );
-    assert_eq!(
-        clean_winrt_line_words(&["你好", "，", "世界", "！"]),
-        "你好，世界！"
-    );
-    assert_eq!(clean_winrt_line_words(&["（", "测试", "）"]), "（测试）");
-    assert_eq!(
-        clean_winrt_line_words(&["中国", "。", "北京", "：", "天安门"]),
-        "中国。北京：天安门"
-    );
-
-    assert_eq!(
-        clean_winrt_line_words(&["Hello", "World", "2026"]),
-        "Hello World 2026"
-    );
-
-    // Mixed CJK and Latin transitions insert one half-width space deterministically.
-    assert_eq!(
-        clean_winrt_line_words(&["你好", "World", "你好"]),
-        "你好 World 你好"
-    );
-    assert_eq!(
-        clean_winrt_line_words(&["版本", "v2", "已发布"]),
-        "版本 v2 已发布"
-    );
-
-    // Empty and whitespace-only tokens are filtered; surrounding whitespace trimmed.
-    assert_eq!(clean_winrt_line_words(&[]), "");
-    assert_eq!(clean_winrt_line_words(&["", "   ", "\t", "\n"]), "");
-    assert_eq!(
-        clean_winrt_line_words(&["  你 ", " ", "好 ", "", " World  ", " 2026"]),
-        "你好 World 2026"
-    );
+    for (words, expected) in [
+        (&["你", "好", "世", "界"][..], "你好世界"),
+        (&["你好", "，", "世界", "！"][..], "你好，世界！"),
+        (&["（", "测试", "）"][..], "（测试）"),
+        (
+            &["中国", "。", "北京", "：", "天安门"][..],
+            "中国。北京：天安门",
+        ),
+        (&["Hello", "World", "2026"][..], "Hello World 2026"),
+        // Mixed CJK and Latin transitions insert one half-width space deterministically.
+        (&["你好", "World", "你好"][..], "你好 World 你好"),
+        (&["版本", "v2", "已发布"][..], "版本 v2 已发布"),
+        // Empty and whitespace-only tokens are filtered; surrounding whitespace trimmed.
+        (&[][..], ""),
+        (&["", "   ", "\t", "\n"][..], ""),
+        (
+            &["  你 ", " ", "好 ", "", " World  ", " 2026"][..],
+            "你好 World 2026",
+        ),
+        (&["“", "你好", "”"][..], "“你好”"),
+        (&["‘", "引用", "’"][..], "‘引用’"),
+        (
+            &["他说", "：“", "你好", "”", "，", "再见"][..],
+            "他说：“你好”，再见",
+        ),
+        (
+            &["“", "你好", "”，", "“", "世界", "”", "。"][..],
+            "“你好”，“世界”。",
+        ),
+        // English side keeps a half-width space around quoted Latin/CJK segments.
+        (
+            &["Hello", "“", "你好", "”", "World"][..],
+            "Hello “你好” World",
+        ),
+        (&["“", "Hello", "”", "你好"][..], "“ Hello ”你好"),
+    ] {
+        assert_eq!(clean_winrt_line_words(words), expected, "words={words:?}");
+    }
 }
 
-#[test]
-fn clean_winrt_line_words_handles_curly_quotes_and_keeps_english_spaces() {
-    assert_eq!(clean_winrt_line_words(&["“", "你好", "”"]), "“你好”");
-    assert_eq!(clean_winrt_line_words(&["‘", "引用", "’"]), "‘引用’");
-    assert_eq!(
-        clean_winrt_line_words(&["他说", "：“", "你好", "”", "，", "再见"]),
-        "他说：“你好”，再见"
-    );
-    assert_eq!(
-        clean_winrt_line_words(&["“", "你好", "”，", "“", "世界", "”", "。"]),
-        "“你好”，“世界”。"
-    );
-    // English side must keep a half-width space between Latin tokens and CJK/quoted segments.
-    assert_eq!(
-        clean_winrt_line_words(&["Hello", "“", "你好", "”", "World"]),
-        "Hello “你好” World"
-    );
-    // Curly quote around Latin keeps space on the Latin side while joining adjacent CJK outside.
-    assert_eq!(
-        clean_winrt_line_words(&["“", "Hello", "”", "你好"]),
-        "“ Hello ”你好"
-    );
-}
-
-#[cfg(target_os = "windows")]
 mod winrt_tests {
     use std::process::Stdio;
     use std::ptr;
@@ -765,7 +690,6 @@ mod winrt_tests {
     }
 }
 
-#[cfg(target_os = "windows")]
 mod filter_zh_en_tests {
     use nianova_ext_sdk::OcrLanguageInfo;
     use nianova_platform::windows::ocr::filter_zh_en_languages;
@@ -783,6 +707,14 @@ mod filter_zh_en_tests {
         list.iter().map(|l| l.tag.as_str()).collect()
     }
 
+    fn assert_filtered(input: &[&str], expected: &[&str]) {
+        assert_eq!(
+            tags(&filter_zh_en_languages(langs(input))),
+            expected,
+            "input={input:?}"
+        );
+    }
+
     #[test]
     fn mixed_case_prefixes_match_and_preserve_original_tags() {
         let filtered = filter_zh_en_languages(langs(&["ZH-Hans", "EN-us"]));
@@ -793,28 +725,23 @@ mod filter_zh_en_tests {
 
     #[test]
     fn zh_first_en_second_stable_within_family_and_other_languages_filtered() {
-        let filtered = filter_zh_en_languages(langs(&[
-            "en-US",
-            "ja-JP",
-            "zh-Hant-TW",
-            "ko-KR",
-            "zh-Hans-CN",
-            "ru-RU",
-            "en-GB",
-            "fr-FR",
-        ]));
-        assert_eq!(
-            tags(&filtered),
-            vec!["zh-Hant-TW", "zh-Hans-CN", "en-US", "en-GB"]
+        assert_filtered(
+            &[
+                "en-US",
+                "ja-JP",
+                "zh-Hant-TW",
+                "ko-KR",
+                "zh-Hans-CN",
+                "ru-RU",
+                "en-GB",
+                "fr-FR",
+            ],
+            &["zh-Hant-TW", "zh-Hans-CN", "en-US", "en-GB"],
         );
-
         // Only English installed -> English packs returned without Chinese.
-        let en_only = filter_zh_en_languages(langs(&["ja-JP", "en-GB", "en-US"]));
-        assert_eq!(tags(&en_only), vec!["en-GB", "en-US"]);
-
+        assert_filtered(&["ja-JP", "en-GB", "en-US"], &["en-GB", "en-US"]);
         // Bare 2-char prefixes also match zh* / en*.
-        let bare = filter_zh_en_languages(langs(&["en", "zh"]));
-        assert_eq!(tags(&bare), vec!["zh", "en"]);
+        assert_filtered(&["en", "zh"], &["zh", "en"]);
     }
 
     #[test]
@@ -826,24 +753,25 @@ mod filter_zh_en_tests {
 
     #[test]
     fn non_ascii_multibyte_and_single_char_tags_never_panic() {
-        let input = langs(&[
-            "",
-            "z",
-            "e",
-            "é",
-            "中",
-            "中文字",
-            "中文测试",
-            "😀",
-            "😀😀",
-            "é😀x",
-            "a😀",
-            "z中",
-            "e英",
-            "zh-CN",
-            "EN",
-        ]);
-        let filtered = filter_zh_en_languages(input);
-        assert_eq!(tags(&filtered), vec!["zh-CN", "EN"]);
+        assert_filtered(
+            &[
+                "",
+                "z",
+                "e",
+                "é",
+                "中",
+                "中文字",
+                "中文测试",
+                "😀",
+                "😀😀",
+                "é😀x",
+                "a😀",
+                "z中",
+                "e英",
+                "zh-CN",
+                "EN",
+            ],
+            &["zh-CN", "EN"],
+        );
     }
 }

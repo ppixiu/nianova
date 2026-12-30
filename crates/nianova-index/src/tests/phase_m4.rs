@@ -19,30 +19,7 @@ use crate::snapshot::{
 };
 use crate::{FallbackIndexEngine, HybridIndexEngine, IndexStore, NO_PARENT, SearchEngine};
 
-fn cfg_default() -> ExclusionConfig {
-    ExclusionConfig {
-        rules: Vec::new(),
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    }
-}
-
-fn make_app(path: &str, name: &str) -> nianova_ext_sdk::FileEntry {
-    nianova_ext_sdk::FileEntry {
-        id: 0,
-        name: name.into(),
-        path: path.into(),
-        parent_dir: r"D:\Apps".into(),
-        extension: "exe".into(),
-        category: FileCategory::App,
-        size_bytes: 512,
-        modified_ts: 1_700_000_000,
-        is_dir: false,
-        is_hidden: false,
-        is_system: false,
-    }
-}
+use super::{cfg_default, insert_files, make_app};
 
 fn sentinel_store() -> IndexStore {
     let mut s = IndexStore::new();
@@ -200,15 +177,10 @@ fn m4_mismatched_config_early_return_even_with_broken_body() {
     let cfg = cfg_default();
     let mut base_store = IndexStore::new();
     let d = base_store.insert_dir(NO_PARENT, r"D:\m4_cfg_root", false, false);
-    base_store.insert_file(
+    insert_files(
+        &mut base_store,
         d,
-        "keep.txt",
-        "txt",
-        FileCategory::Document,
-        10,
-        100,
-        false,
-        false,
+        &[("keep.txt", "txt", FileCategory::Document, 10, 100)],
     );
     let vol = vec!["vol-a".to_string()];
     let valid = encode_store_v4(&base_store, std::slice::from_ref(&root), &cfg, &vol);
@@ -316,15 +288,10 @@ fn m4_hostile_header_counts_and_tags_rejected_without_mutation() {
     let cfg = cfg_default();
     let mut st = IndexStore::new();
     let d = st.insert_dir(NO_PARENT, "d", false, false);
-    st.insert_file(
+    insert_files(
+        &mut st,
         d,
-        "f.txt",
-        "txt",
-        FileCategory::Document,
-        5,
-        10,
-        false,
-        false,
+        &[("f.txt", "txt", FileCategory::Document, 5, 10)],
     );
     let valid = encode_store_v4(&st, std::slice::from_ref(&root), &cfg, &[]);
     let off = offsets_of(&valid);
@@ -453,26 +420,31 @@ fn sparse_raw_bytes(records: &[(u32, u64)]) -> Vec<u8> {
     v
 }
 
+fn sparse_spec_of(roots: &[String], pool: &[u8], file_count: usize) -> RawSpec {
+    RawSpec {
+        roots: roots.to_vec(),
+        has_meta: false,
+        pool: pool.to_vec(),
+        dirs: vec![(NO_PARENT, 0, 0, 0)],
+        files: (0..file_count)
+            .map(|_| (0, 0, 9, category_to_u8(FileCategory::Document), 0))
+            .collect(),
+        metas: Vec::new(),
+        sparse_raw: None,
+    }
+}
+
 #[test]
 fn m4_hostile_sparse_section_rejected_without_mutation() {
     let root = PathBuf::from(r"D:\m4_sparse_root");
     let cfg = cfg_default();
     let excl = exclusion_config_hash(&cfg);
     let roots = normalize_root_set(std::slice::from_ref(&root));
-    let pool = b"hello.txt".to_vec();
+    let pool = b"hello.txt";
 
-    let mk = |sparse: Vec<u8>, file_count: usize| -> RawSpec {
-        RawSpec {
-            roots: roots.clone(),
-            has_meta: false,
-            pool: pool.clone(),
-            dirs: vec![(NO_PARENT, 0, 0, 0)],
-            files: (0..file_count)
-                .map(|_| (0, 0, 9, category_to_u8(FileCategory::Document), 0))
-                .collect(),
-            metas: Vec::new(),
-            sparse_raw: Some(sparse),
-        }
+    let mk = |sparse: Vec<u8>, file_count: usize| RawSpec {
+        sparse_raw: Some(sparse),
+        ..sparse_spec_of(&roots, pool, file_count)
     };
 
     let good = build_raw_v4(&mk(sparse_raw_bytes(&[(0, 12345)]), 1), excl);
@@ -534,64 +506,34 @@ fn m4_sparse_duplicate_zero_ts_file_idx_rejected() {
     let excl = exclusion_config_hash(&cfg);
     let roots = normalize_root_set(std::slice::from_ref(&root));
 
-    let mut failures = Vec::new();
+    let mk_sparse = |records: Vec<(u32, u64)>, n_files: usize| -> Vec<u8> {
+        let spec = RawSpec {
+            sparse_raw: Some(sparse_raw_bytes(&records)),
+            ..sparse_spec_of(&roots, b"hello.txt", n_files)
+        };
+        build_raw_v4(&spec, excl)
+    };
+
     for (label, records, n_files) in [
         (
             "duplicate idx where first ts=0",
             vec![(0u32, 0u64), (0u32, 99u64)],
             2usize,
         ),
-        (
-            "duplicate idx where both ts=0",
-            vec![(0u32, 0u64), (0u32, 0u64)],
-            2usize,
-        ),
+        ("duplicate idx where both ts=0", vec![(0, 0), (0, 0)], 2),
         (
             "duplicate idx where middle record has ts=0",
-            vec![(0u32, 50u64), (0u32, 0u64), (0u32, 60u64)],
-            3usize,
+            vec![(0, 50), (0, 0), (0, 60)],
+            3,
         ),
         (
             "duplicate idx with nonzero then zero ts",
-            vec![(0u32, 50u64), (0u32, 0u64)],
-            2usize,
+            vec![(0, 50), (0, 0)],
+            2,
         ),
     ] {
-        let spec = RawSpec {
-            roots: roots.clone(),
-            has_meta: false,
-            pool: b"hello.txt".to_vec(),
-            dirs: vec![(NO_PARENT, 0, 0, 0)],
-            files: (0..n_files)
-                .map(|_| (0, 0, 9, category_to_u8(FileCategory::Document), 0))
-                .collect(),
-            metas: Vec::new(),
-            sparse_raw: Some(sparse_raw_bytes(&records)),
-        };
-        let bytes = build_raw_v4(&spec, excl);
-        let mut store = sentinel_store();
-        let est = store.estimated_bytes();
-        let status = read_snapshot_stream(
-            bytes.as_slice(),
-            &mut store,
-            std::slice::from_ref(&root),
-            &cfg,
-            &[],
-        );
-        if status != SnapshotLoadStatus::InvalidOrCorrupt {
-            failures.push(format!(
-                "{label}: expected InvalidOrCorrupt, got {status:?} (store file_count became {}, expected untouched 1)",
-                store.file_count()
-            ));
-        } else if store.file_count() != 1 || store.estimated_bytes() != est {
-            failures.push(format!("{label}: rejected but sentinel store was mutated"));
-        }
+        expect_invalid_on_sentinel(&mk_sparse(records, n_files), &root, &cfg, label);
     }
-    assert!(
-        failures.is_empty(),
-        "sparse duplicate file_idx cases were accepted:\n{}",
-        failures.join("\n")
-    );
 }
 
 #[test]
@@ -624,86 +566,69 @@ fn m4_hostile_body_structures_rejected_without_mutation() {
         ),
         excl,
     );
-    let mut trailing = base_bytes.clone();
+    let mut trailing = base_bytes;
     trailing.push(0x42);
     expect_invalid_on_sentinel(&trailing, &root, &cfg, "trailing 1 extra byte");
 
-    let self_loop = build_raw_v4(
-        &mk_meta(b"a".to_vec(), vec![(0, 0, 1, 0)], vec![(0, 0, 1, doc, 0)]),
-        excl,
+    let check = |label: &str, spec: RawSpec| {
+        expect_invalid_on_sentinel(&build_raw_v4(&spec, excl), &root, &cfg, label);
+    };
+    check(
+        "dir self-loop",
+        mk_meta(b"a".to_vec(), vec![(0, 0, 1, 0)], vec![(0, 0, 1, doc, 0)]),
     );
-    expect_invalid_on_sentinel(&self_loop, &root, &cfg, "dir self-loop");
-
-    let two_cycle = build_raw_v4(
-        &mk_meta(
+    check(
+        "2-dir cycle",
+        mk_meta(
             b"ab".to_vec(),
             vec![(1, 0, 1, 0), (0, 1, 1, 0)],
             vec![(0, 0, 1, doc, 0)],
         ),
-        excl,
     );
-    expect_invalid_on_sentinel(&two_cycle, &root, &cfg, "2-dir cycle");
-
-    let oob_span = build_raw_v4(
-        &mk_meta(
+    for (label, pool, dirs, files) in [
+        (
+            "span exceeds pool",
             b"abc".to_vec(),
             vec![(NO_PARENT, 0, 0, 0)],
             vec![(0, 1, 10, doc, 0)],
         ),
-        excl,
-    );
-    expect_invalid_on_sentinel(&oob_span, &root, &cfg, "span exceeds pool");
-
-    let mid_utf8 = build_raw_v4(
-        &mk_meta(
+        (
+            "mid-char UTF-8 span",
             "你好".as_bytes().to_vec(),
             vec![(NO_PARENT, 0, 0, 0)],
             vec![(0, 1, 3, doc, 0)],
         ),
-        excl,
-    );
-    expect_invalid_on_sentinel(&mid_utf8, &root, &cfg, "mid-char UTF-8 span");
-
-    let bad_pool = build_raw_v4(
-        &mk_meta(
+        (
+            "non-UTF8 pool",
             vec![0xFF, 0xFE],
             vec![(NO_PARENT, 0, 1, 0)],
             vec![(0, 0, 1, doc, 0)],
         ),
-        excl,
-    );
-    expect_invalid_on_sentinel(&bad_pool, &root, &cfg, "non-UTF8 pool");
-
-    for tag in [10u8, 255u8] {
-        let bad_cat = build_raw_v4(
-            &mk_meta(
-                b"abc.txt".to_vec(),
-                vec![(NO_PARENT, 0, 0, 0)],
-                vec![(0, 0, 3, tag, 0)],
-            ),
-            excl,
-        );
-        expect_invalid_on_sentinel(&bad_cat, &root, &cfg, "invalid category tag");
-    }
-
-    let file_oob_parent = build_raw_v4(
-        &mk_meta(
+        (
+            "file parent OOB",
             b"abc".to_vec(),
             vec![(NO_PARENT, 0, 0, 0)],
             vec![(3, 0, 3, doc, 0)],
         ),
-        excl,
-    );
-    expect_invalid_on_sentinel(&file_oob_parent, &root, &cfg, "file parent OOB");
-    let dir_oob_parent = build_raw_v4(
-        &mk_meta(
+        (
+            "dir parent OOB",
             b"abc".to_vec(),
             vec![(NO_PARENT, 0, 0, 0), (5, 0, 1, 0)],
             vec![(0, 0, 3, doc, 0)],
         ),
-        excl,
-    );
-    expect_invalid_on_sentinel(&dir_oob_parent, &root, &cfg, "dir parent OOB");
+    ] {
+        check(label, mk_meta(pool, dirs, files));
+    }
+    for tag in [10u8, 255u8] {
+        check(
+            &format!("invalid category tag {tag}"),
+            mk_meta(
+                b"abc.txt".to_vec(),
+                vec![(NO_PARENT, 0, 0, 0)],
+                vec![(0, 0, 3, tag, 0)],
+            ),
+        );
+    }
 }
 
 fn pool_text_of(store: &IndexStore) -> String {
@@ -1451,15 +1376,10 @@ fn m4_hybrid_engine_connected_persist_stream_is_noop_and_load_rejected() {
 
     let mut st = IndexStore::new();
     let d = st.insert_dir(NO_PARENT, "d", false, false);
-    st.insert_file(
+    insert_files(
+        &mut st,
         d,
-        "x.txt",
-        "txt",
-        FileCategory::Document,
-        1,
-        2,
-        false,
-        false,
+        &[("x.txt", "txt", FileCategory::Document, 1, 2)],
     );
     let snap = encode_store_v4(&st, std::slice::from_ref(&root), &cfg, &[]);
     let lstat = hybrid

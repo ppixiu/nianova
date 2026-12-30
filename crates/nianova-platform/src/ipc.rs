@@ -112,18 +112,7 @@ pub fn build_pipe_sddl(allowed_sid: &str) -> Result<String> {
 
 /// Returns the current process user's SID string (e.g. `S-1-5-21-...`).
 pub fn current_user_sid_string() -> Result<String> {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windows::ipc::current_user_sid_string()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos::current_user_sid_string()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux::current_user_sid_string()
-    }
+    crate::windows::ipc::current_user_sid_string()
 }
 
 /// Bidirectional byte-stream connection over a local platform IPC endpoint.
@@ -132,12 +121,7 @@ pub fn current_user_sid_string() -> Result<String> {
 /// timeouts (defaulting to [`DEFAULT_IPC_IO_TIMEOUT`]) via `WaitForSingleObject` + `CancelIoEx`,
 /// returning [`io::ErrorKind::TimedOut`] instead of stalling threads indefinitely.
 pub struct PlatformIpcStream {
-    #[cfg(target_os = "windows")]
     inner: crate::windows::ipc::WindowsIpcStream,
-    #[cfg(target_os = "macos")]
-    inner: crate::macos::MacosIpcStream,
-    #[cfg(target_os = "linux")]
-    inner: crate::linux::LinuxIpcStream,
 }
 
 impl PlatformIpcStream {
@@ -145,12 +129,7 @@ impl PlatformIpcStream {
     /// milliseconds when all server instances are busy.
     pub fn connect(pipe_name: &str, timeout_ms: u32) -> Result<Self> {
         let valid = validate_pipe_name(pipe_name)?;
-        #[cfg(target_os = "windows")]
         let inner = crate::windows::ipc::WindowsIpcStream::connect(valid, timeout_ms)?;
-        #[cfg(target_os = "macos")]
-        let inner = crate::macos::MacosIpcStream::connect(valid, timeout_ms)?;
-        #[cfg(target_os = "linux")]
-        let inner = crate::linux::LinuxIpcStream::connect(valid, timeout_ms)?;
         Ok(Self { inner })
     }
 
@@ -161,18 +140,7 @@ impl PlatformIpcStream {
         self.inner.set_io_timeout(timeout)
     }
 
-    #[cfg(target_os = "windows")]
     fn from_inner(inner: crate::windows::ipc::WindowsIpcStream) -> Self {
-        Self { inner }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn from_inner(inner: crate::macos::MacosIpcStream) -> Self {
-        Self { inner }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn from_inner(inner: crate::linux::LinuxIpcStream) -> Self {
         Self { inner }
     }
 }
@@ -202,12 +170,7 @@ impl Write for PlatformIpcStream {
 /// the accept loop exit once it observes `stopping == true`. Dropping the listener closes any
 /// unaccepted pre-created instance handle.
 pub struct PlatformIpcListener {
-    #[cfg(target_os = "windows")]
     inner: crate::windows::ipc::WindowsIpcListener,
-    #[cfg(target_os = "macos")]
-    inner: crate::macos::MacosIpcListener,
-    #[cfg(target_os = "linux")]
-    inner: crate::linux::LinuxIpcListener,
 }
 
 impl PlatformIpcListener {
@@ -219,12 +182,7 @@ impl PlatformIpcListener {
     /// protected DACL.
     pub fn bind(pipe_name: &str, allowed_sid: Option<&str>) -> Result<Self> {
         let valid = validate_pipe_name(pipe_name)?;
-        #[cfg(target_os = "windows")]
         let inner = crate::windows::ipc::WindowsIpcListener::bind(valid, allowed_sid)?;
-        #[cfg(target_os = "macos")]
-        let inner = crate::macos::MacosIpcListener::bind(valid, allowed_sid)?;
-        #[cfg(target_os = "linux")]
-        let inner = crate::linux::LinuxIpcListener::bind(valid, allowed_sid)?;
         Ok(Self { inner })
     }
 

@@ -1097,7 +1097,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn persist_with_retry_succeeds_after_brief_exclusive_share_lock() {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -1142,7 +1141,6 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new-binary");
     }
 
-    #[cfg(windows)]
     #[test]
     fn persist_with_retry_target_directory_fails_fast() {
         use std::time::{Duration, Instant};
@@ -1170,7 +1168,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn persist_with_retry_invalid_target_name_fails_fast() {
         use std::time::{Duration, Instant};

@@ -98,15 +98,10 @@ impl DiscoveredApp {
 }
 
 fn app_path_key(path: &Path) -> String {
-    #[cfg(windows)]
-    {
-        crate::volumes::normal_drive_path(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_lowercase()
-    }
-    #[cfg(not(windows))]
-    path.to_string_lossy().into_owned()
+    crate::volumes::normal_drive_path(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase()
 }
 
 /// Projects independently refreshed sources into a single launcher catalog.
@@ -177,24 +172,14 @@ pub struct AppDiscoveryPath<'a> {
 
 impl AppDiscoveryPath<'_> {
     pub fn attributes(&self) -> (bool, bool) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
-            };
-            let attributes = self.metadata.file_attributes();
-            (
-                attributes & FILE_ATTRIBUTE_HIDDEN != 0,
-                attributes & FILE_ATTRIBUTE_SYSTEM != 0,
-            )
-        }
-        #[cfg(not(windows))]
+        use std::os::windows::fs::MetadataExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+        };
+        let attributes = self.metadata.file_attributes();
         (
-            self.path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with('.')),
-            false,
+            attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+            attributes & FILE_ATTRIBUTE_SYSTEM != 0,
         )
     }
 }
@@ -310,6 +295,11 @@ pub trait PlatformWindowShim {
 
     /// Returns the current process working set size in MiB, if supported.
     fn working_set_mb() -> Option<f64>;
+
+    /// Trims the current process working set to reduce idle physical memory usage.
+    fn trim_working_set() -> bool {
+        false
+    }
 
     /// Applies the executable's embedded icon resource (`ID = 1`) as both big and small window icons.
     fn set_window_icon_from_exe(_hwnd: isize) {}
@@ -451,28 +441,11 @@ pub trait ClipboardBackend: Send + Sync {
 
 /// Drop-guard holding an OS single-instance lock scoped to a normalized data root path.
 pub struct SingleInstanceGuard {
-    #[cfg(target_os = "windows")]
     _inner: crate::windows::WindowsSingleInstance,
-    #[cfg(target_os = "macos")]
-    _inner: crate::macos::MacosSingleInstance,
-    #[cfg(target_os = "linux")]
-    _inner: crate::linux::LinuxSingleInstance,
 }
 
 impl SingleInstanceGuard {
-    #[cfg(target_os = "windows")]
     pub(crate) fn new(inner: crate::windows::WindowsSingleInstance) -> Self {
-        Self { _inner: inner }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn new(inner: crate::macos::MacosSingleInstance) -> Self {
-        Self { _inner: inner }
-    }
-
-    /// Drops the OS single-instance lock.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn new(inner: crate::linux::LinuxSingleInstance) -> Self {
         Self { _inner: inner }
     }
 }

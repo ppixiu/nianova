@@ -29,7 +29,6 @@ pub(crate) fn clamp_thumbnail_px(size_px: u32) -> u32 {
 /// - All-zero alpha channel (legacy opaque GDI bitmap): sets every alpha to `255`.
 /// - Premultiplied alpha (PARGB, all channels `<= alpha`): unpremultiplies `0 < a < 255`.
 /// - Straight alpha (some channel `> alpha`): swaps B and R without rescaling.
-#[cfg(any(target_os = "windows", test))]
 pub(crate) fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
     let mut all_alpha_zero = true;
     let mut looks_premultiplied = true;

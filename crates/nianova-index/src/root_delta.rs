@@ -69,7 +69,6 @@ pub fn plan_root_change(old: &[PathBuf], new: &[PathBuf]) -> RootDelta {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn root_delta_case_only_is_noop() {
         let old = [PathBuf::from(r"C:\work\docs")];

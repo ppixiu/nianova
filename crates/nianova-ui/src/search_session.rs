@@ -160,10 +160,7 @@ pub(crate) fn result_key(item: &SearchResultItem) -> String {
         || item.id.clone(),
         |entry| {
             let path = entry.path.replace('\\', "/");
-            #[cfg(windows)]
-            return path.to_lowercase();
-            #[cfg(not(windows))]
-            path
+            path.to_lowercase()
         },
     )
 }

@@ -199,7 +199,8 @@ impl SettingsView {
         let last_auto_clear_secs =
             initial_auto_clear.unwrap_or_else(|| DEFAULT_SEARCH_AUTO_CLEAR_SECS.unwrap_or(60));
         let auto_clear_secs_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("秒数（0 表示隐藏立即清除）");
+            let mut st =
+                InputState::new(window, cx).placeholder("秒数（0 表示无可见窗口后立即释放）");
             st.set_value(last_auto_clear_secs.to_string(), window, cx);
             st
         });
@@ -722,18 +723,12 @@ fn valid_local_root(path: &std::path::Path) -> bool {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return false;
     }
-    #[cfg(windows)]
-    {
-        use std::path::Prefix;
-        matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    }
-    #[cfg(not(windows))]
-    true
+    use std::path::Prefix;
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
 fn insert_root(roots: &mut Vec<String>, path: String) -> bool {
     fn key(path: &str) -> std::path::PathBuf {
-        #[cfg(windows)]
         let path = path.strip_prefix(r"\\?\").unwrap_or(path).to_lowercase();
         std::path::PathBuf::from(path)
     }
@@ -1142,9 +1137,9 @@ impl SettingsView {
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
-                                .child(section_header("搜索栏自动清除", cx))
+                                .child(section_header("后台自动释放内存", cx))
                                 .child(
-                                    Label::new("搜索窗口隐藏后超过设定时间自动清除已输入文字")
+                                    Label::new("所有窗口关闭或隐藏超过设定时间后，自动销毁隐藏的搜索窗、清空搜索词并释放后台内存")
                                         .id("general-auto-clear-desc")
                                         .text_xs()
                                         .text_color(muted),
@@ -1163,7 +1158,7 @@ impl SettingsView {
                                                     st.set_value(secs.to_string(), window, cx)
                                                 });
                                                 this.set_feedback(
-                                                    format!("已开启搜索栏自动清除（{secs} 秒）"),
+                                                    format!("已开启后台自动释放内存（{secs} 秒）"),
                                                     false,
                                                 );
                                             }
@@ -1172,7 +1167,7 @@ impl SettingsView {
                                     } else {
                                         match this.controller.set_search_auto_clear(None, cx) {
                                             Ok(()) => {
-                                                this.set_feedback("已关闭搜索栏自动清除", false)
+                                                this.set_feedback("已关闭后台自动释放内存", false)
                                             }
                                             Err(err) => this.set_feedback(err.to_string(), true),
                                         }
@@ -1222,10 +1217,10 @@ impl SettingsView {
                                                 {
                                                     Ok(()) => this.set_feedback(
                                                         if preset == 0 {
-                                                            "已设为隐藏后立即清除".to_owned()
+                                                            "已设为无可见窗口后立即释放".to_owned()
                                                         } else {
                                                             format!(
-                                                                "已设为隐藏 {preset} 秒后自动清除"
+                                                                "已设为无可见窗口 {preset} 秒后自动释放"
                                                             )
                                                         },
                                                         false,
@@ -1274,10 +1269,10 @@ impl SettingsView {
                                                     {
                                                         Ok(()) => this.set_feedback(
                                                             if secs == 0 {
-                                                                "已设为隐藏后立即清除".to_owned()
+                                                                "已设为无可见窗口后立即释放".to_owned()
                                                             } else {
                                                                 format!(
-                                                                    "已设为隐藏 {secs} 秒后自动清除"
+                                                                    "已设为无可见窗口 {secs} 秒后自动释放"
                                                                 )
                                                             },
                                                             false,
@@ -2327,7 +2322,7 @@ impl SettingsView {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod root_tests {
     use super::{insert_root, valid_local_root};
     #[test]

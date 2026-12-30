@@ -5,7 +5,7 @@ pub mod protocol;
 
 pub use framing::{
     FRAME_HEADER_BYTES, IpcFrameError, MAX_FRAME_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSION,
-    read_frame, write_frame,
+    read_frame, read_frame_idle_aware, write_frame,
 };
 pub use protocol::{
     BoundRootDto, CategoryCountsDto, DEFAULT_PIPE_NAME, ExclusionConfigDto, ExclusionRuleDto,
@@ -341,5 +341,137 @@ mod tests {
         let err = read_frame::<_, IndexRequest>(&mut cursor)
             .expect_err("must reject corrupt postcard payload");
         assert!(matches!(err, IpcFrameError::Codec(_)));
+    }
+
+    enum ReadStep {
+        Data(Vec<u8>),
+        Error(ErrorKind),
+        Eof,
+    }
+
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<ReadStep>,
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(ReadStep::Data(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.steps.push_front(ReadStep::Data(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(ReadStep::Error(kind)) => Err(std::io::Error::new(kind, "scripted io error")),
+                Some(ReadStep::Eof) | None => Ok(0),
+            }
+        }
+    }
+
+    fn scripted(steps: Vec<ReadStep>) -> ScriptedReader {
+        ScriptedReader {
+            steps: steps.into(),
+        }
+    }
+
+    fn sample_request_and_frame() -> (IndexRequest, Vec<u8>) {
+        let req = IndexRequest::SetRoots {
+            roots: vec![r"D:\nianova\idle\release\probe".into()],
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &req).unwrap();
+        assert!(buf.len() > FRAME_HEADER_BYTES + 2);
+        (req, buf)
+    }
+
+    #[test]
+    fn idle_aware_boundary_timeout_preserves_stream_alignment() {
+        let (req, frame) = sample_request_and_frame();
+        let mut reader = scripted(vec![
+            ReadStep::Error(ErrorKind::TimedOut),
+            ReadStep::Data(frame.clone()),
+            ReadStep::Error(ErrorKind::TimedOut),
+            ReadStep::Data(frame),
+        ]);
+
+        assert_eq!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut reader).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut reader).unwrap(),
+            Some(req.clone())
+        );
+        assert_eq!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut reader).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut reader).unwrap(),
+            Some(req)
+        );
+    }
+
+    #[test]
+    fn idle_aware_partial_header_timeout_returns_timed_out_error() {
+        let (_, frame) = sample_request_and_frame();
+        for prefix_len in [1, 3, FRAME_HEADER_BYTES - 1] {
+            let mut reader = scripted(vec![
+                ReadStep::Data(frame[..prefix_len].to_vec()),
+                ReadStep::Error(ErrorKind::TimedOut),
+            ]);
+            match read_frame_idle_aware::<_, IndexRequest>(&mut reader) {
+                Err(IpcFrameError::Io(err)) => assert_eq!(err.kind(), ErrorKind::TimedOut),
+                other => {
+                    panic!("expected TimedOut error after {prefix_len} header bytes, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_aware_partial_payload_timeout_returns_timed_out_error() {
+        let (_, frame) = sample_request_and_frame();
+        let cut = FRAME_HEADER_BYTES + 2;
+        let mut reader = scripted(vec![
+            ReadStep::Data(frame[..cut].to_vec()),
+            ReadStep::Error(ErrorKind::TimedOut),
+        ]);
+        match read_frame_idle_aware::<_, IndexRequest>(&mut reader) {
+            Err(IpcFrameError::Io(err)) => assert_eq!(err.kind(), ErrorKind::TimedOut),
+            other => panic!("expected TimedOut error mid-payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn idle_aware_zero_byte_eof_returns_unexpected_eof() {
+        let (_, frame) = sample_request_and_frame();
+        let mut empty = scripted(vec![]);
+        assert!(matches!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut empty),
+            Err(IpcFrameError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof
+        ));
+
+        let mut partial_eof = scripted(vec![ReadStep::Data(frame[..3].to_vec()), ReadStep::Eof]);
+        assert!(matches!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut partial_eof),
+            Err(IpcFrameError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn idle_aware_interrupted_first_byte_retries() {
+        let (req, frame) = sample_request_and_frame();
+        let mut reader = scripted(vec![
+            ReadStep::Error(ErrorKind::Interrupted),
+            ReadStep::Error(ErrorKind::Interrupted),
+            ReadStep::Data(frame),
+        ]);
+        assert_eq!(
+            read_frame_idle_aware::<_, IndexRequest>(&mut reader).unwrap(),
+            Some(req)
+        );
     }
 }

@@ -427,10 +427,7 @@ fn normalize_path_key(path: &Path) -> String {
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_owned();
-    #[cfg(windows)]
-    return key.to_lowercase();
-    #[cfg(not(windows))]
-    key
+    key.to_lowercase()
 }
 
 pub fn configured_bound_roots(
@@ -920,6 +917,21 @@ impl HostWindowActions for PlatformHostWindowActions {
     }
 }
 
+/// Returns `true` when all Nianova windows have stayed hidden long enough to release memory.
+pub(crate) fn should_release_idle_memory(
+    all_hidden_elapsed: Option<Duration>,
+    configured_secs: Option<u32>,
+    smoke_mode: bool,
+) -> bool {
+    if smoke_mode {
+        return false;
+    }
+    match (all_hidden_elapsed, configured_secs) {
+        (Some(elapsed), Some(secs)) => elapsed >= Duration::from_secs(u64::from(secs)),
+        _ => false,
+    }
+}
+
 struct UiControllerInner {
     // Each task awaits its predecessor, preserving the order of user edits across windows.
     index_update: Option<gpui_kit::Task<()>>,
@@ -927,6 +939,8 @@ struct UiControllerInner {
     file_action: Option<gpui_kit::Task<()>>,
     search_window: Option<(AnyWindowHandle, Entity<SearchView>)>,
     search_opening: bool,
+    search_visible: bool,
+    index_ui_active: bool,
     pending_force_mode: Option<SearchMode>,
     settings_window: Option<(AnyWindowHandle, Entity<SettingsView>)>,
     settings_opening: bool,
@@ -937,6 +951,47 @@ struct UiControllerInner {
     os_hotkey_errors: BTreeMap<String, String>,
     hotkey_capture_active: bool,
     smoke_mode: bool,
+    idle_release_gen: u64,
+    all_hidden_since: Option<Instant>,
+    _window_closed_sub: Option<gpui_kit::Subscription>,
+}
+
+/// Ensures the GPU graphics session is attached before creating a window.
+///
+/// Cold start and idle memory release run with `WindowingRequest::Headless` so
+/// `VSyncProvider` does not spin while no window is open. On Windows `attach_gpu`
+/// runs synchronously inside `request_windowing`, returning a ready task.
+fn ensure_windowed(cx: &mut App) -> bool {
+    #[cfg(test)]
+    {
+        let _ = cx;
+        true
+    }
+    #[cfg(not(test))]
+    {
+        if cx.graphical_environment().is_some() {
+            return true;
+        }
+        let t0 = Instant::now();
+        let task = cx.request_windowing(gpui_kit::WindowingRequest::Windowed(
+            gpui_kit::GraphicalEnvironment::detect(),
+        ));
+        cx.spawn(async move |_| {
+            if let Err(err) = task.await {
+                tracing::error!(%err, "failed to attach GPUI graphics session");
+            }
+        })
+        .detach();
+        let attached = cx.graphical_environment().is_some();
+        if attached {
+            let attach_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            tracing::debug!(
+                attach_ms = format_args!("{attach_ms:.2}"),
+                "GPUI graphics session attached"
+            );
+        }
+        attached
+    }
 }
 
 /// Single-threaded GPUI coordinator owning window handles and high-level UI actions.
@@ -957,6 +1012,8 @@ impl UiController {
                 file_action: None,
                 search_window: None,
                 search_opening: false,
+                search_visible: false,
+                index_ui_active: false,
                 pending_force_mode: None,
                 settings_window: None,
                 settings_opening: false,
@@ -967,6 +1024,9 @@ impl UiController {
                 os_hotkey_errors: BTreeMap::new(),
                 hotkey_capture_active: false,
                 smoke_mode,
+                idle_release_gen: 0,
+                all_hidden_since: None,
+                _window_closed_sub: None,
             })),
         }
     }
@@ -979,6 +1039,239 @@ impl UiController {
     /// Returns `true` when running inside automated `--smoke-test` mode.
     pub fn smoke_mode(&self) -> bool {
         self.inner.borrow().smoke_mode
+    }
+
+    /// Clears the tracked search window handle only if it matches `handle`.
+    pub fn clear_search_window_handle(&self, handle: AnyWindowHandle) {
+        let removed = {
+            let mut inner = self.inner.borrow_mut();
+            if inner
+                .search_window
+                .as_ref()
+                .is_some_and(|(current, _)| *current == handle)
+            {
+                inner.search_window.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        self.sync_index_ui_active();
+    }
+
+    /// Updates whether the search window is currently visible and syncs index UI active state.
+    pub(crate) fn set_search_window_visible(&self, visible: bool) {
+        self.inner.borrow_mut().search_visible = visible;
+        if visible {
+            self.cancel_idle_memory_release();
+        }
+        self.sync_index_ui_active();
+    }
+
+    /// Registers the global GPUI window-closed observer that drives idle memory release.
+    pub fn install_idle_release_observer(&self, cx: &mut App) {
+        let controller = self.clone();
+        let sub = cx.on_window_closed(move |cx, closed_id| {
+            controller.reschedule_idle_memory_release_excluding(Some(closed_id), cx);
+        });
+        self.inner.borrow_mut()._window_closed_sub = Some(sub);
+    }
+
+    /// Cancels any pending idle memory release and resets the all-hidden timestamp.
+    pub fn cancel_idle_memory_release(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.idle_release_gen = inner.idle_release_gen.wrapping_add(1);
+        inner.all_hidden_since = None;
+    }
+
+    /// Reschedules idle memory release when no Nianova window is currently visible.
+    pub fn reschedule_idle_memory_release(&self, cx: &mut App) {
+        self.reschedule_idle_memory_release_excluding(None, cx);
+    }
+
+    fn has_any_visible_window_excluding(
+        &self,
+        excluded: Option<gpui_kit::WindowId>,
+        cx: &App,
+    ) -> bool {
+        let (search_window_id, search_visible) = {
+            let inner = self.inner.borrow();
+            (
+                inner
+                    .search_window
+                    .as_ref()
+                    .map(|(handle, _)| handle.window_id()),
+                inner.search_visible,
+            )
+        };
+        for handle in cx.windows() {
+            let window_id = handle.window_id();
+            if excluded == Some(window_id) {
+                continue;
+            }
+            if search_window_id == Some(window_id) {
+                if search_visible {
+                    return true;
+                }
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn reschedule_idle_memory_release_excluding(
+        &self,
+        excluded: Option<gpui_kit::WindowId>,
+        cx: &mut App,
+    ) {
+        if self.smoke_mode() {
+            self.cancel_idle_memory_release();
+            return;
+        }
+        if self.has_any_visible_window_excluding(excluded, cx) {
+            self.cancel_idle_memory_release();
+            return;
+        }
+
+        let (my_gen, hidden_since) = {
+            let mut inner = self.inner.borrow_mut();
+            inner.idle_release_gen = inner.idle_release_gen.wrapping_add(1);
+            if inner.all_hidden_since.is_none() {
+                inner.all_hidden_since = Some(Instant::now());
+            }
+            (inner.idle_release_gen, inner.all_hidden_since)
+        };
+        let configured = self.services.settings.read().search_auto_clear_secs;
+        let Some(secs) = configured else {
+            return;
+        };
+        let Some(hidden_since) = hidden_since else {
+            return;
+        };
+        let remaining = Duration::from_secs(u64::from(secs)).saturating_sub(hidden_since.elapsed());
+        // Give GPUI/DXGI 500ms to release swap-chain resources after a window closes.
+        let remaining = if excluded.is_some() {
+            remaining.max(Duration::from_millis(500))
+        } else {
+            remaining
+        };
+        let controller = self.clone();
+        cx.spawn(async move |cx| {
+            if !remaining.is_zero() {
+                cx.background_executor().timer(remaining).await;
+            } else {
+                // Yield to the next event-loop tick so window removal and RefCell borrows settle.
+                cx.foreground_executor().spawn(async {}).await;
+            }
+
+            let outcome = cx.update(|cx| {
+                let gate_ok = {
+                    let inner = controller.inner.borrow();
+                    inner.idle_release_gen == my_gen
+                        && should_release_idle_memory(
+                            inner.all_hidden_since.map(|t| t.elapsed()),
+                            controller.services.settings.read().search_auto_clear_secs,
+                            inner.smoke_mode,
+                        )
+                };
+                if !gate_ok || controller.has_any_visible_window_excluding(None, cx) {
+                    return None;
+                }
+                let existing = controller.inner.borrow().search_window.clone();
+                let Some((win_handle, view)) = existing else {
+                    return Some(false);
+                };
+                Some(
+                    win_handle
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |this, cx| this.destroy_for_idle_release(window, cx))
+                        })
+                        .unwrap_or(false),
+                )
+            });
+
+            let Some(destroyed_search) = outcome else {
+                return;
+            };
+            if destroyed_search {
+                // Allow GPUI/DXGI a moment to finish tearing down the window frame.
+                // `on_window_closed` usually bumps `idle_release_gen` and takes over.
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+            }
+            let release_ready = cx.update(|cx| {
+                let gate_ok = {
+                    let inner = controller.inner.borrow();
+                    inner.idle_release_gen == my_gen
+                        && !inner.smoke_mode
+                        && controller
+                            .services
+                            .settings
+                            .read()
+                            .search_auto_clear_secs
+                            .is_some()
+                };
+                gate_ok
+                    && !controller.is_search_window_visible()
+                    && !controller.has_any_visible_window_excluding(None, cx)
+                    && cx.windows().is_empty()
+            });
+            if !release_ready {
+                return;
+            }
+
+            if cx.update(|cx| cx.graphical_environment().is_some()) {
+                let detach_task =
+                    cx.update(|cx| cx.request_windowing(gpui_kit::WindowingRequest::Headless));
+                if let Err(err) = detach_task.await {
+                    tracing::error!(%err, "failed to detach GPUI graphics session");
+                }
+                // Let VSyncProvider finish its last vblank and drop its device references.
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let still_headless_idle = cx.update(|cx| {
+                    let gate_ok = {
+                        let inner = controller.inner.borrow();
+                        inner.idle_release_gen == my_gen
+                            && !inner.smoke_mode
+                            && controller
+                                .services
+                                .settings
+                                .read()
+                                .search_auto_clear_secs
+                                .is_some()
+                    };
+                    gate_ok && cx.windows().is_empty() && cx.graphical_environment().is_none()
+                });
+                if !still_headless_idle {
+                    return;
+                }
+            }
+            nianova_platform::trim_current_process_working_set();
+        })
+        .detach();
+    }
+
+    /// Returns the last known search-window visibility tracked by the controller.
+    pub(crate) fn is_search_window_visible(&self) -> bool {
+        self.inner.borrow().search_visible
+    }
+
+    /// Syncs `HybridIndexEngine::set_ui_active` when search visibility or settings openness changes.
+    pub(crate) fn sync_index_ui_active(&self) {
+        let active = {
+            let mut inner = self.inner.borrow_mut();
+            let active = inner.search_visible || inner.settings_window.is_some();
+            if inner.index_ui_active == active {
+                return;
+            }
+            inner.index_ui_active = active;
+            active
+        };
+        self.services.index_engine.set_ui_active(active);
     }
 
     pub fn refresh_launcher_apps(&self, cx: &mut App) {
@@ -1103,6 +1396,7 @@ impl UiController {
         force_mode: Option<SearchMode>,
         cx: &mut App,
     ) {
+        self.cancel_idle_memory_release();
         self.refresh_launcher_apps(cx);
         let existing = self.inner.borrow().search_window.clone();
         if let Some((win_handle, view)) = existing {
@@ -1118,9 +1412,21 @@ impl UiController {
                 });
             });
             if updated.is_ok() {
+                let visible = view.read(cx).is_visible();
+                self.set_search_window_visible(visible);
                 return;
             }
-            self.inner.borrow_mut().search_window = None;
+            {
+                let mut inner = self.inner.borrow_mut();
+                inner.search_window = None;
+                inner.search_visible = false;
+            }
+            self.sync_index_ui_active();
+        }
+
+        if !ensure_windowed(cx) {
+            tracing::error!("cannot open SearchWindow: GPUI graphics session unavailable");
+            return;
         }
 
         {
@@ -1189,8 +1495,11 @@ impl UiController {
                 let mut inner = controller.inner.borrow_mut();
                 inner.search_opening = false;
                 inner.search_window = Some((win_handle, view.clone()));
+                inner.search_visible = true;
                 inner.pending_force_mode.take()
             };
+            controller.cancel_idle_memory_release();
+            controller.sync_index_ui_active();
             let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::info!(
                 cold_ms = format_args!("{cold_ms:.2}"),
@@ -1227,6 +1536,7 @@ impl UiController {
 
     /// Opens the settings window (or focuses the existing one) on `tab`.
     pub fn open_settings(&self, tab: SettingsTab, cx: &mut App) {
+        self.cancel_idle_memory_release();
         let existing = self.inner.borrow().settings_window.clone();
         if let Some((win_handle, view)) = existing {
             let mut hwnd_to_focus = None;
@@ -1237,6 +1547,7 @@ impl UiController {
                 hwnd_to_focus = PlatformWindow::extract_hwnd(window);
             });
             if updated.is_ok() {
+                self.sync_index_ui_active();
                 if let Some(hwnd) = hwnd_to_focus {
                     cx.spawn(async move |_| {
                         PlatformWindow::force_foreground(hwnd);
@@ -1246,6 +1557,11 @@ impl UiController {
                 return;
             }
             self.clear_settings_handle();
+        }
+
+        if !ensure_windowed(cx) {
+            tracing::error!("cannot open SettingsWindow: GPUI graphics session unavailable");
+            return;
         }
 
         {
@@ -1323,6 +1639,9 @@ impl UiController {
             let mut inner = controller.inner.borrow_mut();
             inner.settings_opening = false;
             inner.settings_window = Some((win_handle, view));
+            drop(inner);
+            controller.cancel_idle_memory_release();
+            controller.sync_index_ui_active();
             tracing::info!(?tab, dpi, "SettingsWindow opened");
         })
         .detach();
@@ -1335,28 +1654,36 @@ impl UiController {
             self.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
         }
         let existing = self.inner.borrow_mut().settings_window.take();
-        if let Some((win_handle, _)) = existing {
+        self.sync_index_ui_active();
+        if let Some((win_handle, view)) = existing {
+            let closed_id = win_handle.window_id();
             let _ = win_handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
+            drop(view);
+            self.reschedule_idle_memory_release_excluding(Some(closed_id), cx);
         }
     }
 
     /// Clears the tracked settings window handle after the window closes itself.
     pub(crate) fn clear_settings_handle(&self) {
         self.end_hotkey_capture();
-        self.inner.borrow_mut().settings_window = None;
+        let removed = self.inner.borrow_mut().settings_window.take();
+        drop(removed);
+        self.sync_index_ui_active();
     }
 
     /// Toggles the frameless tray popover anchored near `icon_rect` with 150ms blur debounce.
     pub fn toggle_tray_popover(&self, icon_rect: Option<PhysRect>, cx: &mut App) {
         let existing = self.inner.borrow().tray_popover.clone();
         if let Some((win_handle, _)) = existing {
+            let closed_id = win_handle.window_id();
             let closed = win_handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
             self.inner.borrow_mut().tray_popover = None;
             if closed.is_ok() {
+                self.reschedule_idle_memory_release_excluding(Some(closed_id), cx);
                 tracing::debug!("TrayPopover toggled closed");
                 return;
             }
@@ -1372,6 +1699,11 @@ impl UiController {
             return;
         }
 
+        if !ensure_windowed(cx) {
+            tracing::error!("cannot open TrayPopover: GPUI graphics session unavailable");
+            return;
+        }
+
         {
             let mut inner = self.inner.borrow_mut();
             if inner.tray_opening {
@@ -1379,6 +1711,7 @@ impl UiController {
             }
             inner.tray_opening = true;
         }
+        self.cancel_idle_memory_release();
 
         let allow_blur_close = !self.smoke_mode();
         let (work, dpi) = if let Some(icon) = icon_rect.filter(|r| r.w > 0 && r.h > 0) {
@@ -1440,6 +1773,8 @@ impl UiController {
             let mut inner = controller.inner.borrow_mut();
             inner.tray_opening = false;
             inner.tray_popover = Some((win_handle, view));
+            drop(inner);
+            controller.cancel_idle_memory_release();
         })
         .detach();
     }
@@ -1448,9 +1783,11 @@ impl UiController {
     pub fn close_tray_popover(&self, cx: &mut App) {
         let existing = self.inner.borrow_mut().tray_popover.take();
         if let Some((win_handle, _)) = existing {
+            let closed_id = win_handle.window_id();
             let _ = win_handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
+            self.reschedule_idle_memory_release_excluding(Some(closed_id), cx);
         }
     }
 
@@ -1585,20 +1922,12 @@ impl UiController {
         Ok(())
     }
 
-    /// Persists the hidden-window search auto-clear delay (`None` disables auto-clear).
+    /// Persists the idle background memory-release delay (`None` disables idle release).
     pub fn set_search_auto_clear(&self, secs: Option<u32>, cx: &mut App) -> Result<()> {
         let clamped = secs.map(|s| s.min(MAX_SEARCH_AUTO_CLEAR_SECS));
         self.persist_settings(|s| s.search_auto_clear_secs = clamped)?;
         self.services.events.publish(&CoreEvent::SettingsChanged);
-        if let Some((win_handle, view)) = self.inner.borrow().search_window.clone() {
-            let _ = win_handle.update(cx, |_, _, cx| {
-                view.update(cx, |this, cx| {
-                    if !this.is_visible() {
-                        this.reschedule_hidden_auto_clear(cx);
-                    }
-                });
-            });
-        }
+        self.reschedule_idle_memory_release(cx);
         cx.refresh_windows();
         Ok(())
     }
@@ -1750,12 +2079,7 @@ impl UiController {
                     let engine = services.index_engine.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            #[cfg(windows)]
                             engine.apply_bound_roots(bound);
-                            #[cfg(not(windows))]
-                            engine.apply_roots(
-                                bound.into_iter().map(|root| root.configured_path).collect(),
-                            );
                         })
                         .await;
                     let _ = tx.try_send(Ok(()));
@@ -2495,7 +2819,11 @@ impl UiController {
                     !controller.smoke_mode(),
                 )
                 .with_hotkey_hint(controller.hotkey_hint_for_command(&cmd_id));
+                if !ensure_windowed(cx) {
+                    return Err(anyhow!("无法恢复 GPUI 图形会话以打开窗口：{cmd_id}"));
+                }
                 factory.open_with_context(payload.as_deref(), &slot_ctx, cx)?;
+                controller.cancel_idle_memory_release();
                 Ok(())
             })();
             if let Err(err) = result {
@@ -3004,6 +3332,54 @@ mod phase_m3_mru_tests {
         assert!(Arc::ptr_eq(
             &refreshed,
             &cache.candidates(&storage as &dyn AppStorage)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod idle_release_tests {
+    use super::should_release_idle_memory;
+    use std::time::Duration;
+
+    #[test]
+    fn should_release_idle_memory_respects_gates_and_thresholds() {
+        assert!(!should_release_idle_memory(
+            Some(Duration::from_secs(3600)),
+            Some(0),
+            true
+        ));
+        assert!(!should_release_idle_memory(
+            Some(Duration::from_secs(3600)),
+            Some(30),
+            true
+        ));
+        assert!(!should_release_idle_memory(
+            Some(Duration::from_secs(3600)),
+            None,
+            false
+        ));
+        assert!(!should_release_idle_memory(None, Some(0), false));
+        assert!(!should_release_idle_memory(None, Some(30), false));
+
+        assert!(should_release_idle_memory(
+            Some(Duration::ZERO),
+            Some(0),
+            false
+        ));
+        assert!(!should_release_idle_memory(
+            Some(Duration::from_millis(29_999)),
+            Some(30),
+            false
+        ));
+        assert!(should_release_idle_memory(
+            Some(Duration::from_millis(30_000)),
+            Some(30),
+            false
+        ));
+        assert!(should_release_idle_memory(
+            Some(Duration::from_secs(31)),
+            Some(30),
+            false
         ));
     }
 }

@@ -19,22 +19,11 @@ pub struct PlatformSystemOcr;
 
 impl SystemOcrBackend for PlatformSystemOcr {
     fn available_languages(&self) -> Vec<OcrLanguageInfo> {
-        #[cfg(target_os = "windows")]
-        return crate::windows::ocr::available_languages();
-
-        #[cfg(not(target_os = "windows"))]
-        Vec::new()
+        crate::windows::ocr::available_languages()
     }
 
     fn recognize(&self, image: &OcrImage, language: Option<&str>) -> Result<OcrResult> {
-        #[cfg(target_os = "windows")]
-        return crate::windows::ocr::recognize(image, language);
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (image, language);
-            Err(NianovaError::Platform("此平台暂不支持系统原生 OCR".into()))
-        }
+        crate::windows::ocr::recognize(image, language)
     }
 }
 

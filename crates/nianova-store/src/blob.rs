@@ -1,8 +1,10 @@
 //! Filesystem-backed binary blob store with namespace and key boundary checks.
 
 use std::fs;
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{self, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use nianova_ext_sdk::{
     BlobRef, NianovaError, Result, StorageBucket, validate_namespaced_id, validate_safe_segment,
@@ -163,17 +165,60 @@ pub(crate) fn clear_dir_contents(dir: &Path) -> Result<u64> {
             remove_symlink(&path, file_type)?;
         } else if file_type.is_dir() {
             reclaimed = reclaimed.saturating_add(clear_dir_contents(&path)?);
-            fs::remove_dir(&path)?;
+            remove_dir_with_retry(&path)?;
         } else {
             let len = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
-            fs::remove_file(&path)?;
+            remove_file_with_retry(&path)?;
             reclaimed = reclaimed.saturating_add(len);
         }
     }
     Ok(reclaimed)
 }
 
-#[cfg(windows)]
+fn is_transient_windows_delete_error(err: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_DIR_NOT_EMPTY (145):
+    // typical while another handle still has a file/directory in delete-pending state.
+    matches!(err.raw_os_error(), Some(5 | 32 | 145))
+}
+
+const REMOVE_RETRY_BACKOFF_MS: [u64; 5] = [10, 20, 40, 80, 100];
+
+fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if is_transient_windows_delete_error(&err)
+                    && attempt < REMOVE_RETRY_BACKOFF_MS.len() =>
+            {
+                thread::sleep(Duration::from_millis(REMOVE_RETRY_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn remove_dir_with_retry(path: &Path) -> io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match fs::remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(err)
+                if is_transient_windows_delete_error(&err)
+                    && attempt < REMOVE_RETRY_BACKOFF_MS.len() =>
+            {
+                thread::sleep(Duration::from_millis(REMOVE_RETRY_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn remove_symlink(path: &Path, file_type: fs::FileType) -> Result<()> {
     use std::os::windows::fs::FileTypeExt;
     if file_type.is_symlink_dir() {
@@ -190,8 +235,59 @@ fn remove_symlink(path: &Path, file_type: fs::FileType) -> Result<()> {
     }
 }
 
-#[cfg(not(windows))]
-fn remove_symlink(path: &Path, _file_type: fs::FileType) -> Result<()> {
-    fs::remove_file(path)?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn transient_windows_delete_error_matches_only_expected_codes() {
+        for code in [5, 32, 145] {
+            assert!(
+                is_transient_windows_delete_error(&io::Error::from_raw_os_error(code)),
+                "OS error {code} must be treated as transient"
+            );
+        }
+        for code in [1, 2, 3, 267] {
+            assert!(
+                !is_transient_windows_delete_error(&io::Error::from_raw_os_error(code)),
+                "OS error {code} must not be treated as transient"
+            );
+        }
+        assert!(!is_transient_windows_delete_error(&io::Error::other(
+            "non-os error"
+        )));
+    }
+
+    #[test]
+    fn clear_retries_transient_file_lock_and_removes_nested_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let store = FsBlobStore::new(tmp.path(), StorageBucket::Cache, "official.clear").unwrap();
+        store.put("root.bin", b"12345").unwrap();
+
+        let nested = store.root_dir.join("thumbs").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let locked_path = nested.join("locked.bin");
+        fs::write(&locked_path, b"1234567890").unwrap();
+        // Default std File::open on Windows omits FILE_SHARE_DELETE, causing transient
+        // ERROR_SHARING_VIOLATION (32) until the handle is closed after 45ms.
+        let held = fs::File::open(&locked_path).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(45));
+            drop(held);
+        });
+
+        let reclaimed = store
+            .clear()
+            .expect("clear must outlast transient delete lock");
+        releaser.join().unwrap();
+
+        assert_eq!(reclaimed, 15);
+        assert!(
+            store.root_dir.is_dir(),
+            "store root itself must be preserved"
+        );
+        assert_eq!(fs::read_dir(&store.root_dir).unwrap().count(), 0);
+        assert_eq!(store.clear().unwrap(), 0);
+    }
 }

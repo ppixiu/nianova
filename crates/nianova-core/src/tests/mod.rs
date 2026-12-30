@@ -28,6 +28,19 @@ fn open_test_storage() -> (TempDir, Arc<SqliteAppStorage>) {
 }
 
 fn make_manifest(id: &str, kind: ExtensionKind) -> ExtensionManifest {
+    manifest_with_permissions(
+        id,
+        kind,
+        vec![Permission::Storage, Permission::GlobalHotkey],
+    )
+}
+
+/// Builds a manifest with an explicit permission list (overriding defaults).
+fn manifest_with_permissions(
+    id: &str,
+    kind: ExtensionKind,
+    permissions: Vec<Permission>,
+) -> ExtensionManifest {
     ExtensionManifest {
         id: id.into(),
         display_name: id.into(),
@@ -36,10 +49,16 @@ fn make_manifest(id: &str, kind: ExtensionKind) -> ExtensionManifest {
         kind,
         description: format!("test extension {id}"),
         icon_key: None,
-        permissions: vec![Permission::Storage, Permission::GlobalHotkey],
+        permissions,
         can_disable: kind != ExtensionKind::Core,
         default_enabled: true,
     }
+}
+
+fn manifest_with_extra_perms(id: &str, extra: &[Permission]) -> ExtensionManifest {
+    let mut m = make_manifest(id, ExtensionKind::OfficialExtension);
+    m.permissions.extend_from_slice(extra);
+    m
 }
 
 fn sample_image_entry() -> FileEntry {
@@ -115,6 +134,77 @@ impl PreviewProvider for DummyPreviewProvider {
     }
 }
 
+fn official_manifest_exact(id: &str, permissions: &[Permission]) -> ExtensionManifest {
+    manifest_with_permissions(id, ExtensionKind::OfficialExtension, permissions.to_vec())
+}
+
+fn command_contrib(
+    id: String,
+    title: &str,
+    description: &str,
+    calls: Arc<Mutex<Vec<Option<String>>>>,
+) -> CommandContribution {
+    CommandContribution {
+        id,
+        title: title.into(),
+        description: description.into(),
+        handler: Arc::new(FnCommand(calls)),
+    }
+}
+
+fn hotkey_contrib(
+    id: String,
+    command_id: String,
+    default_hotkey: HotkeySpec,
+    description: String,
+) -> HotkeyContribution {
+    HotkeyContribution {
+        id,
+        command_id,
+        default_hotkey,
+        description,
+    }
+}
+
+fn context_action_contrib(
+    id: String,
+    command_id: String,
+    label: String,
+    source_name: String,
+    predicate: FilePredicate,
+    order: i32,
+) -> ContextActionContribution {
+    ContextActionContribution {
+        id,
+        command_id,
+        label,
+        group: ActionGroup::Advanced,
+        source_name,
+        predicate,
+        order,
+    }
+}
+
+fn toggle_schema(key: &str, label: &str, description: &str, default: bool) -> Vec<SettingField> {
+    vec![SettingField {
+        key: key.into(),
+        label: label.into(),
+        description: description.into(),
+        kind: SettingFieldKind::Toggle { default },
+    }]
+}
+
+/// Asserts each listed expression evaluates to `Err(PermissionDenied(_))` with its source text.
+macro_rules! assert_permission_denied {
+    ($($call:expr),+ $(,)?) => {
+        $(assert!(
+            matches!($call, Err(NianovaError::PermissionDenied(_))),
+            "expected PermissionDenied for `{}`",
+            stringify!($call)
+        );)+
+    };
+}
+
 struct FullContractExtension {
     manifest: ExtensionManifest,
     hotkey: HotkeySpec,
@@ -129,31 +219,31 @@ impl NianovaExtension for FullContractExtension {
 
     fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
         let id = &self.manifest.id;
-        host.register_command(CommandContribution {
-            id: format!("{id}.run"),
-            title: "Run".into(),
-            description: "Run test command".into(),
-            handler: Arc::new(FnCommand(self.calls.clone())),
-        })?;
-        host.register_hotkey(HotkeyContribution {
-            id: format!("{id}.hotkey"),
-            command_id: format!("{id}.run"),
-            default_hotkey: self.hotkey.clone(),
-            description: format!("Hotkey for {id}"),
-        })?;
+        let cmd_id = format!("{id}.run");
+        host.register_command(command_contrib(
+            cmd_id.clone(),
+            "Run",
+            "Run test command",
+            self.calls.clone(),
+        ))?;
+        host.register_hotkey(hotkey_contrib(
+            format!("{id}.hotkey"),
+            cmd_id.clone(),
+            self.hotkey.clone(),
+            format!("Hotkey for {id}"),
+        ))?;
         host.register_search_provider(Arc::new(DummySearchProvider {
             id: format!("{id}.search"),
             priority: 50,
         }))?;
-        host.register_context_action(ContextActionContribution {
-            id: format!("{id}.action"),
-            command_id: format!("{id}.run"),
-            label: format!("Action {id}"),
-            group: ActionGroup::Advanced,
-            source_name: id.clone(),
-            predicate: FilePredicate::Categories(vec![FileCategory::Image]),
-            order: 10,
-        })?;
+        host.register_context_action(context_action_contrib(
+            format!("{id}.action"),
+            cmd_id,
+            format!("Action {id}"),
+            id.clone(),
+            FilePredicate::Categories(vec![FileCategory::Image]),
+            10,
+        ))?;
         host.register_preview_provider(Arc::new(DummyPreviewProvider {
             id: format!("{id}.preview"),
             ext: "png".into(),
@@ -166,12 +256,7 @@ impl NianovaExtension for FullContractExtension {
             hotkey_hint: Some(self.hotkey.display()),
             order: 10,
         })?;
-        host.register_settings_schema(vec![SettingField {
-            key: "enabled_flag".into(),
-            label: "Flag".into(),
-            description: "Test toggle".into(),
-            kind: SettingFieldKind::Toggle { default: true },
-        }])?;
+        host.register_settings_schema(toggle_schema("enabled_flag", "Flag", "Test toggle", true))?;
         Ok(())
     }
 
@@ -200,6 +285,13 @@ impl NianovaExtension for GateExtension {
     fn deactivate(&self, _host: &mut dyn ExtensionHost) {}
 }
 
+fn gate_extension(id: &str, capability: Option<HostCapability>) -> GateExtension {
+    GateExtension {
+        manifest: make_manifest(id, ExtensionKind::OfficialExtension),
+        capability,
+    }
+}
+
 struct FailingActivationExtension {
     manifest: ExtensionManifest,
     should_fail: Arc<AtomicBool>,
@@ -212,31 +304,31 @@ impl NianovaExtension for FailingActivationExtension {
 
     fn activate(&self, host: &mut dyn ExtensionHost) -> Result<()> {
         let id = &self.manifest.id;
-        host.register_command(CommandContribution {
-            id: format!("{id}.cmd"),
-            title: "Partial".into(),
-            description: "".into(),
-            handler: Arc::new(FnCommand(Arc::new(Mutex::new(Vec::new())))),
-        })?;
-        host.register_hotkey(HotkeyContribution {
-            id: format!("{id}.hk"),
-            command_id: format!("{id}.cmd"),
-            default_hotkey: HotkeySpec::parse("Ctrl+Shift+K").unwrap(),
-            description: "Partial hotkey".into(),
-        })?;
+        let cmd_id = format!("{id}.cmd");
+        host.register_command(command_contrib(
+            cmd_id.clone(),
+            "Partial",
+            "",
+            Arc::new(Mutex::new(Vec::new())),
+        ))?;
+        host.register_hotkey(hotkey_contrib(
+            format!("{id}.hk"),
+            cmd_id.clone(),
+            HotkeySpec::parse("Ctrl+Shift+K").unwrap(),
+            "Partial hotkey".into(),
+        ))?;
         host.register_search_provider(Arc::new(DummySearchProvider {
             id: format!("{id}.sp"),
             priority: 1,
         }))?;
-        host.register_context_action(ContextActionContribution {
-            id: format!("{id}.ca"),
-            command_id: format!("{id}.cmd"),
-            label: "Partial action".into(),
-            group: ActionGroup::Advanced,
-            source_name: id.clone(),
-            predicate: FilePredicate::Any,
-            order: 1,
-        })?;
+        host.register_context_action(context_action_contrib(
+            format!("{id}.ca"),
+            cmd_id,
+            "Partial action".into(),
+            id.clone(),
+            FilePredicate::Any,
+            1,
+        ))?;
         host.register_preview_provider(Arc::new(DummyPreviewProvider {
             id: format!("{id}.pp"),
             ext: "txt".into(),
@@ -249,12 +341,7 @@ impl NianovaExtension for FailingActivationExtension {
             hotkey_hint: None,
             order: 1,
         })?;
-        host.register_settings_schema(vec![SettingField {
-            key: "k".into(),
-            label: "K".into(),
-            description: "".into(),
-            kind: SettingFieldKind::Toggle { default: false },
-        }])?;
+        host.register_settings_schema(toggle_schema("k", "K", "", false))?;
 
         if self.should_fail.load(Ordering::SeqCst) {
             return Err(NianovaError::Other("boom during activate".into()));

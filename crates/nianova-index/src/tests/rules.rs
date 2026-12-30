@@ -12,73 +12,38 @@ fn preset_packs_compile_and_contain_expected_entries() {
     };
     let matcher = ExclusionMatcher::compile(&cfg).unwrap();
 
-    assert!(matcher.should_exclude_dir(
-        Path::new(r"C:\proj\node_modules"),
-        "node_modules",
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_dir(Path::new(r"C:\proj\.git"), ".git", false, false));
-    assert!(!matcher.should_exclude_dir(Path::new(r"C:\proj\target"), "target", false, false));
-    assert!(matcher.should_exclude_dir(
-        Path::new(r"C:\proj\__pycache__"),
-        "__pycache__",
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_dir(
-        Path::new(r"C:\$RECYCLE.BIN"),
-        "$RECYCLE.BIN",
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_dir(
-        Path::new(r"C:\System Volume Information"),
-        "System Volume Information",
-        false,
-        false
-    ));
+    for (path, name, expected) in [
+        (r"C:\proj\node_modules", "node_modules", true),
+        (r"C:\proj\.git", ".git", true),
+        (r"C:\proj\target", "target", false),
+        (r"C:\proj\__pycache__", "__pycache__", true),
+        (r"C:\$RECYCLE.BIN", "$RECYCLE.BIN", true),
+        (
+            r"C:\System Volume Information",
+            "System Volume Information",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            matcher.should_exclude_dir(Path::new(path), name, false, false),
+            expected,
+            "dir {name}"
+        );
+    }
 
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\foo.tmp"),
-        "foo.tmp",
-        "tmp",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\~$doc.docx"),
-        "~$doc.docx",
-        "docx",
-        10,
-        false,
-        false
-    ));
-    assert!(!matcher.should_exclude_file(
-        Path::new(r"C:\a\bar.cache"),
-        "bar.cache",
-        "cache",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\Thumbs.db"),
-        "Thumbs.db",
-        "db",
-        10,
-        false,
-        false
-    ));
-    assert!(!matcher.should_exclude_file(
-        Path::new(r"C:\a\report.docx"),
-        "report.docx",
-        "docx",
-        10,
-        false,
-        false
-    ));
+    for (path, name, ext, expected) in [
+        (r"C:\a\foo.tmp", "foo.tmp", "tmp", true),
+        (r"C:\a\~$doc.docx", "~$doc.docx", "docx", true),
+        (r"C:\a\bar.cache", "bar.cache", "cache", false),
+        (r"C:\a\Thumbs.db", "Thumbs.db", "db", true),
+        (r"C:\a\report.docx", "report.docx", "docx", false),
+    ] {
+        assert_eq!(
+            matcher.should_exclude_file(Path::new(path), name, ext, 10, false, false),
+            expected,
+            "file {name}"
+        );
+    }
 }
 
 #[test]
@@ -99,56 +64,85 @@ fn exclusion_matcher_rules_and_edge_cases() {
     let matcher = ExclusionMatcher::compile(&cfg).unwrap();
 
     // Directory prefix avoids false sibling match (C:\Temp vs C:\Template).
-    assert!(matcher.should_exclude_dir(Path::new(r"C:\temp"), "temp", false, false));
-    assert!(matcher.should_exclude_dir(Path::new(r"c:/TEMP/sub"), "sub", false, false));
-    assert!(!matcher.should_exclude_dir(Path::new(r"C:\Template"), "Template", false, false));
-    assert!(!matcher.should_exclude_dir(Path::new(r"C:\Disabled"), "Disabled", false, false));
+    for (path, name, expected) in [
+        (r"C:\temp", "temp", true),
+        ("c:/TEMP/sub", "sub", true),
+        (r"C:\Template", "Template", false),
+        (r"C:\Disabled", "Disabled", false),
+        (r"C:\repo\build\output", "output", true),
+        (r"C:\a\iso", "iso", false),
+    ] {
+        assert_eq!(
+            matcher.should_exclude_dir(Path::new(path), name, false, false),
+            expected,
+            "dir {name}"
+        );
+    }
 
-    // Glob matches anywhere in ancestor path.
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\work\node_modules\pkg\index.js"),
-        "index.js",
-        "js",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\work\scratch.tmp"),
-        "scratch.tmp",
-        "tmp",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_dir(Path::new(r"C:\repo\build\output"), "output", false, false));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\repo\build\output\a.js"),
-        "a.js",
-        "js",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\repo\build\output\sub\a.js"),
-        "a.js",
-        "js",
-        10,
-        false,
-        false
-    ));
-    assert!(!matcher.should_exclude_file(
-        Path::new(r"C:\repo\build\output_other\a.js"),
-        "a.js",
-        "js",
-        10,
-        false,
-        false
-    ));
+    // Glob matches anywhere in ancestor path, trailing slash / /** globs, and case-insensitive ext.
+    for (path, name, ext, size, hidden, system, expected) in [
+        (
+            r"C:\work\node_modules\pkg\index.js",
+            "index.js",
+            "js",
+            10,
+            false,
+            false,
+            true,
+        ),
+        (
+            r"C:\work\scratch.tmp",
+            "scratch.tmp",
+            "tmp",
+            10,
+            false,
+            false,
+            true,
+        ),
+        (
+            r"C:\repo\build\output\a.js",
+            "a.js",
+            "js",
+            10,
+            false,
+            false,
+            true,
+        ),
+        (
+            r"C:\repo\build\output\sub\a.js",
+            "a.js",
+            "js",
+            10,
+            false,
+            false,
+            true,
+        ),
+        (
+            r"C:\repo\build\output_other\a.js",
+            "a.js",
+            "js",
+            10,
+            false,
+            false,
+            false,
+        ),
+        (r"C:\a\disk.iso", "disk.iso", "iso", 10, false, false, true),
+        (r"C:\a\disk.ISO", "disk.ISO", ".ISO", 10, false, false, true),
+        // Hidden, system, and max file size checks.
+        (r"C:\a\h.txt", "h.txt", "txt", 1, true, false, true),
+        (r"C:\a\s.txt", "s.txt", "txt", 1, false, true, true),
+        (r"C:\a\ok.txt", "ok.txt", "txt", 100, false, false, false),
+        (r"C:\a\big.txt", "big.txt", "txt", 101, false, false, true),
+    ] {
+        assert_eq!(
+            matcher.should_exclude_file(Path::new(path), name, ext, size, hidden, system),
+            expected,
+            "file {path}"
+        );
+    }
 
     // Trailing slash and explicit /** path globs also match nested descendants cleanly.
-    let slash_cfg = ExclusionConfig {
+    let slash_matcher = ExclusionMatcher::compile(&ExclusionConfig {
         rules: vec![
             rule(
                 "g_slash",
@@ -163,66 +157,15 @@ fn exclusion_matcher_rules_and_edge_cases() {
                 true,
             ),
         ],
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
-    };
-    let slash_matcher = ExclusionMatcher::compile(&slash_cfg).unwrap();
-    assert!(slash_matcher.should_exclude_file(
-        Path::new(r"C:\repo\build\out\deep\file.js"),
-        "file.js",
-        "js",
-        10,
-        false,
-        false
-    ));
-    assert!(slash_matcher.should_exclude_file(
-        Path::new(r"C:\repo\docs\gen\api\index.html"),
-        "index.html",
-        "html",
-        10,
-        false,
-        false
-    ));
-
-    // Extensions are case-insensitive and apply only to files.
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\disk.iso"),
-        "disk.iso",
-        "iso",
-        10,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\disk.ISO"),
-        "disk.ISO",
-        ".ISO",
-        10,
-        false,
-        false
-    ));
-    assert!(!matcher.should_exclude_dir(Path::new(r"C:\a\iso"), "iso", false, false));
-
-    // Hidden, system, and max file size checks.
-    assert!(matcher.should_exclude_file(Path::new(r"C:\a\h.txt"), "h.txt", "txt", 1, true, false));
-    assert!(matcher.should_exclude_file(Path::new(r"C:\a\s.txt"), "s.txt", "txt", 1, false, true));
-    assert!(!matcher.should_exclude_file(
-        Path::new(r"C:\a\ok.txt"),
-        "ok.txt",
-        "txt",
-        100,
-        false,
-        false
-    ));
-    assert!(matcher.should_exclude_file(
-        Path::new(r"C:\a\big.txt"),
-        "big.txt",
-        "txt",
-        101,
-        false,
-        false
-    ));
+        ..cfg_default()
+    })
+    .unwrap();
+    for (path, name, ext) in [
+        (r"C:\repo\build\out\deep\file.js", "file.js", "js"),
+        (r"C:\repo\docs\gen\api\index.html", "index.html", "html"),
+    ] {
+        assert!(slash_matcher.should_exclude_file(Path::new(path), name, ext, 10, false, false));
+    }
 
     // Invalid glob returns an error.
     let bad = ExclusionConfig {
@@ -232,9 +175,7 @@ fn exclusion_matcher_rules_and_edge_cases() {
             "[unclosed",
             true,
         )],
-        exclude_hidden: false,
-        exclude_system: false,
-        max_file_size_bytes: None,
+        ..cfg_default()
     };
     assert!(ExclusionMatcher::compile(&bad).is_err());
 }
@@ -274,38 +215,31 @@ fn rule_diff_distinguishes_add_dir_remove_and_full_rescan() {
     // Removing a glob rule requires full rescan.
     let mut rm_glob = base.clone();
     rm_glob.rules[1].enabled = false;
-    let d_glob = base.diff(&rm_glob);
-    assert!(d_glob.has_removals);
-    assert!(d_glob.needs_full_rescan);
+    assert!(base.diff(&rm_glob).has_removals && base.diff(&rm_glob).needs_full_rescan);
 
     // Relaxing hidden flag or max_file_size_bytes requires full rescan.
     let mut relax_hidden = base.clone();
     relax_hidden.exclude_hidden = false;
     assert!(base.diff(&relax_hidden).needs_full_rescan);
 
-    let mut relax_size = base.clone();
-    relax_size.max_file_size_bytes = Some(2_000);
-    assert!(base.diff(&relax_size).needs_full_rescan);
-
-    let mut drop_size = base.clone();
-    drop_size.max_file_size_bytes = None;
-    assert!(base.diff(&drop_size).needs_full_rescan);
-
-    // Tightening size limit is addition-only.
-    let mut tighten_size = base.clone();
-    tighten_size.max_file_size_bytes = Some(500);
-    let d_tight = base.diff(&tighten_size);
-    assert!(d_tight.has_additions);
-    assert!(!d_tight.needs_full_rescan);
+    for new_size in [Some(2_000), None, Some(500)] {
+        let mut relaxed = base.clone();
+        relaxed.max_file_size_bytes = new_size;
+        assert_eq!(
+            base.diff(&relaxed).needs_full_rescan,
+            new_size != Some(500),
+            "max_file_size_bytes {new_size:?} diff"
+        );
+        assert_eq!(base.diff(&relaxed).has_additions, new_size == Some(500));
+    }
 }
 
 #[test]
 fn should_exclude_root_dir_allows_hidden_system_root_but_enforces_rules_and_children() {
     let cfg = ExclusionConfig {
-        rules: Vec::new(),
         exclude_hidden: true,
         exclude_system: true,
-        max_file_size_bytes: None,
+        ..cfg_default()
     };
     let matcher = ExclusionMatcher::compile(&cfg).unwrap();
 
@@ -326,50 +260,33 @@ fn should_exclude_root_dir_allows_hidden_system_root_but_enforces_rules_and_chil
     // In-memory prune keeps NO_PARENT root while pruning hidden/system children.
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, r"D:\", true, true);
-    store.insert_file(
+    insert_files(
+        &mut store,
         root,
-        "top.txt",
-        "txt",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
+        &[("top.txt", "txt", FileCategory::Document, 10, 1)],
     );
     let sys_child = store.insert_dir(root, "SysDir", false, true);
-    store.insert_file(
+    insert_files(
+        &mut store,
         sys_child,
-        "sys.dat",
-        "dat",
-        FileCategory::Other,
-        10,
-        1,
-        false,
-        false,
+        &[("sys.dat", "dat", FileCategory::Other, 10, 1)],
     );
     let hidden_child = store.insert_dir(root, "HiddenDir", true, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         hidden_child,
-        "secret.txt",
-        "txt",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
+        &[("secret.txt", "txt", FileCategory::Document, 10, 1)],
     );
     assert_eq!(store.prune(&matcher), 2);
     assert_eq!(store.dir_count(), 1);
     assert_eq!(store.len(), 1);
 
     // Explicit Directory rule matching the root still excludes it.
-    let explicit_root_cfg = ExclusionConfig {
+    let explicit_matcher = ExclusionMatcher::compile(&ExclusionConfig {
         rules: vec![rule("d_root", ExclusionRuleKind::Directory, r"D:\", true)],
-        exclude_hidden: true,
-        exclude_system: true,
-        max_file_size_bytes: None,
-    };
-    let explicit_matcher = ExclusionMatcher::compile(&explicit_root_cfg).unwrap();
+        ..cfg
+    })
+    .unwrap();
     assert!(explicit_matcher.should_exclude_root_dir(Path::new(r"D:\"), r"D:\"));
     assert_eq!(store.prune(&explicit_matcher), 1);
     assert_eq!(store.dir_count(), 0);

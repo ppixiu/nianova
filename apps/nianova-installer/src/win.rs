@@ -1,11 +1,16 @@
 //! Windows installation integration (dual-scope paths, elevation, shortcuts, registry,
-//! service inspection/replacement, self-delete) with clean compile stubs for non-Windows targets.
+//! service inspection/replacement, self-delete).
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::ptr;
+use std::slice;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_RoamingAppData,
+};
 
 use crate::payload::{STAGED_INDEXD_FILENAME, read_installed_manifest};
 
@@ -18,11 +23,8 @@ pub const SHORTCUT_NAME: &str = "Nianova.lnk";
 pub const SERVICE_NAME: &str = "NianovaIndexd";
 pub const AUTOLAUNCH_VALUE_NAME: &str = "Nianova";
 
-#[cfg(windows)]
 const UNINSTALL_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Nianova";
-#[cfg(windows)]
 const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +82,7 @@ pub fn recommended_scope() -> InstallScope {
 
 pub fn default_install_dir_for_scope(scope: InstallScope) -> Option<PathBuf> {
     match scope {
-        InstallScope::User => dirs::data_local_dir().map(|d| d.join("Programs").join("nianova")),
+        InstallScope::User => local_app_data_dir().map(|d| d.join("Programs").join("nianova")),
         InstallScope::System => {
             let base = std::env::var_os("ProgramFiles")
                 .filter(|v| !v.is_empty())
@@ -92,7 +94,58 @@ pub fn default_install_dir_for_scope(scope: InstallScope) -> Option<PathBuf> {
 }
 
 pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| d.join("nookloom").join("nianova"))
+    local_app_data_dir().map(|d| d.join("nookloom").join("nianova"))
+}
+
+fn known_folder_path(folder: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut path_ptr: *mut u16 = ptr::null_mut();
+    // SAFETY: requesting a shell known folder path; non-null result is freed via CoTaskMemFree.
+    let hr = unsafe { SHGetKnownFolderPath(folder, 0, ptr::null_mut(), &mut path_ptr) };
+    if path_ptr.is_null() {
+        return None;
+    }
+    let result = if hr == 0 {
+        // SAFETY: on S_OK SHGetKnownFolderPath guarantees a NUL-terminated UTF-16 buffer.
+        unsafe {
+            let mut len = 0usize;
+            while *path_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let wide = slice::from_raw_parts(path_ptr, len);
+            Some(PathBuf::from(OsString::from_wide(wide)))
+        }
+    } else {
+        None
+    };
+    // SAFETY: pointer was allocated by SHGetKnownFolderPath via CoTaskMemAlloc.
+    unsafe {
+        CoTaskMemFree(path_ptr.cast());
+    }
+    result
+}
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn local_app_data_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_LocalAppData).or_else(|| env_dir("LOCALAPPDATA"))
+}
+
+fn roaming_app_data_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_RoamingAppData).or_else(|| env_dir("APPDATA"))
+}
+
+fn user_desktop_dir() -> Option<PathBuf> {
+    known_folder_path(&FOLDERID_Desktop)
+        .or_else(|| env_dir("USERPROFILE").map(|profile| profile.join("Desktop")))
 }
 
 /// Best-effort append-only diagnostic log written to
@@ -333,25 +386,15 @@ pub fn purge_user_data_dir(path: &Path) -> Result<bool> {
 }
 
 /// Windows `FILE_ATTRIBUTE_REPARSE_POINT` flag (junctions, symlinks, mount points).
-#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    false
+    use std::os::windows::fs::MetadataExt as _;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[allow(clippy::permissions_set_readonly_false)] // Windows-only read-only attribute clearing.
 fn clear_readonly(path: &Path) {
-    #[cfg(windows)]
     if let Ok(meta) = fs::metadata(path)
         && meta.permissions().readonly()
     {
@@ -359,8 +402,6 @@ fn clear_readonly(path: &Path) {
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }
-    #[cfg(not(windows))]
-    let _ = path;
 }
 
 fn is_transient_remove_error(err: &std::io::Error) -> bool {
@@ -496,31 +537,28 @@ pub fn schedule_cleanup_temp_installer(exe_path: &Path, data_dir: &Path) -> Resu
         );
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
 
-        let raw = format!(
-            "/C ping 127.0.0.1 -n 3 >nul & del /f /q \"{}\" & rmdir \"{}\"",
-            exe_path.display(),
-            parent.display()
-        );
-        Command::new("cmd.exe")
-            .raw_arg(raw)
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("failed to schedule temp installer cleanup")?;
-    }
+    let raw = format!(
+        "/C ping 127.0.0.1 -n 3 >nul & del /f /q \"{}\" & rmdir \"{}\"",
+        exe_path.display(),
+        parent.display()
+    );
+    Command::new("cmd.exe")
+        .raw_arg(raw)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to schedule temp installer cleanup")?;
     Ok(())
 }
 
 pub fn desktop_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
     match scope {
-        InstallScope::User => dirs::desktop_dir().map(|d| d.join(SHORTCUT_NAME)),
+        InstallScope::User => user_desktop_dir().map(|d| d.join(SHORTCUT_NAME)),
         InstallScope::System => {
             let public_root = std::env::var_os("PUBLIC")
                 .filter(|v| !v.is_empty())
@@ -533,7 +571,7 @@ pub fn desktop_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
 
 pub fn start_menu_shortcut_path(scope: InstallScope) -> Option<PathBuf> {
     match scope {
-        InstallScope::User => dirs::data_dir().map(|d| {
+        InstallScope::User => roaming_app_data_dir().map(|d| {
             d.join("Microsoft")
                 .join("Windows")
                 .join("Start Menu")
@@ -684,7 +722,6 @@ pub fn detect_install_in_dir(dir: &Path, fallback_scope: InstallScope) -> Option
     })
 }
 
-#[cfg(windows)]
 mod platform {
     use super::*;
     use std::ffi::{OsString, c_void};
@@ -1908,88 +1945,6 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
-mod platform {
-    use super::*;
-
-    pub fn is_elevated() -> bool {
-        false
-    }
-    pub fn current_user_sid_string() -> Option<String> {
-        None
-    }
-    pub fn attach_parent_console_if_cli() {}
-    pub fn set_window_icon_from_exe(_hwnd: isize) {}
-    pub fn stop_running_app(_exe_name: &str) {}
-    pub fn create_shortcut(
-        _lnk_path: &Path,
-        _target: &Path,
-        _workdir: &Path,
-        _icon: &Path,
-        _description: &str,
-    ) -> Result<()> {
-        Ok(())
-    }
-    pub fn detect_existing_installs() -> Vec<ExistingInstall> {
-        Vec::new()
-    }
-    pub fn write_uninstall_registry(
-        _install_dir: &Path,
-        _version: &str,
-        _estimated_size_kib: u32,
-        _scope: InstallScope,
-    ) -> Result<()> {
-        Ok(())
-    }
-    pub fn remove_uninstall_registry(_scope: InstallScope) -> Result<()> {
-        Ok(())
-    }
-    pub fn set_autolaunch(_install_dir: &Path, _enabled: bool) -> Result<()> {
-        Ok(())
-    }
-    pub fn relaunch_elevated(_exe: &Path, _args: &[String]) -> Result<bool> {
-        bail!("elevation is only supported on Windows")
-    }
-    pub fn query_indexd_service() -> Option<ExistingServiceInfo> {
-        None
-    }
-    pub fn is_indexd_service_installed() -> bool {
-        false
-    }
-    pub fn stop_indexd_service_and_wait(_timeout: Duration) -> Result<()> {
-        Ok(())
-    }
-    pub fn replace_staged_indexd_and_reinstall(
-        _install_dir: &Path,
-        _allowed_sid: Option<&str>,
-    ) -> Result<ServiceOpOutcome> {
-        Ok(ServiceOpOutcome::NotInstalled)
-    }
-    pub fn install_or_replace_indexd_service(
-        _install_dir: &Path,
-        _replace_existing: bool,
-        _allowed_sid: Option<&str>,
-    ) -> ServiceOpOutcome {
-        ServiceOpOutcome::NotInstalled
-    }
-    pub fn uninstall_indexd_service(_install_dir: &Path) -> ServiceOpOutcome {
-        ServiceOpOutcome::NotInstalled
-    }
-    #[allow(dead_code)]
-    pub fn launch_app(_exe_path: &Path) -> Result<()> {
-        Ok(())
-    }
-    pub fn wait_for_pid_exit(_pid: u32, _timeout: Duration) -> Result<bool> {
-        Ok(true)
-    }
-    pub fn launch_app_de_elevated(_exe_path: &Path, _args: &[String]) -> Result<()> {
-        Ok(())
-    }
-    pub fn schedule_self_delete(_uninstall_exe: &Path, _install_dir: &Path) -> Result<()> {
-        Ok(())
-    }
-}
-
 #[allow(unused_imports)]
 pub use platform::{
     attach_parent_console_if_cli, create_shortcut, current_user_sid_string,
@@ -2273,7 +2228,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn purge_preserving_does_not_follow_junctions_outside_data_dir() {
         let tmp = TempDir::new().unwrap();
@@ -2365,7 +2319,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn schedule_cleanup_temp_installer_removes_exe_and_only_empty_parent() {
         let tmp = TempDir::new().unwrap();
@@ -2421,7 +2374,60 @@ mod tests {
         assert!(ts[8..10].bytes().all(|b| b.is_ascii_digit()));
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn known_folder_shortcut_and_install_paths() {
+        let user_install = default_install_dir_for_scope(InstallScope::User).unwrap();
+        assert!(user_install.is_absolute());
+        assert!(
+            user_install.ends_with(r"Programs\nianova"),
+            "{user_install:?}"
+        );
+        if let Some(local) = local_app_data_dir() {
+            assert_eq!(user_install, local.join("Programs").join("nianova"));
+        }
+
+        let system_install = default_install_dir_for_scope(InstallScope::System).unwrap();
+        assert!(system_install.is_absolute());
+        assert_eq!(system_install.file_name().unwrap(), "nianova");
+
+        let data_dir = default_data_dir().unwrap();
+        assert!(data_dir.is_absolute());
+        assert!(data_dir.ends_with(r"nookloom\nianova"), "{data_dir:?}");
+
+        let desktop = desktop_shortcut_path(InstallScope::User).unwrap();
+        assert!(desktop.is_absolute());
+        assert_eq!(desktop.file_name().unwrap(), SHORTCUT_NAME);
+        if let Some(desktop_dir) = user_desktop_dir() {
+            assert_eq!(desktop, desktop_dir.join(SHORTCUT_NAME));
+        }
+
+        let start_menu = start_menu_shortcut_path(InstallScope::User).unwrap();
+        assert!(start_menu.is_absolute());
+        assert_eq!(start_menu.file_name().unwrap(), SHORTCUT_NAME);
+        // User Start Menu lives under Roaming AppData (%APPDATA%), never Local AppData.
+        let roaming = roaming_app_data_dir().expect("roaming appdata");
+        assert!(start_menu.starts_with(&roaming), "{start_menu:?}");
+        assert_eq!(
+            start_menu,
+            roaming
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join(SHORTCUT_NAME)
+        );
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            assert!(
+                start_menu.starts_with(appdata),
+                "must use %APPDATA%: {start_menu:?}"
+            );
+        }
+        if let Some(local) = local_app_data_dir() {
+            assert_ne!(local, roaming);
+            assert!(!start_menu.starts_with(local));
+        }
+    }
+
     #[test]
     fn launch_app_de_elevated_runs_simple_child_without_uac() {
         let cmd = std::env::var_os("ComSpec")

@@ -1,8 +1,5 @@
 //! Nianova desktop entry point (Phase 1 console subsystem for visible diagnostics).
-#![cfg_attr(
-    all(not(debug_assertions), target_os = "windows"),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod registry;
 
@@ -959,6 +956,12 @@ fn run(cli: CliArgs) -> Result<()> {
         let _ = tx_idx.try_send(AppSignal::IndexStatusChanged);
     }));
 
+    let index_for_device_change = Arc::clone(&index_engine);
+    TrayBackend::set_device_change_handler(Box::new(move || {
+        tracing::debug!("WM_DEVICECHANGE volume event received; waking index volume probe");
+        index_for_device_change.notify_volumes_changed();
+    }));
+
     let index_cache_store: Option<Arc<dyn BlobStore>> =
         match storage.blobs(StorageBucket::Cache, INDEX_CACHE_NAMESPACE) {
             Ok(store) => Some(Arc::from(store)),
@@ -1117,24 +1120,15 @@ fn run(cli: CliArgs) -> Result<()> {
     if !cli.smoke_test {
         // Probe nianova-indexd first with a short timeout so startup avoids reading and
         // deserializing the (up to 128 MiB) local fallback snapshot when the service is live.
-        #[cfg(windows)]
         let connected_to_service =
             index_engine.try_connect_initial_bound_roots(bound_roots.clone(), &observed_volumes);
-        #[cfg(not(windows))]
-        let connected_to_service = false;
 
         if connected_to_service {
             tracing::info!(
                 "connected to nianova-indexd during startup probe; skipping local fallback snapshot load and initial directory scan"
             );
         } else {
-            #[cfg(windows)]
             let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
-            #[cfg(not(windows))]
-            let roots: Vec<PathBuf> = bound_roots
-                .iter()
-                .map(|root| root.configured_path.clone())
-                .collect();
             if !roots.is_empty()
                 && let Some(ref cache_store) = index_cache_store
             {
@@ -1171,10 +1165,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 }
             }
             tracing::info!(roots = ?roots, "configuring initial directory scan");
-            #[cfg(windows)]
             index_engine.apply_bound_roots(bound_roots);
-            #[cfg(not(windows))]
-            index_engine.start_full_scan(roots);
         }
     } else {
         tracing::info!("smoke-test mode: skipping full directory scan");
@@ -1198,151 +1189,161 @@ fn run(cli: CliArgs) -> Result<()> {
     let file_ops_ui = file_ops;
     let events_ui = events;
 
-    gpui_kit::application()
+    let app = gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            gpui_kit::component::set_locale("zh-CN");
-            nianova_ui_sdk::design::init_design_style(
-                nianova_ui_sdk::design::DesignPreset::Material3,
-                cx,
-            );
-            if let Err(err) = apply_theme_with_typography(
-                initial_theme,
-                initial_font_family.as_deref(),
-                initial_font_size_px,
-                cx,
-            ) {
-                tracing::warn!(error = %err, ?initial_theme, "failed to apply initial theme");
+        .with_assets(gpui_kit::assets::Assets);
+    let app = if !smoke_mode {
+        // Start in the system tray without initializing D3D11 or spawning VSyncProvider.
+        // Window entry points attach the GPU on demand via `ensure_windowed`.
+        app.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        app
+    };
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("zh-CN");
+        nianova_ui_sdk::design::init_design_style(
+            nianova_ui_sdk::design::DesignPreset::Material3,
+            cx,
+        );
+        if let Err(err) = apply_theme_with_typography(
+            initial_theme,
+            initial_font_family.as_deref(),
+            initial_font_size_px,
+            cx,
+        ) {
+            tracing::warn!(error = %err, ?initial_theme, "failed to apply initial theme");
+        }
+        cx.set_reduce_motion(!initial_animations_enabled);
+
+        let hotkeys = match GlobalHotkeyBackend::new() {
+            Ok(backend) => Some(Rc::new(backend)),
+            Err(err) => {
+                tracing::warn!(error = %err, "global hotkey backend unavailable");
+                None
             }
-            cx.set_reduce_motion(!initial_animations_enabled);
+        };
 
-            let hotkeys = match GlobalHotkeyBackend::new() {
-                Ok(backend) => Some(Rc::new(backend)),
-                Err(err) => {
-                    tracing::warn!(error = %err, "global hotkey backend unavailable");
-                    None
-                }
-            };
-
-            match TrayBackend::from_png_bytes(TRAY_TOOLTIP, nianova_icon_png()) {
-                Ok(tray) => {
-                    NATIVE_HANDLES.with(|slot| {
-                        *slot.borrow_mut() = Some(tray);
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "system tray icon unavailable");
-                }
+        match TrayBackend::from_png_bytes(TRAY_TOOLTIP, nianova_icon_png()) {
+            Ok(tray) => {
+                NATIVE_HANDLES.with(|slot| {
+                    *slot.borrow_mut() = Some(tray);
+                });
             }
-
-            let autolaunch = match AutoLaunchBackend::new(AUTOLAUNCH_APP_NAME, &exe_path, &[]) {
-                Ok(backend) => Some(Arc::new(backend)),
-                Err(err) => {
-                    tracing::warn!(error = %err, "auto-launch backend unavailable");
-                    None
-                }
-            };
-
-            if let Some(backend) = &autolaunch {
-                match backend.is_enabled() {
-                    Ok(enabled) => settings.auto_launch = enabled,
-                    Err(err) => tracing::warn!(%err, "failed to read auto-launch state"),
-                }
+            Err(err) => {
+                tracing::warn!(error = %err, "system tray icon unavailable");
             }
-            let services = Rc::new(AppServices {
-                storage: storage_ui,
-                ext_manager: ext_ui,
-                ui_contributions: ui_contrib_ui,
-                index_engine: index_ui,
-                settings: RwLock::new(settings),
-                file_ops: file_ops_ui,
-                search_locations,
-                thumbnails: ui_thumbnails,
-                autolaunch,
-                hotkeys,
-                events: events_ui,
-                updater: Some(update_service),
-                mru_cache: Default::default(),
-            });
+        }
 
-            let controller = UiController::new(services, smoke_mode);
-            controller.refresh_launcher_apps(cx);
-            let failures = controller.sync_os_hotkeys();
-            if !failures.is_empty() {
-                tracing::warn!(?failures, "some global hotkeys failed to register");
-                controller.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+        let autolaunch = match AutoLaunchBackend::new(AUTOLAUNCH_APP_NAME, &exe_path, &[]) {
+            Ok(backend) => Some(Arc::new(backend)),
+            Err(err) => {
+                tracing::warn!(error = %err, "auto-launch backend unavailable");
+                None
             }
+        };
 
-            let ctrl_hk = controller.clone();
-            cx.spawn(async move |cx| {
-                while let Ok(event) = hotkey_rx.recv().await {
-                    if event.pressed {
-                        cx.update(|cx| ctrl_hk.handle_os_hotkey(event.id, cx));
-                    }
-                }
-            })
-            .detach();
-
-            let ctrl_tray = controller.clone();
-            cx.spawn(async move |cx| {
-                while let Ok(TrayEvent::Click { rect, button }) = tray_rx.recv().await {
-                    if matches!(button, TrayMouseButton::Left | TrayMouseButton::Right) {
-                        cx.update(|cx| ctrl_tray.toggle_tray_popover(rect, cx));
-                    }
-                }
-            })
-            .detach();
-
-            let ctrl_cmd = controller.clone();
-            cx.spawn(async move |cx| {
-                while let Ok(msg) = cmd_rx.recv().await {
-                    match msg {
-                        CoreCommandMsg::Execute { cmd_id, payload } => {
-                            cx.update(|cx| {
-                                dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx)
-                            });
-                        }
-                        CoreCommandMsg::NotifyStatus { message } => {
-                            cx.update(|cx| {
-                                ctrl_cmd.set_search_status(message, cx);
-                            });
-                        }
-                    }
-                }
-            })
-            .detach();
-
-            let ctrl_sig = controller.clone();
-            cx.spawn(async move |cx| {
-                while let Ok(sig) = signal_rx.recv().await {
-                    match sig {
-                        AppSignal::IndexStatusChanged => {
-                            cx.update(|cx| {
-                                ctrl_sig
-                                    .services()
-                                    .events
-                                    .publish(&CoreEvent::IndexStatusChanged);
-                                ctrl_sig.notify_index_status_changed(cx);
-                            });
-                        }
-                        AppSignal::UpdateStateChanged => {
-                            cx.update(|cx| {
-                                ctrl_sig.notify_update_state_changed(cx);
-                            });
-                        }
-                    }
-                }
-            })
-            .detach();
-
-            if smoke_mode {
-                run_smoke_sequence(controller, cx);
-            } else {
-                tracing::info!("Nianova ready (idle in system tray)");
+        if let Some(backend) = &autolaunch {
+            match backend.is_enabled() {
+                Ok(enabled) => settings.auto_launch = enabled,
+                Err(err) => tracing::warn!(%err, "failed to read auto-launch state"),
             }
+        }
+        let services = Rc::new(AppServices {
+            storage: storage_ui,
+            ext_manager: ext_ui,
+            ui_contributions: ui_contrib_ui,
+            index_engine: index_ui,
+            settings: RwLock::new(settings),
+            file_ops: file_ops_ui,
+            search_locations,
+            thumbnails: ui_thumbnails,
+            autolaunch,
+            hotkeys,
+            events: events_ui,
+            updater: Some(update_service),
+            mru_cache: Default::default(),
         });
+
+        let controller = UiController::new(services, smoke_mode);
+        controller.install_idle_release_observer(cx);
+        controller.reschedule_idle_memory_release(cx);
+        controller.refresh_launcher_apps(cx);
+        let failures = controller.sync_os_hotkeys();
+        if !failures.is_empty() {
+            tracing::warn!(?failures, "some global hotkeys failed to register");
+            controller.set_search_status(HOTKEY_OCCUPIED_STATUS_MSG.to_owned(), cx);
+        }
+
+        let ctrl_hk = controller.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = hotkey_rx.recv().await {
+                if event.pressed {
+                    cx.update(|cx| ctrl_hk.handle_os_hotkey(event.id, cx));
+                }
+            }
+        })
+        .detach();
+
+        let ctrl_tray = controller.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(TrayEvent::Click { rect, button }) = tray_rx.recv().await {
+                if matches!(button, TrayMouseButton::Left | TrayMouseButton::Right) {
+                    cx.update(|cx| ctrl_tray.toggle_tray_popover(rect, cx));
+                }
+            }
+        })
+        .detach();
+
+        let ctrl_cmd = controller.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(msg) = cmd_rx.recv().await {
+                match msg {
+                    CoreCommandMsg::Execute { cmd_id, payload } => {
+                        cx.update(|cx| {
+                            dispatch_core_command(&ctrl_cmd, &cmd_id, payload.as_deref(), cx)
+                        });
+                    }
+                    CoreCommandMsg::NotifyStatus { message } => {
+                        cx.update(|cx| {
+                            ctrl_cmd.set_search_status(message, cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let ctrl_sig = controller.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(sig) = signal_rx.recv().await {
+                match sig {
+                    AppSignal::IndexStatusChanged => {
+                        cx.update(|cx| {
+                            ctrl_sig
+                                .services()
+                                .events
+                                .publish(&CoreEvent::IndexStatusChanged);
+                            ctrl_sig.notify_index_status_changed(cx);
+                        });
+                    }
+                    AppSignal::UpdateStateChanged => {
+                        cx.update(|cx| {
+                            ctrl_sig.notify_update_state_changed(cx);
+                            ctrl_sig.reschedule_idle_memory_release(cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+
+        if smoke_mode {
+            run_smoke_sequence(controller, cx);
+        } else {
+            tracing::info!("Nianova ready (idle in system tray)");
+        }
+    });
 
     if let Some(stop_tx) = update_sched_stop {
         let _ = stop_tx.try_send(());

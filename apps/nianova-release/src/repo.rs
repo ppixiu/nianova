@@ -405,12 +405,9 @@ fn run_cmd_impl(
 ) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(repo_root).stdin(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
     if enable_askpass && let Ok(exe) = std::env::current_exe() {
         let exe_str = exe.to_string_lossy().into_owned();
         let git_askpass = exe_str.replace('\\', "/");
@@ -631,12 +628,9 @@ fn run_capture_cmd(repo_root: &Path, program: &str, args: &[&str]) -> Result<std
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.output()
         .with_context(|| format!("执行命令失败：{program} {}", args.join(" ")))
 }
@@ -1226,24 +1220,13 @@ pub fn open_github_url(url: &str) -> Result<()> {
     if !url.starts_with("https://github.com/") {
         bail!("拒绝打开非 GitHub 官方地址：{url}");
     }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("打开浏览器失败：{url}"))?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(url).spawn()?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open").arg(url).spawn()?;
-    }
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("打开浏览器失败：{url}"))?;
     Ok(())
 }
 

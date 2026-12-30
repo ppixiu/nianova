@@ -4,154 +4,50 @@ use super::*;
 fn search_engine_supports_pinyin_polyphones_mixed_ranking_counts_mru_and_cancel() {
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         root,
-        "季度报告_2026Q4.docx",
-        "docx",
-        FileCategory::Document,
-        100,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "银行对账单.xlsx",
-        "xlsx",
-        FileCategory::Document,
-        100,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "行业分析.pdf",
-        "pdf",
-        FileCategory::Document,
-        100,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "微信Weixin.exe",
-        "exe",
-        FileCategory::App,
-        100,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(root, "alpha", "", FileCategory::Other, 10, 1, false, false);
-    store.insert_file(
-        root,
-        "alpha_beta.txt",
-        "txt",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "my_alpha_notes.md",
-        "md",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "a_l_p_h_a_fuzzy.rs",
-        "rs",
-        FileCategory::Code,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "report.png",
-        "png",
-        FileCategory::Image,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "report.rs",
-        "rs",
-        FileCategory::Code,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "report.docx",
-        "docx",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
+        &[
+            (
+                "季度报告_2026Q4.docx",
+                "docx",
+                FileCategory::Document,
+                100,
+                1,
+            ),
+            ("银行对账单.xlsx", "xlsx", FileCategory::Document, 100, 1),
+            ("行业分析.pdf", "pdf", FileCategory::Document, 100, 1),
+            ("微信Weixin.exe", "exe", FileCategory::App, 100, 1),
+            ("alpha", "", FileCategory::Other, 10, 1),
+            ("alpha_beta.txt", "txt", FileCategory::Document, 10, 1),
+            ("my_alpha_notes.md", "md", FileCategory::Document, 10, 1),
+            ("a_l_p_h_a_fuzzy.rs", "rs", FileCategory::Code, 10, 1),
+            ("report.png", "png", FileCategory::Image, 10, 1),
+            ("report.rs", "rs", FileCategory::Code, 10, 1),
+            ("report.docx", "docx", FileCategory::Document, 10, 1),
+        ],
     );
 
     let engine = SearchEngine::new();
     let cancel = AtomicU64::new(1);
     let empty_mru = HashMap::new();
 
-    // Full pinyin.
-    let (items, _) = engine
-        .search(
-            &store,
-            "jidubaogao",
-            FileCategory::All,
-            20,
-            &empty_mru,
-            &cancel,
-            1,
-        )
-        .unwrap();
-    assert!(items.iter().any(|it| it.title == "季度报告_2026Q4.docx"));
-
-    // Pinyin initials.
-    let (items, _) = engine
-        .search(
-            &store,
-            "jdbg",
-            FileCategory::All,
-            20,
-            &empty_mru,
-            &cancel,
-            1,
-        )
-        .unwrap();
-    assert!(items.iter().any(|it| it.title == "季度报告_2026Q4.docx"));
+    for (q, expected) in [
+        ("jidubaogao", "季度报告_2026Q4.docx"),
+        ("jdbg", "季度报告_2026Q4.docx"),
+        ("yinhang", "银行对账单.xlsx"),
+        ("weixin", "微信Weixin.exe"),
+    ] {
+        let (items, _) = engine
+            .search(&store, q, FileCategory::All, 20, &empty_mru, &cancel, 1)
+            .unwrap();
+        assert!(
+            items.iter().any(|it| it.title == expected),
+            "{q} should match {expected}: {items:?}"
+        );
+    }
 
     // Polyphone: 银行 (yinhang) vs 行业 (hangye).
-    let (yh, _) = engine
-        .search(
-            &store,
-            "yinhang",
-            FileCategory::All,
-            20,
-            &empty_mru,
-            &cancel,
-            1,
-        )
-        .unwrap();
-    assert!(yh.iter().any(|it| it.title == "银行对账单.xlsx"));
-
     let (hy, _) = engine
         .search(
             &store,
@@ -166,20 +62,6 @@ fn search_engine_supports_pinyin_polyphones_mixed_ranking_counts_mru_and_cancel(
     let hy_titles: Vec<&str> = hy.iter().map(|i| i.title.as_str()).collect();
     assert!(hy_titles.contains(&"银行对账单.xlsx"));
     assert!(hy_titles.contains(&"行业分析.pdf"));
-
-    // Mixed CJK / ASCII.
-    let (wx, _) = engine
-        .search(
-            &store,
-            "weixin",
-            FileCategory::All,
-            20,
-            &empty_mru,
-            &cancel,
-            1,
-        )
-        .unwrap();
-    assert!(wx.iter().any(|it| it.title == "微信Weixin.exe"));
 
     // Ranking order: exact > prefix > substring > fuzzy.
     let (ranked, _) = engine
@@ -265,36 +147,15 @@ fn search_engine_supports_pinyin_polyphones_mixed_ranking_counts_mru_and_cancel(
 fn search_with_scores_returns_descending_scores_matching_items() {
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
-    store.insert_file(root, "alpha", "", FileCategory::Other, 10, 1, false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         root,
-        "alpha_beta.txt",
-        "txt",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "my_alpha_notes.md",
-        "md",
-        FileCategory::Document,
-        10,
-        1,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "a_l_p_h_a_fuzzy.rs",
-        "rs",
-        FileCategory::Code,
-        10,
-        1,
-        false,
-        false,
+        &[
+            ("alpha", "", FileCategory::Other, 10, 1),
+            ("alpha_beta.txt", "txt", FileCategory::Document, 10, 1),
+            ("my_alpha_notes.md", "md", FileCategory::Document, 10, 1),
+            ("a_l_p_h_a_fuzzy.rs", "rs", FileCategory::Code, 10, 1),
+        ],
     );
 
     let engine = SearchEngine::new();
@@ -696,26 +557,16 @@ fn ranked_search_prioritizes_apps_usage_and_recency_preserving_exact_hits() {
     // Exact filename must beat fuzzy and path-only apps even when apps have heavy MRU.
     let mut store = IndexStore::new();
     let docs = store.insert_dir(NO_PARENT, "D:/docs", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         docs,
-        "report.pdf",
-        "pdf",
-        FileCategory::Document,
-        10,
-        old_sec,
-        false,
-        false,
+        &[("report.pdf", "pdf", FileCategory::Document, 10, old_sec)],
     );
     let tools = store.insert_dir(docs, "report.pdf-archive", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         tools,
-        "unrelated.exe",
-        "exe",
-        FileCategory::App,
-        10,
-        old_sec,
-        false,
-        false,
+        &[("unrelated.exe", "exe", FileCategory::App, 10, old_sec)],
     );
     let fuzzy_app_path = "D:/Apps/r_e_p_o_r_t.x_p_d_f.exe";
     let mut fuzzy_entry = make_entry(
@@ -1185,35 +1036,14 @@ fn empty_ranked_pages_cold_start_and_clock_skew_are_safe() {
 
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, "D:/cold", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         root,
-        "newer-old.txt",
-        "txt",
-        FileCategory::Document,
-        1,
-        2_000,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "older-old.txt",
-        "txt",
-        FileCategory::Document,
-        1,
-        1_000,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "newer-app.exe",
-        "exe",
-        FileCategory::App,
-        1,
-        1_500,
-        false,
-        false,
+        &[
+            ("newer-old.txt", "txt", FileCategory::Document, 1, 2_000),
+            ("older-old.txt", "txt", FileCategory::Document, 1, 1_000),
+            ("newer-app.exe", "exe", FileCategory::App, 1, 1_500),
+        ],
     );
     let mut ctx = RankingContext::default(); // now_ms == 0
     ctx.usage.insert(
@@ -1241,25 +1071,19 @@ fn empty_ranked_pages_cold_start_and_clock_skew_are_safe() {
     let now = 1_750_000_000_000i64;
     let mut store = IndexStore::new();
     let root = store.insert_dir(NO_PARENT, "D:/skew", false, false);
-    store.insert_file(
+    insert_files(
+        &mut store,
         root,
-        "negative-history.txt",
-        "txt",
-        FileCategory::Document,
-        1,
-        now / 1000 - 40 * 86_400,
-        false,
-        false,
-    );
-    store.insert_file(
-        root,
-        "huge-mtime.exe",
-        "exe",
-        FileCategory::App,
-        1,
-        i64::MAX,
-        false,
-        false,
+        &[
+            (
+                "negative-history.txt",
+                "txt",
+                FileCategory::Document,
+                1,
+                now / 1000 - 40 * 86_400,
+            ),
+            ("huge-mtime.exe", "exe", FileCategory::App, 1, i64::MAX),
+        ],
     );
     let mut context = RankingContext {
         now_ms: now,
@@ -1439,4 +1263,501 @@ fn bench_ranked_pages() {
         "arena size: {:.2} MiB",
         store.estimated_bytes() as f64 / 1048576.0
     );
+}
+
+// Refinement cache & allocation-free case folding.
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering as AtomicOrdering;
+
+fn assert_same_search(
+    shared: &SearchEngine,
+    store: &IndexStore,
+    query: &str,
+    category: FileCategory,
+    limit: usize,
+    mru: &HashMap<String, i64>,
+) {
+    let generation = AtomicU64::new(7);
+    let got = shared.search_with_scores(store, query, category, limit, mru, &generation, 7);
+    let want =
+        SearchEngine::new().search_with_scores(store, query, category, limit, mru, &generation, 7);
+    assert_eq!(
+        got, want,
+        "shared engine differs from fresh engine for query={query:?} category={category:?} limit={limit}"
+    );
+}
+
+#[test]
+fn refinement_prefix_narrowing_matches_fresh_engine() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SearchEngine>();
+
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
+    let sub = store.insert_dir(root, "季度汇总", false, false);
+    for (name, ext, cat) in [
+        ("季度报告_2026Q4.docx", "docx", FileCategory::Document),
+        ("季度报告_模板.docx", "docx", FileCategory::Document),
+        ("季度报表汇总.xlsx", "xlsx", FileCategory::Document),
+        ("季度报告封面.png", "png", FileCategory::Image),
+        ("季刊.pdf", "pdf", FileCategory::Document),
+        ("JIDU_Report.docx", "docx", FileCategory::Document),
+        ("季度-JI-报.txt", "txt", FileCategory::Document),
+    ] {
+        for dir in [root, sub] {
+            store.insert_file(dir, name, ext, cat, 10, 1, false, false);
+        }
+    }
+    for i in 0..90 {
+        for (dir, name, ext, cat) in [
+            (
+                root,
+                format!("jidu_baogao_{i:02}.txt"),
+                "txt",
+                FileCategory::Document,
+            ),
+            (
+                sub,
+                format!("jige_code_{i:03}.rs"),
+                "rs",
+                FileCategory::Code,
+            ),
+            (
+                root,
+                format!("ji_tool_{i:02}.exe"),
+                "exe",
+                FileCategory::App,
+            ),
+        ] {
+            store.insert_file(dir, &name, ext, cat, 10, 1, false, false);
+        }
+    }
+
+    let shared = SearchEngine::new();
+    let mru = HashMap::from([(r"D:\Work\季度报告_2026Q4.docx".to_owned(), 120)]);
+    for (seq, limit) in [
+        (["j", "ji", "jid", "jidu"].as_slice(), 10usize),
+        (["j", "ji", "jid", "jidu"].as_slice(), 500),
+        (["季", "季度", "季度报", "季度报告"].as_slice(), 3),
+        (["季", "季度", "季度报", "季度报告"].as_slice(), 200),
+    ] {
+        for q in seq {
+            for cat in [
+                FileCategory::All,
+                FileCategory::Document,
+                FileCategory::Code,
+                FileCategory::App,
+            ] {
+                assert_same_search(&shared, &store, q, cat, limit, &mru);
+            }
+        }
+    }
+    // Non-cacheable separator / whitespace queries interleaved between refinements.
+    for q in ["ji", "work/ji", "jidu bao", "ji", "季度", "季度汇总/季"] {
+        assert_same_search(&shared, &store, q, FileCategory::All, 50, &mru);
+    }
+}
+
+#[test]
+fn refinement_cache_invalidation_store_revision_catalog_and_cancel() {
+    let mut store_a = IndexStore::new();
+    let root_a = store_a.insert_dir(NO_PARENT, r"D:\AlphaRoot", false, false);
+    for name in ["abacus_a.txt", "abandon_a.txt", "abc_notes_a.md"] {
+        insert_files(
+            &mut store_a,
+            root_a,
+            &[(name, "txt", FileCategory::Document, 10, 1)],
+        );
+    }
+    let mut store_b = IndexStore::new();
+    let root_b = store_b.insert_dir(NO_PARENT, r"D:\BetaRoot", false, false);
+    for name in ["abacus_b.txt", "abc_extra_b.md", "abcd_b.docx"] {
+        insert_files(
+            &mut store_b,
+            root_b,
+            &[(name, "md", FileCategory::Document, 10, 1)],
+        );
+    }
+
+    let shared = SearchEngine::new();
+    let mru = HashMap::new();
+    for (store, q) in [
+        (&store_a, "ab"),
+        (&store_a, "abc"),
+        (&store_b, "abc"),
+        (&store_b, "ab"),
+        (&store_a, "abc"),
+        (&store_a, "ab"),
+    ] {
+        assert_same_search(&shared, store, q, FileCategory::All, 50, &mru);
+    }
+
+    // Insertion / removal / compaction / clear on the same store must invalidate or be respected.
+    insert_files(
+        &mut store_a,
+        root_a,
+        &[("abc_fresh_insert.txt", "txt", FileCategory::Document, 10, 1)],
+    );
+    assert_same_search(&shared, &store_a, "abc", FileCategory::All, 50, &mru);
+    store_a.remove_path(Path::new(r"D:\AlphaRoot\abacus_a.txt"));
+    assert_same_search(&shared, &store_a, "abc", FileCategory::All, 50, &mru);
+    store_a.remove_path(Path::new(r"D:\AlphaRoot\abc_fresh_insert.txt"));
+    store_a.compact_in_place();
+    store_a.shrink_to_fit();
+    assert_same_search(&shared, &store_a, "abc", FileCategory::All, 50, &mru);
+    store_a.clear();
+    let root_a2 = store_a.insert_dir(NO_PARENT, r"D:\AlphaRoot", false, false);
+    insert_files(
+        &mut store_a,
+        root_a2,
+        &[("abc_after_clear.txt", "txt", FileCategory::Document, 10, 1)],
+    );
+    assert_same_search(&shared, &store_a, "abc", FileCategory::All, 50, &mru);
+
+    // catalog_paths same-length replacement (fingerprint differs, len equal) and len change.
+    let mut cat_store = IndexStore::new();
+    let cat_root = cat_store.insert_dir(NO_PARENT, r"D:\CatRoot", false, false);
+    for name in ["catalog_alpha.txt", "catalog_beta.txt", "catalog_gamma.txt"] {
+        insert_files(
+            &mut cat_store,
+            cat_root,
+            &[(name, "txt", FileCategory::Document, 10, 1)],
+        );
+    }
+    let path_of = |needle: &str| {
+        cat_store
+            .files()
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.is_alive() && cat_store.pool_str(f.name_off, f.name_len) == needle)
+            .map(|(i, _)| cat_store.materialize_entry(i).path)
+            .unwrap()
+    };
+    let cat_a = HashSet::from([path_of("catalog_alpha.txt")]);
+    let cat_b = HashSet::from([path_of("catalog_beta.txt")]);
+    let cat_both = HashSet::from([path_of("catalog_alpha.txt"), path_of("catalog_beta.txt")]);
+    let context = crate::ranking::RankingContext::default();
+    let generation = AtomicU64::new(5);
+    let empty_mru = HashMap::new();
+    for (q, catalog) in [
+        ("cat", &cat_a),
+        ("cata", &cat_a),
+        ("cata", &cat_b),
+        ("catal", &cat_both),
+        ("catalog", &HashSet::new()),
+        ("catalog", &cat_a),
+    ] {
+        let got = shared.search_ranked_with_scores(
+            &cat_store,
+            q,
+            FileCategory::All,
+            50,
+            &context,
+            catalog,
+            &generation,
+            5,
+        );
+        let want = SearchEngine::new().search_ranked_with_scores(
+            &cat_store,
+            q,
+            FileCategory::All,
+            50,
+            &context,
+            catalog,
+            &generation,
+            5,
+        );
+        assert_eq!(got, want, "catalog mismatch for query {q:?}");
+    }
+
+    // Empty queries release cache; cancelled queries must not poison or be cached.
+    assert_same_search(
+        &shared,
+        &cat_store,
+        "cat",
+        FileCategory::All,
+        50,
+        &empty_mru,
+    );
+    assert_same_search(&shared, &cat_store, "", FileCategory::All, 50, &empty_mru);
+    assert_same_search(
+        &shared,
+        &cat_store,
+        "   ",
+        FileCategory::All,
+        50,
+        &empty_mru,
+    );
+    assert_same_search(
+        &shared,
+        &cat_store,
+        "cata",
+        FileCategory::All,
+        50,
+        &empty_mru,
+    );
+    shared.clear_refinement_cache();
+    assert_same_search(
+        &shared,
+        &cat_store,
+        "cata",
+        FileCategory::All,
+        50,
+        &empty_mru,
+    );
+
+    let expired = AtomicU64::new(99);
+    assert!(
+        shared
+            .search_with_scores(
+                &cat_store,
+                "catalog",
+                FileCategory::All,
+                50,
+                &empty_mru,
+                &expired,
+                1
+            )
+            .is_none()
+    );
+    assert_same_search(
+        &shared,
+        &cat_store,
+        "cat",
+        FileCategory::All,
+        50,
+        &empty_mru,
+    );
+
+    // Mid-scan cancellation race on a larger index: subsequent valid searches never use partial cache.
+    let mut big = IndexStore::new();
+    let big_root = big.insert_dir(NO_PARENT, r"D:\CancelRoot", false, false);
+    for i in 0..12_000 {
+        let name = format!("cancelprobe_{i:05}.txt");
+        insert_files(
+            &mut big,
+            big_root,
+            &[(name.as_str(), "txt", FileCategory::Document, 10, 1)],
+        );
+    }
+    assert_same_search(&shared, &big, "cancelprobe", FileCategory::All, 20, &mru);
+    let shared_gen = AtomicU64::new(1);
+    let cancel_ref = &shared_gen;
+    let cancel_done = std::sync::atomic::AtomicBool::new(false);
+    let cancel_done_ref = &cancel_done;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(1));
+            cancel_ref.store(2, AtomicOrdering::Relaxed);
+            cancel_done_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _ = shared.search_with_scores(
+            &big,
+            "cancelprobe012",
+            FileCategory::All,
+            20,
+            &mru,
+            &shared_gen,
+            1,
+        );
+    });
+    let gen_now = shared_gen.load(AtomicOrdering::Relaxed);
+    let post_race = shared
+        .search_with_scores(
+            &big,
+            "cancelprobe012",
+            FileCategory::All,
+            50,
+            &mru,
+            &shared_gen,
+            gen_now,
+        )
+        .unwrap();
+    let fresh_race = SearchEngine::new()
+        .search_with_scores(
+            &big,
+            "cancelprobe012",
+            FileCategory::All,
+            50,
+            &mru,
+            &shared_gen,
+            gen_now,
+        )
+        .unwrap();
+    assert_eq!(
+        post_race, fresh_race,
+        "cache corrupted after cancellation race"
+    );
+}
+
+#[test]
+fn refinement_cache_65536_cap_boundary_and_overflow() {
+    let mru = HashMap::new();
+    // 65_536 untruncated hits: cached; 65_540 over cap: full scan fallback; both match fresh.
+    for (root_name, dir_name, prefix, count, narrow) in [
+        ("Exact", "ja", "ja", 65_536u32, "ja_6553"),
+        ("Over", "jb", "jb", 65_540u32, "jb_06553"),
+    ] {
+        let mut store = IndexStore::new();
+        let root = store.insert_dir(NO_PARENT, &format!(r"D:\{root_name}"), false, false);
+        for i in 0..count {
+            let name = format!("{dir_name}_{i:05}.txt");
+            insert_files(
+                &mut store,
+                root,
+                &[(name.as_str(), "txt", FileCategory::Document, 0, 0)],
+            );
+        }
+        let shared = SearchEngine::new();
+        assert_same_search(&shared, &store, prefix, FileCategory::All, 5, &mru);
+        assert_same_search(&shared, &store, narrow, FileCategory::All, 20, &mru);
+    }
+}
+
+#[test]
+fn unicode_case_fallback_scores_and_utf8_boundaries() {
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, "QTestRoot", false, false);
+    let exact_oracle_names = [
+        "Été_Notes.txt",
+        "ÉCOLE.txt",
+        "Журнал_Записей.md",
+        "Élan_中文混合_Журнал.txt",
+        "Σχέδιο_Αρχείο.txt",
+        "季报告_Quarter.txt",
+    ];
+    let exotic_names = ["İstanbul_笔记.txt", "Kelvin_报告.txt", "aİz_Ké.txt"];
+    for name in exact_oracle_names.into_iter().chain(exotic_names) {
+        insert_files(
+            &mut store,
+            root,
+            &[(name, "txt", FileCategory::Document, 10, 1)],
+        );
+    }
+
+    let shared = SearchEngine::new();
+    let mru = HashMap::new();
+    let oracle_score = |name: &str, query_lower: &str| -> Option<i64> {
+        let hay = name.to_lowercase();
+        if hay == query_lower {
+            return Some(10_000);
+        }
+        if let Some(dot) = name.rfind('.')
+            && dot > 0
+            && name[..dot].to_lowercase() == query_lower
+        {
+            return Some(9_500);
+        }
+        if hay.starts_with(query_lower) {
+            return Some(8_500);
+        }
+        hay.find(query_lower)
+            .map(|pos| 6_500 - (pos.min(200) as i64))
+    };
+
+    for query in [
+        "é",
+        "É",
+        "Été",
+        "éCOLE",
+        "élan",
+        "ж",
+        "Ж",
+        "ЖУРНАЛ",
+        "журнал",
+        "σ",
+        "Σ",
+        "季度é",
+        "笔记é",
+        "中文",
+    ] {
+        let generation = AtomicU64::new(3);
+        let got = shared
+            .search_with_scores(&store, query, FileCategory::All, 100, &mru, &generation, 3)
+            .unwrap();
+        let want = SearchEngine::new()
+            .search_with_scores(&store, query, FileCategory::All, 100, &mru, &generation, 3)
+            .unwrap();
+        assert_eq!(got, want, "shared vs fresh mismatch for {query}");
+
+        let query_lower = query.trim().to_lowercase();
+        // Root segment "QTestRoot" never matches these queries, so scores are pure name scores
+        // for the 2-byte-preserving lowercase names.
+        for (name, expected) in exact_oracle_names
+            .iter()
+            .map(|n| (*n, oracle_score(n, &query_lower)))
+        {
+            if let Some(exp_score) = expected {
+                let hit = got.0.iter().find(|(item, _)| item.title == name);
+                assert!(
+                    hit.is_some(),
+                    "expected hit for {name:?} with query {query:?}: {got:?}"
+                );
+                assert_eq!(
+                    hit.unwrap().1,
+                    exp_score,
+                    "score mismatch for {name:?} query {query:?}"
+                );
+            }
+        }
+        // UTF-8 boundary / non-panic check on all returned titles and subtitles.
+        for (item, score) in &got.0 {
+            assert!(item.title.is_char_boundary(0));
+            assert!(*score > 0);
+        }
+    }
+
+    // Highlight ranges must always land on valid UTF-8 char boundaries for exotic folds.
+    use crate::{literal_title_highlights, ranked_title_highlights};
+    for (query, title) in [
+        ("é", "Été_é.txt"),
+        ("É", "Été_é.txt"),
+        ("ж", "Журнал_ж.md"),
+        ("İ", "İstanbul_İ.txt"),
+        ("i\u{307}", "İstanbul_İ.txt"),
+        ("K", "Kelvin_K.txt"),
+        ("k", "Kelvin_K.txt"),
+        ("σ", "Σίσυφος_σ.txt"),
+        ("é季", "É季_é季.txt"),
+    ] {
+        let ranges = literal_title_highlights(query, title);
+        assert!(
+            !ranges.is_empty(),
+            "expected literal highlight for {query} in {title}"
+        );
+        for r in &ranges {
+            assert!(
+                r.start < r.end && r.end <= title.len(),
+                "bad range {r:?} in {title}"
+            );
+            assert!(title.is_char_boundary(r.start) && title.is_char_boundary(r.end));
+        }
+    }
+    assert_eq!(
+        literal_title_highlights("é", "Été_é.txt"),
+        vec![0..2, 3..5, 6..8]
+    );
+    assert_eq!(
+        literal_title_highlights("k", "Kelvin_K.txt"),
+        vec![0..3, 9..12]
+    );
+
+    let mixed_hits: Vec<nianova_ext_sdk::SearchResultItem> = store
+        .files()
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.is_alive())
+        .map(|(i, _)| crate::LauncherApp::from(store.materialize_entry(i)).item(1))
+        .collect();
+    for query in ["é", "É", "ж", "İ", "é季", "Été_Notes"] {
+        let all_ranges = ranked_title_highlights(query, &mixed_hits);
+        assert_eq!(all_ranges.len(), mixed_hits.len());
+        for (item, ranges) in mixed_hits.iter().zip(all_ranges) {
+            for r in ranges {
+                assert!(r.start < r.end && r.end <= item.title.len());
+                assert!(item.title.is_char_boundary(r.start) && item.title.is_char_boundary(r.end));
+            }
+        }
+    }
 }

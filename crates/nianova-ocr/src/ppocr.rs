@@ -67,14 +67,11 @@ pub fn init_ort_runtime(dll_path: &Path) -> Result<()> {
         )));
     }
 
-    #[cfg(windows)]
     let resolved_dll: PathBuf = fs::canonicalize(dll_path)
         .ok()
         .map(|p| strip_windows_verbatim_prefix(&p))
         .or_else(|| std::path::absolute(dll_path).ok())
         .unwrap_or_else(|| dll_path.to_path_buf());
-    #[cfg(not(windows))]
-    let resolved_dll: PathBuf = dll_path.to_path_buf();
 
     let builder = ort::init_from(&resolved_dll)
         .map_err(|e| NianovaError::Platform(format!("加载 onnxruntime.dll 失败：{e}")))?;
@@ -83,7 +80,6 @@ pub fn init_ort_runtime(dll_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\")

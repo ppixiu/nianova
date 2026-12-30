@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nianova_ext_sdk::{FileCategory, FileEntry, Result, SearchResultItem};
 use nianova_ipc::{
@@ -45,6 +45,8 @@ pub struct RankedQuery {
 
 const DEFAULT_CONNECT_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const VOLUME_SAFETY_PROBE_INTERVAL: Duration = Duration::from_secs(600);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_HANDSHAKE_SYNC_ATTEMPTS: usize = 3;
 
@@ -78,6 +80,8 @@ struct ClientShared {
     status_callback: Arc<Mutex<Option<StatusCallback>>>,
     snapshot_callback: Mutex<Option<SnapshotCallback>>,
     snapshot_pending: AtomicBool,
+    ui_active: AtomicBool,
+    volumes_dirty: AtomicBool,
     wake_flag: Mutex<bool>,
     wake_cvar: Condvar,
 }
@@ -158,6 +162,8 @@ impl HybridIndexEngine {
             status_callback: Arc::new(Mutex::new(None)),
             snapshot_callback: Mutex::new(None),
             snapshot_pending: AtomicBool::new(false),
+            ui_active: AtomicBool::new(false),
+            volumes_dirty: AtomicBool::new(true),
             wake_flag: Mutex::new(false),
             wake_cvar: Condvar::new(),
         });
@@ -661,6 +667,19 @@ impl HybridIndexEngine {
     /// Returns the connected `nianova-indexd` service version, or `None` when disconnected.
     pub fn service_version(&self) -> Option<String> {
         self.shared.service_version.read().clone()
+    }
+
+    /// Marks mounted volumes dirty (e.g. `WM_DEVICECHANGE`) and wakes `health_loop` immediately.
+    pub fn notify_volumes_changed(&self) {
+        self.shared.volumes_dirty.store(true, Ordering::Release);
+        wake_health(&self.shared);
+    }
+
+    /// Marks whether interactive UI windows are active; `false -> true` wakes `health_loop` at once.
+    pub fn set_ui_active(&self, active: bool) {
+        if self.shared.ui_active.swap(active, Ordering::AcqRel) != active && active {
+            wake_health(&self.shared);
+        }
     }
 
     /// Increments and returns the next query generation token.
@@ -1200,24 +1219,44 @@ impl Drop for HybridIndexEngine {
 }
 
 fn health_loop(shared: Arc<ClientShared>) {
+    let mut last_volume_probe: Option<Instant> = None;
     while !shared.stop_flag.load(Ordering::Acquire) {
         let check_volumes = shared.bound_roots.lock().is_some();
-        if check_volumes && let Ok(observed) = shared.volume_backend.volumes() {
-            let changed = {
-                let _life = shared.lifecycle_lock.lock();
-                let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
-                *shared.volumes.write() = observed;
-                let outcome = reconcile_volumes_locked(&shared, false);
-                if outcome.changed {
-                    shared.state_version.fetch_add(1, Ordering::AcqRel);
+        if check_volumes {
+            let should_probe_volumes = shared.volumes_dirty.swap(false, Ordering::AcqRel)
+                || shared.poll_interval < DEFAULT_POLL_INTERVAL
+                || last_volume_probe.is_none_or(|t| t.elapsed() >= VOLUME_SAFETY_PROBE_INTERVAL);
+            if should_probe_volumes {
+                let probed = shared.volume_backend.volumes();
+                last_volume_probe = Some(Instant::now());
+                if let Ok(observed) = probed {
+                    let changed = {
+                        let _life = shared.lifecycle_lock.lock();
+                        let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
+                        *shared.volumes.write() = observed;
+                        let outcome = reconcile_volumes_locked(&shared, false);
+                        if outcome.changed {
+                            shared.state_version.fetch_add(1, Ordering::AcqRel);
+                        }
+                        outcome.changed
+                    };
+                    if changed {
+                        flush_snapshot_notification(&shared);
+                        notify_status(&shared.status_callback);
+                    }
                 }
-                outcome.changed
-            };
-            if changed {
-                flush_snapshot_notification(&shared);
-                notify_status(&shared.status_callback);
             }
         }
+        let is_active = || {
+            shared.ui_active.load(Ordering::Acquire)
+                || shared
+                    .remote_status
+                    .read()
+                    .as_ref()
+                    .is_some_and(|status| status.is_scanning)
+                || shared.local_fallback.stats().is_scanning
+        };
+        let normal_intervals = shared.poll_interval >= DEFAULT_POLL_INTERVAL;
         if shared.connected.load(Ordering::Acquire) {
             let epoch = shared.connection_epoch.load(Ordering::Acquire);
             let version = shared.state_version.load(Ordering::Acquire);
@@ -1248,19 +1287,31 @@ fn health_loop(shared: Arc<ClientShared>) {
                     handle_disconnect(&shared, epoch);
                 }
             }
-            wait_or_wake(&shared, shared.poll_interval);
+            let connected_now = shared.connected.load(Ordering::Acquire);
+            let wait = if connected_now {
+                if normal_intervals && !is_active() {
+                    IDLE_POLL_INTERVAL
+                } else {
+                    shared.poll_interval
+                }
+            } else if normal_intervals && !is_active() {
+                shared.connect_retry.max(IDLE_POLL_INTERVAL)
+            } else {
+                shared.poll_interval
+            };
+            wait_or_wake(&shared, wait);
         } else {
             if try_connect_and_sync(&shared) {
                 wait_or_wake(&shared, shared.poll_interval);
             } else {
-                wait_or_wake(
-                    &shared,
-                    if check_volumes {
-                        shared.poll_interval
-                    } else {
-                        shared.connect_retry
-                    },
-                );
+                let wait = if normal_intervals && !is_active() {
+                    shared.connect_retry.max(IDLE_POLL_INTERVAL)
+                } else if check_volumes {
+                    shared.poll_interval
+                } else {
+                    shared.connect_retry
+                };
+                wait_or_wake(&shared, wait);
             }
         }
     }
@@ -1858,6 +1909,13 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn idle_health_intervals_match_expected_backoff() {
+        assert_eq!(IDLE_POLL_INTERVAL, Duration::from_secs(300));
+        assert_eq!(VOLUME_SAFETY_PROBE_INTERVAL, Duration::from_secs(600));
+        assert!(IDLE_POLL_INTERVAL < Duration::from_secs(600));
+    }
 }
 
 #[cfg(test)]
@@ -1877,6 +1935,7 @@ mod phase_m1_client_tests {
         paused_now: AtomicBool,
         app_catalogs: Mutex<Vec<Vec<String>>>,
         reject_catalog: AtomicBool,
+        get_status_calls: AtomicUsize,
     }
 
     struct MockServer {
@@ -1910,6 +1969,7 @@ mod phase_m1_client_tests {
                 paused_now: AtomicBool::new(false),
                 app_catalogs: Mutex::new(Vec::new()),
                 reject_catalog: AtomicBool::new(false),
+                get_status_calls: AtomicUsize::new(0),
             });
             let thread_stop = Arc::clone(&stop);
             let thread_drop = Arc::clone(&drop_clients);
@@ -1970,6 +2030,9 @@ mod phase_m1_client_tests {
                 };
                 if stop.load(Ordering::Acquire) || drop_clients.load(Ordering::Acquire) {
                     return;
+                }
+                if matches!(req, IndexRequest::GetStatus) {
+                    state.get_status_calls.fetch_add(1, Ordering::Relaxed);
                 }
                 let resp = match req {
                     IndexRequest::Ping => IndexResponse::Pong {
@@ -2100,6 +2163,93 @@ mod phase_m1_client_tests {
                 engine.shared.local_fallback.next_query_gen(),
             )
             .is_some_and(|(hits, _)| hits.iter().any(|h| h.title == title))
+    }
+
+    struct CountingVolumes {
+        probes: Arc<AtomicUsize>,
+    }
+
+    impl VolumeBackend for CountingVolumes {
+        fn volumes(&self) -> std::io::Result<Vec<VolumeDescriptor>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn health_loop_event_wake_and_ui_active_backoff() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start("stage2-health");
+        let engine = HybridIndexEngine::with_volume_backend(
+            custom_config(),
+            Some(server.pipe_name.clone()),
+            Duration::from_secs(30),
+            DEFAULT_POLL_INTERVAL,
+            Duration::from_millis(200),
+            Arc::new(CountingVolumes {
+                probes: Arc::clone(&probes),
+            }),
+        )
+        .unwrap();
+        engine.apply_bound_roots(Vec::new());
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !engine.shared.connected.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "engine did not connect to mock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Let initial connect handshake and first volume probe settle into the idle 30s sleep.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!engine.shared.volumes_dirty.load(Ordering::Acquire));
+
+        // While idle (ui_active=false, not scanning), health loop backs off to 30s (not 2s poll):
+        // neither GetStatus nor volume safety probes run within > 2s.
+        let status_idle = server.state.get_status_calls.load(Ordering::Relaxed);
+        let probes_idle = probes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(2300));
+        assert_eq!(
+            server.state.get_status_calls.load(Ordering::Relaxed),
+            status_idle,
+            "idle health loop must back off beyond poll_interval"
+        );
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            probes_idle,
+            "volume safety probe must not run on every 2s tick"
+        );
+
+        // notify_volumes_changed marks dirty and wakes health_loop immediately (not after 30s).
+        let wake_start = Instant::now();
+        engine.notify_volumes_changed();
+        while probes.load(Ordering::Relaxed) == probes_idle {
+            assert!(
+                wake_start.elapsed() < Duration::from_secs(2),
+                "notify_volumes_changed did not wake volume probe promptly"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!engine.shared.volumes_dirty.load(Ordering::Acquire));
+
+        // set_ui_active(true) transitions false->true, wakes health_loop immediately, and uses 2s poll.
+        engine.set_ui_active(true);
+        assert!(engine.shared.ui_active.load(Ordering::Acquire));
+        let status_before_active = server.state.get_status_calls.load(Ordering::Relaxed);
+        let active_deadline = Instant::now() + Duration::from_secs(1);
+        while server.state.get_status_calls.load(Ordering::Relaxed) == status_before_active {
+            assert!(
+                Instant::now() < active_deadline,
+                "set_ui_active(true) did not promptly wake health_loop"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // set_ui_active(true) repeated is a no-op; false clears flag without forcing another wake.
+        engine.set_ui_active(true);
+        assert!(engine.shared.ui_active.load(Ordering::Acquire));
+        engine.set_ui_active(false);
+        assert!(!engine.shared.ui_active.load(Ordering::Acquire));
+
+        engine.stop();
     }
 
     #[test]

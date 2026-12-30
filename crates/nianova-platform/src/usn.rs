@@ -478,6 +478,8 @@ pub fn usn_record_to_event(reason: u32, entry: UsnVolumeEntry) -> Option<UsnReco
     }
 }
 
+pub use crate::windows::usn::{UsnVolumeReader, UsnWaitOutcome, UsnWakeEvent};
+
 /// Enumerates all non-reparse MFT entries on an NTFS volume and captures the journal cursor.
 ///
 /// When `cancel` is provided and becomes `true`, enumeration aborts between ioctl batches with
@@ -486,18 +488,7 @@ pub fn snapshot_ntfs_volume(
     volume_root: &str,
     cancel: Option<&AtomicBool>,
 ) -> std::result::Result<UsnSnapshot, UsnUnavailableReason> {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windows::usn::snapshot_ntfs_volume(volume_root, cancel)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos::snapshot_ntfs_volume(volume_root, cancel)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux::snapshot_ntfs_volume(volume_root, cancel)
-    }
+    crate::windows::usn::snapshot_ntfs_volume(volume_root, cancel)
 }
 
 /// Performs a non-blocking poll of USN journal changes after `cursor`.
@@ -506,18 +497,7 @@ pub fn read_ntfs_usn_changes(
     cursor: &UsnJournalCursor,
     reason_mask: u32,
 ) -> std::result::Result<(UsnJournalCursor, Vec<UsnRecordEvent>), UsnUnavailableReason> {
-    #[cfg(target_os = "windows")]
-    {
-        crate::windows::usn::read_ntfs_usn_changes(volume_root, cursor, reason_mask)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos::read_ntfs_usn_changes(volume_root, cursor, reason_mask)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux::read_ntfs_usn_changes(volume_root, cursor, reason_mask)
-    }
+    crate::windows::usn::read_ntfs_usn_changes(volume_root, cursor, reason_mask)
 }
 
 #[cfg(test)]

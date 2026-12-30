@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use nianova_ext_sdk::{FileCategory, SearchResultItem};
@@ -20,18 +20,20 @@ use nianova_index::{
     exclusion_config_from_dto, plan_root_change, rule_diff_to_dto,
 };
 use nianova_ipc::protocol::{RecommendationDto, SearchContextDto};
+#[cfg(test)]
+use nianova_ipc::read_frame;
 use nianova_ipc::{
     BoundRootDto, CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
-    IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto, read_frame,
-    write_frame,
+    IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto,
+    read_frame_idle_aware, write_frame,
 };
 use nianova_platform::{
     PlatformIpcListener, PlatformIpcStream, PlatformVolumes, USN_REASON_BASIC_INFO_CHANGE,
     USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, UsnJournalCursor,
-    UsnRecordEvent, UsnSnapshot, UsnUnavailableReason, VolumeBackend, VolumeIdentity,
-    read_ntfs_usn_changes,
+    UsnRecordEvent, UsnSnapshot, UsnUnavailableReason, UsnVolumeReader, UsnWaitOutcome,
+    UsnWakeEvent, VolumeBackend, VolumeIdentity,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Mutex, RwLock};
 use tracing::{debug, info, warn};
 
 /// Service version reported in IPC `Pong` and `Status` responses.
@@ -44,9 +46,13 @@ const MAX_RULES: usize = 512;
 const MAX_MRU_BOOST: usize = 5_000;
 /// Bounded idle read/write timeout per client stream so hung clients cannot pin a
 /// `MAX_CLIENTS` slot and `stop()` finishes within <= 5s even with idle clients connected.
-/// (`HybridIndexEngine` polls every 2s so healthy clients never idle out.)
+/// (`HybridIndexEngine` backs off to 300s polling while idle, so healthy clients are kept open
+/// up to `CLIENT_IDLE_TIMEOUT` across multiple 5s read slices.)
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
-const USN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Total inactivity budget before closing a connected client pipe (tolerates 300s idle polls).
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Continuous idle duration after which the daemon trims its process working set once.
+const IDLE_TRIM_AFTER: Duration = Duration::from_secs(15);
 const WAKE_CONNECT_TIMEOUT_MS: u32 = 500;
 const USN_REASON_MASK: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_FILE_DELETE
@@ -80,7 +86,7 @@ impl Drop for ActiveRebuildGuard {
 
 struct UsnWorker {
     stop_flag: Arc<AtomicBool>,
-    wake: Arc<(Mutex<bool>, Condvar)>,
+    wake_event: Arc<UsnWakeEvent>,
     handle: Option<JoinHandle<()>>,
     usn_index: Arc<Mutex<UsnVolumeIndex>>,
 }
@@ -88,9 +94,7 @@ struct UsnWorker {
 impl UsnWorker {
     fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.wake;
-        *lock.lock() = true;
-        cvar.notify_all();
+        self.wake_event.signal();
     }
 
     fn join(&mut self) {
@@ -141,6 +145,9 @@ struct IndexdState {
     volumes: RwLock<VolumeLayout>,
     fallback_engine: FallbackIndexEngine,
     search_engine: SearchEngine,
+    started_at: Instant,
+    last_activity_ms: AtomicU64,
+    idle_trimmed: AtomicBool,
 }
 
 impl IndexdState {
@@ -176,7 +183,7 @@ impl IndexdState {
             authorized_mounts: RwLock::new(HashSet::new()),
             volumes_backend: Arc::new(PlatformVolumes),
             rebuild_threads: Mutex::new(Vec::new()),
-            usn_store: Arc::new(RwLock::new(IndexStore::new())),
+            usn_store: Arc::new(RwLock::new(IndexStore::new_compact_usn())),
             usn_file_count: AtomicUsize::new(0),
             usn_dir_count: AtomicUsize::new(0),
             usn_last_updated_ts: AtomicI64::new(0),
@@ -189,7 +196,51 @@ impl IndexdState {
             volumes: RwLock::new(VolumeLayout::default()),
             fallback_engine,
             search_engine: SearchEngine::new(),
+            started_at: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+            idle_trimmed: AtomicBool::new(false),
         })
+    }
+
+    fn note_activity(&self) {
+        let now_ms = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.last_activity_ms.store(now_ms, Ordering::Release);
+        if self.idle_trimmed.swap(false, Ordering::AcqRel) {
+            self.wake_usn_workers();
+        }
+    }
+
+    fn maybe_trim_working_set_if_idle(&self) -> bool {
+        if !self.idle_trimmed.load(Ordering::Acquire)
+            && self.idle_duration() >= IDLE_TRIM_AFTER
+            && !self.is_scanning_for_idle_trim()
+            && self
+                .idle_trimmed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            nianova_platform::trim_current_process_working_set();
+            return true;
+        }
+        false
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let now_ms = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    fn is_scanning_for_idle_trim(&self) -> bool {
+        self.active_rebuilds.load(Ordering::Acquire) > 0 || self.fallback_engine.stats().is_scanning
     }
 
     fn capture_ntfs_snapshot(
@@ -250,6 +301,9 @@ impl IndexdState {
     }
 
     fn handle_request(self: &Arc<Self>, req: IndexRequest) -> IndexResponse {
+        if !matches!(req, IndexRequest::Ping | IndexRequest::GetStatus) {
+            self.note_activity();
+        }
         match req {
             IndexRequest::Ping => IndexResponse::Pong {
                 protocol_version: PROTOCOL_VERSION,
@@ -329,6 +383,7 @@ impl IndexdState {
                 let prev = self.paused.swap(paused, Ordering::AcqRel);
                 if paused {
                     self.fallback_engine.set_paused(true);
+                    self.wake_usn_workers();
                     if !prev && self.active_rebuilds.load(Ordering::Acquire) > 0 {
                         self.schedule_rebuild();
                     }
@@ -749,7 +804,7 @@ impl IndexdState {
                     .retain(|status| matches!(status, VolumeBackendStatusDto::DirFallback { .. }));
                 let mut store = self.usn_store.write();
                 total_pruned += store.len();
-                *store = IndexStore::new();
+                *store = IndexStore::new_compact_usn();
                 self.store_usn_counts(0, 0);
                 self.usn_last_updated_ts.store(0, Ordering::Release);
             } else if diff.has_additions {
@@ -1039,6 +1094,7 @@ impl IndexdState {
         {
             return;
         }
+        self.note_activity();
         #[cfg(test)]
         self.rebuild_count.fetch_add(1, Ordering::AcqRel);
 
@@ -1063,7 +1119,7 @@ impl IndexdState {
 
         if selected.is_none() {
             // Full rebuild of every group: construct fresh_store entirely off-lock, then swap atomically.
-            let mut fresh_store = IndexStore::new();
+            let mut fresh_store = IndexStore::new_compact_usn();
             let mut usn_built: Vec<(String, Vec<PathBuf>, UsnVolumeIndex, UsnJournalCursor)> =
                 Vec::new();
             let mut fallback_statuses = Vec::new();
@@ -1147,11 +1203,7 @@ impl IndexdState {
                         layout.usn_volumes.remove(volume);
                     }
                     layout.fallback_roots.retain(|root| {
-                        let group = if cfg!(windows) {
-                            extract_windows_drive_root(&root.to_string_lossy())
-                        } else {
-                            None
-                        };
+                        let group = extract_windows_drive_root(&root.to_string_lossy());
                         group.as_ref() != key.as_ref()
                     });
                     layout.statuses.retain(|status| {
@@ -1221,7 +1273,7 @@ impl IndexdState {
                             return;
                         }
                         let cursor = snapshot.cursor.clone();
-                        let mut vol_store = IndexStore::new();
+                        let mut vol_store = IndexStore::new_compact_usn();
                         let index = UsnVolumeIndex::from_snapshot(
                             snapshot,
                             &vol_roots,
@@ -1257,11 +1309,7 @@ impl IndexdState {
                         }
                     }
                     layout.fallback_roots.retain(|root| {
-                        let group = if cfg!(windows) {
-                            extract_windows_drive_root(&root.to_string_lossy())
-                        } else {
-                            None
-                        };
+                        let group = extract_windows_drive_root(&root.to_string_lossy());
                         group != key
                     });
                     layout.statuses.retain(|status| {
@@ -1328,10 +1376,14 @@ impl IndexdState {
             }
         }
 
-        let _life = self.lifecycle_lock.lock();
-        if self.rebuild_is_current(my_gen) {
-            *self.pending_groups.lock() = Some(HashSet::new());
+        {
+            let _life = self.lifecycle_lock.lock();
+            if self.rebuild_is_current(my_gen) {
+                *self.pending_groups.lock() = Some(HashSet::new());
+            }
         }
+        self.note_activity();
+        nianova_platform::trim_current_process_working_set();
     }
 
     fn spawn_usn_volume_rebuild(self: &Arc<Self>, volumes: Vec<String>, expected_gen: u64) -> bool {
@@ -1377,6 +1429,7 @@ impl IndexdState {
         if current_usn.is_empty() {
             return;
         }
+        self.note_activity();
 
         for (volume_root, vol_roots) in current_usn {
             if !self.rebuild_is_current(expected_gen) {
@@ -1394,7 +1447,7 @@ impl IndexdState {
             match snapshot {
                 Ok(snapshot) => {
                     let cursor = snapshot.cursor.clone();
-                    let mut vol_store = IndexStore::new();
+                    let mut vol_store = IndexStore::new_compact_usn();
                     let index = UsnVolumeIndex::from_snapshot(
                         snapshot,
                         &vol_roots,
@@ -1463,6 +1516,8 @@ impl IndexdState {
                 }
             }
         }
+        self.note_activity();
+        nianova_platform::trim_current_process_working_set();
     }
 
     /// Called under lifecycle_lock. A successful handoff retires this poller:
@@ -1473,6 +1528,9 @@ impl IndexdState {
         events: &[UsnRecordEvent],
         generation: u64,
     ) -> bool {
+        if !events.is_empty() {
+            self.note_activity();
+        }
         let matcher = Arc::clone(&self.exclusion.read().1);
         let (needs_refresh, volume_root) = {
             let mut store = self.usn_store.write();
@@ -1495,10 +1553,16 @@ impl IndexdState {
         mut cursor: UsnJournalCursor,
         _my_gen: u64,
     ) -> Option<UsnWorker> {
+        let wake_event = match UsnWakeEvent::new() {
+            Ok(event) => Arc::new(event),
+            Err(err) => {
+                warn!("failed to create USN wake event: {err}");
+                return None;
+            }
+        };
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop_flag);
-        let worker_wake = Arc::clone(&wake);
+        let worker_wake = Arc::clone(&wake_event);
         let state = Arc::clone(self);
         let shared_usn_index = Arc::new(Mutex::new(usn_index));
         let thread_usn_index = Arc::clone(&shared_usn_index);
@@ -1514,29 +1578,81 @@ impl IndexdState {
         let res = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
+                let report_fallback = |reason: &UsnUnavailableReason| {
+                    if matches!(reason, UsnUnavailableReason::JournalInactive) {
+                        warn!(volume = %volume_root, "USN journal became inactive; falling back to directory index");
+                    } else {
+                        warn!(volume = %volume_root, reason = %reason, "USN monitoring failed; falling back to directory index");
+                    }
+                    let current_roots = state
+                        .volumes
+                        .read()
+                        .usn_volumes
+                        .get(&volume_root)
+                        .cloned()
+                        .unwrap_or_else(|| vol_roots.clone());
+                    state.transition_volume_to_fallback(
+                        &volume_root,
+                        &current_roots,
+                        reason.to_string(),
+                        state.rebuild_gen.load(Ordering::Acquire),
+                        &worker_stop,
+                    );
+                };
+
+                let mut reader = match UsnVolumeReader::open(&volume_root) {
+                    Ok(reader) => reader,
+                    Err(reason) => {
+                        report_fallback(&reason);
+                        return;
+                    }
+                };
+
                 while !worker_stop.load(Ordering::Acquire)
                     && !state.stop_flag.load(Ordering::Acquire)
                 {
-                    wait_poll_interval(&worker_wake, &worker_stop, USN_POLL_INTERVAL);
+                    // Manual-reset event: reset before re-checking stop flags so a signal
+                    // racing with reset is either observed here or wakes the blocking wait.
+                    worker_wake.reset();
                     if worker_stop.load(Ordering::Acquire)
                         || state.stop_flag.load(Ordering::Acquire)
                     {
                         break;
                     }
+                    state.maybe_trim_working_set_if_idle();
+                    let wait_timeout = if !state.idle_trimmed.load(Ordering::Acquire) {
+                        Some(
+                            IDLE_TRIM_AFTER
+                                .saturating_sub(state.idle_duration())
+                                .max(Duration::from_secs(1)),
+                        )
+                    } else {
+                        None
+                    };
                     if state.paused.load(Ordering::Acquire) {
+                        worker_wake.wait(wait_timeout);
                         continue;
                     }
 
-                    match read_ntfs_usn_changes(&volume_root, &cursor, USN_REASON_MASK) {
-                        Ok((next_cursor, events)) => {
+                    match reader.wait_and_read_changes(
+                        &cursor,
+                        USN_REASON_MASK,
+                        &worker_wake,
+                        wait_timeout,
+                    ) {
+                        Ok(UsnWaitOutcome::Changes(next_cursor, events)) => {
                             if !events.is_empty() || thread_usn_index.lock().needs_refresh() {
                                 let _life = state.lifecycle_lock.lock();
                                 let generation = state.rebuild_gen.load(Ordering::Acquire);
-                                if worker_stop.load(Ordering::Acquire) || !state.rebuild_is_current(generation) {
+                                if worker_stop.load(Ordering::Acquire)
+                                    || !state.rebuild_is_current(generation)
+                                {
                                     // Do not advance the cursor while paused. Resume replays the batch.
                                     continue;
                                 }
-                                if let Some(roots) = state.volumes.read().usn_volumes.get(&volume_root) {
+                                if let Some(roots) =
+                                    state.volumes.read().usn_volumes.get(&volume_root)
+                                {
                                     thread_usn_index.lock().update_roots(roots);
                                 }
                                 if state.apply_usn_batch(&thread_usn_index, &events, generation) {
@@ -1545,21 +1661,10 @@ impl IndexdState {
                             }
                             cursor = next_cursor;
                         }
+                        Ok(UsnWaitOutcome::Woken) => continue,
+                        Ok(UsnWaitOutcome::TimedOut) => continue,
                         Err(reason) => {
-                            if matches!(reason, UsnUnavailableReason::JournalInactive) {
-                                warn!(volume = %volume_root, "USN journal became inactive; falling back to directory index");
-                            } else {
-                                warn!(volume = %volume_root, reason = %reason, "USN poll failed; falling back to directory index");
-                            }
-                            let current_roots = state.volumes.read().usn_volumes.get(&volume_root)
-                                .cloned().unwrap_or_else(|| vol_roots.clone());
-                            state.transition_volume_to_fallback(
-                                &volume_root,
-                                &current_roots,
-                                reason.to_string(),
-                                state.rebuild_gen.load(Ordering::Acquire),
-                                &worker_stop,
-                            );
+                            report_fallback(&reason);
                             break;
                         }
                     }
@@ -1569,12 +1674,12 @@ impl IndexdState {
         match res {
             Ok(handle) => Some(UsnWorker {
                 stop_flag,
-                wake,
+                wake_event,
                 handle: Some(handle),
                 usn_index: shared_usn_index,
             }),
             Err(err) => {
-                warn!("failed to spawn USN poll thread: {err}");
+                warn!("failed to spawn USN worker thread: {err}");
                 None
             }
         }
@@ -1719,9 +1824,7 @@ impl IndexdState {
     fn wake_usn_workers(&self) {
         let workers = self.usn_workers.lock();
         for worker in workers.values() {
-            let (lock, cvar) = &*worker.wake;
-            *lock.lock() = true;
-            cvar.notify_all();
+            worker.wake_event.signal();
         }
     }
 
@@ -1928,19 +2031,30 @@ impl Drop for IndexdHandle {
 }
 
 fn handle_client(mut stream: PlatformIpcStream, state: Arc<IndexdState>) {
+    let mut last_active = Instant::now();
     while !state.stop_flag.load(Ordering::Acquire) {
-        let req: IndexRequest = match read_frame(&mut stream) {
-            Ok(req) => req,
+        let req: IndexRequest = match read_frame_idle_aware::<_, IndexRequest>(&mut stream) {
+            Ok(Some(req)) => req,
+            Ok(None) => {
+                // Timed out at a clean 0-byte frame boundary: stream is still aligned.
+                if state.stop_flag.load(Ordering::Acquire)
+                    || last_active.elapsed() >= CLIENT_IDLE_TIMEOUT
+                {
+                    debug!("IPC client idle limit reached or server stopping; closing connection");
+                    break;
+                }
+                if state.usn_workers.lock().is_empty() {
+                    // Directory-fallback-only mode has no USN worker loop to trim.
+                    state.maybe_trim_working_set_if_idle();
+                }
+                continue;
+            }
             Err(IpcFrameError::Io(ref err)) if err.kind() == ErrorKind::UnexpectedEof => {
                 debug!("IPC client disconnected cleanly");
                 break;
             }
-            Err(IpcFrameError::Io(ref err)) if err.kind() == ErrorKind::TimedOut => {
-                debug!("IPC client read timed out; closing idle or stopped connection");
-                break;
-            }
             Err(err) => {
-                warn!(error = %err, "closing IPC client after malformed or invalid frame");
+                warn!(error = %err, "closing IPC client after mid-frame timeout or invalid frame");
                 break;
             }
         };
@@ -1948,21 +2062,13 @@ fn handle_client(mut stream: PlatformIpcStream, state: Arc<IndexdState>) {
         if state.stop_flag.load(Ordering::Acquire) {
             break;
         }
+        last_active = Instant::now();
         let resp = state.handle_request(req);
         if let Err(err) = write_frame(&mut stream, &resp) {
             debug!(error = %err, "failed to write IPC response; closing client");
             break;
         }
     }
-}
-
-fn wait_poll_interval(wake: &(Mutex<bool>, Condvar), stop_flag: &AtomicBool, timeout: Duration) {
-    let (lock, cvar) = wake;
-    let mut signaled = lock.lock();
-    if !*signaled && !stop_flag.load(Ordering::Acquire) {
-        let _ = cvar.wait_for(&mut signaled, timeout);
-    }
-    *signaled = false;
 }
 
 fn status_sort_key(status: &VolumeBackendStatusDto) -> &str {
@@ -2104,11 +2210,7 @@ fn split_roots_by_volume(roots: &[PathBuf]) -> Vec<(Option<String>, Vec<PathBuf>
     let mut groups: HashMap<Option<String>, Vec<PathBuf>> = HashMap::new();
 
     for root in roots {
-        let vol = if cfg!(windows) {
-            extract_windows_drive_root(&root.to_string_lossy())
-        } else {
-            None
-        };
+        let vol = extract_windows_drive_root(&root.to_string_lossy());
         if !groups.contains_key(&vol) {
             order.push(vol.clone());
         }
@@ -2175,7 +2277,7 @@ fn parse_bound_root(dto: BoundRootDto) -> std::result::Result<BoundRoot, String>
 /// Validates a root path received in `IndexRequest::SetRoots`.
 ///
 /// Rejects empty/whitespace strings, embedded NUL bytes, relative paths, UNC shares, and Win32
-/// device/volume namespaces. On Windows, only standard `X:\...` / `X:/...` and extended local
+/// device/volume namespaces. Only standard `X:\...` / `X:/...` and extended local
 /// drive paths `\\?\X:\...` / `\\?\X:/...` are accepted.
 pub(crate) fn validate_index_root(raw: &str) -> std::result::Result<PathBuf, String> {
     if raw.contains('\0') {
@@ -2186,52 +2288,35 @@ pub(crate) fn validate_index_root(raw: &str) -> std::result::Result<PathBuf, Str
         return Err("index root cannot be empty".to_owned());
     }
 
-    #[cfg(windows)]
-    {
-        if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-            let bytes = rest.as_bytes();
-            let valid = bytes.len() >= 3
-                && bytes[0].is_ascii_alphabetic()
-                && bytes[1] == b':'
-                && matches!(bytes[2], b'\\' | b'/');
-            if !valid {
-                return Err(format!(
-                    "extended index root must be a local drive path (\\\\?\\X:\\...): {trimmed:?}"
-                ));
-            }
-            return Ok(PathBuf::from(trimmed));
-        }
-        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-            return Err(format!(
-                "UNC and device namespace index roots are not allowed: {trimmed:?}"
-            ));
-        }
-        let bytes = trimmed.as_bytes();
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
         let valid = bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && matches!(bytes[2], b'\\' | b'/');
         if !valid {
             return Err(format!(
-                "index root must be an absolute local drive path (X:\\...): {trimmed:?}"
+                "extended index root must be a local drive path (\\\\?\\X:\\...): {trimmed:?}"
             ));
         }
-        Ok(PathBuf::from(trimmed))
+        return Ok(PathBuf::from(trimmed));
     }
-
-    #[cfg(not(windows))]
-    {
-        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-            return Err(format!(
-                "UNC and device namespace index roots are not allowed: {trimmed:?}"
-            ));
-        }
-        let path = PathBuf::from(trimmed);
-        if !path.is_absolute() {
-            return Err(format!("index root must be an absolute path: {trimmed:?}"));
-        }
-        Ok(path)
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!(
+            "UNC and device namespace index roots are not allowed: {trimmed:?}"
+        ));
     }
+    let bytes = trimmed.as_bytes();
+    let valid = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !valid {
+        return Err(format!(
+            "index root must be an absolute local drive path (X:\\...): {trimmed:?}"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
 }
 
 fn extract_windows_drive_root(raw: &str) -> Option<String> {
@@ -2287,14 +2372,7 @@ fn normalize_match_key(raw: &str) -> String {
             replaced.pop();
         }
     }
-    #[cfg(windows)]
-    {
-        replaced.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        replaced
-    }
+    replaced.to_lowercase()
 }
 
 fn is_same_or_descendant(candidate_norm: &str, ancestor_norm: &str) -> bool {

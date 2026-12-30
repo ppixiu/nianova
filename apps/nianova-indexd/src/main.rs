@@ -1,7 +1,6 @@
 //! Entry point for the read-only `nianova-indexd` Windows indexing service daemon.
 
 mod service_core;
-#[cfg(windows)]
 mod win_service;
 
 use std::fs::{self, OpenOptions};
@@ -217,57 +216,20 @@ fn run() -> Result<()> {
             server.run();
             Ok(())
         }
-        DaemonMode::Service => {
-            #[cfg(windows)]
-            {
-                win_service::run_service(config)
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = config;
-                Err(anyhow!("--service mode is only supported on Windows"))
-            }
-        }
-        DaemonMode::Install => {
-            #[cfg(windows)]
-            {
-                win_service::install_service(
-                    &exe_path,
-                    &cli.pipe_name,
-                    cli.allowed_sid.as_deref(),
-                    cli.data_dir.as_deref(),
-                )
-            }
-            #[cfg(not(windows))]
-            {
-                Err(anyhow!("--install is only supported on Windows"))
-            }
-        }
-        DaemonMode::Uninstall => {
-            #[cfg(windows)]
-            {
-                win_service::uninstall_service()
-            }
-            #[cfg(not(windows))]
-            {
-                Err(anyhow!("--uninstall is only supported on Windows"))
-            }
-        }
-        DaemonMode::Reinstall => {
-            #[cfg(windows)]
-            {
-                win_service::reinstall_service(
-                    &exe_path,
-                    &cli.pipe_name,
-                    cli.allowed_sid.as_deref(),
-                    cli.data_dir.as_deref(),
-                )
-            }
-            #[cfg(not(windows))]
-            {
-                Err(anyhow!("--reinstall is only supported on Windows"))
-            }
-        }
+        DaemonMode::Service => win_service::run_service(config),
+        DaemonMode::Install => win_service::install_service(
+            &exe_path,
+            &cli.pipe_name,
+            cli.allowed_sid.as_deref(),
+            cli.data_dir.as_deref(),
+        ),
+        DaemonMode::Uninstall => win_service::uninstall_service(),
+        DaemonMode::Reinstall => win_service::reinstall_service(
+            &exe_path,
+            &cli.pipe_name,
+            cli.allowed_sid.as_deref(),
+            cli.data_dir.as_deref(),
+        ),
     }
 }
 

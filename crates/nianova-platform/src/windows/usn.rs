@@ -7,19 +7,26 @@ use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_JOURNAL_DELETE_IN_PROGRESS,
-    ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE, GENERIC_READ, GetLastError,
+    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_JOURNAL_DELETE_IN_PROGRESS,
+    ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE, ERROR_OPERATION_ABORTED, GENERIC_READ,
+    GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW,
-    OPEN_EXISTING,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetVolumeInformationW, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+};
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
     READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::usn::{
@@ -109,6 +116,365 @@ fn open_volume_device(device_path: &str) -> Result<OwnedHandle, UsnUnavailableRe
         let err = unsafe { GetLastError() };
         map_win32_error(err, "CreateFileW")
     })
+}
+
+fn open_volume_device_overlapped(device_path: &str) -> Result<OwnedHandle, UsnUnavailableReason> {
+    let wide = to_wide_null(device_path).map_err(|e| UsnUnavailableReason::Io(e.to_string()))?;
+    // SAFETY: `wide` is NUL-terminated UTF-16; `FILE_FLAG_OVERLAPPED` enables async IOCTLs on the
+    // persistent volume handle and share flags allow concurrent volume access.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            ptr::null_mut(),
+        )
+    };
+    OwnedHandle::from_raw(raw).ok_or_else(|| {
+        let err = unsafe { GetLastError() };
+        map_win32_error(err, "CreateFileW(overlapped)")
+    })
+}
+
+fn create_manual_reset_event() -> io::Result<OwnedHandle> {
+    // SAFETY: default security attributes, manual-reset = TRUE, initial state = non-signaled.
+    let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    OwnedHandle::from_raw(raw).ok_or_else(io::Error::last_os_error)
+}
+
+fn timeout_to_millis(timeout: Option<Duration>) -> u32 {
+    match timeout {
+        None => INFINITE,
+        Some(d) => {
+            let ms = d.as_millis();
+            if ms == 0 && !d.is_zero() {
+                1
+            } else {
+                ms.min(u128::from(INFINITE - 1)) as u32
+            }
+        }
+    }
+}
+
+fn query_usn_journal_overlapped(
+    volume: &OwnedHandle,
+    event: HANDLE,
+) -> Result<USN_JOURNAL_DATA_V0, UsnUnavailableReason> {
+    // SAFETY: `event` is a valid manual-reset event handle owned by the caller.
+    unsafe {
+        ResetEvent(event);
+    }
+    let mut journal = USN_JOURNAL_DATA_V0::default();
+    let mut bytes_returned: u32 = 0;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    // SAFETY: `volume` is a valid `FILE_FLAG_OVERLAPPED` volume handle, `journal` is properly
+    // sized/aligned, and `overlapped` stays on the stack until `GetOverlappedResult` completes.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.raw(),
+            FSCTL_QUERY_USN_JOURNAL,
+            ptr::null(),
+            0,
+            (&mut journal as *mut USN_JOURNAL_DATA_V0).cast(),
+            size_of::<USN_JOURNAL_DATA_V0>() as u32,
+            &mut bytes_returned,
+            &mut overlapped,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(map_win32_error(err, "FSCTL_QUERY_USN_JOURNAL"));
+        }
+        // SAFETY: `overlapped` belongs to the pending query above; `bWait = TRUE` blocks until the
+        // kernel releases the stack `overlapped` and `journal` buffers.
+        let got = unsafe { GetOverlappedResult(volume.raw(), &overlapped, &mut bytes_returned, 1) };
+        if got == 0 {
+            let oerr = unsafe { GetLastError() };
+            return Err(map_win32_error(oerr, "FSCTL_QUERY_USN_JOURNAL overlapped"));
+        }
+    }
+    if (bytes_returned as usize) < size_of::<USN_JOURNAL_DATA_V0>() {
+        return Err(UsnUnavailableReason::Io(format!(
+            "FSCTL_QUERY_USN_JOURNAL returned short buffer: {bytes_returned} bytes"
+        )));
+    }
+    Ok(journal)
+}
+
+/// Manual-reset Windows event used to wake a worker blocked in [`UsnVolumeReader`].
+///
+/// Safe to share across threads for concurrent `signal`, `reset`, and `wait` calls.
+pub struct UsnWakeEvent {
+    handle: OwnedHandle,
+}
+
+// SAFETY: `UsnWakeEvent` wraps a Win32 event handle; `SetEvent`, `ResetEvent`, and
+// `WaitForSingleObject` are thread-safe kernel operations and the handle stays open for
+// the lifetime of `UsnWakeEvent`.
+unsafe impl Sync for UsnWakeEvent {}
+
+impl UsnWakeEvent {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            handle: create_manual_reset_event()?,
+        })
+    }
+
+    pub fn signal(&self) {
+        // SAFETY: `self.handle` holds a live Win32 event handle.
+        unsafe {
+            SetEvent(self.handle.raw());
+        }
+    }
+
+    pub fn reset(&self) {
+        // SAFETY: `self.handle` holds a live Win32 event handle.
+        unsafe {
+            ResetEvent(self.handle.raw());
+        }
+    }
+
+    /// Waits up to `timeout` (`None` = indefinitely). Returns `true` when signaled, `false` on timeout.
+    pub fn wait(&self, timeout: Option<Duration>) -> bool {
+        // SAFETY: `self.handle` holds a live Win32 event handle.
+        let res = unsafe { WaitForSingleObject(self.handle.raw(), timeout_to_millis(timeout)) };
+        res == WAIT_OBJECT_0
+    }
+
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.handle.raw()
+    }
+}
+
+/// Outcome of a blocking [`UsnVolumeReader::wait_and_read_changes`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsnWaitOutcome {
+    Changes(UsnJournalCursor, Vec<UsnRecordEvent>),
+    Woken,
+    TimedOut,
+}
+
+/// Persistent overlapped NTFS volume handle with a reusable 64 KiB USN read buffer.
+pub struct UsnVolumeReader {
+    volume_root: String,
+    volume: OwnedHandle,
+    io_event: OwnedHandle,
+    buf: Vec<u64>,
+}
+
+impl UsnVolumeReader {
+    pub fn open(volume_root: &str) -> Result<Self, UsnUnavailableReason> {
+        let (root_path, device_path) = normalize_volume_root(volume_root)?;
+        ensure_ntfs_volume(&root_path)?;
+        let volume = open_volume_device_overlapped(&device_path)?;
+        let io_event = create_manual_reset_event()
+            .map_err(|e| UsnUnavailableReason::Io(format!("CreateEventW(io_event): {e}")))?;
+        query_usn_journal_overlapped(&volume, io_event.raw())?;
+        Ok(Self {
+            volume_root: root_path,
+            volume,
+            io_event,
+            buf: vec![0u64; USN_BUFFER_U64_LEN],
+        })
+    }
+
+    pub fn volume_root(&self) -> &str {
+        &self.volume_root
+    }
+
+    /// Blocks in the kernel until USN records arrive, `wake_event` fires, or `timeout` elapses.
+    ///
+    /// On return, any in-flight overlapped I/O has either completed or been cancelled via
+    /// `CancelIoEx` and drained with `GetOverlappedResult(..., TRUE)`, so stack `OVERLAPPED` and
+    /// `self.buf` are never referenced by the kernel after this function returns.
+    pub fn wait_and_read_changes(
+        &mut self,
+        cursor: &UsnJournalCursor,
+        reason_mask: u32,
+        wake_event: &UsnWakeEvent,
+        timeout: Option<Duration>,
+    ) -> Result<UsnWaitOutcome, UsnUnavailableReason> {
+        // SAFETY: `wake_event.raw()` is a valid event handle; 0 ms timeout performs a non-blocking poll.
+        if unsafe { WaitForSingleObject(wake_event.raw(), 0) } == WAIT_OBJECT_0 {
+            return Ok(UsnWaitOutcome::Woken);
+        }
+
+        // SAFETY: `self.io_event` is a valid manual-reset event handle owned by `self`.
+        unsafe {
+            ResetEvent(self.io_event.raw());
+        }
+
+        let read_data = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: cursor.next_usn,
+            ReasonMask: reason_mask,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 1,
+            UsnJournalID: cursor.journal_id,
+        };
+        let out_len = (self.buf.len() * size_of::<u64>()) as u32;
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.io_event.raw(),
+            ..Default::default()
+        };
+        let mut bytes_returned: u32 = 0;
+
+        // SAFETY: `read_data`, `overlapped`, and `self.buf` remain alive and pinned for the entire
+        // pending I/O lifetime, which is fully drained before this function returns.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.volume.raw(),
+                FSCTL_READ_USN_JOURNAL,
+                (&read_data as *const READ_USN_JOURNAL_DATA_V0).cast(),
+                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                self.buf.as_mut_ptr().cast(),
+                out_len,
+                &mut bytes_returned,
+                &mut overlapped,
+            )
+        };
+
+        if ok != 0 {
+            return self.finish_completed_read(cursor, bytes_returned);
+        }
+
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            if err == ERROR_HANDLE_EOF {
+                return Ok(UsnWaitOutcome::Changes(cursor.clone(), Vec::new()));
+            }
+            return Err(map_win32_error(err, "FSCTL_READ_USN_JOURNAL"));
+        }
+
+        let handles = [self.io_event.raw(), wake_event.raw()];
+        // SAFETY: `handles` holds two valid event handles that outlive the wait.
+        let wait_res =
+            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_to_millis(timeout)) };
+
+        if wait_res == WAIT_OBJECT_0 {
+            // SAFETY: `overlapped` is associated with the pending read above.
+            let got = unsafe {
+                GetOverlappedResult(self.volume.raw(), &overlapped, &mut bytes_returned, 1)
+            };
+            if got == 0 {
+                let gerr = unsafe { GetLastError() };
+                if gerr == ERROR_HANDLE_EOF {
+                    return Ok(UsnWaitOutcome::Changes(cursor.clone(), Vec::new()));
+                }
+                return Err(map_win32_error(gerr, "FSCTL_READ_USN_JOURNAL overlapped"));
+            }
+            return self.finish_completed_read(cursor, bytes_returned);
+        }
+
+        if wait_res == WAIT_OBJECT_0 + 1 || wait_res == WAIT_TIMEOUT {
+            // Mandatory cancellation handshake: regardless of whether CancelIoEx wins the race
+            // or the read completed just before cancellation, GetOverlappedResult(bWait=TRUE)
+            // blocks until the kernel releases `overlapped` and `self.buf`.
+            unsafe {
+                CancelIoEx(self.volume.raw(), &overlapped);
+            }
+            let mut cancelled_bytes: u32 = 0;
+            // SAFETY: `overlapped` is a pending overlapped operation on `self.volume`.
+            let got = unsafe {
+                GetOverlappedResult(self.volume.raw(), &overlapped, &mut cancelled_bytes, 1)
+            };
+            let cancel_err = if got == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+
+            if wait_res == WAIT_OBJECT_0 + 1 {
+                // Idempotent from the caller's cursor: replaying `cursor.next_usn` loses nothing.
+                return Ok(UsnWaitOutcome::Woken);
+            }
+
+            if got != 0 {
+                if cancelled_bytes >= 8 {
+                    return self.finish_completed_read(cursor, cancelled_bytes);
+                }
+                return Ok(UsnWaitOutcome::TimedOut);
+            }
+            if cancel_err == ERROR_OPERATION_ABORTED || cancel_err == ERROR_HANDLE_EOF {
+                return Ok(UsnWaitOutcome::TimedOut);
+            }
+            return Err(map_win32_error(
+                cancel_err,
+                "FSCTL_READ_USN_JOURNAL cancel drain",
+            ));
+        }
+
+        // Unexpected wait failure (e.g. WAIT_FAILED): still cancel and drain pending I/O before
+        // `overlapped` or `self.buf` can go out of scope.
+        unsafe {
+            CancelIoEx(self.volume.raw(), &overlapped);
+        }
+        let mut drained_bytes: u32 = 0;
+        // SAFETY: `overlapped` is still owned by this pending operation.
+        unsafe {
+            GetOverlappedResult(self.volume.raw(), &overlapped, &mut drained_bytes, 1);
+        }
+        let werr = unsafe { GetLastError() };
+        Err(UsnUnavailableReason::Io(format!(
+            "WaitForMultipleObjects failed: result {wait_res}, {}",
+            io::Error::from_raw_os_error(werr as i32)
+        )))
+    }
+
+    fn finish_completed_read(
+        &self,
+        cursor: &UsnJournalCursor,
+        bytes_returned: u32,
+    ) -> Result<UsnWaitOutcome, UsnUnavailableReason> {
+        let (next_cursor, events) = parse_usn_read_buffer(&self.buf, bytes_returned, cursor)?;
+        Ok(UsnWaitOutcome::Changes(next_cursor, events))
+    }
+}
+
+fn parse_usn_read_buffer(
+    buf: &[u64],
+    bytes_returned: u32,
+    cursor: &UsnJournalCursor,
+) -> Result<(UsnJournalCursor, Vec<UsnRecordEvent>), UsnUnavailableReason> {
+    let out_len = size_of_val(buf) as u32;
+    if bytes_returned > out_len {
+        return Err(UsnUnavailableReason::Io(format!(
+            "FSCTL_READ_USN_JOURNAL returned {bytes_returned} bytes exceeding buffer {out_len}"
+        )));
+    }
+    if bytes_returned < 8 {
+        return Ok((cursor.clone(), Vec::new()));
+    }
+
+    // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked above.
+    let byte_slice =
+        unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize) };
+    let (next_cursor, batch) = parse_usn_records(byte_slice);
+    let updated_cursor = UsnJournalCursor {
+        journal_id: cursor.journal_id,
+        next_usn: next_cursor.unwrap_or(cursor.next_usn),
+    };
+    let events = batch
+        .into_iter()
+        .filter_map(|(reason, entry, created)| {
+            let event = usn_record_to_event(reason, entry)?;
+            Some(match (event, created) {
+                (UsnRecordEvent::Create(entry), Some(ts)) => UsnRecordEvent::CreatedAt(entry, ts),
+                (event, _) => event,
+            })
+        })
+        .collect();
+    Ok((updated_cursor, events))
 }
 
 fn query_usn_journal(volume: &OwnedHandle) -> Result<USN_JOURNAL_DATA_V0, UsnUnavailableReason> {
@@ -270,34 +636,7 @@ pub fn read_ntfs_usn_changes(
         }
         return Err(map_win32_error(err, "FSCTL_READ_USN_JOURNAL"));
     }
-    if bytes_returned > out_len {
-        return Err(UsnUnavailableReason::Io(format!(
-            "FSCTL_READ_USN_JOURNAL returned {bytes_returned} bytes exceeding buffer {out_len}"
-        )));
-    }
-    if bytes_returned < 8 {
-        return Ok((cursor.clone(), Vec::new()));
-    }
-
-    // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked above.
-    let byte_slice =
-        unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize) };
-    let (next_cursor, batch) = parse_usn_records(byte_slice);
-    let updated_cursor = UsnJournalCursor {
-        journal_id: cursor.journal_id,
-        next_usn: next_cursor.unwrap_or(cursor.next_usn),
-    };
-    let events = batch
-        .into_iter()
-        .filter_map(|(reason, entry, created)| {
-            let event = usn_record_to_event(reason, entry)?;
-            Some(match (event, created) {
-                (UsnRecordEvent::Create(entry), Some(ts)) => UsnRecordEvent::CreatedAt(entry, ts),
-                (event, _) => event,
-            })
-        })
-        .collect();
-    Ok((updated_cursor, events))
+    parse_usn_read_buffer(&buf, bytes_returned, cursor)
 }
 
 #[cfg(test)]
