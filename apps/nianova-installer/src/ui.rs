@@ -13,9 +13,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianova_design::{
-    DesignPreset, chip, danger_button, ghost_button, init_design_style, outlined_card,
-    primary_button, progress_bar, scroll_area, secondary_button, separator, status_badge,
-    surface_card, tonal_button,
+    DesignPreset, chip, danger_button, design_tokens, ghost_button, init_design_style,
+    outlined_card, primary_button, progress_bar, scroll_area, secondary_button, separator,
+    status_badge, surface_card, tonal_button,
 };
 
 use crate::payload::{
@@ -25,17 +25,17 @@ use crate::payload::{
 };
 use crate::win::{
     APP_DISPLAY_NAME, APP_EXE_NAME, ExistingInstall, ExistingServiceInfo, INDEXD_EXE_NAME,
-    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, append_installer_log, create_shortcut,
-    current_user_sid_string, default_data_dir, default_install_dir_for_scope,
-    desktop_shortcut_path, detect_existing_installs, detect_install_in_dir,
-    install_or_replace_indexd_service, is_elevated, is_protected_system_path,
-    launch_app_de_elevated, path_is_inside_dir, paths_equal_case_insensitive,
-    purge_user_data_dir_preserving, query_indexd_service, recommended_scope, relaunch_elevated,
-    remove_shortcuts, remove_uninstall_registry, requires_elevation_for_dir,
-    schedule_cleanup_temp_installer, schedule_self_delete, set_autolaunch,
-    set_window_icon_from_exe, start_menu_shortcut_path, stop_indexd_service_and_wait,
-    stop_running_app, uninstall_indexd_service, validate_install_dir, wait_for_pid_exit,
-    write_uninstall_registry,
+    InstallScope, ServiceOpOutcome, UNINSTALL_EXE_NAME, append_installer_log,
+    best_effort_purge_machine_mmap_cache, create_shortcut, current_user_sid_string,
+    default_data_dir, default_install_dir_for_scope, desktop_shortcut_path,
+    detect_existing_installs, detect_install_in_dir, install_or_replace_indexd_service,
+    is_elevated, is_protected_system_path, launch_app_de_elevated, path_is_inside_dir,
+    paths_equal_case_insensitive, purge_user_data_dir_preserving, query_indexd_service,
+    recommended_scope, relaunch_elevated, remove_shortcuts, remove_uninstall_registry,
+    requires_elevation_for_dir, schedule_cleanup_temp_installer, schedule_self_delete,
+    set_autolaunch, set_window_icon_from_exe, start_menu_shortcut_path,
+    stop_indexd_service_and_wait, stop_running_app, uninstall_indexd_service, validate_install_dir,
+    wait_for_pid_exit, write_uninstall_registry,
 };
 
 const NIANOVA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/nianova.png");
@@ -121,7 +121,7 @@ pub struct InstallOptions {
     pub service_decision: ServiceDecision,
     pub upgrade_kind: UpgradeKind,
     pub uninstall_old_on_incompatible: bool,
-    pub purge_data_on_incompatible: bool,
+    pub purge_data: bool,
     pub allowed_sid: Option<String>,
     pub no_shortcuts: bool,
     pub no_registry: bool,
@@ -129,6 +129,89 @@ pub struct InstallOptions {
     pub update_mode: bool,
     pub wait_pid: Option<u32>,
     pub relaunch: bool,
+}
+
+pub(crate) fn should_show_purge_old_data_toggle(
+    upgrade_kind: &UpgradeKind,
+    has_existing_data_dir: bool,
+) -> bool {
+    match upgrade_kind {
+        UpgradeKind::InPlaceUpgrade { .. } | UpgradeKind::Reinstall { .. } => true,
+        UpgradeKind::Fresh => has_existing_data_dir,
+        UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. } => false,
+    }
+}
+
+pub(crate) fn resolve_install_purge_data(
+    upgrade_kind: &UpgradeKind,
+    uninstall_old_on_incompatible: bool,
+    keep_data_on_incompatible: bool,
+    purge_old_data: bool,
+    has_existing_data_dir: bool,
+) -> bool {
+    match upgrade_kind {
+        UpgradeKind::IncompatibleMajorOrPolicy { .. } | UpgradeKind::Downgrade { .. } => {
+            uninstall_old_on_incompatible && !keep_data_on_incompatible
+        }
+        UpgradeKind::InPlaceUpgrade { .. } | UpgradeKind::Reinstall { .. } => purge_old_data,
+        UpgradeKind::Fresh => has_existing_data_dir && purge_old_data,
+    }
+}
+
+#[cfg(test)]
+mod purge_option_tests {
+    use super::{UpgradeKind, resolve_install_purge_data, should_show_purge_old_data_toggle};
+
+    #[test]
+    fn install_purge_visibility_and_resolution_cover_all_upgrade_modes() {
+        let cases = [
+            UpgradeKind::Fresh,
+            UpgradeKind::InPlaceUpgrade {
+                from: "1.0.0".into(),
+                to: "1.1.0".into(),
+            },
+            UpgradeKind::Reinstall {
+                version: "1.0.0".into(),
+            },
+            UpgradeKind::IncompatibleMajorOrPolicy {
+                from: "1.0.0".into(),
+                to: "2.0.0".into(),
+                reason: "major upgrade".into(),
+            },
+            UpgradeKind::Downgrade {
+                from: "2.0.0".into(),
+                to: "1.0.0".into(),
+            },
+        ];
+        for (kind, visibility, purge_with_toggle, purge_on_uninstall) in [
+            (&cases[0], [false, true], [false, true], false),
+            (&cases[1], [true, true], [true, true], false),
+            (&cases[2], [true, true], [true, true], false),
+            (&cases[3], [false, false], [false, false], true),
+            (&cases[4], [false, false], [false, false], true),
+        ] {
+            for has_data in [false, true] {
+                assert_eq!(
+                    should_show_purge_old_data_toggle(kind, has_data),
+                    visibility[usize::from(has_data)],
+                    "{kind:?}, has_data={has_data}"
+                );
+                for uninstall in [false, true] {
+                    for keep in [false, true] {
+                        for opt_in in [false, true] {
+                            let expected = (opt_in && purge_with_toggle[usize::from(has_data)])
+                                || (purge_on_uninstall && uninstall && !keep);
+                            assert_eq!(
+                                resolve_install_purge_data(kind, uninstall, keep, opt_in, has_data),
+                                expected,
+                                "{kind:?}, has_data={has_data}, uninstall={uninstall}, keep={keep}, opt_in={opt_in}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Returns `true` when an existing `NianovaIndexd` service should be overwritten during install.
@@ -269,7 +352,6 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             IndexdExtractMode::Overwrite
         };
 
-        let mut purged_data = false;
         if is_incompatible_or_downgrade && opts.uninstall_old_on_incompatible {
             send_progress(
                 28.0,
@@ -288,11 +370,20 @@ pub fn run_install_worker(opts: InstallOptions, tx: &async_channel::Sender<Worke
             if !opts.no_registry {
                 let _ = remove_uninstall_registry(opts.scope);
             }
-            if opts.purge_data_on_incompatible {
-                send_progress(32.0, "正在清除旧版本本地数据…", None);
-                if let Some(data_dir) = default_data_dir() {
-                    purged_data = purge_user_data_dir_preserving(&data_dir, Some(&opts.exe_path))?;
-                }
+        }
+
+        let mut purged_data = false;
+        if opts.purge_data && !opts.update_mode {
+            let step = "正在清除旧版本本地数据…";
+            send_progress(32.0, step, None);
+            if let Some(data_dir) = default_data_dir() {
+                purged_data = purge_user_data_dir_preserving(&data_dir, Some(&opts.exe_path))?;
+            }
+            if purged_data {
+                send_progress(32.0, step, Some("已清除旧版本本地配置与缓存"));
+            }
+            if elevated {
+                best_effort_purge_machine_mmap_cache();
             }
         }
 
@@ -600,6 +691,7 @@ enum InstallScreen {
         success: bool,
         error: Option<String>,
         service_note: Option<(String, bool)>,
+        purged_data: bool,
     },
 }
 
@@ -618,6 +710,8 @@ struct InstallWizardView {
     service_decision: ServiceDecision,
     uninstall_old_on_incompatible: bool,
     keep_data_on_incompatible: bool,
+    purge_old_data: bool,
+    has_existing_data_dir: bool,
     create_desktop_shortcut: bool,
     create_start_menu_shortcut: bool,
     auto_launch: bool,
@@ -706,6 +800,8 @@ impl InstallWizardView {
             service_decision: ServiceDecision::None,
             uninstall_old_on_incompatible: true,
             keep_data_on_incompatible: true,
+            purge_old_data: false,
+            has_existing_data_dir: false,
             create_desktop_shortcut: true,
             create_start_menu_shortcut: true,
             auto_launch: false,
@@ -725,10 +821,13 @@ impl InstallWizardView {
         self.validation_error = validate_install_dir(&self.install_dir)
             .err()
             .map(|e| e.to_string());
+        self.has_existing_data_dir =
+            !self.smoke_mode && default_data_dir().is_some_and(|dir| dir.exists());
 
         if self.smoke_mode {
             self.existing_install = None;
             self.upgrade_kind = UpgradeKind::Fresh;
+            self.purge_old_data = false;
             return;
         }
 
@@ -744,6 +843,9 @@ impl InstallWizardView {
             self.min_compatible_version.as_deref(),
         );
         self.existing_install = detected;
+        if !should_show_purge_old_data_toggle(&self.upgrade_kind, self.has_existing_data_dir) {
+            self.purge_old_data = false;
+        }
 
         if auto_toggle_service {
             let service_belongs_here = self
@@ -890,8 +992,13 @@ impl InstallWizardView {
             service_decision: self.service_decision,
             upgrade_kind: self.upgrade_kind.clone(),
             uninstall_old_on_incompatible: self.uninstall_old_on_incompatible,
-            purge_data_on_incompatible: self.uninstall_old_on_incompatible
-                && !self.keep_data_on_incompatible,
+            purge_data: resolve_install_purge_data(
+                &self.upgrade_kind,
+                self.uninstall_old_on_incompatible,
+                self.keep_data_on_incompatible,
+                self.purge_old_data,
+                self.has_existing_data_dir,
+            ),
             allowed_sid: None,
             no_shortcuts: false,
             no_registry: false,
@@ -908,6 +1015,7 @@ impl InstallWizardView {
                 success: false,
                 error: Some(format!("无法启动安装后台线程：{err}")),
                 service_note: None,
+                purged_data: false,
             };
             cx.notify();
             return;
@@ -932,7 +1040,7 @@ impl InstallWizardView {
                         WorkerEvent::Done {
                             version,
                             service_note,
-                            ..
+                            purged_data,
                         } => {
                             if !version.is_empty() {
                                 this.version = version;
@@ -942,6 +1050,7 @@ impl InstallWizardView {
                                 success: true,
                                 error: None,
                                 service_note,
+                                purged_data,
                             };
                             cx.notify();
                             false
@@ -951,6 +1060,7 @@ impl InstallWizardView {
                                 success: false,
                                 error: Some(err),
                                 service_note: None,
+                                purged_data: false,
                             };
                             cx.notify();
                             false
@@ -1029,47 +1139,26 @@ impl InstallWizardView {
     }
 
     fn render_upgrade_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme();
         match &self.upgrade_kind {
+            UpgradeKind::Fresh if self.has_existing_data_dir => Some(self.render_purge_card(
+                "install-existing-data-card",
+                "install-existing-data-text",
+                "检测到本机残留旧版本本地数据".to_owned(),
+                cx,
+            )),
             UpgradeKind::Fresh => None,
-            UpgradeKind::InPlaceUpgrade { from, to } => Some(
-                div()
-                    .id("install-upgrade-banner")
-                    .px_3()
-                    .py_2p5()
-                    .rounded(px(12.0))
-                    .bg(theme.accent.opacity(0.45))
-                    .border_1()
-                    .border_color(theme.primary.opacity(0.35))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Label::new(format!(
-                            "检测到已安装 v{from}，将原位安全升级至 v{to}（保留全部个人数据与配置）"
-                        ))
-                        .id("install-upgrade-banner-text")
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme.foreground)
-                        .whitespace_normal(),
-                    )
-                    .into_any_element(),
-            ),
-            UpgradeKind::Reinstall { version } => Some(
-                outlined_card(cx)
-                    .id("install-reinstall-card")
-                    .child(
-                        Label::new(format!(
-                            "检测到已安装相同版本 v{version}，重新安装将保留个人数据"
-                        ))
-                        .id("install-reinstall-text")
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .whitespace_normal(),
-                    )
-                    .into_any_element(),
-            ),
+            UpgradeKind::InPlaceUpgrade { from, to } => Some(self.render_purge_card(
+                "install-upgrade-banner",
+                "install-upgrade-banner-text",
+                format!("检测到已安装 v{from}，将原位升级至 v{to}"),
+                cx,
+            )),
+            UpgradeKind::Reinstall { version } => Some(self.render_purge_card(
+                "install-reinstall-card",
+                "install-reinstall-text",
+                format!("检测到已安装相同版本 v{version}，将重新安装"),
+                cx,
+            )),
             UpgradeKind::IncompatibleMajorOrPolicy { from, to, reason } => {
                 let text = format!(
                     "检测到当前已安装版本 v{from} 遇到破坏性/不兼容更新（{reason}），建议先卸载旧版本再安装 v{to}"
@@ -1091,6 +1180,69 @@ impl InstallWizardView {
                 ))
             }
         }
+    }
+
+    fn render_purge_card(
+        &self,
+        card_id: &'static str,
+        text_id: &'static str,
+        summary: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let warning = theme.warning;
+        let foreground = theme.foreground;
+        let accent_style = match (&self.upgrade_kind, self.purge_old_data) {
+            (_, true) => Some((warning.opacity(0.10), warning.opacity(0.35))),
+            (UpgradeKind::InPlaceUpgrade { .. }, false) => {
+                Some((theme.accent.opacity(0.45), theme.primary.opacity(0.35)))
+            }
+            _ => None,
+        };
+        let data_notice = if self.purge_old_data {
+            "将在安装前清除旧版本本地数据并重新初始化"
+        } else {
+            "保留全部个人数据与配置"
+        };
+
+        outlined_card(cx)
+            .id(card_id)
+            .when_some(accent_style, |card, (bg, border)| {
+                let tokens = design_tokens(cx);
+                card.content_style(
+                    StyleRefinement::default()
+                        .rounded(px(tokens.card_radius))
+                        .p(px(tokens.card_padding))
+                        .gap(px(tokens.card_gap))
+                        .bg(bg)
+                        .border_color(border),
+                )
+            })
+            .child(
+                Label::new(format!("{summary}（{data_notice}）"))
+                    .id(text_id)
+                    .text_sm()
+                    .font_medium()
+                    .text_color(if self.purge_old_data {
+                        warning
+                    } else {
+                        foreground
+                    })
+                    .whitespace_normal(),
+            )
+            .child(nianova_design::setting_row(
+                "opt-purge-old-data",
+                "清除旧版本本地数据",
+                Some("默认关闭（保留个人配置、剪贴板历史与索引规则）；开启后将在安装前清空本地数据并重新初始化".into()),
+                Switch::new("switch-purge-old-data")
+                    .checked(self.purge_old_data)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        this.purge_old_data = *checked;
+                        cx.notify();
+                    })),
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn render_incompatible_card(
@@ -1768,6 +1920,7 @@ impl InstallWizardView {
         success: bool,
         error: Option<&str>,
         service_note: Option<&(String, bool)>,
+        purged_data: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -1804,6 +1957,9 @@ impl InstallWizardView {
                             .text_color(theme.muted_foreground)
                             .whitespace_normal(),
                     )
+                    .when(purged_data, |el| {
+                        el.child(status_badge("已清除旧版本本地数据", cx))
+                    })
                     .when_some(note_text, |el, note| {
                         let is_warn = service_note.is_some_and(|(_, w)| *w);
                         let badge_label = if is_warn {
@@ -1942,7 +2098,14 @@ impl Render for InstallWizardView {
                 success,
                 error,
                 service_note,
-            } => self.render_finished(*success, error.as_deref(), service_note.as_ref(), cx),
+                purged_data,
+            } => self.render_finished(
+                *success,
+                error.as_deref(),
+                service_note.as_ref(),
+                *purged_data,
+                cx,
+            ),
         };
 
         div()
@@ -2659,6 +2822,7 @@ pub fn run_install_gui(
                                             .to_owned(),
                                         true,
                                     )),
+                                    purged_data: false,
                                 };
                                 cx.notify();
                             });

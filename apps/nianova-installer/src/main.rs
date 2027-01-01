@@ -30,7 +30,7 @@ const USAGE: &str = "\
 usage:
   nianova-installer [--install-dir <path>] [--scope <user|system>]
   nianova-installer --uninstall [--install-dir <path>] [--scope <user|system>]
-  nianova-installer --silent [--install-dir <path>] [--scope <user|system>] [--update] [--wait-pid <pid>] [--relaunch] [--no-shortcuts] [--no-registry] [--no-service] [--autolaunch] [--install-service] [--allowed-sid <sid>] [--replace-existing-service | --skip-service-overwrite]
+  nianova-installer --silent [--install-dir <path>] [--scope <user|system>] [--update] [--wait-pid <pid>] [--relaunch] [--no-shortcuts] [--no-registry] [--no-service] [--purge-data] [--autolaunch] [--install-service] [--allowed-sid <sid>] [--replace-existing-service | --skip-service-overwrite]
   nianova-installer --silent-uninstall [--install-dir <path>] [--scope <user|system>] [--no-registry] [--no-service] [--purge-data]
   nianova-installer --replace-service --install-dir <path> [--allowed-sid <sid>]
   nianova-installer --pack --input-dir <dir> --out <exe> --version <semver> [--min-compatible-version <semver>]
@@ -420,7 +420,7 @@ fn run() -> Result<ExitCode> {
             service_decision,
             upgrade_kind,
             uninstall_old_on_incompatible: !cli.update_mode,
-            purge_data_on_incompatible: false,
+            purge_data: cli.purge_data && !cli.update_mode,
             allowed_sid: cli.allowed_sid,
             no_shortcuts: cli.no_shortcuts,
             no_registry: cli.no_registry,
@@ -540,6 +540,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_purge_cli_flag_is_opt_in_even_when_update_is_requested() {
+        assert!(!parse_args(["--silent"]).unwrap().purge_data);
+        let install = parse_args(["--silent", "--purge-data"]).unwrap();
+        assert!(install.silent && install.purge_data && !install.update_mode);
+        let update = parse_args(["--silent", "--update", "--purge-data"]).unwrap();
+        assert!(update.silent && update.purge_data && update.update_mode);
+    }
 
     #[test]
     fn parse_cli_flags_pack_and_silent() {

@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_RoamingAppData,
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
+    FOLDERID_System,
 };
 
 use crate::payload::{STAGED_INDEXD_FILENAME, read_installed_manifest};
@@ -393,9 +394,32 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+/// Validates the directory chain from its root before walking or deleting its contents.
+fn plain_directory_exists(path: &Path) -> std::io::Result<bool> {
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_dir() && !is_reparse_or_symlink(&meta) => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "expected a directory without a reparse point: {}",
+                        ancestor.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
 #[allow(clippy::permissions_set_readonly_false)] // Windows-only read-only attribute clearing.
 fn clear_readonly(path: &Path) {
-    if let Ok(meta) = fs::metadata(path)
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !is_reparse_or_symlink(&meta)
         && meta.permissions().readonly()
     {
         let mut perms = meta.permissions();
@@ -460,7 +484,8 @@ fn remove_path_robust(path: &Path) -> std::io::Result<()> {
 }
 
 /// Deletes every entry inside `dir` except `keep` itself and `keep`'s ancestor directories.
-fn remove_dir_children_preserving(dir: &Path, keep: &Path) -> std::io::Result<()> {
+fn remove_dir_children_preserving(dir: &Path, keep: &Path) -> std::io::Result<bool> {
+    let mut removed = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let entry_path = entry.path();
@@ -469,13 +494,14 @@ fn remove_dir_children_preserving(dir: &Path, keep: &Path) -> std::io::Result<()
         if path_is_inside_dir(keep, &entry_path) {
             let meta = fs::symlink_metadata(&entry_path)?;
             if meta.is_dir() && !is_reparse_or_symlink(&meta) {
-                remove_dir_children_preserving(&entry_path, keep)?;
+                removed |= remove_dir_children_preserving(&entry_path, keep)?;
             }
         } else {
             remove_path_robust(&entry_path)?;
+            removed = true;
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Deletes the user data directory ONLY when [`is_safe_purge_data_dir`] passes.
@@ -490,17 +516,18 @@ pub fn purge_user_data_dir_preserving(path: &Path, preserve_file: Option<&Path>)
             path.display()
         );
     }
-    if !path.exists() {
+    if !plain_directory_exists(path)
+        .with_context(|| format!("failed to validate user data dir {}", path.display()))?
+    {
         return Ok(false);
     }
     let preserve = preserve_file
         .filter(|keep| path_is_inside_dir(keep, path) && !paths_equal_case_insensitive(keep, path));
     match preserve {
         Some(keep) => remove_dir_children_preserving(path, keep),
-        None => remove_path_robust(path),
+        None => remove_path_robust(path).map(|()| true),
     }
-    .with_context(|| format!("failed to purge user data dir {}", path.display()))?;
-    Ok(true)
+    .with_context(|| format!("failed to purge user data dir {}", path.display()))
 }
 
 /// Schedules deletion of a temporary installer `.exe` inside `data_dir` (and its empty parent
@@ -727,6 +754,7 @@ mod platform {
     use std::ffi::{OsString, c_void};
     use std::mem::size_of;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::ptr;
@@ -734,8 +762,8 @@ mod platform {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SUCCESS, HANDLE, HWND, INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
@@ -1354,6 +1382,115 @@ mod platform {
         query_indexd_service().is_some()
     }
 
+    fn indexd_service_is_stopped_or_absent() -> bool {
+        let Some(system_dir) = known_folder_path(&FOLDERID_System) else {
+            return false;
+        };
+        let Ok(output) = Command::new(system_dir.join("sc.exe"))
+            .args(["query", SERVICE_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return output.status.code() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32);
+        }
+        // SERVICE_STOPPED is state 1. Pending and paused states may still hold the cache.
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .any(|(field, value)| {
+                field.trim() == "STATE" && value.split_whitespace().next() == Some("1")
+            })
+    }
+
+    fn open_cache_parents(path: &Path) -> std::io::Result<Vec<fs::File>> {
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        let parents: Vec<_> = path.ancestors().skip(1).collect();
+        parents
+            .into_iter()
+            .rev()
+            .map(|parent| {
+                let handle = fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(FILE_SHARE_READ)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(parent)?;
+                let meta = handle.metadata()?;
+                if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                Ok(handle)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod machine_cache_tests {
+        use super::open_cache_parents;
+        use std::{fs, process::Command};
+
+        #[test]
+        fn cache_parent_validation_rejects_junctions() {
+            let temp = tempfile::TempDir::new().unwrap();
+            let data = temp.path().join("nookloom").join("nianova");
+            let outside = temp.path().join("outside");
+            fs::create_dir_all(&data).unwrap();
+            fs::create_dir_all(outside.join("index-mmap")).unwrap();
+            let sentinel = outside.join("index-mmap").join("sentinel");
+            fs::write(&sentinel, b"untouched").unwrap();
+            let cache = data.join("cache");
+            fs::create_dir(&cache).unwrap();
+            assert!(open_cache_parents(&cache.join("index-mmap")).is_ok());
+            fs::remove_dir(&cache).unwrap();
+            let result = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&cache)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(open_cache_parents(&cache.join("index-mmap")).is_err());
+            assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+        }
+    }
+
+    /// Clears only the machine mmap cache, after confirming the index service is offline.
+    pub fn best_effort_purge_machine_mmap_cache() {
+        let Some(data_dir) = known_folder_path(&FOLDERID_ProgramData)
+            .map(|base| base.join("nookloom").join("nianova"))
+            .filter(|dir| is_safe_purge_data_dir(dir))
+        else {
+            return;
+        };
+        let cache_dir = data_dir.join("cache").join("index-mmap");
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        if path_is_inside_dir(&exe_path, &cache_dir) || !indexd_service_is_stopped_or_absent() {
+            return;
+        }
+        // Keep the verified parents open without write/delete sharing during the removal.
+        let Ok(_parents) = open_cache_parents(&cache_dir) else {
+            return;
+        };
+        let Ok(meta) = fs::symlink_metadata(&cache_dir) else {
+            return;
+        };
+        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+            return;
+        }
+        // The Windows standard library removes directory trees without following symlinks.
+        let _ = fs::remove_dir_all(cache_dir);
+    }
+
     pub fn stop_indexd_service_and_wait(timeout: Duration) -> Result<()> {
         let Some(info) = query_indexd_service() else {
             return Ok(());
@@ -1947,11 +2084,11 @@ mod platform {
 
 #[allow(unused_imports)]
 pub use platform::{
-    attach_parent_console_if_cli, create_shortcut, current_user_sid_string,
-    detect_existing_installs, install_or_replace_indexd_service, is_elevated, launch_app,
-    launch_app_de_elevated, query_indexd_service, relaunch_elevated, remove_uninstall_registry,
-    replace_staged_indexd_and_reinstall, schedule_self_delete, set_autolaunch,
-    set_window_icon_from_exe, stop_indexd_service_and_wait, stop_running_app,
+    attach_parent_console_if_cli, best_effort_purge_machine_mmap_cache, create_shortcut,
+    current_user_sid_string, detect_existing_installs, install_or_replace_indexd_service,
+    is_elevated, launch_app, launch_app_de_elevated, query_indexd_service, relaunch_elevated,
+    remove_uninstall_registry, replace_staged_indexd_and_reinstall, schedule_self_delete,
+    set_autolaunch, set_window_icon_from_exe, stop_indexd_service_and_wait, stop_running_app,
     uninstall_indexd_service, wait_for_pid_exit, write_uninstall_registry,
 };
 
