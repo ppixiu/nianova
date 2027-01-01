@@ -13,6 +13,12 @@ pub struct DefaultSearchLocations {
     pub start_menu: Vec<PathBuf>,
     pub install_roots: Vec<PathBuf>,
     pub system_dir: Option<PathBuf>,
+    /// Current user's profile root (`FOLDERID_Profile`), e.g. `C:\Users\<name>`.
+    pub user_profile: Option<PathBuf>,
+    /// Non-removable, non-network fixed local drive roots formatted as NTFS (e.g. `C:\`, `D:\`).
+    pub fixed_ntfs_drives: Vec<PathBuf>,
+    /// Non-removable fixed local drive roots excluding `C:\` and the system drive root.
+    pub fixed_data_drives: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,51 +110,170 @@ fn app_path_key(path: &Path) -> String {
         .to_lowercase()
 }
 
+fn normalized_launch_args(arguments: Option<&str>) -> &str {
+    arguments.unwrap_or("").trim()
+}
+
+fn path_has_component(path: &Path, name: &str) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+    })
+}
+
+fn path_is_user_roaming(path: &Path) -> bool {
+    let parts: Vec<_> = path
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == "appdata" && pair[1] == "roaming")
+}
+
+/// Ranks shortcut locations: per-user Start Menu > other > public (ProgramData) Start Menu.
+fn shortcut_location_rank(path: &Path, root: &Path) -> u8 {
+    if path_has_component(path, "ProgramData") || path_has_component(root, "ProgramData") {
+        0
+    } else if path_is_user_roaming(path) || path_is_user_roaming(root) {
+        2
+    } else {
+        1
+    }
+}
+
+fn is_system_alias_entry(entry: &FileEntry, app: &DiscoveredApp) -> bool {
+    if entry.is_dir
+        || (!entry.extension.eq_ignore_ascii_case("exe")
+            && !entry.extension.eq_ignore_ascii_case("lnk"))
+    {
+        return false;
+    }
+    let in_system_dir = |path: &Path| {
+        path_has_component(path, "WindowsApps")
+            || path_has_component(path, "SystemApps")
+            || path_has_component(path, "System32")
+    };
+    in_system_dir(Path::new(&entry.path))
+        || in_system_dir(&app.root)
+        || app.scope == BuiltinAppScope::SystemTools
+}
+
 /// Projects independently refreshed sources into a single launcher catalog.
 pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> {
     use std::collections::HashSet;
 
+    let flat: Vec<&DiscoveredApp> = batches
+        .iter()
+        .flat_map(|batch| batch.entries.iter())
+        .collect();
+
+    // Packaged UWP apps without an executable launch target win over System32 / WindowsApps aliases.
+    let uwp_names: HashSet<String> = flat
+        .iter()
+        .filter(|app| {
+            matches!(&app.target, DiscoveredAppTarget::Shell { .. }) && app.launch_target.is_none()
+        })
+        .filter_map(|app| match &app.target {
+            DiscoveredAppTarget::Shell { display_name, .. } => {
+                Some(display_name.trim().to_lowercase())
+            }
+            DiscoveredAppTarget::File(_) => None,
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    let is_uwp_alias_file = |app: &DiscoveredApp| {
+        app.file().is_some_and(|entry| {
+            is_system_alias_entry(entry, app)
+                && uwp_names.contains(&entry.name.trim().to_lowercase())
+        })
+    };
+
+    // Select the single best `.lnk` per (target executable, normalized arguments) pair,
+    // preferring the per-user Start Menu over the public ProgramData Start Menu.
+    let mut lnk_candidates: Vec<usize> = Vec::new();
+    for (idx, app) in flat.iter().enumerate() {
+        if app
+            .file()
+            .is_some_and(|file| file.extension.eq_ignore_ascii_case("lnk"))
+            && app.launch_target.is_some()
+            && !is_uwp_alias_file(app)
+        {
+            lnk_candidates.push(idx);
+        }
+    }
+    lnk_candidates.sort_by(|&left, &right| {
+        let (l, r) = (&flat[left], &flat[right]);
+        let (lf, rf) = (l.file().unwrap(), r.file().unwrap());
+        shortcut_location_rank(Path::new(&rf.path), &r.root)
+            .cmp(&shortcut_location_rank(Path::new(&lf.path), &l.root))
+            .then_with(|| app_path_key(Path::new(&lf.path)).cmp(&app_path_key(Path::new(&rf.path))))
+    });
+    let mut kept_lnk = HashSet::new();
+    let mut claimed_targets: HashSet<(String, String)> = HashSet::new();
+    for idx in lnk_candidates {
+        let app = flat[idx];
+        let target = app.launch_target.as_ref().unwrap();
+        let args = normalized_launch_args(target.arguments.as_deref()).to_owned();
+        let keys: Vec<(String, String)> = target
+            .paths()
+            .map(|path| (app_path_key(path), args.clone()))
+            .collect();
+        if keys.iter().any(|key| claimed_targets.contains(key)) {
+            continue;
+        }
+        claimed_targets.extend(keys);
+        kept_lnk.insert(idx);
+    }
+
     let mut shortcuts = HashSet::new();
     let mut bare_executables = HashSet::new();
-    for app in batches.iter().flat_map(|batch| &batch.entries) {
+    for (idx, app) in flat.iter().enumerate() {
         let Some(file) = app.file() else { continue };
-        if file.extension == "exe" {
+        if file.extension.eq_ignore_ascii_case("exe") {
             bare_executables.insert(app_path_key(Path::new(&file.path)));
-        } else if file.extension == "lnk"
+        } else if kept_lnk.contains(&idx)
             && let Some(target) = &app.launch_target
-            && let Some(arguments) = &target.arguments
         {
+            let arguments = normalized_launch_args(target.arguments.as_deref()).to_owned();
             shortcuts.extend(
                 target
                     .paths()
-                    .map(|path| (app_path_key(path), arguments.as_str())),
+                    .map(|path| (app_path_key(path), arguments.clone())),
             );
         }
     }
+
     let mut seen = HashSet::new();
-    let mut apps: Vec<_> = batches
-        .iter()
-        .flat_map(|batch| &batch.entries)
-        .filter(|app| {
+    let mut apps: Vec<_> = flat
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, app)| {
             let redundant = match &app.target {
-                DiscoveredAppTarget::File(entry) if entry.extension == "exe" => {
-                    shortcuts.contains(&(app_path_key(Path::new(&entry.path)), ""))
+                DiscoveredAppTarget::File(entry) if entry.extension.eq_ignore_ascii_case("lnk") => {
+                    (app.launch_target.is_some() && !kept_lnk.contains(idx))
+                        || is_uwp_alias_file(app)
                 }
+                DiscoveredAppTarget::File(entry) if entry.extension.eq_ignore_ascii_case("exe") => {
+                    shortcuts.contains(&(app_path_key(Path::new(&entry.path)), String::new()))
+                        || is_uwp_alias_file(app)
+                }
+                DiscoveredAppTarget::File(_) => is_uwp_alias_file(app),
                 DiscoveredAppTarget::Shell { .. } => {
                     app.launch_target.as_ref().is_some_and(|target| {
-                        target.arguments.as_deref().is_some_and(|arguments| {
-                            target.paths().map(app_path_key).any(|path| {
-                                (arguments.is_empty() && bare_executables.contains(&path))
-                                    || shortcuts.contains(&(path, arguments))
-                            })
+                        let arguments = normalized_launch_args(target.arguments.as_deref());
+                        target.paths().map(app_path_key).any(|path| {
+                            (arguments.is_empty() && bare_executables.contains(&path))
+                                || shortcuts.contains(&(path, arguments.to_owned()))
                         })
                     })
                 }
-                _ => false,
             };
             !redundant && seen.insert(app.identity())
         })
-        .cloned()
+        .map(|(_, app)| app.clone())
         .collect();
     apps.sort_by_cached_key(|app| match &app.target {
         DiscoveredAppTarget::File(entry) => (entry.name.to_lowercase(), app.identity()),
@@ -305,10 +430,38 @@ pub trait PlatformWindowShim {
     fn set_window_icon_from_exe(_hwnd: isize) {}
 }
 
+/// Specification for launching a URI, control panel item, or executable through the Shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellLaunchSpec {
+    pub target: String,
+    pub args: Option<String>,
+    pub run_as_admin: bool,
+}
+
+/// Browser registered with Windows under `StartMenuInternet`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledBrowser {
+    pub id: String,
+    pub name: String,
+    pub executable: PathBuf,
+}
+
 /// Shell-level file operations and installed application discovery.
 pub trait FileOpsBackend: Send + Sync {
     /// Opens `path` with the OS default handler.
     fn open_path(&self, path: &Path) -> Result<()>;
+
+    /// Launches `path` elevated via the Shell `runas` verb (triggers a UAC prompt).
+    fn open_path_as_admin(&self, _path: &Path) -> Result<()> {
+        Err(NianovaError::Platform(
+            "当前平台不支持以管理员身份运行".into(),
+        ))
+    }
+
+    /// Opens a Shell target (URI, `.msc`, `.cpl`, `.exe`, etc.) with optional arguments and elevation.
+    fn open_shell_target(&self, _target: &ShellLaunchSpec) -> Result<()> {
+        Err(NianovaError::Platform("当前平台不支持打开此目标".into()))
+    }
 
     /// Opens the system file manager with `path` selected.
     fn reveal_in_explorer(&self, path: &Path) -> Result<()>;
@@ -348,6 +501,23 @@ pub trait FileOpsBackend: Send + Sync {
 
     fn discover_apps(&self, _options: &AppDiscoveryOptions) -> Vec<DiscoveredApp> {
         Vec::new()
+    }
+
+    /// Discovers browsers registered with Windows (`StartMenuInternet`).
+    fn discover_installed_browsers(&self) -> Vec<InstalledBrowser> {
+        Vec::new()
+    }
+
+    /// Opens an `http(s)` URL with the system default browser or a specific browser executable.
+    fn open_url_with_browser(&self, _url: &str, _browser_exe: Option<&Path>) -> Result<()> {
+        Err(NianovaError::Platform(
+            "当前平台不支持使用浏览器打开链接".into(),
+        ))
+    }
+
+    /// Checks whether a tool exists under `System32` or its parent Windows directory.
+    fn system_tool_exists(&self, _rel_name: &str) -> bool {
+        true
     }
 }
 

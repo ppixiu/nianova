@@ -20,6 +20,8 @@ nianova-ext-preview = { workspace = true, features = ["ui-gpui"] }
 nianova-ext-context-menu.workspace = true
 nianova-ext-clipboard = { workspace = true, features = ["ui-gpui"] }
 nianova-ext-capture = { workspace = true, features = ["ui-gpui"] }
+nianova-ext-win-settings.workspace = true
+nianova-ext-web-search = { workspace = true, features = ["ui-gpui"] }
 anyhow.workspace = true
 async-channel.workspace = true
 parking_lot.workspace = true

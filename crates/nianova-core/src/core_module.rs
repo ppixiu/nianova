@@ -17,6 +17,7 @@ pub const CMD_SEARCH_FULL: &str = "core.search.full";
 pub const CMD_SETTINGS_OPEN: &str = "core.settings.open";
 pub const CMD_APP_QUIT: &str = "core.app.quit";
 pub const CMD_FILE_OPEN: &str = "core.file.open";
+pub const CMD_FILE_RUN_AS_ADMIN: &str = "core.file.run_as_admin";
 pub const CMD_FILE_REVEAL: &str = "core.file.reveal";
 pub const CMD_FILE_COPY_PATH: &str = "core.file.copy_path";
 pub const CMD_FILE_RENAME: &str = "core.file.rename";
@@ -25,27 +26,36 @@ pub const CMD_FILE_DELETE: &str = "core.file.delete";
 /// Callback invoked when any core command executes.
 pub type CoreCommandCallback = Arc<dyn Fn(&str, Option<&str>) -> Result<()> + Send + Sync>;
 
-/// Returns the 5 always-available Core file context-menu actions.
+/// Returns the always-available Core file context-menu actions (6 for executables/shortcuts, 5 otherwise).
 pub fn core_context_actions() -> Vec<ContextActionContribution> {
-    let items = [
+    let mut actions: Vec<_> = [
         (CMD_FILE_OPEN, "打开", 10),
         (CMD_FILE_REVEAL, "打开所在位置", 20),
         (CMD_FILE_COPY_PATH, "复制路径", 30),
         (CMD_FILE_RENAME, "重命名", 40),
         (CMD_FILE_DELETE, "删除", 50),
-    ];
-    items
-        .into_iter()
-        .map(|(id, label, order)| ContextActionContribution {
-            id: id.into(),
-            command_id: id.into(),
-            label: label.into(),
-            group: ActionGroup::Core,
-            source_name: "核心".into(),
-            predicate: FilePredicate::Any,
-            order,
-        })
-        .collect()
+    ]
+    .into_iter()
+    .map(|(id, label, order)| ContextActionContribution {
+        id: id.into(),
+        command_id: id.into(),
+        label: label.into(),
+        group: ActionGroup::Core,
+        source_name: "核心".into(),
+        predicate: FilePredicate::Any,
+        order,
+    })
+    .collect();
+    actions.push(ContextActionContribution {
+        id: CMD_FILE_RUN_AS_ADMIN.into(),
+        command_id: CMD_FILE_RUN_AS_ADMIN.into(),
+        label: "以管理员身份运行".into(),
+        group: ActionGroup::Core,
+        source_name: "核心".into(),
+        predicate: FilePredicate::Extensions(vec!["exe".into(), "lnk".into()]),
+        order: 15,
+    });
+    actions
 }
 
 struct DelegatingCommandHandler {
@@ -122,6 +132,11 @@ impl NianovaExtension for CoreExtension {
             (CMD_SETTINGS_OPEN, "打开设置", "打开应用设置窗口"),
             (CMD_APP_QUIT, "退出 Nianova", "退出应用程序"),
             (CMD_FILE_OPEN, "打开", "使用默认程序打开所选项目"),
+            (
+                CMD_FILE_RUN_AS_ADMIN,
+                "以管理员身份运行",
+                "以管理员权限运行可执行程序或快捷方式",
+            ),
             (
                 CMD_FILE_REVEAL,
                 "打开所在位置",

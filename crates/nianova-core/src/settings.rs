@@ -122,6 +122,18 @@ impl Default for UpdateSettings {
     }
 }
 
+/// Preset controlling which roots are included in the file index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IndexScopePreset {
+    /// Service mode: all local fixed NTFS volumes; fallback mode: `%USERPROFILE%` + non-system fixed drives.
+    #[default]
+    SmartAllLocal,
+    /// Only the default user folders (Desktop/Documents/Downloads/Pictures/Videos/Music).
+    UserOnly,
+    /// Only the user-configured `index_roots` directories.
+    CustomOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -129,6 +141,7 @@ pub struct AppSettings {
     pub auto_launch: bool,
     pub index_paused: bool,
     pub index_roots: Vec<String>,
+    pub index_scope_preset: IndexScopePreset,
     pub index_root_bindings: BTreeMap<String, Option<RootVolumeBinding>>,
     pub exclusion_volume_bindings: BTreeMap<String, RootVolumeBinding>,
     pub hotkey_overrides: BTreeMap<String, HotkeySpec>,
@@ -157,6 +170,7 @@ impl Default for AppSettings {
             auto_launch: false,
             index_paused: false,
             index_roots: Vec::new(),
+            index_scope_preset: IndexScopePreset::default(),
             index_root_bindings: BTreeMap::new(),
             exclusion_volume_bindings: BTreeMap::new(),
             hotkey_overrides: BTreeMap::new(),
@@ -200,9 +214,18 @@ impl AppSettings {
         let Some(value) = kv.get_json(SETTINGS_KV_KEY)? else {
             return Ok(None);
         };
-        serde_json::from_value(value).map(Some).map_err(|err| {
+        let has_preset_field = value
+            .get("index_scope_preset")
+            .is_some_and(|preset| !preset.is_null());
+        let mut settings: Self = serde_json::from_value(value).map_err(|err| {
             NianovaError::Storage(format!("failed to deserialize app settings: {err}"))
-        })
+        })?;
+        // Legacy configs saved before `index_scope_preset` existed keep their custom roots
+        // instead of being silently switched to the new `SmartAllLocal` default.
+        if !has_preset_field && !settings.index_roots.is_empty() {
+            settings.index_scope_preset = IndexScopePreset::CustomOnly;
+        }
+        Ok(Some(settings))
     }
 
     /// Persists settings to `storage.kv("core")`.

@@ -21,9 +21,9 @@ use nianova_core::{
 use nianova_ext_sdk::{
     BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
     HostClipboard, HostClipboardMonitor, HostNotifier, HostOcr, HostScreenCapture,
-    HostThumbnailProvider, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo,
-    OcrEngineStatus, OcrLanguageInfo, OcrRequest, OcrResult, OcrStatusSubscription, ScreenFrame,
-    ScreenSnapshot, StorageBucket,
+    HostShellLauncher, HostThumbnailProvider, InstalledBrowserInfo, NianovaError,
+    OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo, OcrEngineStatus, OcrLanguageInfo,
+    OcrRequest, OcrResult, OcrStatusSubscription, ScreenFrame, ScreenSnapshot, StorageBucket,
 };
 use nianova_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
 use nianova_ocr::{OcrManager, OcrStorageDirs};
@@ -31,8 +31,8 @@ use nianova_platform::{
     AppDirsBackend, AutoLaunchBackend, ClipboardBackend, ClipboardListenerGuard,
     ClipboardPayload as PlatformClipboardPayload, ClipboardReadOutcome, FileOpsBackend,
     GlobalHotkeyBackend, HotkeyEvent, PlatformAppDirs, PlatformClipboard, PlatformFileOps,
-    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, SingleInstanceGuard,
-    ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton, current_pid,
+    PlatformScreenCapture, PlatformThumbnails, ScreenCaptureBackend, ShellLaunchSpec,
+    SingleInstanceGuard, ThumbnailProvider, TrayBackend, TrayEvent, TrayMouseButton, current_pid,
     desktop_monitor_layout, query_installed_app_info, spawn_detached, try_acquire_single_instance,
     wait_for_pid_exit,
 };
@@ -228,6 +228,49 @@ impl HostClipboard for NativeHostClipboard {
 
     fn paste_to_target(&self, target_hwnd: Option<isize>) -> nianova_ext_sdk::Result<bool> {
         self.0.paste_to_window(target_hwnd)
+    }
+}
+
+struct NativeHostShellLauncher {
+    file_ops: Arc<dyn FileOpsBackend>,
+}
+
+impl HostShellLauncher for NativeHostShellLauncher {
+    fn open_shell_target(
+        &self,
+        target: &str,
+        args: Option<&str>,
+        run_as_admin: bool,
+    ) -> nianova_ext_sdk::Result<()> {
+        self.file_ops.open_shell_target(&ShellLaunchSpec {
+            target: target.to_owned(),
+            args: args.map(str::to_owned),
+            run_as_admin,
+        })
+    }
+
+    fn open_url(&self, url: &str, browser_exe: Option<&str>) -> nianova_ext_sdk::Result<()> {
+        let exe = browser_exe
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        self.file_ops.open_url_with_browser(url, exe.as_deref())
+    }
+
+    fn list_browsers(&self) -> Vec<InstalledBrowserInfo> {
+        self.file_ops
+            .discover_installed_browsers()
+            .into_iter()
+            .map(|b| InstalledBrowserInfo {
+                id: b.id,
+                name: b.name,
+                executable: b.executable.to_string_lossy().into_owned(),
+            })
+            .collect()
+    }
+
+    fn system_tool_exists(&self, rel_name: &str) -> bool {
+        self.file_ops.system_tool_exists(rel_name)
     }
 }
 
@@ -918,10 +961,17 @@ fn run(cli: CliArgs) -> Result<()> {
     } else {
         app_dirs.default_search_locations()
     };
-    let bound_roots = nianova_ui::runtime::effective_bound_roots(
+    let service_bound_roots = nianova_ui::runtime::effective_bound_roots_for_mode(
         &mut settings,
         &search_locations,
         &observed_volumes,
+        true,
+    );
+    let fallback_bound_roots = nianova_ui::runtime::effective_bound_roots_for_mode(
+        &mut settings,
+        &search_locations,
+        &observed_volumes,
+        false,
     );
     let bound_exclusions = nianova_ui::runtime::configured_bound_exclusions(
         &mut settings,
@@ -1052,6 +1102,10 @@ fn run(cli: CliArgs) -> Result<()> {
     };
     manager.set_ocr_backend(host_ocr);
     manager.set_clipboard_monitor(host_clipboard_monitor);
+    let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
+    manager.set_shell_launcher(Arc::new(NativeHostShellLauncher {
+        file_ops: Arc::clone(&file_ops),
+    }));
     manager.set_context_menu_policy(settings.context_menu_policy.clone());
     manager.set_preview_routes(settings.preview_routes.clone());
     let mut ui_contributions = UiContributionRegistry::new();
@@ -1065,7 +1119,6 @@ fn run(cli: CliArgs) -> Result<()> {
     let ext_manager = Arc::new(RwLock::new(manager));
     let ui_contributions = Arc::new(RwLock::new(ui_contributions));
 
-    let file_ops: Arc<dyn FileOpsBackend> = Arc::new(PlatformFileOps);
     let update_run_mode = match storage.info().mode {
         RunMode::Installed => UpdateRunMode::Installed,
         RunMode::Portable => UpdateRunMode::Portable,
@@ -1121,15 +1174,23 @@ fn run(cli: CliArgs) -> Result<()> {
         // Probe nianova-indexd first with a short timeout so startup avoids reading and
         // deserializing the (up to 128 MiB) local fallback snapshot when the service is live.
         let connected_to_service =
-            index_engine.try_connect_initial_bound_roots(bound_roots.clone(), &observed_volumes);
+            index_engine.try_connect_initial_bound_roots(service_bound_roots, &observed_volumes);
 
         if connected_to_service {
             tracing::info!(
                 "connected to nianova-indexd during startup probe; skipping local fallback snapshot load and initial directory scan"
             );
         } else {
-            let roots = index_engine.prepare_bound_snapshot(&bound_roots, &observed_volumes);
+            let roots =
+                index_engine.prepare_bound_snapshot(&fallback_bound_roots, &observed_volumes);
+            match storage.cache_namespace_dir("index-mmap") {
+                Ok(dir) => index_engine.set_mmap_dir_with_roots(dir, &roots),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to create index-mmap cache directory; falling back to in-memory index")
+                }
+            }
             if !roots.is_empty()
+                && !index_engine.is_mmap_active()
                 && let Some(ref cache_store) = index_cache_store
             {
                 match cache_store.open_read(&snapshot_ref()) {
@@ -1165,7 +1226,7 @@ fn run(cli: CliArgs) -> Result<()> {
                 }
             }
             tracing::info!(roots = ?roots, "configuring initial directory scan");
-            index_engine.apply_bound_roots(bound_roots);
+            index_engine.apply_bound_roots(fallback_bound_roots);
         }
     } else {
         tracing::info!("smoke-test mode: skipping full directory scan");
@@ -1267,6 +1328,7 @@ fn run(cli: CliArgs) -> Result<()> {
 
         let controller = UiController::new(services, smoke_mode);
         controller.install_idle_release_observer(cx);
+        controller.install_core_event_observer(cx);
         controller.reschedule_idle_memory_release(cx);
         controller.refresh_launcher_apps(cx);
         let failures = controller.sync_os_hotkeys();
@@ -1627,7 +1689,7 @@ mod tests {
 
     #[test]
     fn registry_registers_builtin_modules_and_routes_callbacks() {
-        use nianova_ext_calc::EXT_CALC_ID;
+        use nianova_ext_calc::{EXT_CALC_ID, SEARCH_PROVIDER_CALC_ID};
         use nianova_ext_clipboard::{
             ACTION_CLIPBOARD_COPY_FILE, CMD_CLIPBOARD_TOGGLE, EXT_CLIPBOARD_ID,
             HOTKEY_CLIPBOARD_TOGGLE,
@@ -1637,6 +1699,8 @@ mod tests {
         use nianova_ext_sdk::{
             ContextActionSort, ContextMenuPolicy, HostCapability, PreviewContent, SearchQuery,
         };
+        use nianova_ext_web_search::{EXT_WEB_SEARCH_ID, SEARCH_PROVIDER_WEB_SEARCH_ID};
+        use nianova_ext_win_settings::{EXT_WIN_SETTINGS_ID, SEARCH_PROVIDER_WIN_SETTINGS_ID};
 
         struct RecordingClipboard(Arc<Mutex<Vec<String>>>);
         impl HostClipboard for RecordingClipboard {
@@ -1701,11 +1765,18 @@ mod tests {
         assert!(manager.is_enabled(EXT_PREVIEW_ID));
         assert!(manager.is_enabled(EXT_CONTEXT_MENU_ID));
         assert!(manager.is_enabled(EXT_CLIPBOARD_ID));
+        assert!(manager.is_enabled(EXT_WIN_SETTINGS_ID));
+        assert!(manager.is_enabled(EXT_WEB_SEARCH_ID));
         assert!(manager.has_capability(HostCapability::PreviewPanel));
         assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
 
         // Plugin-owned settings panels registered only for extensions with private settings.
         assert!(ui_contributions.settings_panel_for(EXT_CALC_ID).is_some());
+        assert!(
+            ui_contributions
+                .settings_panel_for(EXT_WEB_SEARCH_ID)
+                .is_some()
+        );
         assert!(
             ui_contributions
                 .settings_panel_for(EXT_PREVIEW_ID)
@@ -1737,7 +1808,12 @@ mod tests {
         assert_eq!(*seen.lock(), vec![(CMD_SETTINGS_OPEN.to_owned(), None)]);
 
         // Calculator evaluates, copies silently via clipboard, and explicitly emits feedback.
-        let calc_items = manager.search_providers()[0].query(&SearchQuery {
+        let calc_provider = manager
+            .search_providers()
+            .into_iter()
+            .find(|p| p.id() == SEARCH_PROVIDER_CALC_ID)
+            .expect("calc search provider registered");
+        let calc_items = calc_provider.query(&SearchQuery {
             text: "1280*0.85".into(),
             category: FileCategory::All,
             limit: 10,
@@ -1818,7 +1894,18 @@ mod tests {
 
         // Disabling each module leaves the others unaffected
         manager.set_enabled(EXT_CALC_ID, false).unwrap();
-        assert!(manager.search_providers().is_empty());
+        let providers = manager.search_providers();
+        assert!(!providers.iter().any(|p| p.id() == SEARCH_PROVIDER_CALC_ID));
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.id() == SEARCH_PROVIDER_WIN_SETTINGS_ID)
+        );
+        assert!(
+            providers
+                .iter()
+                .any(|p| p.id() == SEARCH_PROVIDER_WEB_SEARCH_ID)
+        );
         assert!(manager.preview_for(&txt_entry).unwrap().is_some());
         let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
         assert_eq!(pinned.len() + grouped.len(), 4);
@@ -1841,11 +1928,81 @@ mod tests {
         manager.set_enabled(EXT_PREVIEW_ID, true).unwrap();
         assert!(manager.has_capability(HostCapability::PreviewPanel));
         assert!(manager.has_capability(HostCapability::AdvancedContextMenu));
-        assert_eq!(manager.search_providers().len(), 1);
+        let providers = manager.search_providers();
+        assert_eq!(
+            providers
+                .iter()
+                .filter(|p| p.id() == SEARCH_PROVIDER_CALC_ID)
+                .count(),
+            1
+        );
+        assert_eq!(
+            providers
+                .iter()
+                .filter(|p| p.id() == SEARCH_PROVIDER_WIN_SETTINGS_ID)
+                .count(),
+            1
+        );
+        assert_eq!(
+            providers
+                .iter()
+                .filter(|p| p.id() == SEARCH_PROVIDER_WEB_SEARCH_ID)
+                .count(),
+            1
+        );
+        assert_eq!(providers.len(), 3);
         let (_, pinned, grouped) = manager.resolved_context_actions_for(&txt_entry);
         assert_eq!(pinned.len(), 1);
         assert_eq!(grouped.len(), 3);
         assert!(manager.preview_for(&txt_entry).unwrap().is_some());
+
+        // Newly built-in search providers (win-settings, web-search) also follow enable/disable idempotency.
+        manager.set_enabled(EXT_WIN_SETTINGS_ID, false).unwrap();
+        manager.set_enabled(EXT_WEB_SEARCH_ID, false).unwrap();
+        let providers = manager.search_providers();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id(), SEARCH_PROVIDER_CALC_ID);
+
+        manager.set_enabled(EXT_WIN_SETTINGS_ID, true).unwrap();
+        manager.set_enabled(EXT_WEB_SEARCH_ID, true).unwrap();
+        let providers = manager.search_providers();
+        assert_eq!(providers.len(), 3);
+        assert_eq!(
+            providers
+                .iter()
+                .filter(|p| p.id() == SEARCH_PROVIDER_WIN_SETTINGS_ID)
+                .count(),
+            1
+        );
+        assert_eq!(
+            providers
+                .iter()
+                .filter(|p| p.id() == SEARCH_PROVIDER_WEB_SEARCH_ID)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn phase_b_builtin_search_extensions_default_deps_exclude_gpui_kit() {
+        for pkg in ["nianova-ext-win-settings", "nianova-ext-web-search"] {
+            let output = std::process::Command::new(env!("CARGO"))
+                .args(["tree", "--offline", "-p", pkg, "--edges", "normal"])
+                .env("CARGO_TERM_COLOR", "never")
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .expect("run cargo tree");
+            assert!(
+                output.status.success(),
+                "cargo tree failed for {pkg}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !stdout.contains("gpui-kit") && !stdout.contains("gpui-fast"),
+                "{pkg} default dependency graph must not include gpui:\n{stdout}"
+            );
+        }
     }
 
     #[test]
@@ -1987,6 +2144,8 @@ mod tests {
             aumid: "Reports.Test!App".into(),
             display_name: "Report".into(),
             activity_ts: 0,
+            install_dir: None,
+            target_path: None,
         }]);
         engine.apply_roots(vec![tmp.path().to_owned()]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

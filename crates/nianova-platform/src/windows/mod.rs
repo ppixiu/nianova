@@ -3,12 +3,14 @@
 pub mod clipboard;
 pub mod dir_walk;
 pub mod ipc;
+pub mod mmap;
 pub mod ocr;
 pub mod usn;
 pub(crate) mod volumes;
 
 pub use clipboard::WindowsClipboard;
 pub use dir_walk::{WinDirEntry, read_dir_entries};
+pub use mmap::ReadOnlyFileMapping;
 
 use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
@@ -77,8 +79,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::{GUID, HRESULT};
 
 use crate::traits::{
-    AppDirsBackend, FileOpsBackend, PlatformWindowShim, SingleInstanceGuard, ThumbnailProvider,
-    WindowCornerStyle, validate_new_file_name,
+    AppDirsBackend, FileOpsBackend, InstalledBrowser, PlatformWindowShim, ShellLaunchSpec,
+    SingleInstanceGuard, ThumbnailProvider, WindowCornerStyle, validate_new_file_name,
 };
 use crate::types::PhysRect;
 
@@ -122,6 +124,25 @@ pub fn reset_working_set_trim_throttle() {
     *working_set_trim_throttle()
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Lowers the calling thread's priority for background indexing/scanning work.
+///
+/// When `low_io` is true, tries `THREAD_MODE_BACKGROUND_BEGIN` (reduces both CPU and I/O
+/// priority) and falls back to `THREAD_PRIORITY_BELOW_NORMAL` if unsupported. When
+/// `low_io` is false, sets `THREAD_PRIORITY_BELOW_NORMAL`. Returns `true` if any setting succeeded.
+pub fn set_current_thread_background_priority(low_io: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread.
+    unsafe {
+        if low_io && SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 {
+            return true;
+        }
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0
+    }
 }
 
 mod app_discovery;
@@ -251,8 +272,8 @@ impl AppDirsBackend for WindowsAppDirs {
     fn default_search_locations(&self) -> crate::DefaultSearchLocations {
         use windows_sys::Win32::UI::Shell::{
             FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
-            FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_ProgramFiles,
-            FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Videos,
+            FOLDERID_LocalAppData, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+            FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_Videos,
         };
         let local = |candidates| {
             dedup_existing_dirs(candidates)
@@ -263,6 +284,44 @@ impl AppDirsBackend for WindowsAppDirs {
                 })
                 .collect()
         };
+        let system_dir = windows_system_directory();
+        let system_root = system_dir
+            .as_deref()
+            .and_then(path_drive_root)
+            .or_else(|| Some(PathBuf::from(r"C:\")));
+
+        let mut fixed_ntfs_drives: Vec<PathBuf> = Vec::new();
+        let mut fixed_data_drives: Vec<PathBuf> = Vec::new();
+        for volume in self::volumes::volumes().unwrap_or_default() {
+            if volume.is_removable {
+                continue;
+            }
+            for mount in &volume.mount_paths {
+                let Some(root) = path_drive_root(mount) else {
+                    continue;
+                };
+                let Ok(wide) = path_to_wide_null(&root) else {
+                    continue;
+                };
+                // SAFETY: `wide` is a NUL-terminated drive root path.
+                let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+                if drive_type != DRIVE_FIXED {
+                    continue;
+                }
+                if volume.fs_name.eq_ignore_ascii_case("NTFS") {
+                    push_unique_path(&mut fixed_ntfs_drives, root.clone());
+                }
+                let is_system_root = system_root.as_ref().is_some_and(|sys| {
+                    sys.to_string_lossy()
+                        .eq_ignore_ascii_case(&root.to_string_lossy())
+                });
+                let is_c_root = root.to_string_lossy().eq_ignore_ascii_case(r"C:\");
+                if !is_system_root && !is_c_root {
+                    push_unique_path(&mut fixed_data_drives, root);
+                }
+            }
+        }
+
         crate::DefaultSearchLocations {
             user_roots: local(
                 [
@@ -287,8 +346,36 @@ impl AppDirsBackend for WindowsAppDirs {
                 known_folder(&FOLDERID_ProgramFiles),
                 known_folder(&FOLDERID_ProgramFilesX86),
             ]),
-            system_dir: windows_system_directory(),
+            system_dir,
+            user_profile: known_folder(&FOLDERID_Profile),
+            fixed_ntfs_drives,
+            fixed_data_drives,
         }
+    }
+}
+
+/// Extracts `C:\` from a drive-letter root path like `C:\` (ignores folder mount points).
+fn path_drive_root(path: &Path) -> Option<PathBuf> {
+    let mut comps = path.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        return None;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return None;
+    };
+    if !matches!(comps.next(), Some(Component::RootDir)) || comps.next().is_some() {
+        return None;
+    }
+    Some(PathBuf::from(format!("{}:\\", letter as char)))
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    let text = candidate.to_string_lossy();
+    if !list
+        .iter()
+        .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&text))
+    {
+        list.push(candidate);
     }
 }
 
@@ -302,6 +389,244 @@ fn windows_system_directory() -> Option<PathBuf> {
         )
     } as usize;
     (len > 0 && len < buf.len()).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+fn validate_http_url(url: &str) -> Result<&str> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("http://") {
+        7
+    } else if lower.starts_with("https://") {
+        8
+    } else {
+        return Err(NianovaError::InvalidInput(
+            "only http:// or https:// URLs are allowed".into(),
+        ));
+    };
+    if trimmed.chars().any(|c| c.is_control())
+        || trimmed[scheme_len..].trim().is_empty()
+        || trimmed[scheme_len..].starts_with('/')
+    {
+        return Err(NianovaError::InvalidInput(
+            "invalid http(s) URL target".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+struct BrowserRegKey(windows_sys::Win32::System::Registry::HKEY);
+
+impl Drop for BrowserRegKey {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_browser_reg_key(
+    parent: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    access: u32,
+) -> Option<BrowserRegKey> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::RegOpenKeyExW;
+    let wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut handle = ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(parent, wide.as_ptr(), 0, access, &mut handle) };
+    (status == ERROR_SUCCESS).then(|| BrowserRegKey(handle))
+}
+
+fn read_reg_default_string(key: windows_sys::Win32::System::Registry::HKEY) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut bytes: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            key,
+            ptr::null(),
+            ptr::null(),
+            flags,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || !(2..=65_536).contains(&bytes) || bytes % 2 != 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; bytes as usize / 2];
+    let status = unsafe {
+        RegGetValueW(
+            key,
+            ptr::null(),
+            ptr::null(),
+            flags,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let value = OsString::from_wide(&buf[..end])
+        .to_string_lossy()
+        .into_owned();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn expand_env_path(path: &Path) -> PathBuf {
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let raw = path.as_os_str().to_string_lossy();
+    if !raw.contains('%') {
+        return path.to_path_buf();
+    }
+    let Ok(wide) = to_wide_null(&raw) else {
+        return path.to_path_buf();
+    };
+    let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), ptr::null_mut(), 0) } as usize;
+    if !(1..=32_768).contains(&needed) {
+        return path.to_path_buf();
+    }
+    let mut buf = vec![0u16; needed];
+    let written =
+        unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed as u32) }
+            as usize;
+    if written == 0 || written > needed {
+        return path.to_path_buf();
+    }
+    PathBuf::from(OsString::from_wide(&buf[..written.saturating_sub(1)]))
+}
+
+fn extract_browser_exe_from_command(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        &rest[..end]
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        &trimmed[..idx + 4]
+    } else {
+        return None;
+    };
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(expand_env_path(Path::new(raw.trim())))
+}
+
+fn browser_subkeys(key: windows_sys::Win32::System::Registry::HKEY) -> Vec<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::RegEnumKeyExW;
+    let mut names = Vec::new();
+    for index in 0..1024u32 {
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status == ERROR_MORE_DATA {
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            break;
+        }
+        let name = OsString::from_wide(&buf[..len as usize])
+            .to_string_lossy()
+            .into_owned();
+        if !name.trim().is_empty() {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn discover_browsers_from_registry() -> Vec<InstalledBrowser> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    };
+
+    let base = r"SOFTWARE\Clients\StartMenuInternet";
+    let mut result = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut seen_ids = HashSet::new();
+
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            let access = KEY_READ | view;
+            let Some(root_key) = open_browser_reg_key(hive, base, access) else {
+                continue;
+            };
+            for subkey_name in browser_subkeys(root_key.0) {
+                let client_key = open_browser_reg_key(root_key.0, &subkey_name, access);
+                let Some(client_key) = client_key else {
+                    continue;
+                };
+                let display_name =
+                    read_reg_default_string(client_key.0).unwrap_or_else(|| subkey_name.clone());
+                let Some(cmd_key) =
+                    open_browser_reg_key(client_key.0, r"shell\open\command", access)
+                else {
+                    continue;
+                };
+                let Some(command) = read_reg_default_string(cmd_key.0) else {
+                    continue;
+                };
+                let Some(exe_path) = extract_browser_exe_from_command(&command) else {
+                    continue;
+                };
+                if !exe_path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    || !exe_path.is_file()
+                {
+                    continue;
+                }
+                let norm = crate::volumes::normal_drive_path(&exe_path)
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_lowercase();
+                if !seen_paths.insert(norm) {
+                    continue;
+                }
+                let id = if seen_ids.insert(subkey_name.to_lowercase()) {
+                    subkey_name
+                } else {
+                    format!("{subkey_name}#{}", result.len())
+                };
+                result.push(InstalledBrowser {
+                    id,
+                    name: display_name,
+                    executable: exe_path,
+                });
+            }
+        }
+    }
+    result.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    result
 }
 
 fn dedup_existing_dirs(candidates: impl IntoIterator<Item = Option<PathBuf>>) -> Vec<PathBuf> {
@@ -755,6 +1080,143 @@ impl FileOpsBackend for WindowsFileOps {
             )));
         }
         Ok(())
+    }
+
+    fn open_path_as_admin(&self, path: &Path) -> Result<()> {
+        let verb = to_wide_null("runas")?;
+        let file = path_to_wide_null(path)?;
+        let ret = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(NianovaError::Platform(format!(
+                "ShellExecuteW runas failed for {} with code {ret}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn open_shell_target(&self, target: &ShellLaunchSpec) -> Result<()> {
+        let file_str = target.target.trim();
+        if file_str.is_empty() {
+            return Err(NianovaError::InvalidInput(
+                "shell target must not be empty".into(),
+            ));
+        }
+        let verb = to_wide_null(if target.run_as_admin { "runas" } else { "open" })?;
+        let file = to_wide_null(file_str)?;
+        let params = target
+            .args
+            .as_deref()
+            .map(str::trim)
+            .filter(|args| !args.is_empty())
+            .map(to_wide_null)
+            .transpose()?;
+        let params_ptr = params.as_ref().map_or(ptr::null(), |p| p.as_ptr());
+        let ret = unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params_ptr,
+                ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(NianovaError::Platform(format!(
+                "ShellExecuteW failed for {} with code {ret}",
+                file_str
+            )));
+        }
+        Ok(())
+    }
+
+    fn discover_installed_browsers(&self) -> Vec<InstalledBrowser> {
+        discover_browsers_from_registry()
+    }
+
+    fn open_url_with_browser(&self, url: &str, browser_exe: Option<&Path>) -> Result<()> {
+        let trimmed = validate_http_url(url)?;
+        match browser_exe {
+            Some(exe) => {
+                let is_exe = exe
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                if !is_exe {
+                    return Err(NianovaError::InvalidInput(format!(
+                        "browser path must be an .exe file: {}",
+                        exe.display()
+                    )));
+                }
+                if !exe.is_file() {
+                    return Err(NianovaError::Platform(format!(
+                        "browser executable not found: {}",
+                        exe.display()
+                    )));
+                }
+                // Spawn the browser directly with `url` as a separate argument; never via `cmd /C`.
+                std::process::Command::new(exe)
+                    .arg(trimmed)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|err| {
+                        NianovaError::Platform(format!(
+                            "failed to launch browser {}: {err}",
+                            exe.display()
+                        ))
+                    })
+            }
+            None => {
+                let verb = to_wide_null("open")?;
+                let file = to_wide_null(trimmed)?;
+                let ret = unsafe {
+                    ShellExecuteW(
+                        ptr::null_mut(),
+                        verb.as_ptr(),
+                        file.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                } as isize;
+                if ret <= 32 {
+                    return Err(NianovaError::Platform(format!(
+                        "ShellExecuteW failed to open URL with code {ret}"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn system_tool_exists(&self, rel_name: &str) -> bool {
+        let clean = rel_name.trim().replace('/', "\\");
+        if clean.is_empty()
+            || clean.starts_with('\\')
+            || clean.contains(':')
+            || clean.chars().any(|c| c == '\0')
+            || clean.split('\\').any(|seg| seg.is_empty() || seg == "..")
+        {
+            return false;
+        }
+        let Some(system_dir) = windows_system_directory() else {
+            return false;
+        };
+        if system_dir.join(&clean).is_file() {
+            return true;
+        }
+        system_dir
+            .parent()
+            .is_some_and(|windows_dir| windows_dir.join(&clean).is_file())
     }
 
     fn reveal_in_explorer(&self, path: &Path) -> Result<()> {

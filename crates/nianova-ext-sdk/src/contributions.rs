@@ -80,6 +80,23 @@ pub trait HostNotifier: Send + Sync {
     fn notify(&self, message: &str);
 }
 
+/// Browser metadata exposed to extensions through [`HostShellLauncher::list_browsers`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledBrowserInfo {
+    pub id: String,
+    pub name: String,
+    pub executable: String,
+}
+
+/// Controlled host launcher for shell targets, URLs, and browser discovery.
+pub trait HostShellLauncher: Send + Sync {
+    fn open_shell_target(&self, target: &str, args: Option<&str>, run_as_admin: bool)
+    -> Result<()>;
+    fn open_url(&self, url: &str, browser_exe: Option<&str>) -> Result<()>;
+    fn list_browsers(&self) -> Vec<InstalledBrowserInfo>;
+    fn system_tool_exists(&self, rel_name: &str) -> bool;
+}
+
 /// Structured clipboard content exchanged between host and extensions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
@@ -225,6 +242,25 @@ pub struct SearchQuery {
     pub limit: usize,
 }
 
+/// Placement bucket controlling where a search result appears in the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchResultPlacement {
+    Top,
+    #[default]
+    Ranked,
+    Bottom,
+}
+
+/// Secondary context-menu action attached to a search result row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResultAction {
+    pub id: String,
+    pub label: String,
+    pub command_id: String,
+    pub payload: Option<String>,
+    pub is_danger: bool,
+}
+
 /// Result row emitted by a [`SearchProvider`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResultItem {
@@ -239,6 +275,10 @@ pub struct SearchResultItem {
     pub score: i64,
     pub is_top_row: bool,
     pub source_name: String,
+    #[serde(default)]
+    pub placement: Option<SearchResultPlacement>,
+    #[serde(default)]
+    pub secondary_actions: Vec<SearchResultAction>,
 }
 
 /// Dynamic search result provider (e.g. calculator or custom commands).

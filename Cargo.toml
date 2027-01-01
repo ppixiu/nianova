@@ -17,6 +17,8 @@ members = [
     "crates/extensions/nianova-ext-context-menu",
     "crates/extensions/nianova-ext-clipboard",
     "crates/extensions/nianova-ext-capture",
+    "crates/extensions/nianova-ext-win-settings",
+    "crates/extensions/nianova-ext-web-search",
     "apps/nianova-app",
     "apps/nianova-indexd",
     "apps/nianova-installer",
@@ -47,6 +49,8 @@ nianova-ext-preview = { path = "crates/extensions/nianova-ext-preview" }
 nianova-ext-context-menu = { path = "crates/extensions/nianova-ext-context-menu" }
 nianova-ext-clipboard = { path = "crates/extensions/nianova-ext-clipboard" }
 nianova-ext-capture = { path = "crates/extensions/nianova-ext-capture" }
+nianova-ext-win-settings = { path = "crates/extensions/nianova-ext-win-settings" }
+nianova-ext-web-search = { path = "crates/extensions/nianova-ext-web-search" }
 
 # External dependencies
 gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast", "component", "assets"] }

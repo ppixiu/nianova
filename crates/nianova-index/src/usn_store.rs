@@ -968,6 +968,25 @@ impl UsnVolumeIndex {
         self.dir_frn_to_idx.contains_key(&frn) || self.file_frn_to_store.get(frn).is_some()
     }
 
+    /// Checks whether a journal batch could affect the indexed scope without reading the store.
+    pub fn batch_might_touch_tracked(&self, events: &[UsnRecordEvent]) -> bool {
+        let touches = |frn, parent_frn| {
+            is_root_frn(frn)
+                || is_root_frn(parent_frn)
+                || self.contains_frn(frn)
+                || self.contains_frn(parent_frn)
+        };
+        events.iter().any(|event| match event {
+            UsnRecordEvent::Create(entry)
+            | UsnRecordEvent::CreatedAt(entry, _)
+            | UsnRecordEvent::BasicInfoChange(entry) => touches(entry.frn, entry.parent_frn),
+            UsnRecordEvent::Rename {
+                frn, parent_frn, ..
+            } => touches(*frn, *parent_frn),
+            UsnRecordEvent::Delete { frn } => self.contains_frn(*frn),
+        })
+    }
+
     /// Restricts journal events to the currently published scope on this volume.
     pub fn update_roots(&mut self, roots: &[PathBuf]) {
         if self.roots == roots {

@@ -285,8 +285,11 @@ fn discover_item(
             .and_then(shell_string)
             .map(PathBuf::from);
         let link_target = item_string(&properties, &PKEY_Link_TargetParsingPath).map(PathBuf::from);
+        let has_link_target = link_target.is_some();
         let arguments = item_string(&properties, &PKEY_Link_Arguments)
-            .and_then(|value| value.into_string().ok());
+            .and_then(|value| value.into_string().ok())
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
         let path = link_target
             .or_else(|| file_path.clone())
             .filter(|path| local_drive_path(path))?;
@@ -300,7 +303,8 @@ fn discover_item(
             return None;
         }
         let root = path.parent()?.to_owned();
-        let arguments = arguments.or_else(|| (file_path.as_ref() == Some(&path)).then(String::new));
+        let arguments = arguments
+            .or_else(|| (has_link_target || file_path.as_ref() == Some(&path)).then(String::new));
         (root, Some(checked_launch_target(path, arguments, permit)?))
     };
     let activity_ts = launch_target.as_ref().map_or_else(

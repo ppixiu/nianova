@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn preset_packs_compile_and_contain_expected_entries() {
     let packs = preset_rule_packs();
-    assert_eq!(packs.len(), 14);
+    assert_eq!(packs.len(), 28);
     let cfg = ExclusionConfig {
         rules: packs,
         exclude_hidden: false,
@@ -11,6 +11,32 @@ fn preset_packs_compile_and_contain_expected_entries() {
         max_file_size_bytes: None,
     };
     let matcher = ExclusionMatcher::compile(&cfg).unwrap();
+
+    // New "sys" rules protect system/cache directories without excluding
+    // ordinary files with the same names or explicit non-system drive roots.
+    for (path, name) in [
+        (r"C:\Windows", "Windows"),
+        (r"C:\ProgramData", "ProgramData"),
+        (r"C:\Users\me\AppData\Local\Temp", "Temp"),
+    ] {
+        assert!(
+            matcher.should_exclude_dir(Path::new(path), name, false, false),
+            "protected directory should be excluded: {path}"
+        );
+    }
+    for (path, name) in [
+        (r"D:\notes\Windows", "Windows"),
+        (r"D:\notes\ProgramData", "ProgramData"),
+    ] {
+        assert!(
+            !matcher.should_exclude_file(Path::new(path), name, "", 10, false, false),
+            "plain file with protected name must not be excluded: {path}"
+        );
+    }
+    assert!(
+        !matcher.should_exclude_root_dir(Path::new(r"D:\"), ""),
+        "explicit drive root D:\\ must not be excluded by preset rules"
+    );
 
     for (path, name, expected) in [
         (r"C:\proj\node_modules", "node_modules", true),
@@ -322,6 +348,42 @@ fn explicit_roots_override_only_developer_presets() {
         true,
     ));
     assert_eq!(cfg.blocking_root_rule(root).unwrap().unwrap().id, "user");
+}
+
+#[test]
+fn system_cache_presets_prune_children_but_allow_explicit_roots() {
+    let cfg = ExclusionConfig::default();
+    let matcher = ExclusionMatcher::compile(&cfg).unwrap();
+    for suffix in [
+        "AppData/LocalLow",
+        "AppData/Local/CrashDumps",
+        "AppData/Local/D3DSCache",
+        "AppData/Local/Google/Chrome/User Data",
+        "AppData/Local/Microsoft/Edge/User Data",
+        "AppData/Local/NVIDIA",
+    ] {
+        let path = Path::new("D:/Users/tester").join(suffix);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            matcher.should_exclude_child_dir(&path, name, false, false),
+            "{suffix}"
+        );
+        assert!(!matcher.should_exclude_root_dir(&path, name), "{suffix}");
+        assert!(
+            cfg.blocking_root_rule(&path.join("nested"))
+                .unwrap()
+                .is_none(),
+            "{suffix}"
+        );
+    }
+    for suffix in ["AppData/Local/Programs", "AppData/Roaming"] {
+        let path = Path::new("D:/Users/tester").join(suffix);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !matcher.should_exclude_child_dir(&path, name, false, false),
+            "{suffix}"
+        );
+    }
 }
 
 #[test]

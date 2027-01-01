@@ -298,6 +298,8 @@ fn shell_app_aumid_from_item_matches_only_shell_launcher_rows() {
             score: 0,
             is_top_row: false,
             source_name: String::new(),
+            placement: None,
+            secondary_actions: Vec::new(),
         };
 
     assert_eq!(

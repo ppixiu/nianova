@@ -15,9 +15,10 @@ use gpui_kit::{
 };
 use nianova_core::{
     AppSettings, CMD_APP_QUIT, CMD_FILE_COPY_PATH, CMD_FILE_DELETE, CMD_FILE_OPEN, CMD_FILE_REVEAL,
-    CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent, EventBus, ExtensionManager,
-    MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE,
-    MIN_UI_SCALE_PERCENT, RootVolumeBinding, ThemeId,
+    CMD_FILE_RUN_AS_ADMIN, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreEvent,
+    EventBus, ExtensionManager, IndexScopePreset, MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS,
+    MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, RootVolumeBinding, SubscriptionId,
+    ThemeId,
 };
 use nianova_ext_sdk::{
     ContextMenuPolicy, FileEntry, HotkeySpec, NianovaError, ScreenMonitor, ScreenRect,
@@ -56,6 +57,8 @@ const SETTINGS_HEIGHT_DP: f32 = 620.0;
 const SETTINGS_MIN_WIDTH_DP: f32 = 760.0;
 const SETTINGS_MIN_HEIGHT_DP: f32 = 520.0;
 const EXCLUSIONS_SEEDED_KEY: &str = "exclusions_seeded";
+const EXCLUSIONS_PRESET_VERSION_KEY: &str = "exclusions_preset_version";
+const CURRENT_EXCLUSIONS_PRESET_VERSION: u64 = 2;
 /// User-facing status hint shown when one or more global hotkeys fail OS registration.
 pub const HOTKEY_OCCUPIED_STATUS_MSG: &str =
     "部分全局快捷键被占用，可在「设置 → 功能 → 快捷键」重试";
@@ -176,29 +179,47 @@ fn exclusion_rules_to_records(rules: &[ExclusionRule]) -> Vec<ExclusionRuleRecor
         .collect()
 }
 
-/// Seeds built-in preset exclusion packs once on a fresh database.
-///
-/// Once `"exclusions_seeded"` is recorded as `true`, subsequent startups never re-seed
-/// even if the user intentionally deleted every exclusion rule.
+/// Seeds fresh databases and adds missing system rules on preset upgrades.
 pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool> {
-    let already_seeded = storage
-        .db()
+    let db = storage.db();
+    let already_seeded = db
         .get_app_setting(EXCLUSIONS_SEEDED_KEY)?
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if already_seeded {
+    let version = db
+        .get_app_setting(EXCLUSIONS_PRESET_VERSION_KEY)?
+        .and_then(|v| v.as_u64())
+        .unwrap_or_default();
+    if already_seeded && version >= CURRENT_EXCLUSIONS_PRESET_VERSION {
         return Ok(false);
     }
-    let existing = storage.db().list_exclusion_rules()?;
-    let seeded = existing.is_empty();
-    if seeded {
-        let records = exclusion_rules_to_records(&preset_rule_packs());
-        storage.db().replace_exclusion_rules(&records)?;
+
+    let mut existing = db.list_exclusion_rules()?;
+    let presets = if already_seeded {
+        let ids: std::collections::HashSet<_> =
+            existing.iter().map(|rule| rule.id.as_str()).collect();
+        preset_rule_packs()
+            .into_iter()
+            .filter(|rule| rule.id.starts_with("preset.sys.") && !ids.contains(rule.id.as_str()))
+            .collect()
+    } else if existing.is_empty() {
+        preset_rule_packs()
+    } else {
+        Vec::new()
+    };
+    let added_any = !presets.is_empty();
+    if added_any {
+        existing.extend(exclusion_rules_to_records(&presets));
+        db.replace_exclusion_rules(&existing)?;
     }
-    storage
-        .db()
-        .set_app_setting(EXCLUSIONS_SEEDED_KEY, &serde_json::json!(true))?;
-    Ok(seeded)
+    db.set_app_setting(
+        EXCLUSIONS_PRESET_VERSION_KEY,
+        &serde_json::json!(CURRENT_EXCLUSIONS_PRESET_VERSION),
+    )?;
+    if !already_seeded {
+        db.set_app_setting(EXCLUSIONS_SEEDED_KEY, &serde_json::json!(true))?;
+    }
+    Ok(added_any)
 }
 
 pub struct ResolvedSearchScope {
@@ -210,8 +231,16 @@ pub fn resolve_search_scope(
     settings: &AppSettings,
     locations: &nianova_platform::DefaultSearchLocations,
 ) -> ResolvedSearchScope {
-    let mut roots: Vec<_> = settings.index_roots.iter().map(PathBuf::from).collect();
-    roots.extend(locations.user_roots.iter().cloned());
+    resolve_search_scope_for_mode(settings, locations, false)
+}
+
+pub fn resolve_search_scope_for_mode(
+    settings: &AppSettings,
+    locations: &nianova_platform::DefaultSearchLocations,
+    service_connected: bool,
+) -> ResolvedSearchScope {
+    let mut roots = default_scope_paths(settings.index_scope_preset, locations, service_connected);
+    roots.extend(settings.index_roots.iter().map(PathBuf::from));
     ResolvedSearchScope {
         file_roots: nianova_index::plan_root_change(&[], &roots).roots,
         apps: nianova_platform::AppDiscoveryOptions {
@@ -220,6 +249,33 @@ pub fn resolve_search_scope(
             install_roots: locations.install_roots.clone(),
             system_dir: locations.system_dir.clone(),
         },
+    }
+}
+
+/// Preset-driven default roots (excluding manual `settings.index_roots`).
+fn default_scope_paths(
+    preset: IndexScopePreset,
+    locations: &nianova_platform::DefaultSearchLocations,
+    service_connected: bool,
+) -> Vec<PathBuf> {
+    match preset {
+        IndexScopePreset::SmartAllLocal => {
+            if service_connected && !locations.fixed_ntfs_drives.is_empty() {
+                let mut paths = locations.fixed_ntfs_drives.clone();
+                paths.extend(locations.user_roots.iter().cloned());
+                paths
+            } else {
+                let mut paths = Vec::new();
+                if let Some(profile) = &locations.user_profile {
+                    paths.push(profile.clone());
+                }
+                paths.extend(locations.fixed_data_drives.iter().cloned());
+                paths.extend(locations.user_roots.iter().cloned());
+                paths
+            }
+        }
+        IndexScopePreset::UserOnly => locations.user_roots.clone(),
+        IndexScopePreset::CustomOnly => Vec::new(),
     }
 }
 
@@ -304,6 +360,24 @@ pub(crate) fn launch_and_record(
     Ok(())
 }
 
+pub(crate) const SHELL_APP_ACTION_OPEN: &str = "shell_app.open";
+pub(crate) const SHELL_APP_ACTION_RUN_AS_ADMIN: &str = "shell_app.run_as_admin";
+pub(crate) const SHELL_APP_ACTION_REVEAL: &str = "shell_app.reveal";
+pub(crate) const SHELL_APP_ACTION_COPY_PATH: &str = "shell_app.copy_path";
+pub(crate) const SHELL_APP_ACTION_COPY_AUMID: &str = "shell_app.copy_aumid";
+
+#[derive(Clone, Debug)]
+pub(crate) struct ShellAppMenuInfo {
+    pub aumid: String,
+    pub target_path: Option<PathBuf>,
+    pub install_dir: Option<PathBuf>,
+}
+
+enum ShellRevealTarget {
+    Reveal(PathBuf),
+    OpenDir(PathBuf),
+}
+
 #[derive(Default)]
 struct LauncherCatalog {
     generation: u64,
@@ -378,11 +452,21 @@ impl LauncherCatalog {
                     DiscoveredAppTarget::Shell {
                         aumid,
                         display_name,
-                    } => nianova_index::LauncherApp::Shell {
-                        aumid: aumid.clone(),
-                        display_name: display_name.clone(),
-                        activity_ts: app.activity_ts,
-                    },
+                    } => {
+                        let install_dir = (!app.root.as_os_str().is_empty())
+                            .then(|| app.root.to_string_lossy().into_owned());
+                        let target_path = app
+                            .launch_target
+                            .as_ref()
+                            .map(|target| target.path.to_string_lossy().into_owned());
+                        nianova_index::LauncherApp::Shell {
+                            aumid: aumid.clone(),
+                            display_name: display_name.clone(),
+                            activity_ts: app.activity_ts,
+                            install_dir,
+                            target_path,
+                        }
+                    }
                 })
                 .collect(),
         );
@@ -407,17 +491,40 @@ pub fn effective_bound_roots(
     locations: &nianova_platform::DefaultSearchLocations,
     observed: &[VolumeDescriptor],
 ) -> Vec<BoundRoot> {
-    let mut bound = configured_bound_roots(settings, observed);
-    bound.extend(
-        locations
-            .user_roots
-            .iter()
-            .cloned()
-            .map(|path| BoundRoot::bind(path, observed)),
-    );
-    let mut unique = std::collections::HashSet::new();
-    bound.retain(|root| unique.insert(normalize_path_key(&root.configured_path)));
-    bound
+    effective_bound_roots_for_mode(settings, locations, observed, false)
+}
+
+pub fn effective_bound_roots_for_mode(
+    settings: &mut AppSettings,
+    locations: &nianova_platform::DefaultSearchLocations,
+    observed: &[VolumeDescriptor],
+    service_connected: bool,
+) -> Vec<BoundRoot> {
+    let custom_bound = configured_bound_roots(settings, observed);
+    let mut paths = default_scope_paths(settings.index_scope_preset, locations, service_connected);
+    paths.extend(custom_bound.iter().map(|b| b.configured_path.clone()));
+    let merged = nianova_index::plan_root_change(&[], &paths).roots;
+    merged
+        .into_iter()
+        .map(|path| {
+            let key = normalize_path_key(&path);
+            custom_bound
+                .iter()
+                .find(|b| normalize_path_key(&b.configured_path) == key)
+                .cloned()
+                .unwrap_or_else(|| BoundRoot::bind(path, observed))
+        })
+        .collect()
+}
+
+/// Snapshot of local volumes and index backend statuses for the settings UI.
+#[derive(Clone, Debug, Default)]
+pub struct VolumeOverviewSnapshot {
+    pub volumes: Vec<VolumeDescriptor>,
+    pub statuses: Vec<nianova_index::VolumeBackendStatusDto>,
+    pub service_connected: bool,
+    pub file_roots: Vec<PathBuf>,
+    pub max_file_size_set: bool,
 }
 
 fn normalize_path_key(path: &Path) -> String {
@@ -512,14 +619,12 @@ pub fn effective_exclusions(
     storage: &dyn AppStorage,
     mut config: ExclusionConfig,
 ) -> ExclusionConfig {
+    let cache_dir = storage.info().bucket_dir(StorageBucket::Cache);
     for (id, path) in [
-        (
-            "runtime.index-cache",
-            storage
-                .info()
-                .bucket_dir(StorageBucket::Cache)
-                .join("index"),
-        ),
+        ("runtime.index-cache", cache_dir.join("index")),
+        ("runtime.index-mmap", cache_dir.join("index-mmap")),
+        ("runtime.thumbnails", cache_dir.join("thumbnails")),
+        ("runtime.app-icons", cache_dir.join("app-icons")),
         (
             "runtime.logs",
             storage.info().bucket_dir(StorageBucket::Logs),
@@ -953,7 +1058,23 @@ struct UiControllerInner {
     smoke_mode: bool,
     idle_release_gen: u64,
     all_hidden_since: Option<Instant>,
+    last_applied_service_connected: bool,
+    last_applied_bound_roots: Option<Vec<BoundRoot>>,
+    scope_sync_gen: u64,
+    _core_event_sub: Option<CoreEventSubscription>,
     _window_closed_sub: Option<gpui_kit::Subscription>,
+}
+
+/// Unsubscribes the event-bus listener when the owning controller is dropped.
+struct CoreEventSubscription {
+    events: EventBus,
+    id: SubscriptionId,
+}
+
+impl Drop for CoreEventSubscription {
+    fn drop(&mut self) {
+        self.events.unsubscribe(self.id);
+    }
 }
 
 /// Ensures the GPU graphics session is attached before creating a window.
@@ -1026,6 +1147,10 @@ impl UiController {
                 smoke_mode,
                 idle_release_gen: 0,
                 all_hidden_since: None,
+                last_applied_service_connected: false,
+                last_applied_bound_roots: None,
+                scope_sync_gen: 0,
+                _core_event_sub: None,
                 _window_closed_sub: None,
             })),
         }
@@ -1075,6 +1200,106 @@ impl UiController {
             controller.reschedule_idle_memory_release_excluding(Some(closed_id), cx);
         });
         self.inner.borrow_mut()._window_closed_sub = Some(sub);
+    }
+
+    /// Subscribes to [`CoreEvent::IndexStatusChanged`] for scope-mode and settings card sync.
+    pub fn install_core_event_observer(&self, cx: &mut App) {
+        if self.inner.borrow()._core_event_sub.is_some() {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded::<CoreEvent>();
+        let id = self.services.events.subscribe(move |event: &CoreEvent| {
+            if matches!(event, CoreEvent::IndexStatusChanged) {
+                // Non-blocking bridge from arbitrary publisher threads onto the UI executor.
+                let _ = tx.try_send(event.clone());
+            }
+        });
+        self.inner.borrow_mut()._core_event_sub = Some(CoreEventSubscription {
+            events: self.services.events.clone(),
+            id,
+        });
+
+        let controller = self.clone();
+        cx.spawn(async move |cx| {
+            while rx.recv().await.is_ok() {
+                cx.update(|cx| controller.handle_core_event_index_status(cx));
+            }
+        })
+        .detach();
+
+        // Reconcile immediately in case startup already connected to nianova-indexd.
+        self.check_service_connection_scope_sync(cx);
+    }
+
+    fn handle_core_event_index_status(&self, cx: &mut App) {
+        self.check_service_connection_scope_sync(cx);
+    }
+
+    /// When `SmartAllLocal` is active and `nianova-indexd` connectivity flips, recompute and apply
+    /// preset roots in the background. Repeated events during in-flight sync are coalesced via
+    /// `last_applied_service_connected` and `scope_sync_gen` so no event loop can oscillate.
+    fn check_service_connection_scope_sync(&self, cx: &mut App) {
+        if self.services.settings.read().index_scope_preset != IndexScopePreset::SmartAllLocal {
+            return;
+        }
+        let connected = self.services.index_engine.is_service_connected();
+        let (sync_gen, previous) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.last_applied_service_connected == connected {
+                return;
+            }
+            // Record intent synchronously before spawning so duplicate events become no-ops.
+            inner.last_applied_service_connected = connected;
+            inner.scope_sync_gen = inner.scope_sync_gen.wrapping_add(1);
+            (inner.scope_sync_gen, inner.index_update.take())
+        };
+
+        let services = self.services.clone();
+        let controller = self.clone();
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let observed = cx
+                .background_executor()
+                .spawn(async move { PlatformVolumes.volumes().unwrap_or_default() })
+                .await;
+
+            let still_valid = {
+                let inner = controller.inner.borrow();
+                inner.scope_sync_gen == sync_gen
+                    && services.index_engine.is_service_connected() == connected
+                    && services.settings.read().index_scope_preset
+                        == IndexScopePreset::SmartAllLocal
+            };
+            if !still_valid {
+                return;
+            }
+
+            let mut scratch = services.settings.read().clone();
+            let bound = effective_bound_roots_for_mode(
+                &mut scratch,
+                &services.search_locations,
+                &observed,
+                connected,
+            );
+            {
+                let mut inner = controller.inner.borrow_mut();
+                if inner.last_applied_bound_roots.as_ref() == Some(&bound) {
+                    return;
+                }
+                inner.last_applied_bound_roots = Some(bound.clone());
+            }
+
+            let engine = services.index_engine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    engine.apply_bound_roots(bound);
+                })
+                .await;
+            cx.update(|cx| cx.refresh_windows());
+        });
+        self.inner.borrow_mut().index_update = Some(task);
     }
 
     /// Cancels any pending idle memory release and resets the all-hidden timestamp.
@@ -1250,6 +1475,13 @@ impl UiController {
                     return;
                 }
             }
+            let index_engine = controller.services.index_engine.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    // Unmaps read-only v5 mmap base, drops FileLookup & refinement caches.
+                    index_engine.release_idle_memory();
+                })
+                .await;
             nianova_platform::trim_current_process_working_set();
         })
         .detach();
@@ -1387,6 +1619,123 @@ impl UiController {
         })
         .detach();
         Ok(())
+    }
+
+    pub(crate) fn shell_app_menu_info(&self, key: &str) -> Option<ShellAppMenuInfo> {
+        let inner = self.inner.borrow();
+        inner
+            .launcher
+            .apps
+            .iter()
+            .find_map(|app| match &app.target {
+                nianova_platform::DiscoveredAppTarget::Shell { aumid, .. }
+                    if nianova_index::LauncherApp::shell_key(aumid) == key =>
+                {
+                    let target_path = app.launch_target.as_ref().map(|target| target.path.clone());
+                    let install_dir = (!app.root.as_os_str().is_empty()).then(|| app.root.clone());
+                    Some(ShellAppMenuInfo {
+                        aumid: aumid.clone(),
+                        target_path,
+                        install_dir,
+                    })
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn execute_shell_app_action(
+        &self,
+        action: &str,
+        key: &str,
+        cx: &mut App,
+    ) -> Result<()> {
+        match action {
+            SHELL_APP_ACTION_OPEN => self.launch_search_app(key, cx),
+            SHELL_APP_ACTION_RUN_AS_ADMIN => {
+                let path = self
+                    .shell_app_menu_info(key)
+                    .and_then(|info| info.target_path)
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    })
+                    .ok_or_else(|| anyhow!("该应用没有可提权运行的可执行文件"))?;
+                let file_ops = self.services.file_ops.clone();
+                let controller = self.clone();
+                cx.spawn(async move |cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { file_ops.open_path_as_admin(&path) })
+                        .await;
+                    cx.update(|cx| match result {
+                        Ok(()) => controller.hide_search("open_item", cx),
+                        Err(err) => {
+                            tracing::warn!(%err, "failed to run Windows app as admin");
+                            controller.set_search_status(format!("管理员运行失败：{err}"), cx);
+                        }
+                    });
+                })
+                .detach();
+                Ok(())
+            }
+            SHELL_APP_ACTION_REVEAL => {
+                let info = self
+                    .shell_app_menu_info(key)
+                    .ok_or_else(|| anyhow!("该应用已不可用"))?;
+                let reveal_target = match info.target_path {
+                    Some(target) => ShellRevealTarget::Reveal(target),
+                    None => info
+                        .install_dir
+                        .filter(|dir| dir.is_dir())
+                        .map(ShellRevealTarget::OpenDir)
+                        .ok_or_else(|| anyhow!("该应用没有可打开的安装位置"))?,
+                };
+                let file_ops = self.services.file_ops.clone();
+                let controller = self.clone();
+                cx.spawn(async move |cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            match reveal_target {
+                                ShellRevealTarget::Reveal(path) => {
+                                    file_ops.reveal_in_explorer(&path)
+                                }
+                                ShellRevealTarget::OpenDir(dir) => file_ops.open_path(&dir),
+                            }
+                        })
+                        .await;
+                    if let Err(err) = result {
+                        tracing::warn!(%err, "failed to open shell app location");
+                        cx.update(|cx| {
+                            controller.set_search_status(format!("打开所在位置失败：{err}"), cx)
+                        });
+                    }
+                })
+                .detach();
+                Ok(())
+            }
+            SHELL_APP_ACTION_COPY_PATH => {
+                let path = self
+                    .shell_app_menu_info(key)
+                    .and_then(|info| info.target_path)
+                    .ok_or_else(|| anyhow!("该应用没有可复制的路径"))?;
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+                Ok(())
+            }
+            SHELL_APP_ACTION_COPY_AUMID => {
+                let aumid = self
+                    .shell_app_menu_info(key)
+                    .map(|info| info.aumid)
+                    .or_else(|| key.strip_prefix("shell-app:").map(str::to_owned))
+                    .filter(|aumid| !aumid.is_empty())
+                    .ok_or_else(|| anyhow!("该应用已不可用"))?;
+                cx.write_to_clipboard(ClipboardItem::new_string(aumid));
+                Ok(())
+            }
+            _ => Err(anyhow!("未知的应用右键操作")),
+        }
     }
 
     /// Opens the search window if absent, shows it if hidden, or toggles/switches its mode.
@@ -1900,6 +2249,103 @@ impl UiController {
         Ok(())
     }
 
+    /// Persists `index_scope_preset` and applies the preset's effective roots asynchronously.
+    pub fn set_index_scope_preset(
+        &self,
+        preset: IndexScopePreset,
+        cx: &mut App,
+    ) -> Result<async_channel::Receiver<Result<()>>> {
+        self.persist_settings(|s| s.index_scope_preset = preset)?;
+        self.services.events.publish(&CoreEvent::SettingsChanged);
+
+        let services = self.services.clone();
+        let controller = self.clone();
+        let previous = self.inner.borrow_mut().index_update.take();
+        let (tx, rx) = async_channel::bounded(1);
+        let task = cx.spawn(async move |cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let connected = services.index_engine.is_service_connected();
+            let observed = cx
+                .background_executor()
+                .spawn(async move { PlatformVolumes.volumes().context("无法读取卷信息") })
+                .await;
+
+            match observed {
+                Ok(observed) => {
+                    let mut next = services.settings.read().clone();
+                    next.index_scope_preset = preset;
+                    let bound = effective_bound_roots_for_mode(
+                        &mut next,
+                        &services.search_locations,
+                        &observed,
+                        connected,
+                    );
+                    if services.settings.read().index_root_bindings != next.index_root_bindings {
+                        services.settings.write().index_root_bindings = next.index_root_bindings;
+                    }
+                    {
+                        let mut inner = controller.inner.borrow_mut();
+                        inner.last_applied_service_connected = connected;
+                        inner.last_applied_bound_roots = Some(bound.clone());
+                        inner.scope_sync_gen = inner.scope_sync_gen.wrapping_add(1);
+                    }
+                    let engine = services.index_engine.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            engine.apply_bound_roots(bound);
+                        })
+                        .await;
+                    let _ = tx.try_send(Ok(()));
+                    services.events.publish(&CoreEvent::IndexStatusChanged);
+                    cx.update(|cx| cx.refresh_windows());
+                }
+                Err(err) => {
+                    let _ = tx.try_send(Err(err));
+                }
+            }
+        });
+        self.inner.borrow_mut().index_update = Some(task);
+        cx.refresh_windows();
+        Ok(rx)
+    }
+
+    /// Asynchronously probes mounted volumes and merges current service volume statuses.
+    pub fn volume_descriptors_snapshot(
+        &self,
+        cx: &mut App,
+    ) -> async_channel::Receiver<VolumeOverviewSnapshot> {
+        let engine = self.services.index_engine.clone();
+        let settings = self.services.settings.read().clone();
+        let locations = self.services.search_locations.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    let volumes = PlatformVolumes.volumes().unwrap_or_default();
+                    let statuses = engine.volume_statuses();
+                    let service_connected = engine.is_service_connected();
+                    let file_roots =
+                        resolve_search_scope_for_mode(&settings, &locations, service_connected)
+                            .file_roots;
+                    let max_file_size_set = settings.max_file_size_bytes.is_some();
+                    VolumeOverviewSnapshot {
+                        volumes,
+                        statuses,
+                        service_connected,
+                        file_roots,
+                        max_file_size_set,
+                    }
+                })
+                .await;
+            let _ = tx.try_send(snapshot);
+        })
+        .detach();
+        rx
+    }
+
     /// Updates OS auto-launch registration and persists it to [`AppSettings`].
     pub fn set_auto_launch(&self, enabled: bool, cx: &mut App) -> Result<()> {
         let Some(autolaunch) = &self.services.autolaunch else {
@@ -2046,6 +2492,7 @@ impl UiController {
             anyhow::bail!("最多可配置 64 个索引目录");
         }
         let services = self.services.clone();
+        let controller = self.clone();
         // Keep GPUI values on the main thread; only the storage and engine enter the background task.
         let storage = services.storage.clone();
         let previous = self.inner.borrow_mut().index_update.take();
@@ -2068,14 +2515,25 @@ impl UiController {
                         }
                         next.index_root_bindings.remove(&path);
                     }
-                    let bound =
-                        effective_bound_roots(&mut next, &services.search_locations, &observed);
+                    let connected = services.index_engine.is_service_connected();
+                    let bound = effective_bound_roots_for_mode(
+                        &mut next,
+                        &services.search_locations,
+                        &observed,
+                        connected,
+                    );
                     next.save(storage.as_ref())?;
                     *services.settings.write() = next;
-                    Ok(bound)
+                    Ok((bound, connected))
                 });
             match result {
-                Ok(bound) => {
+                Ok((bound, connected)) => {
+                    {
+                        let mut inner = controller.inner.borrow_mut();
+                        inner.last_applied_service_connected = connected;
+                        inner.last_applied_bound_roots = Some(bound.clone());
+                        inner.scope_sync_gen = inner.scope_sync_gen.wrapping_add(1);
+                    }
                     let engine = services.index_engine.clone();
                     cx.background_executor()
                         .spawn(async move {
@@ -2622,6 +3080,29 @@ impl UiController {
                         }
                     })
                     .with_context(|| format!("无法启动定位线程：{}", entry.name))?;
+                Ok(())
+            }
+            CMD_FILE_RUN_AS_ADMIN => {
+                if entry.is_dir {
+                    return Err(anyhow!("目录不支持以管理员身份运行"));
+                }
+                let file_ops = Arc::clone(&self.services.file_ops);
+                let path = PathBuf::from(&entry.path);
+                let controller = self.clone();
+                cx.spawn(async move |cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { file_ops.open_path_as_admin(&path) })
+                        .await;
+                    cx.update(|cx| match result {
+                        Ok(()) => controller.hide_search("open_item", cx),
+                        Err(err) => {
+                            tracing::warn!(%err, "failed to run file as admin");
+                            controller.set_search_status(format!("管理员运行失败：{err}"), cx);
+                        }
+                    });
+                })
+                .detach();
                 Ok(())
             }
             CMD_FILE_COPY_PATH => {
@@ -3283,6 +3764,122 @@ mod launcher_tests {
         assert_eq!(recorded.get(), 0);
         launch_and_record(|| Ok(()), record).unwrap();
         assert_eq!(recorded.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod exclusion_regression_tests {
+    use super::*;
+    use nianova_index::ExclusionMatcher;
+    use nianova_store::{AppDataPaths, RunMode, SqliteAppStorage, StorageScope};
+
+    fn storage(root: &Path) -> SqliteAppStorage {
+        SqliteAppStorage::open(AppDataPaths {
+            mode: RunMode::Custom,
+            scope: StorageScope::User,
+            root: root.to_path_buf(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn old_sqlite_exclusions_migrate_once_and_preserve_user_choices() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage(temp.path());
+        let db = storage.db();
+        db.set_app_setting("exclusions_seeded", &serde_json::json!(true))
+            .unwrap();
+        let mut original = exclusion_rules_to_records(&preset_rule_packs());
+        let added_ids = [
+            "preset.sys.appdata_locallow",
+            "preset.sys.appdata_local_crashdumps",
+            "preset.sys.appdata_local_d3dscache",
+            "preset.sys.appdata_local_google_chrome_user_data",
+            "preset.sys.appdata_local_microsoft_edge_user_data",
+            "preset.sys.appdata_local_nvidia",
+        ];
+        original.retain(|row| {
+            !added_ids.contains(&row.id.as_str()) && row.id != "preset.dev.node_modules"
+        });
+        original
+            .iter_mut()
+            .find(|row| row.id == "preset.sys.windows")
+            .unwrap()
+            .enabled = false;
+        original.push(ExclusionRuleRecord {
+            id: "custom.tester".into(),
+            kind: "directory".into(),
+            pattern: r"D:\personal-cache".into(),
+            enabled: true,
+            source_pack: None,
+            created_at: 42,
+        });
+        db.replace_exclusion_rules(&original).unwrap();
+
+        assert!(seed_preset_exclusions_if_needed(&storage).unwrap());
+        assert_eq!(
+            db.get_app_setting("exclusions_preset_version").unwrap(),
+            Some(serde_json::json!(2))
+        );
+        let mut migrated = db.list_exclusion_rules().unwrap();
+        assert_eq!(migrated.len(), original.len() + added_ids.len());
+        for row in &original {
+            let actual = migrated.iter().find(|actual| actual.id == row.id).unwrap();
+            assert_eq!(actual.enabled, row.enabled, "{}", row.id);
+            assert_eq!(actual.kind, row.kind, "{}", row.id);
+            assert_eq!(actual.pattern, row.pattern, "{}", row.id);
+            assert_eq!(actual.source_pack, row.source_pack, "{}", row.id);
+            assert_eq!(actual.created_at, row.created_at, "{}", row.id);
+        }
+        for id in added_ids {
+            assert!(
+                migrated.iter().any(|row| row.id == id && row.enabled),
+                "{id}"
+            );
+        }
+        migrated.retain(|row| row.id != added_ids[0]);
+        db.replace_exclusion_rules(&migrated).unwrap();
+        assert!(!seed_preset_exclusions_if_needed(&storage).unwrap());
+        assert_eq!(db.list_exclusion_rules().unwrap().len(), migrated.len());
+        assert!(
+            !db.list_exclusion_rules()
+                .unwrap()
+                .iter()
+                .any(|row| row.id == added_ids[0])
+        );
+    }
+
+    #[test]
+    fn effective_exclusions_mask_runtime_caches_and_keep_adjacent_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage(temp.path());
+        let config = effective_exclusions(&storage, ExclusionConfig::default());
+        let matcher = ExclusionMatcher::compile(&config).unwrap();
+        let cache = storage.info().bucket_dir(StorageBucket::Cache);
+        for name in ["index-mmap", "thumbnails", "app-icons"] {
+            let path = cache.join(name);
+            assert!(
+                matcher.should_exclude_dir(&path, name, false, false),
+                "{name}"
+            );
+            assert!(
+                matcher.should_exclude_file(
+                    &path.join("artifact.bin"),
+                    "artifact.bin",
+                    "bin",
+                    1,
+                    false,
+                    false
+                ),
+                "{name}"
+            );
+        }
+        assert!(!matcher.should_exclude_dir(
+            &cache.join("index-mmap-backup"),
+            "index-mmap-backup",
+            false,
+            false
+        ));
     }
 }
 

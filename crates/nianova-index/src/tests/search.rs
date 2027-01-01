@@ -338,6 +338,8 @@ fn launcher_identity_preserves_distinct_shortcut_arguments() {
             aumid: "Editor.Package!App".into(),
             display_name: "Editor".into(),
             activity_ts: 0,
+            install_dir: None,
+            target_path: None,
         },
     ]);
     let (items, _) = SearchEngine::new()

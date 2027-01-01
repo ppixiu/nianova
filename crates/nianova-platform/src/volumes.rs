@@ -22,6 +22,8 @@ pub struct VolumeDescriptor {
     pub fs_name: String,
     pub is_removable: bool,
     pub supports_usn: bool,
+    /// `Some(true)` = HDD (seeks penalized), `Some(false)` = SSD, `None` = unknown / virtual device.
+    pub incurs_seek_penalty: Option<bool>,
 }
 
 pub trait VolumeBackend: Send + Sync {
@@ -107,6 +109,7 @@ mod tests {
                 fs_name: "NTFS".into(),
                 is_removable: false,
                 supports_usn: true,
+                incurs_seek_penalty: None,
             },
             VolumeDescriptor {
                 identity: b.clone(),
@@ -114,6 +117,7 @@ mod tests {
                 fs_name: "exFAT".into(),
                 is_removable: true,
                 supports_usn: false,
+                incurs_seek_penalty: None,
             },
         ];
         assert_eq!(

@@ -68,6 +68,8 @@ fn merge_scored_hits_dedups_and_decrements_counts() {
         score: 500,
         is_top_row: false,
         source_name: "index".into(),
+        placement: None,
+        secondary_actions: Vec::new(),
     };
     let mut item_b = item_a.clone();
     item_b.id = "file:2".into();
@@ -975,6 +977,8 @@ fn ranked_ipc_pages_merge_sources_without_duplicates() {
         aumid: "Test.Package!App".into(),
         display_name: "report".into(),
         activity_ts: 0,
+        install_dir: None,
+        target_path: None,
     };
     let overlapping = nianova_index::LauncherApp::from(nianova_ext_sdk::FileEntry {
         id: 1,
@@ -1618,6 +1622,155 @@ fn idle_trim_threshold_and_scanning_gate_are_enforced() {
 }
 
 #[test]
+fn service_fallback_builds_v5_in_configured_cache() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("fallback");
+    let cache = temp.path().join("index-mmap");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("fallback_cache_probe.txt"), b"probe").unwrap();
+    let state = IndexdState::with_mmap_cache_dir(Some(cache.clone())).unwrap();
+    assert_eq!(state.fallback_engine.mmap_dir(), Some(cache.clone()));
+    state.fallback_engine.apply_roots(vec![root]);
+    wait_until("fallback mmap scan", || {
+        !state.fallback_engine.stats().is_scanning
+    });
+    assert!(state.fallback_engine.is_mmap_active());
+    assert_eq!(state.fallback_engine.stats().file_count, 1);
+    assert!(std::fs::read_dir(cache).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "v5")
+    }));
+    state.stop_all();
+}
+
+#[test]
+fn excluded_usn_noise_leaves_client_idle_and_allows_retrim_after_cooldown() {
+    let mut inner = IndexdState::new().unwrap();
+    inner.started_at = Instant::now() - Duration::from_secs(60);
+    let state = Arc::new(inner);
+    let worker = dummy_usn_worker(Arc::new(UsnWakeEvent::new().unwrap()));
+    let generation = state.rebuild_gen.load(Ordering::Acquire);
+    let events = [UsnRecordEvent::Delete { frn: 999 }];
+
+    assert_eq!(IDLE_TRIM_AFTER, Duration::from_secs(15));
+    assert_eq!(IDLE_RETRIM_INTERVAL, Duration::from_secs(20));
+    assert!(!state.apply_usn_batch(&worker.usn_index, &events, generation));
+    assert_eq!(state.last_activity_ms.load(Ordering::Acquire), 0);
+    assert!(state.maybe_trim_working_set_if_idle());
+    assert_eq!(state.next_idle_trim_delay(), None);
+
+    assert!(!state.apply_usn_batch(&worker.usn_index, &events, generation));
+    assert_eq!(state.last_activity_ms.load(Ordering::Acquire), 0);
+    assert_eq!(state.status_snapshot().file_count, 0);
+    assert!(!state.maybe_trim_working_set_if_idle());
+    state.last_trim_ms.store(
+        state.elapsed_ms() - IDLE_RETRIM_INTERVAL.as_millis() as u64,
+        Ordering::Release,
+    );
+    assert!(state.maybe_trim_working_set_if_idle());
+    assert_eq!(state.next_idle_trim_delay(), None);
+    state.stop_all();
+}
+
+#[test]
+fn usn_delete_compaction_remaps_other_volume_for_queries_and_later_deletes() {
+    use nianova_platform::UsnVolumeEntry;
+
+    let state = Arc::new(IndexdState::new().unwrap());
+    let generation = state.rebuild_gen.load(Ordering::Acquire);
+    let mut indexes = Vec::new();
+    for (volume, count, name) in [(r"R:\", 1100, "first"), (r"S:\", 1, "second")] {
+        let dir = UsnVolumeEntry {
+            frn: 10,
+            parent_frn: 5,
+            name: "work".into(),
+            is_dir: true,
+            is_hidden: false,
+            is_system: false,
+        };
+        let mut entries = vec![dir.clone()];
+        entries.extend((0..count).map(|i| UsnVolumeEntry {
+            frn: 20 + i,
+            parent_frn: 10,
+            name: format!("{name}_{i:04}.txt"),
+            is_dir: false,
+            ..dir.clone()
+        }));
+        let roots = vec![PathBuf::from(volume).join("work")];
+        let mut store = state.usn_store.write();
+        let index = UsnVolumeIndex::from_snapshot(
+            UsnSnapshot::from_entries(
+                volume.into(),
+                UsnJournalCursor {
+                    journal_id: 1,
+                    next_usn: 9,
+                },
+                entries,
+            ),
+            &roots,
+            &state.exclusion.read().1,
+            &mut store,
+        );
+        state.store_usn_counts(store.file_count(), store.dir_count());
+        let index = Arc::new(Mutex::new(index));
+        state.usn_workers.lock().insert(
+            volume.into(),
+            UsnWorker {
+                usn_index: Arc::clone(&index),
+                ..dummy_usn_worker(Arc::new(UsnWakeEvent::new().unwrap()))
+            },
+        );
+        state
+            .volumes
+            .write()
+            .usn_volumes
+            .insert(volume.into(), roots);
+        indexes.push(index);
+    }
+    assert_eq!(state.status_snapshot().file_count, 1101);
+    assert!(state.usn_store.read().is_file_alive(1100));
+    let deletes = (20..1020)
+        .map(|frn| UsnRecordEvent::Delete { frn })
+        .collect::<Vec<_>>();
+    assert!(!state.apply_usn_batch(&indexes[0], &deletes, generation));
+    assert_eq!(state.status_snapshot().file_count, 101);
+    assert!(
+        !state.usn_store.read().is_file_alive(1100),
+        "expected compaction to move the second volume's file"
+    );
+    assert_eq!(
+        state
+            .execute_query("second_0000", FileCategory::All, 10, vec![])
+            .0
+            .len(),
+        1
+    );
+    assert!(!state.apply_usn_batch(
+        &indexes[1],
+        &[UsnRecordEvent::Delete { frn: 20 }],
+        generation
+    ));
+    assert_eq!(state.status_snapshot().file_count, 100);
+    assert!(
+        state
+            .execute_query("second_0000", FileCategory::All, 10, vec![])
+            .0
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .execute_query("first_1000", FileCategory::All, 10, vec![])
+            .0
+            .len(),
+        1
+    );
+    state.stop_all();
+}
+
+#[test]
 fn partial_frame_client_stalls_past_io_timeout_and_is_disconnected() {
     use std::io::Write;
 
@@ -1651,4 +1804,163 @@ fn partial_frame_client_stalls_past_io_timeout_and_is_disconnected() {
         request(&mut healthy, IndexRequest::GetStatus),
         IndexResponse::Status(_)
     ));
+}
+
+#[test]
+fn phase_c_describe_usn_unavailable_chinese_and_size_limit_compat() {
+    for (reason, expected) in [
+        (
+            UsnUnavailableReason::AccessDenied,
+            "权限不足：访问 NTFS 卷被拒绝（需管理员权限）",
+        ),
+        (
+            UsnUnavailableReason::NotNtfs,
+            "非 NTFS 文件系统，不支持 USN 日志",
+        ),
+        (
+            UsnUnavailableReason::JournalInactive,
+            "NTFS USN 日志未激活或已被重置",
+        ),
+        (
+            UsnUnavailableReason::JournalNotActive,
+            "NTFS 变更日志未启用且无法自动创建",
+        ),
+        (
+            UsnUnavailableReason::JournalEntryDeleted,
+            "NTFS USN 日志游标已过期或被环回覆盖",
+        ),
+        (
+            UsnUnavailableReason::JournalDeleting,
+            "NTFS USN 日志正在删除中，暂时不可用",
+        ),
+        (
+            UsnUnavailableReason::UnsupportedPlatform,
+            "当前平台不支持 NTFS USN 日志",
+        ),
+    ] {
+        assert_eq!(describe_usn_unavailable(&reason), expected);
+    }
+
+    // Backwards compatibility with existing callers passing raw "size limit" messages.
+    let size_msg = "USN journal size limit reached (size limit exceeded)";
+    assert_eq!(
+        describe_usn_unavailable(&UsnUnavailableReason::Io(size_msg.to_owned())),
+        size_msg,
+        "size limit messages must pass through verbatim"
+    );
+
+    let ntfs_msg = "NTFS USN custom device error";
+    assert_eq!(
+        describe_usn_unavailable(&UsnUnavailableReason::Io(ntfs_msg.to_owned())),
+        ntfs_msg
+    );
+    assert_eq!(
+        describe_usn_unavailable(&UsnUnavailableReason::Io("cancelled".into())),
+        "USN 枚举已取消"
+    );
+    assert_eq!(
+        describe_usn_unavailable(&UsnUnavailableReason::Io("disk glitch".into())),
+        "NTFS USN 读取失败（disk glitch）"
+    );
+}
+
+#[test]
+fn phase_c_usn_recoverability_predicate_and_attempt_counter_lifecycle() {
+    // The retry predicate used by the USN worker loop: only JournalEntryDeleted and
+    // JournalInactive enter the self-heal retry path; other errors fall back immediately.
+    let retryable = |r: &UsnUnavailableReason| {
+        r.is_journal_recoverable() || matches!(r, UsnUnavailableReason::JournalInactive)
+    };
+    assert!(retryable(&UsnUnavailableReason::JournalEntryDeleted));
+    assert!(retryable(&UsnUnavailableReason::JournalInactive));
+    for non_retry in [
+        UsnUnavailableReason::JournalNotActive,
+        UsnUnavailableReason::JournalDeleting,
+        UsnUnavailableReason::AccessDenied,
+        UsnUnavailableReason::NotNtfs,
+        UsnUnavailableReason::UnsupportedPlatform,
+        UsnUnavailableReason::Io("io error".into()),
+    ] {
+        assert!(
+            !retryable(&non_retry),
+            "{non_retry:?} must not self-heal retry"
+        );
+    }
+
+    // usn_recovery_attempts bookkeeping on IndexdState: initial state and
+    // cleanup on fallback transition (per-volume isolation).
+    let state = IndexdState::new().unwrap();
+    assert!(state.usn_recovery_attempts.lock().is_empty());
+
+    let vol_d = r"D:\";
+    let vol_e = r"E:\";
+    state
+        .usn_recovery_attempts
+        .lock()
+        .insert(vol_d.to_owned(), 3u8);
+    state
+        .usn_recovery_attempts
+        .lock()
+        .insert(vol_e.to_owned(), 2u8);
+    {
+        let mut layout = state.volumes.write();
+        layout
+            .usn_volumes
+            .insert(vol_d.to_owned(), vec![PathBuf::from(r"D:\Docs")]);
+        layout.statuses.push(VolumeBackendStatusDto::UsnMft {
+            volume: vol_d.to_owned(),
+        });
+    }
+
+    let reason = "USN 连续原地自愈失败已达 3 次".to_owned();
+    state.move_to_fallback(vol_d, &[PathBuf::from(r"D:\Docs")], reason.clone());
+
+    assert!(
+        !state.usn_recovery_attempts.lock().contains_key(vol_d),
+        "move_to_fallback clears recovery attempts for degraded volume"
+    );
+    assert_eq!(
+        state.usn_recovery_attempts.lock().get(vol_e).copied(),
+        Some(2),
+        "other volumes' recovery attempts are untouched"
+    );
+    assert!(!state.volumes.read().usn_volumes.contains_key(vol_d));
+    assert!(state.volumes.read().statuses.iter().any(|s| matches!(
+        s,
+        VolumeBackendStatusDto::DirFallback { volume, reason: r } if volume == vol_d && r == &reason
+    )));
+}
+
+#[test]
+fn phase_c_decide_usn_recovery_step_transitions() {
+    assert_eq!(
+        decide_usn_recovery_step(1),
+        UsnRecoveryStep::RetryInPlace {
+            attempt: 1,
+            backoff: Duration::from_millis(200),
+        }
+    );
+    assert_eq!(
+        decide_usn_recovery_step(2),
+        UsnRecoveryStep::RetryInPlace {
+            attempt: 2,
+            backoff: Duration::from_millis(500),
+        }
+    );
+    assert_eq!(
+        decide_usn_recovery_step(3),
+        UsnRecoveryStep::RetryInPlace {
+            attempt: 3,
+            backoff: Duration::from_millis(1000),
+        }
+    );
+    assert_eq!(
+        decide_usn_recovery_step(4),
+        UsnRecoveryStep::FallbackAfterExhaustedRetries
+    );
+    // Beyond 3 retries stays in fallback (never loops back into retry).
+    assert_eq!(
+        decide_usn_recovery_step(5),
+        UsnRecoveryStep::FallbackAfterExhaustedRetries
+    );
 }

@@ -215,7 +215,7 @@ impl FileNode {
 }
 
 #[inline]
-fn pack_flags_cat(flags: u8, category: FileCategory, alive: bool) -> u16 {
+pub(crate) fn pack_flags_cat(flags: u8, category: FileCategory, alive: bool) -> u16 {
     let mut f = flags & !FLAG_ALIVE;
     if alive {
         f |= FLAG_ALIVE;
@@ -581,6 +581,16 @@ impl IndexStore {
     /// Returns `true` when the `(parent, name)` `FileLookup` is allocated and maintained.
     pub fn has_file_lookup(&self) -> bool {
         self.lookup.is_some()
+    }
+
+    /// Releases the `(parent, name)` `FileLookup` hash chains to reclaim idle heap memory.
+    ///
+    /// Lookups fall back to linear scans over matching parent/name predicates until a
+    /// future rebuild allocates the lookup again (`maintain_file_lookup` stays unchanged).
+    pub fn drop_file_lookup(&mut self) {
+        if self.lookup.take().is_some() {
+            self.bump_revision();
+        }
     }
 
     /// Globally unique identity of this store instance (monotonic, never reused).
@@ -2555,24 +2565,38 @@ impl IndexStore {
         }
     }
 
-    /// Reuse a matching tombstone when a USN volume is replayed. A new file
-    /// slot per rebuild would cause unbounded growth in the shared arena.
-    /// Returns `None` in O(1) on compact stores without `FileLookup`.
+    /// Reuse a matching tombstone when a USN volume is replayed or after `drop_file_lookup`.
+    /// A new file slot per rebuild would cause unbounded growth in the shared arena.
+    /// Returns `None` in O(1) on USN compact stores (`maintain_file_lookup == false`);
+    /// when `FileLookup` was released by `drop_file_lookup`, falls back to a linear scan.
     pub(crate) fn revive_file_index(
         &mut self,
         parent: u32,
         name: &str,
         is_dir: bool,
     ) -> Option<usize> {
-        let lookup = self.lookup.as_ref()?;
-        let index = lookup.candidates(parent, name).find(|&idx| {
-            let Some(node) = self.files.get(idx) else {
-                return false;
-            };
-            node.parent == parent
-                && node.is_dir() == is_dir
-                && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
-        })?;
+        let index = if let Some(lookup) = self.lookup.as_ref() {
+            lookup.candidates(parent, name).find(|&idx| {
+                let Some(node) = self.files.get(idx) else {
+                    return false;
+                };
+                node.parent == parent
+                    && node.is_dir() == is_dir
+                    && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+            })
+        } else if self.maintain_file_lookup {
+            self.files
+                .iter()
+                .enumerate()
+                .find(|(_, node)| {
+                    node.parent == parent
+                        && node.is_dir() == is_dir
+                        && names_equal(slice_str(&self.pool, node.name_off, node.name_len), name)
+                })
+                .map(|(i, _)| i)
+        } else {
+            return None;
+        }?;
         let old = self.files[index];
         if self.pool_str(old.name_off, old.name_len) != name {
             let (name_off, name_len) = self.intern_file_name_span(parent, name, is_dir);
@@ -2717,7 +2741,7 @@ pub(crate) fn is_cjk_char(c: char) -> bool {
     )
 }
 
-fn build_flags(name: &str, is_hidden: bool, is_system: bool, is_dir: bool) -> u8 {
+pub(crate) fn build_flags(name: &str, is_hidden: bool, is_system: bool, is_dir: bool) -> u8 {
     let mut flags = 0u8;
     if has_cjk(name) {
         flags |= FLAG_HAS_CJK;
@@ -2781,7 +2805,7 @@ fn dir_name_eq(a: &str, b: &str) -> bool {
     a.replace('\\', "/").to_lowercase() == b.replace('\\', "/").to_lowercase()
 }
 
-fn write_normalized_key_into(raw: &str, out: &mut String) {
+pub(crate) fn write_normalized_key_into(raw: &str, out: &mut String) {
     out.clear();
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2902,7 +2926,7 @@ fn join_into(out: &mut String, dir_path: &str, name: &str) {
     append_segment(out, name);
 }
 
-fn append_segment(out: &mut String, seg: &str) {
+pub(crate) fn append_segment(out: &mut String, seg: &str) {
     if !out.ends_with('/') && !out.ends_with('\\') {
         out.push(MAIN_SEPARATOR);
     }

@@ -1,6 +1,7 @@
 //! Standalone 6-tab settings window coexisting with the search window.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
@@ -13,15 +14,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use nianova_core::{
-    DEFAULT_FONT_SIZE, DEFAULT_SEARCH_AUTO_CLEAR_SECS, DEFAULT_UI_SCALE_PERCENT, MAX_FONT_SIZE,
-    MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE, MIN_UI_SCALE_PERCENT, ThemeId,
+    DEFAULT_FONT_SIZE, DEFAULT_SEARCH_AUTO_CLEAR_SECS, DEFAULT_UI_SCALE_PERCENT, IndexScopePreset,
+    MAX_FONT_SIZE, MAX_SEARCH_AUTO_CLEAR_SECS, MAX_UI_SCALE_PERCENT, MIN_FONT_SIZE,
+    MIN_UI_SCALE_PERCENT, ThemeId,
 };
 use nianova_ext_sdk::ContextMenuPolicy;
 use nianova_index::{
     ExclusionConfig, ExclusionRule, ExclusionRuleKind, IndexMode, VolumeBackendStatusDto,
     preset_rule_packs,
 };
-use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _};
+use nianova_platform::{PhysRect, PlatformWindow, PlatformWindowShim as _, VolumeDescriptor};
 
 use crate::assets::{
     claim_image, image_source_from_png_bytes, nianova_icon_source, nianova_mascot_source,
@@ -37,7 +39,8 @@ use crate::format::{
     truncate_middle_path,
 };
 use crate::runtime::{
-    HOTKEY_OCCUPIED_STATUS_MSG, SettingsTab, UiController, load_exclusion_config,
+    HOTKEY_OCCUPIED_STATUS_MSG, SettingsTab, UiController, VolumeOverviewSnapshot,
+    load_exclusion_config, resolve_search_scope_for_mode,
 };
 use crate::settings_features::FeatureSubPage;
 
@@ -111,6 +114,15 @@ pub(crate) fn parse_auto_clear_secs(raw: &str) -> std::result::Result<u32, &'sta
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct VolumeSnapshotInputs {
+    service_connected: bool,
+    statuses: Vec<VolumeBackendStatusDto>,
+    observed_volumes: Vec<VolumeDescriptor>,
+    file_roots: Vec<PathBuf>,
+    max_file_size_set: bool,
+}
+
 /// Standard desktop settings window with 6 navigation sections.
 pub struct SettingsView {
     pub(crate) controller: UiController,
@@ -132,6 +144,9 @@ pub struct SettingsView {
     new_rule_kind: ExclusionRuleKind,
     new_rule_input: Entity<InputState>,
     max_size_mb_input: Entity<InputState>,
+    volume_overview: Option<VolumeOverviewSnapshot>,
+    volume_overview_gen: u64,
+    volume_snapshot_inputs: Option<VolumeSnapshotInputs>,
     next_rule_seq: u64,
     // Shared inline hotkey capture state
     pub(crate) capturing_hotkey_id: Option<String>,
@@ -289,7 +304,7 @@ impl SettingsView {
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             controller,
             active_tab: initial_tab,
             active_feature_page: None,
@@ -307,6 +322,9 @@ impl SettingsView {
             new_rule_kind: ExclusionRuleKind::GlobPattern,
             new_rule_input,
             max_size_mb_input,
+            volume_overview: None,
+            volume_overview_gen: 0,
+            volume_snapshot_inputs: None,
             next_rule_seq: 1,
             capturing_hotkey_id: None,
             show_update_notes: None,
@@ -314,7 +332,9 @@ impl SettingsView {
             page_anim_gen: 0,
             feedback_anim_gen: 0,
             _subscriptions: vec![font_sub, activation_sub],
-        }
+        };
+        view.request_volume_snapshot(cx, true);
+        view
     }
 
     pub(crate) fn begin_hotkey_capture(
@@ -458,11 +478,17 @@ impl SettingsView {
         self.active_plugin_id = None;
         self.feedback = None;
         self.cancel_hotkey_capture(cx);
+        if tab == SettingsTab::Indexing {
+            self.request_volume_snapshot(cx, true);
+        }
         cx.notify();
     }
 
     /// Triggers a repaint so live index statistics update immediately.
     pub fn refresh_index_status(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab == SettingsTab::Indexing {
+            self.request_volume_snapshot(cx, false);
+        }
         cx.notify();
     }
 
@@ -637,6 +663,278 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn request_volume_snapshot(&mut self, cx: &mut Context<Self>, force: bool) {
+        let services = self.controller.services();
+        let service_connected = services.index_engine.is_service_connected();
+        let inputs = {
+            let settings = services.settings.read();
+            VolumeSnapshotInputs {
+                service_connected,
+                statuses: services.index_engine.volume_statuses(),
+                observed_volumes: services.index_engine.observed_volumes(),
+                file_roots: resolve_search_scope_for_mode(
+                    &settings,
+                    &services.search_locations,
+                    service_connected,
+                )
+                .file_roots,
+                max_file_size_set: settings.max_file_size_bytes.is_some(),
+            }
+        };
+        if !force && self.volume_snapshot_inputs.as_ref() == Some(&inputs) {
+            return;
+        }
+        self.volume_snapshot_inputs = Some(inputs);
+        self.volume_overview_gen = self.volume_overview_gen.wrapping_add(1);
+        let probe_gen = self.volume_overview_gen;
+        let rx = self.controller.volume_descriptors_snapshot(cx);
+        cx.spawn(async move |weak, cx| {
+            let snapshot = rx.recv().await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.volume_overview_gen == probe_gen {
+                    match snapshot {
+                        Ok(snapshot) => this.volume_overview = Some(snapshot),
+                        Err(_) => this.volume_snapshot_inputs = None,
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_index_scope_preset(&mut self, preset: IndexScopePreset, cx: &mut Context<Self>) {
+        if self
+            .controller
+            .services()
+            .settings
+            .read()
+            .index_scope_preset
+            == preset
+        {
+            return;
+        }
+        match self.controller.set_index_scope_preset(preset, cx) {
+            Ok(reply) => {
+                self.set_feedback("正在切换索引范围…", false);
+                cx.spawn(async move |weak, cx| {
+                    let Ok(result) = reply.recv().await else {
+                        return;
+                    };
+                    let _ = weak.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                this.draft_roots = this
+                                    .controller
+                                    .services()
+                                    .settings
+                                    .read()
+                                    .index_roots
+                                    .clone();
+                                this.set_feedback("索引范围已更新", false);
+                                this.request_volume_snapshot(cx, true);
+                            }
+                            Err(err) => {
+                                this.set_feedback(format!("切换索引范围失败：{err}"), true);
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => self.set_feedback(err.to_string(), true),
+        }
+        cx.notify();
+    }
+
+    fn render_scope_preset_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let accent = theme.primary;
+        let current = self
+            .controller
+            .services()
+            .settings
+            .read()
+            .index_scope_preset;
+
+        let options = [
+            (
+                IndexScopePreset::SmartAllLocal,
+                "智能全盘（推荐）",
+                "服务在线时覆盖本地 NTFS 固定盘（USN 秒级索引）；离线时回退到用户目录与非系统数据盘，避免扫描 C:\\Windows。使用只读 mmap 低内存映射，空闲时自动释放。",
+            ),
+            (
+                IndexScopePreset::UserOnly,
+                "仅用户常用目录",
+                "仅索引桌面、文档、下载、图片、视频、音乐等用户常用目录，并合并下方手动添加的目录。",
+            ),
+            (
+                IndexScopePreset::CustomOnly,
+                "仅手动指定目录",
+                "严格按下方「索引根目录」列表索引（为空则不自动索引目录），适合精确控制索引范围。",
+            ),
+        ];
+
+        let mut card = surface_card(cx)
+            .id("indexing-scope-preset-card")
+            .child(section_header("默认索引范围", cx))
+            .child(
+                Label::new("选择默认索引覆盖策略；下方「索引根目录」中的手动目录会在「智能全盘」和「仅用户常用目录」模式下叠加生效。")
+                    .id("index-scope-card-desc")
+                    .text_xs()
+                    .text_color(muted),
+            );
+
+        for (idx, (preset, title, desc)) in options.into_iter().enumerate() {
+            let selected = current == preset;
+            card = card.child(
+                div()
+                    .id(("index-scope-option", idx))
+                    .cursor_pointer()
+                    .p_3()
+                    .rounded(px(12.0))
+                    .bg(if selected { accent.opacity(0.08) } else { bg })
+                    .border_1()
+                    .border_color(if selected { accent } else { border })
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_index_scope_preset(preset, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Label::new(title)
+                                    .id(("index-scope-title", idx))
+                                    .text_sm()
+                                    .text_color(fg),
+                            )
+                            .when(selected, |el| el.child(status_badge("当前范围", cx)))
+                            .when(!selected, |el| el.child(chip("点击启用", false, cx))),
+                    )
+                    .child(
+                        Label::new(desc)
+                            .id(("index-scope-desc", idx))
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn render_local_volumes_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let border = theme.border;
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+
+        let mut card = surface_card(cx).id("indexing-local-volumes-card").child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(section_header("本地磁盘状态", cx))
+                .when_some(self.volume_overview.as_ref(), |el, overview| {
+                    el.child(if overview.service_connected {
+                        status_badge("索引服务已连接", cx)
+                    } else {
+                        chip("本地目录回退模式", false, cx)
+                    })
+                }),
+        );
+
+        match self.volume_overview.as_ref() {
+            None => {
+                card = card.child(
+                    Label::new("正在读取本地磁盘信息…")
+                        .id("local-volumes-loading")
+                        .text_xs()
+                        .text_color(muted),
+                );
+            }
+            Some(overview) => {
+                let rows = local_volume_rows(overview);
+                if rows.is_empty() {
+                    card = card.child(empty_state(
+                        "未发现本地固定磁盘",
+                        "请确认固定磁盘已连接并分配盘符",
+                    ));
+                } else {
+                    card = card.child(div().flex().flex_col().gap_2().children(
+                        rows.into_iter().enumerate().map(|(idx, row)| {
+                            div()
+                                .id(("local-vol-row", idx))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(12.0))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Label::new(row.drive_root_label)
+                                                .id(("local-vol-root", idx))
+                                                .text_sm()
+                                                .text_color(fg),
+                                        )
+                                        .child(
+                                            Label::new(row.fs_label)
+                                                .id(("local-vol-fs", idx))
+                                                .text_xs()
+                                                .text_color(muted),
+                                        )
+                                        .child(chip(row.medium_label, false, cx))
+                                        .child(if row.status_active {
+                                            status_badge(row.status_label, cx)
+                                        } else {
+                                            chip(row.status_label, false, cx)
+                                        }),
+                                )
+                                .when_some(row.reason, |el, reason| {
+                                    el.child(
+                                        Label::new(reason)
+                                            .id(("local-vol-reason", idx))
+                                            .text_xs()
+                                            .text_color(muted),
+                                    )
+                                })
+                                .when(row.hdd_hint, |el| {
+                                    el.child(
+                                        Label::new("已启用单线程防卡顿扫描")
+                                            .id(("local-vol-hdd-hint", idx))
+                                            .text_xs()
+                                            .text_color(muted),
+                                    )
+                                })
+                        }),
+                    ));
+                }
+            }
+        }
+        card.into_any_element()
+    }
+
     fn add_root(&mut self, path: String, cx: &mut Context<Self>) -> bool {
         let root = std::path::Path::new(&path);
         if !valid_local_root(root) {
@@ -739,6 +1037,161 @@ fn insert_root(roots: &mut Vec<String>, path: String) -> bool {
     roots.retain(|root| !key(root).starts_with(&new));
     roots.push(path);
     true
+}
+
+struct LocalVolumeRowData {
+    drive_root_label: String,
+    fs_label: String,
+    medium_label: &'static str,
+    status_label: &'static str,
+    status_active: bool,
+    reason: Option<String>,
+    hdd_hint: bool,
+}
+
+fn is_cjk(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+fn path_drive_key(raw: &str) -> Option<String> {
+    let stripped = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        Some(format!("{letter}:"))
+    } else {
+        None
+    }
+}
+
+/// Returns the drive-letter root (`X:\`) for a volume's mount points, if present.
+fn volume_drive_root(vol: &nianova_platform::VolumeDescriptor) -> Option<PathBuf> {
+    for mount in &vol.mount_paths {
+        let raw = mount.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if let Some(key) = path_drive_key(stripped) {
+            let rest = stripped[2..].replace('/', "\\");
+            if rest.is_empty() || rest == "\\" {
+                return Some(PathBuf::from(format!("{key}\\")));
+            }
+        }
+    }
+    None
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    s.trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Whether a scope root covers the drive or lies inside the drive.
+fn scope_overlaps_drive(scope_root: &Path, drive_root: &Path) -> bool {
+    let r = normalized_path_key(scope_root);
+    let d = normalized_path_key(drive_root);
+    if r.is_empty() || d.is_empty() {
+        return false;
+    }
+    d == r || d.starts_with(&format!("{r}/")) || r.starts_with(&format!("{d}/"))
+}
+
+fn dir_fallback_reason_zh(reason: &str) -> String {
+    if let Some(open) = reason.rfind('(') {
+        let tail = reason[open + 1..].trim_end_matches(')').trim();
+        if !tail.is_empty() && tail.chars().any(is_cjk) {
+            return tail.to_owned();
+        }
+    }
+    if reason.chars().any(is_cjk) {
+        return reason.to_owned();
+    }
+    match reason.trim() {
+        "unsupported volume" => "卷文件系统不支持 USN 日志".to_owned(),
+        other if other.is_empty() => "已降级为目录扫描模式".to_owned(),
+        other => format!("USN 不可用（{other}）"),
+    }
+}
+
+fn local_volume_rows(overview: &VolumeOverviewSnapshot) -> Vec<LocalVolumeRowData> {
+    let mut vols: Vec<(String, PathBuf, &nianova_platform::VolumeDescriptor)> = overview
+        .volumes
+        .iter()
+        .filter(|v| !v.is_removable)
+        .filter_map(|v| {
+            let root = volume_drive_root(v)?;
+            let key = path_drive_key(&root.to_string_lossy())?;
+            Some((key, root, v))
+        })
+        .collect();
+    vols.sort_by(|a, b| a.0.cmp(&b.0));
+    vols.dedup_by(|a, b| a.0 == b.0);
+
+    vols.into_iter()
+        .map(|(key, drive_root, vol)| {
+            let medium_label = match vol.incurs_seek_penalty {
+                Some(false) => "SSD",
+                Some(true) => "机械硬盘 HDD",
+                None => "本地磁盘",
+            };
+            let is_hdd = vol.incurs_seek_penalty == Some(true);
+            let service_status = overview.statuses.iter().find(|status| {
+                let raw = match status {
+                    VolumeBackendStatusDto::UsnMft { volume }
+                    | VolumeBackendStatusDto::DirFallback { volume, .. } => volume.as_str(),
+                };
+                path_drive_key(raw).as_deref() == Some(key.as_str())
+            });
+
+            let (status_label, status_active, reason, hdd_hint) = match service_status {
+                Some(VolumeBackendStatusDto::UsnMft { .. }) => {
+                    ("NTFS USN 实时索引", true, None, false)
+                }
+                Some(VolumeBackendStatusDto::DirFallback { reason, .. }) => {
+                    let reason_text = dir_fallback_reason_zh(reason);
+                    ("目录监听", false, Some(reason_text), is_hdd)
+                }
+                None => {
+                    let in_scope = overview
+                        .file_roots
+                        .iter()
+                        .any(|root| scope_overlaps_drive(root, &drive_root));
+                    if !in_scope {
+                        (
+                            "未纳入范围",
+                            false,
+                            Some("当前索引范围未包含此磁盘".to_owned()),
+                            false,
+                        )
+                    } else {
+                        let reason = if !overview.service_connected {
+                            "索引服务未连接，使用本地目录监听与 mmap 回退".to_owned()
+                        } else if overview.max_file_size_set {
+                            "已设置文件大小上限，目录扫描以读取完整文件元数据".to_owned()
+                        } else if !vol.supports_usn || !vol.fs_name.eq_ignore_ascii_case("NTFS") {
+                            "非 NTFS 或文件系统不支持 USN 日志".to_owned()
+                        } else {
+                            "索引服务正在初始化该卷，暂用目录监听".to_owned()
+                        };
+                        ("目录监听", false, Some(reason), is_hdd)
+                    }
+                }
+            };
+
+            LocalVolumeRowData {
+                drive_root_label: drive_root.to_string_lossy().into_owned(),
+                fs_label: if vol.fs_name.trim().is_empty() {
+                    "未知文件系统".to_owned()
+                } else {
+                    vol.fs_name.clone()
+                },
+                medium_label,
+                status_label,
+                status_active,
+                reason,
+                hdd_hint,
+            }
+        })
+        .collect()
 }
 
 impl Render for SettingsView {
@@ -1726,6 +2179,8 @@ impl SettingsView {
                         )
                     }),
             )
+            .child(self.render_scope_preset_card(cx))
+            .child(self.render_local_volumes_card(cx))
             // Index roots card
             .child(
                 surface_card(cx)
@@ -1918,18 +2373,41 @@ impl SettingsView {
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Label::new("大小上限 (MB)")
-                                            .id("excl-maxsize-label")
-                                            .text_xs()
-                                            .text_color(muted),
-                                    )
+                                    .flex_col()
+                                    .gap_1()
                                     .child(
                                         div()
-                                            .w(px(120.0))
-                                            .child(Input::new(&self.max_size_mb_input)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Label::new("大小上限 (MB)")
+                                                    .id("excl-maxsize-label")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(120.0))
+                                                    .child(Input::new(&self.max_size_mb_input)),
+                                            ),
+                                    )
+                                    .when(
+                                        self.draft_exclusions.max_file_size_bytes.is_some()
+                                            || !self
+                                                .max_size_mb_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .is_empty(),
+                                        |el| {
+                                            el.child(
+                                                Label::new("开启文件大小上限会使 NTFS 卷改用目录扫描模式（无法使用秒级 USN 日志）")
+                                                    .id("excl-maxsize-usn-hint")
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                        },
                                     ),
                             ),
                     )

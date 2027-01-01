@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::capture::{HostFileExporter, HostScreenCapture};
 use crate::contributions::{
     ClipboardSubscription, CommandContribution, ContextActionContribution, HostCapability,
-    HostClipboard, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
-    PreviewProvider, SearchProvider, SettingField, TrayEntryContribution,
+    HostClipboard, HostFileReader, HostNotifier, HostShellLauncher, HostThumbnailProvider,
+    HotkeyContribution, PreviewProvider, SearchProvider, SettingField, TrayEntryContribution,
 };
 use crate::error::{NianovaError, Result};
 use crate::manifest::ExtensionManifest;
@@ -71,6 +71,12 @@ pub trait ExtensionHost {
     fn ocr(&self) -> Result<Arc<dyn HostOcr>> {
         Err(NianovaError::PermissionDenied(
             "ocr service unavailable".into(),
+        ))
+    }
+    /// Returns a generation-scoped shell launcher when `Permission::FileOps` is granted.
+    fn shell_launcher(&self) -> Result<Arc<dyn HostShellLauncher>> {
+        Err(NianovaError::PermissionDenied(
+            "shell launcher service unavailable".into(),
         ))
     }
     /// Returns a feedback handle scoped to this extension's active generation.

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::search_session::{
-    FullSearchSession, SearchRow, indexed_rows, provider_row, resolve_selected_row_index,
-    result_key, should_animate_results_transition, source_changed,
+    FullSearchSession, SearchRow, assemble_quick_results, collect_provider_groups, indexed_rows,
+    merge_ranked_by_score, resolve_selected_row_index, result_key,
+    should_animate_results_transition, source_changed, strip_trailing_bottom_rows,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
@@ -47,7 +48,9 @@ use crate::design::{
 };
 use crate::format::{format_bytes, format_timestamp, truncate_middle_path};
 use crate::runtime::{
-    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, MruUsageCache, SearchMode, UiController,
+    AppServices, HOTKEY_OCCUPIED_STATUS_MSG, MruUsageCache, SHELL_APP_ACTION_COPY_AUMID,
+    SHELL_APP_ACTION_COPY_PATH, SHELL_APP_ACTION_OPEN, SHELL_APP_ACTION_REVEAL,
+    SHELL_APP_ACTION_RUN_AS_ADMIN, SearchMode, UiController,
 };
 
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
@@ -344,6 +347,20 @@ struct ActiveContextMenu {
     position: Point<Pixels>,
     menu: Entity<PopupMenu>,
     _dismiss_sub: Subscription,
+}
+
+#[derive(Clone)]
+enum ResultContextMenuTarget {
+    File(FileEntry),
+    Shell {
+        key: String,
+    },
+    Command {
+        secondary_actions: Vec<nianova_ext_sdk::SearchResultAction>,
+        command_id: Option<String>,
+        payload: Option<String>,
+    },
+    None,
 }
 
 /// Dual-mode search view sharing one `Entity<SearchView>` across Quick and Full modes.
@@ -1106,8 +1123,10 @@ impl SearchView {
                 }
                 let context =
                     Arc::new(ranking_context(storage.as_ref(), &index_engine, &mru_cache));
-                let (index_items, counts) = if query.trim().is_empty() {
-                    let page = index_engine
+                let trimmed = query.trim();
+                let query_providers = !trimmed.is_empty() && !providers.is_empty();
+                let index_result = if trimmed.is_empty() {
+                    index_engine
                         .search_ranked_page(
                             &RankedPageRequest {
                                 category,
@@ -1119,8 +1138,8 @@ impl SearchView {
                             },
                             my_gen,
                         )
-                        .ok()?;
-                    (page.items, page.counts)
+                        .ok()
+                        .map(|page| (page.items, page.counts))
                 } else {
                     index_engine.search_ranked(
                         &RankedQuery {
@@ -1130,19 +1149,26 @@ impl SearchView {
                             context,
                         },
                         my_gen,
-                    )?
+                    )
+                };
+                let (index_items, counts) = match index_result {
+                    Some(result) => result,
+                    None => {
+                        if latest_query_gen.load(Ordering::Relaxed) != my_gen || !query_providers {
+                            return None;
+                        }
+                        (Vec::new(), CategoryCounts::default())
+                    }
                 };
 
-                let trimmed = query.trim();
-                let mut merged = Vec::new();
-                if !trimmed.is_empty() && !providers.is_empty() {
+                let index_rows = indexed_rows(trimmed, index_items);
+                let merged = if query_providers {
                     let sq = SearchQuery {
                         text: trimmed.to_owned(),
                         category,
                         limit: 10,
                     };
-                    let mut top_rows = Vec::new();
-                    let mut other_provider_rows = Vec::new();
+                    let mut provider_items = Vec::new();
                     for provider in providers {
                         if latest_query_gen.load(Ordering::Relaxed) != my_gen {
                             return None;
@@ -1151,18 +1177,17 @@ impl SearchView {
                             if item.id.starts_with("shell-app:") {
                                 item.id = format!("provider:{}:{}", provider.id(), item.id);
                             }
-                            if item.is_top_row {
-                                top_rows.push(provider_row(trimmed, item));
-                            } else {
-                                other_provider_rows.push(provider_row(trimmed, item));
-                            }
+                            provider_items.push(item);
                         }
                     }
-                    merged.extend(top_rows);
-                    merged.extend(other_provider_rows);
-                }
-                merged.extend(indexed_rows(trimmed, index_items));
-                merged.truncate(limit);
+                    let groups = collect_provider_groups(trimmed, provider_items);
+                    let ranked = merge_ranked_by_score(groups.ranked, index_rows);
+                    assemble_quick_results(groups.top, ranked, groups.bottom, limit)
+                } else {
+                    let mut rows = index_rows;
+                    rows.truncate(limit);
+                    rows
+                };
                 let stats = index_engine.stats();
                 Some((merged, counts, stats))
             });
@@ -1262,7 +1287,7 @@ impl SearchView {
         let storage = services.storage.clone();
         let mru_cache = services.mru_cache.clone();
         let latest = self.latest_query_gen.clone();
-        let providers = if reset && !query.is_empty() {
+        let providers = if !query.is_empty() {
             services.ext_manager.read().search_providers()
         } else {
             Vec::new()
@@ -1293,33 +1318,44 @@ impl SearchView {
                             generation,
                         )
                         .map(|page| (page.items, page.counts, page.next_cursor));
-                    let result = result.map(|(items, counts, cursor)| {
-                        let items = indexed_rows(&query, items);
-                        if providers.is_empty() {
-                            return (items, counts, cursor);
+                    let result = match result {
+                        Err(BrowseError::Unavailable(_))
+                            if reset
+                                && latest.load(Ordering::Relaxed) == session_id
+                                && !query.is_empty()
+                                && !providers.is_empty() =>
+                        {
+                            Ok((Vec::new(), CategoryCounts::default(), None))
                         }
-                        let args = SearchQuery {
-                            text: query,
-                            category,
-                            limit: 10,
-                        };
-                        let mut top = Vec::new();
-                        let mut regular = Vec::new();
-                        for provider in providers {
-                            for mut item in provider.query(&args) {
-                                if item.id.starts_with("shell-app:") {
-                                    item.id = format!("provider:{}:{}", provider.id(), item.id);
-                                }
-                                if item.is_top_row {
-                                    top.push(provider_row(&args.text, item));
-                                } else {
-                                    regular.push(provider_row(&args.text, item));
+                        result => result,
+                    };
+                    let result = result.map(|(items, counts, cursor)| {
+                        let index_rows = indexed_rows(&query, items);
+                        let mut provider_items = Vec::new();
+                        if !providers.is_empty() {
+                            let args = SearchQuery {
+                                text: query.clone(),
+                                category,
+                                limit: 10,
+                            };
+                            for provider in providers {
+                                for mut item in provider.query(&args) {
+                                    if item.id.starts_with("shell-app:") {
+                                        item.id = format!("provider:{}:{}", provider.id(), item.id);
+                                    }
+                                    provider_items.push(item);
                                 }
                             }
                         }
-                        top.extend(regular);
-                        top.extend(items);
-                        (top, counts, cursor)
+                        let groups = collect_provider_groups(&query, provider_items);
+                        let body = if reset {
+                            let mut body = groups.top;
+                            body.extend(merge_ranked_by_score(groups.ranked, index_rows));
+                            body
+                        } else {
+                            index_rows
+                        };
+                        (body, groups.bottom, counts, cursor)
                     });
                     (result, engine.stats(), context)
                 })
@@ -1338,7 +1374,7 @@ impl SearchView {
                     return;
                 }
                 match result {
-                    Ok((items, counts, cursor)) => {
+                    Ok((body_items, bottom_items, counts, cursor)) => {
                         if !this.browse.accept(generation, cursor) {
                             return;
                         }
@@ -1348,6 +1384,8 @@ impl SearchView {
                         }
                         this.browse.context = Some(context);
                         if reset {
+                            let mut items = body_items;
+                            items.extend(bottom_items);
                             let published_context = (!this.results.is_empty())
                                 .then_some((this.results_query.as_str(), this.results_category));
                             let previous = this
@@ -1381,11 +1419,16 @@ impl SearchView {
                                 this.schedule_preview(false, cx);
                             }
                         } else {
-                            this.results.extend(items);
+                            strip_trailing_bottom_rows(&mut this.results);
+                            this.results.extend(body_items);
+                            this.results.extend(bottom_items);
                             Rc::make_mut(&mut this.result_item_sizes).resize(
                                 this.results.len(),
                                 size(px(0.), px(this.result_row_height)),
                             );
+                            if this.selected_idx >= this.results.len() {
+                                this.selected_idx = this.results.len().saturating_sub(1);
+                            }
                             if let Some(next) = this
                                 .browse
                                 .take_advance(this.selected_idx, this.results.len())
@@ -1712,14 +1755,9 @@ impl SearchView {
         if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
             return;
         }
-        // Drop any previous hosted menu (and its dismiss subscription) before building a new one.
-        self.active_context_menu = None;
-        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
-        let menu_gen = self.context_menu_gen;
-        let weak = cx.weak_entity();
         let services = self.controller.services().clone();
-
-        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+        let weak = cx.weak_entity();
+        self.present_context_menu(position, window, cx, move |menu, window, cx| {
             let (core_actions, pinned_actions, plugin_actions) = services
                 .ext_manager
                 .read()
@@ -1800,6 +1838,20 @@ impl SearchView {
             }
             menu
         });
+    }
+
+    fn present_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu,
+    ) {
+        // Drop any previous hosted menu (and its dismiss subscription) before building a new one.
+        self.active_context_menu = None;
+        self.context_menu_gen = self.context_menu_gen.wrapping_add(1);
+        let menu_gen = self.context_menu_gen;
+        let menu = PopupMenu::build(window, cx, build);
         if menu.read(cx).is_empty() {
             return;
         }
@@ -1832,6 +1884,151 @@ impl SearchView {
             _dismiss_sub: dismiss_sub,
         });
         menu_focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn open_shell_app_context_menu(
+        &mut self,
+        key: String,
+        generation: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
+            return;
+        }
+        let info = self.controller.shell_app_menu_info(&key);
+        let can_run_admin = info
+            .as_ref()
+            .and_then(|i| i.target_path.as_deref())
+            .is_some_and(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            });
+        let can_reveal = info.as_ref().is_some_and(|i| {
+            i.target_path.is_some() || i.install_dir.as_ref().is_some_and(|dir| dir.is_dir())
+        });
+        let can_copy_path = info
+            .as_ref()
+            .and_then(|i| i.target_path.as_ref())
+            .is_some_and(|path| !path.as_os_str().is_empty());
+
+        let weak = cx.weak_entity();
+        self.present_context_menu(position, window, cx, move |menu, _, _| {
+            let mut menu = menu.min_w(px(220.0));
+            for (action, label, enabled) in [
+                (SHELL_APP_ACTION_OPEN, "打开", true),
+                (
+                    SHELL_APP_ACTION_RUN_AS_ADMIN,
+                    "以管理员身份运行",
+                    can_run_admin,
+                ),
+                (SHELL_APP_ACTION_REVEAL, "打开所在位置", can_reveal),
+                (SHELL_APP_ACTION_COPY_PATH, "复制路径", can_copy_path),
+                (SHELL_APP_ACTION_COPY_AUMID, "复制应用 ID", true),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let key_c = key.clone();
+                let weak_c = weak.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = weak_c.update(cx, |this, cx| {
+                        this.run_shell_context_action(action, &key_c, cx);
+                    });
+                }));
+            }
+            menu
+        });
+    }
+
+    fn run_shell_context_action(&mut self, action: &str, key: &str, cx: &mut Context<Self>) {
+        self.active_context_menu = None;
+        match self.controller.execute_shell_app_action(action, key, cx) {
+            Ok(()) => {
+                if action == SHELL_APP_ACTION_COPY_PATH {
+                    self.status_message = Some("路径已复制到剪贴板".to_owned());
+                } else if action == SHELL_APP_ACTION_COPY_AUMID {
+                    self.status_message = Some("应用 ID 已复制到剪贴板".to_owned());
+                }
+            }
+            Err(err) => {
+                self.status_message = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_command_context_menu(
+        &mut self,
+        secondary_actions: Vec<nianova_ext_sdk::SearchResultAction>,
+        command_id: Option<String>,
+        payload: Option<String>,
+        generation: u64,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
+            return;
+        }
+        let fallback = match &command_id {
+            Some(cmd) if secondary_actions.is_empty() => Some((cmd.clone(), payload.clone())),
+            _ => None,
+        };
+        let weak = cx.weak_entity();
+        self.present_context_menu(position, window, cx, move |menu, _, _| {
+            let mut menu = menu.min_w(px(200.0));
+            for action in secondary_actions {
+                let cmd = action.command_id;
+                let payload = action.payload;
+                let weak_c = weak.clone();
+                let mut item = PopupMenuItem::new(action.label).on_click(move |_, _, cx| {
+                    let _ = weak_c.update(cx, |this, cx| {
+                        this.run_secondary_command(generation, &cmd, payload.as_deref(), cx);
+                    });
+                });
+                if action.is_danger {
+                    item = item.danger();
+                }
+                menu = menu.item(item);
+            }
+            if let Some((cmd, payload)) = fallback {
+                menu = menu.item(PopupMenuItem::new("执行 / 打开").on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.run_secondary_command(generation, &cmd, payload.as_deref(), cx);
+                    });
+                }));
+            }
+            menu
+        });
+    }
+
+    fn run_secondary_command(
+        &mut self,
+        generation: u64,
+        command_id: &str,
+        payload: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
+            return;
+        }
+        self.active_context_menu = None;
+        let controller = self.controller.clone();
+        let command_id = command_id.to_owned();
+        let payload = payload.map(str::to_owned);
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            let current = weak.read_with(cx, |this, _| this.query_gen.accepts(generation));
+            if !matches!(current, Ok(true)) {
+                return;
+            }
+            if let Err(err) = controller.execute_command(&command_id, payload.as_deref(), cx) {
+                let _ = weak.update(cx, |this, cx| this.set_status_message(err.to_string(), cx));
+            }
+        });
         cx.notify();
     }
 
@@ -2652,7 +2849,21 @@ impl SearchView {
             .into_any_element()
         };
         let subtitle = truncate_middle_path(&item.subtitle, path_max_chars);
-        let entry_for_right_click = item.file_entry.clone();
+        let context_menu_target = if let Some(entry) = &item.file_entry {
+            ResultContextMenuTarget::File(entry.clone())
+        } else if shell_app_aumid_from_item(&item).is_some() {
+            ResultContextMenuTarget::Shell {
+                key: item.id.clone(),
+            }
+        } else if !item.secondary_actions.is_empty() || item.command_id.is_some() {
+            ResultContextMenuTarget::Command {
+                secondary_actions: item.secondary_actions.clone(),
+                command_id: item.command_id.clone(),
+                payload: item.payload.clone(),
+            }
+        } else {
+            ResultContextMenuTarget::None
+        };
 
         div()
             .w_full()
@@ -2695,10 +2906,47 @@ impl SearchView {
                             if !this.query_gen.accepts(generation) {
                                 return;
                             }
+                            let target = context_menu_target.clone();
+                            if matches!(target, ResultContextMenuTarget::None) {
+                                return;
+                            }
+                            cx.stop_propagation();
                             this.select_index(idx, cx);
-                            if let Some(entry) = entry_for_right_click.clone() {
-                                cx.stop_propagation();
-                                this.open_context_menu(entry, generation, ev.position, window, cx);
+                            match target {
+                                ResultContextMenuTarget::File(entry) => {
+                                    this.open_context_menu(
+                                        entry,
+                                        generation,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                ResultContextMenuTarget::Shell { key } => {
+                                    this.open_shell_app_context_menu(
+                                        key,
+                                        generation,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                ResultContextMenuTarget::Command {
+                                    secondary_actions,
+                                    command_id,
+                                    payload,
+                                } => {
+                                    this.open_command_context_menu(
+                                        secondary_actions,
+                                        command_id,
+                                        payload,
+                                        generation,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                ResultContextMenuTarget::None => {}
                             }
                         }),
                     )

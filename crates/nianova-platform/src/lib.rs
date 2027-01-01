@@ -32,8 +32,9 @@ pub use traits::{
     AppDirsBackend, AppDiscoveryBatch, AppDiscoveryOptions, AppDiscoveryPath, AppDiscoverySource,
     AppLaunchTarget, BuiltinAppScope, ClipboardBackend, ClipboardListenerGuard, ClipboardPayload,
     ClipboardReadOutcome, DefaultSearchLocations, DiscoveredApp, DiscoveredAppTarget,
-    FileOpsBackend, InstalledAppInfo, InstalledScope, PlatformWindowShim, SingleInstanceGuard,
-    ThumbnailProvider, WindowCornerStyle, merge_app_discovery,
+    FileOpsBackend, InstalledAppInfo, InstalledBrowser, InstalledScope, PlatformWindowShim,
+    ShellLaunchSpec, SingleInstanceGuard, ThumbnailProvider, WindowCornerStyle,
+    merge_app_discovery,
 };
 pub use tray::TrayBackend;
 pub use types::{
@@ -44,17 +45,20 @@ pub use usn::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
     USN_REASON_RENAME_NEW_NAME, UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnSnapshotRecord,
     UsnUnavailableReason, UsnVolumeEntry, UsnVolumeReader, UsnWaitOutcome, UsnWakeEvent,
-    parse_usn_record_v2_buffer, read_ntfs_usn_changes, snapshot_ntfs_volume, usn_record_to_event,
+    ensure_ntfs_usn_journal, parse_usn_record_v2_buffer, read_ntfs_usn_changes,
+    snapshot_ntfs_volume, usn_record_to_event,
 };
 pub use volumes::{PlatformVolumes, VolumeBackend, VolumeDescriptor, VolumeIdentity, bind_root};
 
 pub use windows::{
-    WinDirEntry, WindowsAppDirs as PlatformAppDirs, WindowsClipboard as PlatformClipboard,
-    WindowsFileOps as PlatformFileOps, WindowsThumbnailProvider as PlatformThumbnails,
-    WindowsWindowShim as PlatformWindow, current_pid, is_dir_writable, query_installed_app_info,
-    read_dir_entries, requires_elevation_for_dir, reset_working_set_trim_throttle, spawn_detached,
-    spawn_elevated_detached, trim_current_process_working_set,
-    trim_current_process_working_set_with_cooldown, try_acquire_single_instance, wait_for_pid_exit,
+    ReadOnlyFileMapping, WinDirEntry, WindowsAppDirs as PlatformAppDirs,
+    WindowsClipboard as PlatformClipboard, WindowsFileOps as PlatformFileOps,
+    WindowsThumbnailProvider as PlatformThumbnails, WindowsWindowShim as PlatformWindow,
+    current_pid, is_dir_writable, query_installed_app_info, read_dir_entries,
+    requires_elevation_for_dir, reset_working_set_trim_throttle,
+    set_current_thread_background_priority, spawn_detached, spawn_elevated_detached,
+    trim_current_process_working_set, trim_current_process_working_set_with_cooldown,
+    try_acquire_single_instance, wait_for_pid_exit,
 };
 
 #[cfg(test)]

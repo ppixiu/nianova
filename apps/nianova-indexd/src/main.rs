@@ -203,6 +203,8 @@ fn run() -> Result<()> {
     let config = IndexdConfig {
         pipe_name: cli.pipe_name.clone(),
         allowed_sid: cli.allowed_sid.clone(),
+        #[cfg(not(test))]
+        mmap_cache_dir: Some(paths.bucket_dir(StorageBucket::Cache).join("index-mmap")),
     };
 
     match cli.mode {

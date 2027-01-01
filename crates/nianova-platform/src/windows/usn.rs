@@ -12,7 +12,7 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_JOURNAL_DELETE_IN_PROGRESS,
     ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE, ERROR_OPERATION_ABORTED, GENERIC_READ,
-    GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GENERIC_WRITE, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -22,8 +22,9 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
 };
 use windows_sys::Win32::System::Ioctl::{
-    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+    CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0, READ_USN_JOURNAL_DATA_V0,
+    USN_JOURNAL_DATA_V0,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -36,6 +37,8 @@ use crate::usn::{
 use crate::windows::{OwnedHandle, to_wide_null};
 
 const USN_BUFFER_U64_LEN: usize = (64 * 1024) / size_of::<u64>();
+const USN_ENUM_BUFFER_U64_LEN: usize = (256 * 1024) / size_of::<u64>();
+const USN_ENUM_POLL_INTERVAL_MS: u32 = 50;
 
 /// Normalizes a volume root like `"D:\\"`, `"d:/"`, or `"d:"` to `("D:\\", r"\\.\D:")`.
 fn normalize_volume_root(volume_root: &str) -> Result<(String, String), UsnUnavailableReason> {
@@ -55,9 +58,9 @@ fn normalize_volume_root(volume_root: &str) -> Result<(String, String), UsnUnava
 fn map_win32_error(err: u32, context: &str) -> UsnUnavailableReason {
     match err {
         ERROR_ACCESS_DENIED => UsnUnavailableReason::AccessDenied,
-        ERROR_JOURNAL_NOT_ACTIVE
-        | ERROR_JOURNAL_DELETE_IN_PROGRESS
-        | ERROR_JOURNAL_ENTRY_DELETED => UsnUnavailableReason::JournalInactive,
+        ERROR_JOURNAL_NOT_ACTIVE => UsnUnavailableReason::JournalNotActive,
+        ERROR_JOURNAL_DELETE_IN_PROGRESS => UsnUnavailableReason::JournalDeleting,
+        ERROR_JOURNAL_ENTRY_DELETED => UsnUnavailableReason::JournalEntryDeleted,
         other => UsnUnavailableReason::Io(format!(
             "{context}: {}",
             io::Error::from_raw_os_error(other as i32)
@@ -99,12 +102,19 @@ fn ensure_ntfs_volume(root_path: &str) -> Result<(), UsnUnavailableReason> {
 }
 
 fn open_volume_device(device_path: &str) -> Result<OwnedHandle, UsnUnavailableReason> {
+    open_volume_device_with_access(device_path, GENERIC_READ)
+}
+
+fn open_volume_device_with_access(
+    device_path: &str,
+    desired_access: u32,
+) -> Result<OwnedHandle, UsnUnavailableReason> {
     let wide = to_wide_null(device_path).map_err(|e| UsnUnavailableReason::Io(e.to_string()))?;
     // SAFETY: `wide` is NUL-terminated UTF-16; shares read/write/delete for live volumes.
     let raw = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -116,6 +126,38 @@ fn open_volume_device(device_path: &str) -> Result<OwnedHandle, UsnUnavailableRe
         let err = unsafe { GetLastError() };
         map_win32_error(err, "CreateFileW")
     })
+}
+
+/// Ensures an NTFS USN journal exists on `volume_root`, creating it if missing.
+///
+/// Requires an elevated process with permission to open the volume for `GENERIC_WRITE`.
+pub fn ensure_ntfs_usn_journal(volume_root: &str) -> Result<(), UsnUnavailableReason> {
+    let (root_path, device_path) = normalize_volume_root(volume_root)?;
+    ensure_ntfs_volume(&root_path)?;
+    let volume = open_volume_device_with_access(&device_path, GENERIC_READ | GENERIC_WRITE)?;
+    let create_data = CREATE_USN_JOURNAL_DATA {
+        MaximumSize: 32 * 1024 * 1024,
+        AllocationDelta: 4 * 1024 * 1024,
+    };
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `volume` is a valid read/write volume handle and `create_data` is initialized.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.raw(),
+            FSCTL_CREATE_USN_JOURNAL,
+            (&create_data as *const CREATE_USN_JOURNAL_DATA).cast(),
+            size_of::<CREATE_USN_JOURNAL_DATA>() as u32,
+            ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(map_win32_error(err, "FSCTL_CREATE_USN_JOURNAL"));
+    }
+    Ok(())
 }
 
 fn open_volume_device_overlapped(device_path: &str) -> Result<OwnedHandle, UsnUnavailableReason> {
@@ -512,7 +554,8 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), UsnUnavailableReas
     Ok(())
 }
 
-/// Enumerates all non-reparse MFT entries on `volume_root` via `FSCTL_ENUM_USN_DATA`.
+/// Enumerates all non-reparse MFT entries on `volume_root` via `FSCTL_ENUM_USN_DATA`
+/// using overlapped I/O with 256 KiB batches and responsive cancellation.
 pub fn snapshot_ntfs_volume(
     volume_root: &str,
     cancel: Option<&AtomicBool>,
@@ -520,17 +563,18 @@ pub fn snapshot_ntfs_volume(
     check_cancelled(cancel)?;
     let (root_path, device_path) = normalize_volume_root(volume_root)?;
     ensure_ntfs_volume(&root_path)?;
-    let volume = open_volume_device(&device_path)?;
-    let journal = query_usn_journal(&volume)?;
+    let volume = open_volume_device_overlapped(&device_path)?;
+    let io_event = create_manual_reset_event()
+        .map_err(|e| UsnUnavailableReason::Io(format!("CreateEventW(io_event): {e}")))?;
+    let journal = query_usn_journal_overlapped(&volume, io_event.raw())?;
 
     let mut enum_data = MFT_ENUM_DATA_V0 {
         StartFileReferenceNumber: 0,
         LowUsn: 0,
         HighUsn: journal.NextUsn,
     };
-    // Back the 64 KiB output buffer with `u64` words so the leading USN/FRN cursor is 8-byte aligned.
-    let mut buf = vec![0u64; USN_BUFFER_U64_LEN];
-    let out_len = (buf.len() * size_of::<u64>()) as u32;
+    // Back the 256 KiB output buffer with `u64` words so the leading USN/FRN cursor is 8-byte aligned.
+    let mut buf = vec![0u64; USN_ENUM_BUFFER_U64_LEN];
     let cursor = UsnJournalCursor {
         journal_id: journal.UsnJournalID,
         next_usn: journal.NextUsn,
@@ -538,39 +582,10 @@ pub fn snapshot_ntfs_volume(
     let mut snapshot = UsnSnapshot::new(root_path, cursor);
     let mut utf16_buf: Vec<u16> = Vec::with_capacity(256);
 
-    loop {
-        check_cancelled(cancel)?;
-        let mut bytes_returned: u32 = 0;
-        // SAFETY: `volume` is valid, `enum_data` is repr(C) and initialized, and `buf` holds `out_len` bytes.
-        let ok = unsafe {
-            DeviceIoControl(
-                volume.raw(),
-                FSCTL_ENUM_USN_DATA,
-                (&enum_data as *const MFT_ENUM_DATA_V0).cast(),
-                size_of::<MFT_ENUM_DATA_V0>() as u32,
-                buf.as_mut_ptr().cast(),
-                out_len,
-                &mut bytes_returned,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_HANDLE_EOF {
-                break;
-            }
-            return Err(map_win32_error(err, "FSCTL_ENUM_USN_DATA"));
-        }
-        if bytes_returned > out_len {
-            return Err(UsnUnavailableReason::Io(format!(
-                "FSCTL_ENUM_USN_DATA returned {bytes_returned} bytes exceeding buffer {out_len}"
-            )));
-        }
-        if bytes_returned <= 8 {
-            break;
-        }
-
-        // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked above.
+    while let Some(bytes_returned) =
+        enum_usn_batch_overlapped(&volume, io_event.raw(), &enum_data, &mut buf, cancel)?
+    {
+        // SAFETY: `buf` is valid for `out_len` bytes and `bytes_returned <= out_len` was checked.
         let byte_slice =
             unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize) };
         let next_cursor = append_usn_buffer_to_snapshot(byte_slice, &mut snapshot, &mut utf16_buf);
@@ -588,6 +603,112 @@ pub fn snapshot_ntfs_volume(
 
     snapshot.shrink_to_fit();
     Ok(snapshot)
+}
+
+/// Runs one `FSCTL_ENUM_USN_DATA` batch on an overlapped handle, polling `io_event` in 50 ms
+/// intervals while I/O is pending so `cancel` aborts promptly even on sleeping HDDs.
+///
+/// Returns `Ok(None)` on end-of-journal, `Ok(Some(bytes))` for a non-empty batch, or `Err`.
+/// Every pending I/O is cancelled and drained via `GetOverlappedResult(..., TRUE)` before
+/// returning, so stack `OVERLAPPED` and `buf` are never referenced by the kernel on exit.
+fn enum_usn_batch_overlapped(
+    volume: &OwnedHandle,
+    io_event: HANDLE,
+    enum_data: &MFT_ENUM_DATA_V0,
+    buf: &mut [u64],
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<u32>, UsnUnavailableReason> {
+    check_cancelled(cancel)?;
+    // SAFETY: `io_event` is a valid manual-reset event handle owned by the caller.
+    unsafe {
+        ResetEvent(io_event);
+    }
+    let out_len = size_of_val(buf) as u32;
+    let mut bytes_returned: u32 = 0;
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+
+    // SAFETY: `volume` is an overlapped volume handle; `enum_data`, `overlapped`, and `buf` stay
+    // alive on the stack until the operation completes or is drained below.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.raw(),
+            FSCTL_ENUM_USN_DATA,
+            (enum_data as *const MFT_ENUM_DATA_V0).cast(),
+            size_of::<MFT_ENUM_DATA_V0>() as u32,
+            buf.as_mut_ptr().cast(),
+            out_len,
+            &mut bytes_returned,
+            &mut overlapped,
+        )
+    };
+
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_HANDLE_EOF {
+            return Ok(None);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(map_win32_error(err, "FSCTL_ENUM_USN_DATA"));
+        }
+
+        loop {
+            // SAFETY: `io_event` is valid and remains open in the caller's scope.
+            let wait_res = unsafe { WaitForSingleObject(io_event, USN_ENUM_POLL_INTERVAL_MS) };
+            if wait_res == WAIT_OBJECT_0 {
+                // SAFETY: `bWait = TRUE` waits for kernel completion so buffers can be read safely.
+                let got = unsafe {
+                    GetOverlappedResult(volume.raw(), &overlapped, &mut bytes_returned, 1)
+                };
+                if got == 0 {
+                    let gerr = unsafe { GetLastError() };
+                    if gerr == ERROR_HANDLE_EOF {
+                        return Ok(None);
+                    }
+                    return Err(map_win32_error(gerr, "FSCTL_ENUM_USN_DATA overlapped"));
+                }
+                break;
+            }
+
+            let cancelled = cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if cancelled || wait_res != WAIT_TIMEOUT {
+                // Mandatory cancellation handshake: wait until the kernel releases
+                // `overlapped` and `buf` before returning from this stack frame.
+                unsafe {
+                    CancelIoEx(volume.raw(), &overlapped);
+                }
+                let mut drained_bytes: u32 = 0;
+                // SAFETY: `overlapped` belongs to the pending enumeration above.
+                unsafe {
+                    GetOverlappedResult(volume.raw(), &overlapped, &mut drained_bytes, 1);
+                }
+                if cancelled {
+                    return Err(UsnUnavailableReason::Io("cancelled".into()));
+                }
+                let werr = if wait_res == WAIT_FAILED {
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                return Err(UsnUnavailableReason::Io(format!(
+                    "WaitForSingleObject failed during FSCTL_ENUM_USN_DATA: result {wait_res}, {}",
+                    io::Error::from_raw_os_error(werr as i32)
+                )));
+            }
+        }
+    }
+
+    if bytes_returned > out_len {
+        return Err(UsnUnavailableReason::Io(format!(
+            "FSCTL_ENUM_USN_DATA returned {bytes_returned} bytes exceeding buffer {out_len}"
+        )));
+    }
+    if bytes_returned <= 8 {
+        return Ok(None);
+    }
+    Ok(Some(bytes_returned))
 }
 
 /// Performs a single non-blocking `FSCTL_READ_USN_JOURNAL` poll starting at `cursor`.

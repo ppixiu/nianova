@@ -17,8 +17,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageDeviceProperty,
+    StorageDeviceSeekPenaltyProperty,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOVABLE;
 
@@ -87,7 +88,9 @@ fn inspect(name: &[u16]) -> Option<VolumeDescriptor> {
     let fs_end = fs_name.iter().position(|&ch| ch == 0)?;
     let fs_name = String::from_utf16_lossy(&fs_name[..fs_end]);
     let drive_type = unsafe { GetDriveTypeW(name.as_ptr()) };
-    let bus = storage_bus(&name[..end]);
+    let device = open_volume_for_query(&name[..end]);
+    let bus = device.as_ref().map(storage_bus).unwrap_or(0);
+    let incurs_seek_penalty = device.as_ref().and_then(storage_seek_penalty);
     // FILE_SUPPORTS_USN_JOURNAL is the filesystem flag. An actual journal
     // open still belongs to the indexing service and can fail independently.
     const FILE_SUPPORTS_USN_JOURNAL: u32 = 0x0200_0000;
@@ -97,6 +100,7 @@ fn inspect(name: &[u16]) -> Option<VolumeDescriptor> {
         supports_usn: supports_usn(&fs_name, flags & FILE_SUPPORTS_USN_JOURNAL != 0),
         fs_name,
         is_removable: is_removable(drive_type, bus),
+        incurs_seek_penalty,
     })
 }
 
@@ -134,7 +138,7 @@ fn mount_paths(name: &[u16]) -> Option<Vec<PathBuf>> {
     })
 }
 
-fn storage_bus(name: &[u16]) -> i32 {
+fn open_volume_for_query(name: &[u16]) -> Option<OwnedHandle> {
     let mut device = name.to_vec();
     if device.last() == Some(&(b'\\' as u16)) {
         device.pop();
@@ -152,10 +156,10 @@ fn storage_bus(name: &[u16]) -> i32 {
             ptr::null_mut(),
         )
     };
-    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-        return 0;
-    }
-    let handle = OwnedHandle(raw);
+    OwnedHandle::from_raw(raw)
+}
+
+fn storage_bus(handle: &OwnedHandle) -> i32 {
     let query = STORAGE_PROPERTY_QUERY {
         PropertyId: StorageDeviceProperty,
         QueryType: PropertyStandardQuery,
@@ -182,6 +186,36 @@ fn storage_bus(name: &[u16]) -> i32 {
         return 0;
     }
     desc.BusType
+}
+
+fn storage_seek_penalty(handle: &OwnedHandle) -> Option<bool> {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut bytes = 0u32;
+    // SAFETY: input/output structures and their lengths match the seek-penalty query ABI.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut desc).cast(),
+            size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            &mut bytes,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0
+        || (bytes as usize)
+            < offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty) + size_of::<u8>()
+    {
+        return None;
+    }
+    Some(desc.IncursSeekPenalty != 0)
 }
 
 pub(crate) fn is_removable(drive_type: u32, bus: i32) -> bool {

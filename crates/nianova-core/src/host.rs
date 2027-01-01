@@ -13,10 +13,10 @@ use nianova_ext_sdk::{
     CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
     ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
     FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
-    HostFileExporter, HostFileReader, HostNotifier, HostOcr, HostScreenCapture,
-    HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo, HotkeySpec, NianovaError,
-    NianovaExtension, OcrEngineInfo, OcrRequest, OcrResult, OcrStatusSubscription, Permission,
-    PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
+    HostFileExporter, HostFileReader, HostNotifier, HostOcr, HostScreenCapture, HostShellLauncher,
+    HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo, HotkeySpec, InstalledBrowserInfo,
+    NianovaError, NianovaExtension, OcrEngineInfo, OcrRequest, OcrResult, OcrStatusSubscription,
+    Permission, PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
     ResolvedContextAction, Result, ScreenSnapshot, SearchProvider, SettingField,
     TrayEntryContribution, validate_namespaced_id,
 };
@@ -205,6 +205,81 @@ fn checked_ocr_for(
     }
     let inner = backend.ok_or_else(|| NianovaError::Platform("ocr service unavailable".into()))?;
     Ok(Arc::new(PermissionCheckedOcr {
+        ext_id: ext_id.to_owned(),
+        active: Arc::clone(active),
+        inner: Arc::clone(inner),
+    }))
+}
+
+struct PermissionCheckedShellLauncher {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+    inner: Arc<dyn HostShellLauncher>,
+}
+
+impl PermissionCheckedShellLauncher {
+    fn ensure_active(&self) -> Result<()> {
+        if self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(NianovaError::PermissionDenied(format!(
+            "extension {} is not active",
+            self.ext_id
+        )))
+    }
+}
+
+impl HostShellLauncher for PermissionCheckedShellLauncher {
+    fn open_shell_target(
+        &self,
+        target: &str,
+        args: Option<&str>,
+        run_as_admin: bool,
+    ) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.open_shell_target(target, args, run_as_admin);
+        self.ensure_active()?;
+        result
+    }
+
+    fn open_url(&self, url: &str, browser_exe: Option<&str>) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.open_url(url, browser_exe);
+        self.ensure_active()?;
+        result
+    }
+
+    fn list_browsers(&self) -> Vec<InstalledBrowserInfo> {
+        if !self.active.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.inner.list_browsers()
+    }
+
+    fn system_tool_exists(&self, rel_name: &str) -> bool {
+        self.active.load(Ordering::Acquire) && self.inner.system_tool_exists(rel_name)
+    }
+}
+
+fn checked_shell_launcher_for(
+    ext_id: &str,
+    permissions: &HashSet<Permission>,
+    active: &Arc<AtomicBool>,
+    backend: Option<&Arc<dyn HostShellLauncher>>,
+) -> Result<Arc<dyn HostShellLauncher>> {
+    if !permissions.contains(&Permission::FileOps) {
+        return Err(NianovaError::PermissionDenied(format!(
+            "extension {ext_id} lacks Permission::FileOps"
+        )));
+    }
+    if !active.load(Ordering::Acquire) {
+        return Err(NianovaError::PermissionDenied(format!(
+            "extension {ext_id} is not active"
+        )));
+    }
+    let inner = backend
+        .ok_or_else(|| NianovaError::Platform("shell launcher service unavailable".into()))?;
+    Ok(Arc::new(PermissionCheckedShellLauncher {
         ext_id: ext_id.to_owned(),
         active: Arc::clone(active),
         inner: Arc::clone(inner),
@@ -696,6 +771,7 @@ struct ScopedExtensionHost<'a> {
     thumbnail_provider: &'a Arc<dyn HostThumbnailProvider>,
     screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
     ocr: Option<&'a Arc<dyn HostOcr>>,
+    shell_launcher: Option<&'a Arc<dyn HostShellLauncher>>,
     notifier: &'a Arc<dyn HostNotifier>,
     registries: &'a mut ContributionRegistries,
     hotkeys: &'a mut HotkeyManager,
@@ -953,6 +1029,15 @@ impl ExtensionHost for ScopedExtensionHost<'_> {
         checked_ocr_for(self.ext_id, self.permissions, self.active_flag, self.ocr)
     }
 
+    fn shell_launcher(&self) -> Result<Arc<dyn HostShellLauncher>> {
+        checked_shell_launcher_for(
+            self.ext_id,
+            self.permissions,
+            self.active_flag,
+            self.shell_launcher,
+        )
+    }
+
     fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
         checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
     }
@@ -978,6 +1063,7 @@ struct ReadOnlyExtensionHost<'a> {
     thumbnail_provider: Option<&'a Arc<dyn HostThumbnailProvider>>,
     screen_capture: Option<&'a Arc<dyn HostScreenCapture>>,
     ocr: Option<&'a Arc<dyn HostOcr>>,
+    shell_launcher: Option<&'a Arc<dyn HostShellLauncher>>,
     notifier: &'a Arc<dyn HostNotifier>,
     commands: &'a BTreeMap<String, (String, CommandContribution)>,
     storage: Arc<PermissionCheckedStorage>,
@@ -1108,6 +1194,15 @@ impl ExtensionHost for ReadOnlyExtensionHost<'_> {
         checked_ocr_for(self.ext_id, self.permissions, self.active_flag, self.ocr)
     }
 
+    fn shell_launcher(&self) -> Result<Arc<dyn HostShellLauncher>> {
+        checked_shell_launcher_for(
+            self.ext_id,
+            self.permissions,
+            self.active_flag,
+            self.shell_launcher,
+        )
+    }
+
     fn file_exporter(&self) -> Result<Arc<dyn HostFileExporter>> {
         checked_file_exporter_for(self.ext_id, self.permissions, self.active_flag)
     }
@@ -1159,6 +1254,7 @@ pub struct ExtensionManager {
     thumbnail_provider: Arc<dyn HostThumbnailProvider>,
     screen_capture: Option<Arc<dyn HostScreenCapture>>,
     ocr: Option<Arc<dyn HostOcr>>,
+    shell_launcher: Option<Arc<dyn HostShellLauncher>>,
     notifier: Arc<dyn HostNotifier>,
     hotkeys: HotkeyManager,
     hotkey_overrides: BTreeMap<String, HotkeySpec>,
@@ -1227,6 +1323,7 @@ impl ExtensionManager {
             thumbnail_provider,
             screen_capture: None,
             ocr: None,
+            shell_launcher: None,
             notifier,
             hotkeys: HotkeyManager::new(),
             hotkey_overrides: BTreeMap::new(),
@@ -1246,6 +1343,17 @@ impl ExtensionManager {
     /// Configures the OCR service used by `Permission::Ocr` extensions.
     pub fn set_ocr_backend(&mut self, backend: Arc<dyn HostOcr>) {
         self.ocr = Some(backend);
+    }
+
+    /// Configures the controlled shell launcher exposed to `Permission::FileOps` extensions.
+    pub fn set_shell_launcher(&mut self, launcher: Arc<dyn HostShellLauncher>) {
+        self.shell_launcher = Some(launcher);
+    }
+
+    /// Builder variant of [`Self::set_shell_launcher`].
+    pub fn with_shell_launcher(mut self, launcher: Arc<dyn HostShellLauncher>) -> Self {
+        self.set_shell_launcher(launcher);
+        self
     }
 
     /// Configures the clipboard change monitor used by `ExtensionHost::subscribe_clipboard`.
@@ -1403,6 +1511,7 @@ impl ExtensionManager {
                 thumbnail_provider: &self.thumbnail_provider,
                 screen_capture: self.screen_capture.as_ref(),
                 ocr: self.ocr.as_ref(),
+                shell_launcher: self.shell_launcher.as_ref(),
                 notifier: &self.notifier,
                 registries: &mut self.registries,
                 hotkeys: &mut self.hotkeys,
@@ -1463,6 +1572,7 @@ impl ExtensionManager {
                 thumbnail_provider: None,
                 screen_capture: None,
                 ocr: None,
+                shell_launcher: None,
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),
@@ -1494,6 +1604,7 @@ impl ExtensionManager {
                 thumbnail_provider: Some(&self.thumbnail_provider),
                 screen_capture: self.screen_capture.as_ref(),
                 ocr: self.ocr.as_ref(),
+                shell_launcher: self.shell_launcher.as_ref(),
                 notifier: &self.notifier,
                 commands: &self.registries.commands,
                 storage: rec.scoped_storage(),

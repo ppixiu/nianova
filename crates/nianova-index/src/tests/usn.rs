@@ -19,6 +19,51 @@ fn usn_flags_entry(
 }
 
 #[test]
+fn usn_batch_prefilter_distinguishes_excluded_noise_and_tracked_references() {
+    let root_frn = 0x0005_0000_0000_0005;
+    let snapshot = usn_snapshot(
+        r"D:\",
+        1,
+        100,
+        vec![
+            entry(10, root_frn, "Work", true),
+            entry(20, 10, "docs", true),
+            entry(21, 20, "notes.md", false),
+            entry(30, 10, "node_modules", true),
+            entry(31, 30, "index.js", false),
+        ],
+    );
+    let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
+    let mut store = IndexStore::new();
+    let index =
+        UsnVolumeIndex::from_snapshot(snapshot, &[PathBuf::from(r"D:\Work")], &matcher, &mut store);
+    assert!(index.contains_frn(20));
+    assert!(index.contains_frn(21));
+    assert!(!index.contains_frn(30));
+    assert!(!index.contains_frn(31));
+    assert!(!index.batch_might_touch_tracked(&[
+        UsnRecordEvent::Create(entry(32, 30, "new.js", false)),
+        UsnRecordEvent::BasicInfoChange(entry(31, 30, "index.js", false)),
+        usn_rename(31, 30, "renamed.js", false),
+        UsnRecordEvent::Delete { frn: 31 },
+    ]));
+    for event in [
+        UsnRecordEvent::Create(entry(32, 20, "new.md", false)),
+        UsnRecordEvent::CreatedAt(entry(33, 20, "newer.md", false), 123),
+        UsnRecordEvent::BasicInfoChange(entry(21, 20, "notes.md", false)),
+        usn_rename(21, 30, "moved.md", false),
+        UsnRecordEvent::Delete { frn: 21 },
+        UsnRecordEvent::BasicInfoChange(entry(root_frn, root_frn, "", true)),
+        UsnRecordEvent::Create(entry(40, root_frn, "Other", true)),
+    ] {
+        assert!(
+            index.batch_might_touch_tracked(&[event]),
+            "tracked reference"
+        );
+    }
+}
+
+#[test]
 fn usn_store_resolves_chains_filters_roots_guards_cycles_and_applies_events() {
     let root_frn = 0x0005_0000_0000_0005u64;
     let snapshot = usn_snapshot(

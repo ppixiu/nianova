@@ -10,7 +10,7 @@ use crate::arena::{CategoryCounts, IndexStore};
 use crate::exclusion::normalize_dir_key;
 use crate::ranked_page::{RankedPageCandidates, RankedPageRequest};
 use crate::ranking::{DAY_MS, RankingContext, frequency_bonus, opened_bonus};
-use crate::search::{indexed_app_files, indexed_boosts};
+use crate::search::{SearchSource, indexed_app_files, indexed_boosts};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRevision {
@@ -105,6 +105,26 @@ pub fn browse_stores_filtered(
     catalog_paths: &HashSet<String>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<BrowsePage, BrowseError> {
+    let sources: Vec<&dyn SearchSource> = stores.iter().map(|s| *s as &dyn SearchSource).collect();
+    browse_sources_filtered(&sources, req, revision, catalog_paths, cancelled)
+}
+
+pub(crate) fn browse_sources(
+    sources: &[&dyn SearchSource],
+    req: &BrowseRequest,
+    revision: SearchRevision,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BrowsePage, BrowseError> {
+    browse_sources_filtered(sources, req, revision, &HashSet::new(), cancelled)
+}
+
+pub(crate) fn browse_sources_filtered(
+    stores: &[&dyn SearchSource],
+    req: &BrowseRequest,
+    revision: SearchRevision,
+    catalog_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<BrowsePage, BrowseError> {
     if req
         .cursor
         .as_ref()
@@ -130,23 +150,30 @@ pub fn browse_stores_filtered(
         )
     });
 
-    let mut consider = |score: i64, key: &dyn Fn() -> String, row: Candidate| {
-        if heap.len() > limit && heap.peek().is_some_and(|last| last.score > score) {
-            return;
-        }
-        if after.is_some_and(|(Reverse(time), _)| score > time) {
-            return;
-        }
-        let key = key();
-        if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
-            keep(&mut heap, limit + 1, Ranked { score, key, row });
-        }
-    };
+    let mut consider =
+        |src: &dyn SearchSource, score: i64, key: &dyn Fn() -> String, row: Candidate| {
+            if heap.len() > limit && heap.peek().is_some_and(|last| last.score > score) {
+                return;
+            }
+            if after.is_some_and(|(Reverse(time), _)| score > time) {
+                return;
+            }
+            let key = key();
+            if src.has_overlay_masks() && src.is_overlay_masked(&key) {
+                return;
+            }
+            if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
+                keep(&mut heap, limit + 1, Ranked { score, key, row });
+            }
+        };
     for (source, store) in stores.iter().enumerate() {
-        for (idx, file) in store.files().iter().enumerate() {
+        for idx in 0..store.source_files_len() {
             if idx % 1024 == 0 && cancelled() {
                 return Err(BrowseError::Cancelled);
             }
+            let Some(file) = store.file_node(idx) else {
+                continue;
+            };
             if !file.is_alive() {
                 continue;
             }
@@ -164,22 +191,25 @@ pub fn browse_stores_filtered(
                 && (!app_keys.is_empty() || !catalog_paths.is_empty())
             {
                 let key = key();
-                if app_keys.contains(&key) || catalog_paths.contains(&key) {
-                    continue;
+                if !app_keys.contains(&key) && !catalog_paths.contains(&key) {
+                    if store.has_overlay_masks() && store.is_overlay_masked(&key) {
+                        continue;
+                    }
+                    counts.inc(kind);
+                    consider(*store, score, &|| key.clone(), Candidate::File(source, idx));
                 }
-                counts.inc(kind);
-                consider(score, &|| key.clone(), Candidate::File(source, idx));
                 continue;
             }
             counts.inc(kind);
             if req.category == kind || (req.category == FileCategory::All && !file.is_dir()) {
-                consider(score, &key, Candidate::File(source, idx));
+                consider(*store, score, &key, Candidate::File(source, idx));
             }
         }
         for (idx, app) in store.apps_slice().iter().enumerate() {
             counts.inc(app.category());
             if req.category == FileCategory::App {
                 consider(
+                    *store,
                     app.modified_ts().max(0),
                     &|| app.key(),
                     Candidate::App(source, idx),
@@ -216,7 +246,7 @@ pub fn browse_stores_filtered(
 
 /// Match the ranked-page cursor and merge order for empty queries.
 pub(crate) fn empty_ranked_page(
-    store: &IndexStore,
+    store: &dyn SearchSource,
     request: &RankedPageRequest,
     catalog_paths: &HashSet<String>,
     cancelled: &impl Fn() -> bool,
@@ -270,22 +300,29 @@ pub(crate) fn empty_ranked_page(
         .cursor
         .as_ref()
         .map(|cursor| (Reverse(cursor.last_score), cursor.last_key.as_str()));
-    let mut consider = |score: i64, row: Candidate, key: &dyn Fn() -> String| {
-        if heap.len() > limit && heap.peek().is_some_and(|last| score < last.score) {
-            return;
-        }
-        if after.is_some_and(|(Reverse(previous), _)| score > previous) {
-            return;
-        }
-        let key = key();
-        if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
-            keep(&mut heap, limit + 1, Ranked { score, key, row });
-        }
-    };
-    for (idx, file) in store.files().iter().enumerate() {
+    let mut consider =
+        |src: &dyn SearchSource, score: i64, row: Candidate, key: &dyn Fn() -> String| {
+            if heap.len() > limit && heap.peek().is_some_and(|last| score < last.score) {
+                return;
+            }
+            if after.is_some_and(|(Reverse(previous), _)| score > previous) {
+                return;
+            }
+            let key = key();
+            if src.has_overlay_masks() && src.is_overlay_masked(&key) {
+                return;
+            }
+            if after.is_none_or(|cursor| (Reverse(score), key.as_str()) > cursor) {
+                keep(&mut heap, limit + 1, Ranked { score, key, row });
+            }
+        };
+    for idx in 0..store.source_files_len() {
         if idx % 1024 == 0 && cancelled() {
             return None;
         }
+        let Some(file) = store.file_node(idx) else {
+            continue;
+        };
         if !file.is_alive() || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
             continue;
         }
@@ -320,7 +357,7 @@ pub(crate) fn empty_ranked_page(
         } else {
             BAND_OLD_FILE + modified_ts.clamp(0, MAX_TS_OFFSET)
         };
-        consider(score, Candidate::File(0, idx), &|| {
+        consider(store, score, Candidate::File(0, idx), &|| {
             normalize_dir_key(
                 &store.materialize_path(file.parent, store.pool_str(file.name_off, file.name_len)),
             )
@@ -351,17 +388,18 @@ pub(crate) fn empty_ranked_page(
         } else {
             BAND_OTHER_APP + activity_sec
         };
-        consider(score, Candidate::App(0, idx), &|| key.clone());
+        consider(store, score, Candidate::App(0, idx), &|| key.clone());
     }
     if cancelled() {
         return None;
     }
     let has_more = heap.len() > limit;
+    let sources: [&dyn SearchSource; 1] = [store];
     let items = heap
         .into_sorted_vec()
         .into_iter()
         .take(limit)
-        .map(|row| materialize(&[store], row))
+        .map(|row| materialize(&sources, row))
         .collect();
     Some(RankedPageCandidates {
         items,
@@ -370,11 +408,11 @@ pub(crate) fn empty_ranked_page(
     })
 }
 
-fn materialize(stores: &[&IndexStore], row: Ranked) -> SearchResultItem {
+fn materialize(sources: &[&dyn SearchSource], row: Ranked) -> SearchResultItem {
     match row.row {
-        Candidate::App(source, idx) => stores[source].apps_slice()[idx].item(row.score),
+        Candidate::App(source, idx) => sources[source].apps_slice()[idx].item(row.score),
         Candidate::File(source, idx) => {
-            result_item(stores[source].materialize_entry(idx), row.score)
+            result_item(sources[source].materialize_entry(idx), row.score)
         }
     }
 }
@@ -392,6 +430,8 @@ fn result_item(entry: FileEntry, score: i64) -> SearchResultItem {
         score,
         is_top_row: false,
         source_name: "文件索引".into(),
+        placement: None,
+        secondary_actions: Vec::new(),
     }
 }
 
@@ -413,6 +453,17 @@ pub fn recommendation_candidates(
     app_paths: &HashSet<String>,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Vec<Recommendation>> {
+    let sources: Vec<&dyn SearchSource> = stores.iter().map(|s| *s as &dyn SearchSource).collect();
+    recommendation_sources(&sources, category, context, app_paths, cancelled)
+}
+
+pub(crate) fn recommendation_sources(
+    stores: &[&dyn SearchSource],
+    category: FileCategory,
+    context: &RankingContext,
+    app_paths: &HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<Recommendation>> {
     use RecommendationGroup::*;
     let mut heaps: [BinaryHeap<Ranked>; 5] = std::array::from_fn(|_| BinaryHeap::new());
     let own: HashSet<_> = stores
@@ -423,6 +474,7 @@ pub fn recommendation_candidates(
     let epoch = u64::try_from(context.now_ms.max(0) / 1000).unwrap_or(0);
     let cutoff = epoch.saturating_sub((30 * DAY_MS / 1000) as u64);
     let mut select = |candidate,
+                      src: &dyn SearchSource,
                       path: &dyn Fn() -> String,
                       kind: FileCategory,
                       created: Option<u64>,
@@ -449,6 +501,9 @@ pub fn recommendation_candidates(
             return;
         }
         let key = path();
+        if src.has_overlay_masks() && src.is_overlay_masked(&key) {
+            return;
+        }
         if matches!(candidate, Candidate::File(_, _))
             && (own.contains(&key) || app_paths.contains(&key))
         {
@@ -476,11 +531,14 @@ pub fn recommendation_candidates(
         })
         .collect();
     for (source, store) in stores.iter().enumerate() {
-        let file_boosts = crate::search::indexed_boosts(store, &boosts);
-        for (idx, file) in store.files().iter().enumerate() {
+        let file_boosts = crate::search::indexed_boosts(*store, &boosts);
+        for idx in 0..store.source_files_len() {
             if idx % 1024 == 0 && cancelled() {
                 return None;
             }
+            let Some(file) = store.file_node(idx) else {
+                continue;
+            };
             let cat = file.category();
             if !file.is_alive()
                 || file.is_dir()
@@ -497,6 +555,7 @@ pub fn recommendation_candidates(
                 };
             select(
                 Candidate::File(source, idx),
+                *store,
                 &path,
                 cat,
                 store.created_ts(idx),
@@ -508,6 +567,7 @@ pub fn recommendation_candidates(
             let key = app.key();
             select(
                 Candidate::App(source, idx),
+                *store,
                 &|| key.clone(),
                 app.category(),
                 None,

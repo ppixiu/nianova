@@ -49,6 +49,15 @@ pub fn register_builtin_extensions(
     ui_registry.register_settings_panel(Arc::new(
         nianova_ext_clipboard::ui::ClipboardSettingsPanel::new(clipboard_svc),
     ))?;
+    manager.register(Box::new(
+        nianova_ext_win_settings::WinSettingsExtension::new(),
+    ))?;
+    let web_search = nianova_ext_web_search::WebSearchExtension::new();
+    let web_search_svc = web_search.service();
+    manager.register(Box::new(web_search))?;
+    ui_registry.register_settings_panel(Arc::new(
+        nianova_ext_web_search::ui::WebSearchSettingsPanel::new(web_search_svc),
+    ))?;
     let capture = CaptureExtension::new();
     let capture_windows = CaptureWindows::new(capture.service());
     ui_registry.register_settings_panel(Arc::new(CaptureSettingsPanel::new(capture.service())))?;

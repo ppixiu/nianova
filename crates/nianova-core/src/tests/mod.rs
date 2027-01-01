@@ -475,3 +475,6 @@ mod hotkeys;
 mod lifecycle;
 mod ocr;
 mod permissions;
+mod phase_c_settings;
+mod run_as_admin;
+mod shell_launcher;

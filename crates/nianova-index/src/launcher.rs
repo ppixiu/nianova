@@ -12,6 +12,8 @@ pub enum LauncherApp {
         aumid: String,
         display_name: String,
         activity_ts: i64,
+        install_dir: Option<String>,
+        target_path: Option<String>,
     },
 }
 
@@ -70,7 +72,26 @@ impl LauncherApp {
         SearchResultItem {
             id: file.map_or_else(|| self.key(), |entry| format!("app:{}", entry.path)),
             title: self.name().to_owned(),
-            subtitle: file.map_or_else(String::new, |entry| entry.parent_dir.clone()),
+            subtitle: match self {
+                Self::File { entry, .. } => entry.parent_dir.clone(),
+                Self::Shell {
+                    install_dir,
+                    target_path,
+                    ..
+                } => target_path
+                    .as_deref()
+                    .and_then(|path| std::path::Path::new(path).parent())
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        install_dir
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|dir| !dir.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "系统应用".to_owned()),
+            },
             kind_label: self.category().label().to_owned(),
             icon_key: None,
             file_entry: file.cloned(),
@@ -79,6 +100,8 @@ impl LauncherApp {
             score,
             is_top_row: false,
             source_name: "应用程序".into(),
+            placement: None,
+            secondary_actions: Vec::new(),
         }
     }
 }

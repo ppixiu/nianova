@@ -87,6 +87,20 @@ pub fn preset_rule_packs() -> Vec<ExclusionRule> {
                 "System Volume Information",
                 "*.cache",
                 "Thumbs.db",
+                "Windows",
+                "ProgramData",
+                "WinSxS",
+                "Recovery",
+                "MSOCache",
+                "AppData/Local/Temp",
+                "AppData/Local/Packages",
+                "AppData/Local/Microsoft/Windows",
+                "AppData/LocalLow",
+                "AppData/Local/CrashDumps",
+                "AppData/Local/D3DSCache",
+                "AppData/Local/Google/Chrome/User Data",
+                "AppData/Local/Microsoft/Edge/User Data",
+                "AppData/Local/NVIDIA",
             ],
         ),
     ];
@@ -234,6 +248,7 @@ fn active_rule_sets(
 enum GlobScope {
     DeveloperDirectory,
     ProtectedDirectory,
+    ChildOnlyDirectory,
     File,
     Directory,
     Any,
@@ -245,13 +260,33 @@ impl ExclusionRule {
             if self.id.starts_with("preset.dev.") {
                 return GlobScope::DeveloperDirectory;
             }
-            if self.id.starts_with("preset.sys.")
-                && matches!(
+            if self.id.starts_with("preset.sys.") {
+                if matches!(
                     self.pattern.as_str(),
-                    "$RECYCLE.BIN" | "System Volume Information"
-                )
-            {
-                return GlobScope::ProtectedDirectory;
+                    "$RECYCLE.BIN"
+                        | "System Volume Information"
+                        | "Windows"
+                        | "ProgramData"
+                        | "WinSxS"
+                        | "Recovery"
+                        | "MSOCache"
+                ) {
+                    return GlobScope::ProtectedDirectory;
+                }
+                if matches!(
+                    self.pattern.as_str(),
+                    "AppData/Local/Temp"
+                        | "AppData/Local/Packages"
+                        | "AppData/Local/Microsoft/Windows"
+                        | "AppData/LocalLow"
+                        | "AppData/Local/CrashDumps"
+                        | "AppData/Local/D3DSCache"
+                        | "AppData/Local/Google/Chrome/User Data"
+                        | "AppData/Local/Microsoft/Edge/User Data"
+                        | "AppData/Local/NVIDIA"
+                ) {
+                    return GlobScope::ChildOnlyDirectory;
+                }
             }
             if self.id.starts_with("preset.temp.") || self.id.starts_with("preset.sys.") {
                 return GlobScope::File;
@@ -288,6 +323,8 @@ pub struct ExclusionMatcher {
     dir_prefixes: Vec<String>,
     developer_dirs: GlobSet,
     protected_dirs: GlobSet,
+    child_only_paths: GlobSet,
+    has_child_only_paths: bool,
     files_only: GlobSet,
     directories_only: GlobSet,
     component_globs: GlobSet,
@@ -322,6 +359,8 @@ impl ExclusionMatcher {
         let mut dir_prefixes = Vec::new();
         let mut developer_dirs = GlobSetBuilder::new();
         let mut protected_dirs = GlobSetBuilder::new();
+        let mut child_only_builder = GlobSetBuilder::new();
+        let mut has_child_only_paths = false;
         let mut files_only = GlobSetBuilder::new();
         let mut directories_only = GlobSetBuilder::new();
         let mut component_builder = GlobSetBuilder::new();
@@ -370,6 +409,13 @@ impl ExclusionMatcher {
                         } else {
                             format!("**/{}", path_pattern.trim_start_matches('/'))
                         };
+                        if scope == GlobScope::ChildOnlyDirectory {
+                            // Only prune when traversal meets this directory itself via
+                            // `should_exclude_child_dir`; never block explicit roots or files.
+                            child_only_builder.add(compile(&pat)?);
+                            has_child_only_paths = true;
+                            continue;
+                        }
                         if scope == GlobScope::Directory {
                             directories_only.add(compile(&pat)?);
                         } else {
@@ -384,7 +430,9 @@ impl ExclusionMatcher {
                             GlobScope::DeveloperDirectory => &mut developer_dirs,
                             GlobScope::ProtectedDirectory => &mut protected_dirs,
                             GlobScope::File => &mut files_only,
-                            GlobScope::Any | GlobScope::Directory => {
+                            GlobScope::Any
+                            | GlobScope::Directory
+                            | GlobScope::ChildOnlyDirectory => {
                                 has_component_globs = true;
                                 &mut component_builder
                             }
@@ -410,6 +458,8 @@ impl ExclusionMatcher {
             dir_prefixes,
             developer_dirs: build(developer_dirs)?,
             protected_dirs: build(protected_dirs)?,
+            child_only_paths: build(child_only_builder)?,
+            has_child_only_paths,
             files_only: build(files_only)?,
             directories_only: build(directories_only)?,
             component_globs: build(component_builder)?,
@@ -447,6 +497,10 @@ impl ExclusionMatcher {
             || (self.exclude_system && is_system)
             || self.developer_dirs.is_match(name)
             || self.directory_rule_matches(path, name)
+            || (self.has_child_only_paths
+                && self
+                    .child_only_paths
+                    .is_match(normalize_path_for_match(path)))
     }
 
     fn directory_rule_matches(&self, path: &Path, name: &str) -> bool {

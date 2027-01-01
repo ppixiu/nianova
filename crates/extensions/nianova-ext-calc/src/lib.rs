@@ -117,6 +117,8 @@ impl SearchProvider for CalcSearchProvider {
             score: CALC_SCORE,
             is_top_row: true,
             source_name: "计算器".into(),
+            placement: None,
+            secondary_actions: Vec::new(),
         }]
     }
 }

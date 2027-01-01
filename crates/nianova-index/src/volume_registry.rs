@@ -134,6 +134,7 @@ mod tests {
             fs_name: "exFAT".into(),
             is_removable: true,
             supports_usn: false,
+            incurs_seek_penalty: None,
         }
     }
 

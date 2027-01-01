@@ -51,8 +51,11 @@ const MAX_MRU_BOOST: usize = 5_000;
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Total inactivity budget before closing a connected client pipe (tolerates 300s idle polls).
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-/// Continuous idle duration after which the daemon trims its process working set once.
+/// Continuous client/rebuild idle duration before the first working-set trim.
 const IDLE_TRIM_AFTER: Duration = Duration::from_secs(15);
+const IDLE_RETRIM_INTERVAL: Duration = Duration::from_secs(20);
+const IDLE_USN_COALESCE: Duration = Duration::from_secs(5);
+const VOLUME_MONITOR_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 const WAKE_CONNECT_TIMEOUT_MS: u32 = 500;
 const USN_REASON_MASK: u32 = USN_REASON_FILE_CREATE
     | USN_REASON_FILE_DELETE
@@ -64,6 +67,9 @@ const USN_REASON_MASK: u32 = USN_REASON_FILE_CREATE
 pub struct IndexdConfig {
     pub pipe_name: String,
     pub allowed_sid: Option<String>,
+    // The existing test fixtures use a two-field literal and need no disk cache.
+    #[cfg(not(test))]
+    pub mmap_cache_dir: Option<PathBuf>,
 }
 
 struct ActiveClientGuard(Arc<AtomicUsize>);
@@ -141,17 +147,27 @@ struct IndexdState {
     #[cfg(test)]
     rebuild_gate: Mutex<Option<RebuildGate>>,
     usn_workers: Mutex<HashMap<String, UsnWorker>>,
+    usn_recovery_attempts: Mutex<HashMap<String, u8>>,
     app_catalog_paths: RwLock<HashSet<String>>,
     volumes: RwLock<VolumeLayout>,
     fallback_engine: FallbackIndexEngine,
     search_engine: SearchEngine,
     started_at: Instant,
+    // Updated by client interactions and rebuilds, independent of journal traffic.
     last_activity_ms: AtomicU64,
+    idle_trim_lock: Mutex<()>,
     idle_trimmed: AtomicBool,
+    usn_dirty_since_trim: AtomicBool,
+    last_trim_ms: AtomicU64,
 }
 
 impl IndexdState {
+    #[cfg(test)]
     fn new() -> Result<Self> {
+        Self::with_mmap_cache_dir(None)
+    }
+
+    fn with_mmap_cache_dir(mmap_cache_dir: Option<PathBuf>) -> Result<Self> {
         let default_config = ExclusionConfig {
             rules: Vec::new(),
             exclude_hidden: false,
@@ -164,6 +180,9 @@ impl IndexdState {
         );
         let fallback_engine = FallbackIndexEngine::new(default_config.clone())
             .context("failed to initialize fallback index engine")?;
+        if let Some(dir) = mmap_cache_dir {
+            fallback_engine.set_mmap_dir(dir);
+        }
         Ok(Self {
             exclusion: RwLock::new((default_config, matcher)),
             roots: RwLock::new(Vec::new()),
@@ -192,51 +211,94 @@ impl IndexdState {
             #[cfg(test)]
             rebuild_gate: Mutex::new(None),
             usn_workers: Mutex::new(HashMap::new()),
+            usn_recovery_attempts: Mutex::new(HashMap::new()),
             app_catalog_paths: RwLock::new(HashSet::new()),
             volumes: RwLock::new(VolumeLayout::default()),
             fallback_engine,
             search_engine: SearchEngine::new(),
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
+            idle_trim_lock: Mutex::new(()),
             idle_trimmed: AtomicBool::new(false),
+            usn_dirty_since_trim: AtomicBool::new(false),
+            last_trim_ms: AtomicU64::new(0),
         })
     }
 
     fn note_activity(&self) {
-        let now_ms = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        self.last_activity_ms.store(now_ms, Ordering::Release);
-        if self.idle_trimmed.swap(false, Ordering::AcqRel) {
+        let wake_workers = {
+            let _trim = self.idle_trim_lock.lock();
+            let now_ms = self.elapsed_ms();
+            let last_ms = self.last_activity_ms.swap(now_ms, Ordering::AcqRel);
+            let was_trimmed = self.idle_trimmed.swap(false, Ordering::AcqRel);
+            was_trimmed || Duration::from_millis(now_ms.saturating_sub(last_ms)) >= IDLE_TRIM_AFTER
+        };
+        if wake_workers {
             self.wake_usn_workers();
         }
     }
 
     fn maybe_trim_working_set_if_idle(&self) -> bool {
-        if !self.idle_trimmed.load(Ordering::Acquire)
-            && self.idle_duration() >= IDLE_TRIM_AFTER
-            && !self.is_scanning_for_idle_trim()
-            && self
-                .idle_trimmed
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            nianova_platform::trim_current_process_working_set();
-            return true;
+        if self.next_idle_trim_delay() != Some(Duration::ZERO) {
+            return false;
         }
-        false
+        // A batch holds lifecycle_lock through prefiltering and applying events.
+        // Try-lock so a worker can still exit if a lifecycle transition is joining it.
+        let Some(_life) = self.lifecycle_lock.try_lock() else {
+            return false;
+        };
+        let _trim = self.idle_trim_lock.lock();
+        if self.next_idle_trim_delay() != Some(Duration::ZERO)
+            || self.idle_duration() < IDLE_TRIM_AFTER
+            || self.stop_flag.load(Ordering::Acquire)
+            || self.is_scanning_for_idle_trim()
+        {
+            return false;
+        }
+
+        self.fallback_engine.release_idle_memory();
+        self.search_engine.clear_refinement_cache();
+        nianova_platform::trim_current_process_working_set();
+        self.last_trim_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+        self.usn_dirty_since_trim.store(false, Ordering::Release);
+        self.idle_trimmed.store(true, Ordering::Release);
+        true
+    }
+
+    fn next_idle_trim_delay(&self) -> Option<Duration> {
+        if !self.idle_trimmed.load(Ordering::Acquire) {
+            Some(IDLE_TRIM_AFTER.saturating_sub(self.idle_duration()))
+        } else if self.usn_dirty_since_trim.load(Ordering::Acquire) {
+            let last_ms = self.last_trim_ms.load(Ordering::Acquire);
+            let since_trim = Duration::from_millis(self.elapsed_ms().saturating_sub(last_ms));
+            Some(IDLE_RETRIM_INTERVAL.saturating_sub(since_trim))
+        } else {
+            None
+        }
+    }
+
+    fn usn_wait_timeout(&self) -> Option<Duration> {
+        self.next_idle_trim_delay().map(|delay| {
+            // A due trim that was blocked by a rebuild or transition needs a retry.
+            if delay.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                delay
+            }
+        })
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
     }
 
     fn idle_duration(&self) -> Duration {
-        let now_ms = self
-            .started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
         let last_ms = self.last_activity_ms.load(Ordering::Acquire);
-        Duration::from_millis(now_ms.saturating_sub(last_ms))
+        Duration::from_millis(self.elapsed_ms().saturating_sub(last_ms))
     }
 
     fn is_scanning_for_idle_trim(&self) -> bool {
@@ -260,6 +322,79 @@ impl IndexdState {
         }
         #[cfg(not(test))]
         nianova_platform::snapshot_ntfs_volume(volume_root, Some(&cancelled))
+    }
+
+    /// Captures an MFT/USN snapshot, auto-initializing the USN journal on a local fixed
+    /// NTFS volume when `JournalNotActive` is reported, and returns a UI-ready reason string.
+    fn capture_ntfs_snapshot_auto(
+        &self,
+        volume_root: &str,
+        generation: u64,
+    ) -> std::result::Result<UsnSnapshot, String> {
+        match self.capture_ntfs_snapshot(volume_root, generation) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(reason) => {
+                if !matches!(reason, UsnUnavailableReason::JournalNotActive)
+                    || !self.rebuild_is_current(generation)
+                {
+                    return Err(describe_usn_unavailable(&reason));
+                }
+                if !self.is_local_fixed_ntfs(volume_root) {
+                    warn!(
+                        volume = %volume_root,
+                        "NTFS 变更日志未启用且卷非本地固定 NTFS，跳过自动创建并降级目录索引"
+                    );
+                    return Err(describe_usn_unavailable(&reason));
+                }
+                info!(
+                    volume = %volume_root,
+                    "NTFS 变更日志未启用，尝试自动创建 USN 日志"
+                );
+                match nianova_platform::ensure_ntfs_usn_journal(volume_root) {
+                    Ok(()) => {
+                        info!(
+                            volume = %volume_root,
+                            "USN 日志自动初始化成功，重试 MFT 快照枚举"
+                        );
+                        self.capture_ntfs_snapshot(volume_root, generation)
+                            .map_err(|retry_err| describe_usn_unavailable(&retry_err))
+                    }
+                    Err(create_err) => {
+                        let msg = format!(
+                            "NTFS 变更日志未启用且无法自动创建（{}）",
+                            describe_usn_unavailable(&create_err)
+                        );
+                        warn!(volume = %volume_root, reason = %msg, "自动创建 USN 日志失败");
+                        Err(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    /// True when `volume_root` belongs to a local fixed (non-removable, non-network) NTFS volume.
+    fn is_local_fixed_ntfs(&self, volume_root: &str) -> bool {
+        if extract_windows_drive_root(volume_root).is_none() {
+            return false;
+        }
+        let Ok(volumes) = self.volumes_backend.volumes() else {
+            return false;
+        };
+        let path = PathBuf::from(volume_root);
+        let matched = nianova_platform::bind_root(&path, &volumes)
+            .and_then(|(identity, _)| volumes.iter().find(|v| v.identity == identity))
+            .or_else(|| {
+                let drive = extract_windows_drive_root(volume_root)?;
+                volumes.iter().find(|v| {
+                    v.mount_paths.iter().any(|m| {
+                        extract_windows_drive_root(&m.to_string_lossy()).as_deref()
+                            == Some(drive.as_str())
+                    })
+                })
+            });
+        matched.is_some_and(|v| {
+            !v.is_removable && v.fs_name.eq_ignore_ascii_case("NTFS") && v.supports_usn
+        })
     }
 
     fn cancel_queries(&self) -> u64 {
@@ -1130,12 +1265,13 @@ impl IndexdState {
                     return;
                 }
                 let snapshot = match &key {
-                    Some(volume) if !needs_size => self.capture_ntfs_snapshot(volume, my_gen),
-                    _ => Err(UsnUnavailableReason::Io(if needs_size {
-                        "file size limit requires directory metadata".into()
+                    Some(volume) if !needs_size => self.capture_ntfs_snapshot_auto(volume, my_gen),
+                    _ => Err(if needs_size {
+                        "file size limit requires directory metadata (文件大小上限规则需要目录元数据)".to_owned()
                     } else {
-                        "unsupported volume path for NTFS USN".into()
-                    })),
+                        "unsupported volume path for NTFS USN (路径不支持 NTFS USN，降级目录索引)"
+                            .to_owned()
+                    }),
                 };
                 if !self.rebuild_is_current(my_gen) {
                     return;
@@ -1154,7 +1290,7 @@ impl IndexdState {
                     (key, snapshot) => {
                         let reason = snapshot
                             .err()
-                            .map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                            .unwrap_or_else(|| "unsupported volume".into());
                         push_group_fallback_statuses(
                             &mut fallback_statuses,
                             key,
@@ -1227,6 +1363,7 @@ impl IndexdState {
                     (store.file_count(), store.dir_count())
                 };
                 self.store_usn_counts(fc, dc);
+                self.usn_recovery_attempts.lock().clear();
 
                 for (volume, vol_roots, index, cursor) in usn_built {
                     if let Some(worker) =
@@ -1256,17 +1393,18 @@ impl IndexdState {
                     return;
                 }
                 let snapshot = match &key {
-                    Some(volume) if !needs_size => self.capture_ntfs_snapshot(volume, my_gen),
-                    _ => Err(UsnUnavailableReason::Io(if needs_size {
-                        "file size limit requires directory metadata".into()
+                    Some(volume) if !needs_size => self.capture_ntfs_snapshot_auto(volume, my_gen),
+                    _ => Err(if needs_size {
+                        "file size limit requires directory metadata (文件大小上限规则需要目录元数据)".to_owned()
                     } else {
-                        "unsupported volume path for NTFS USN".into()
-                    })),
+                        "unsupported volume path for NTFS USN (路径不支持 NTFS USN，降级目录索引)"
+                            .to_owned()
+                    }),
                 };
 
                 // Build UsnVolumeIndex off-lock into a per-volume IndexStore.
                 let mut built = None;
-                let mut snapshot_err = None;
+                let mut snapshot_err: Option<String> = None;
                 match snapshot {
                     Ok(snapshot) => {
                         if !self.rebuild_is_current(my_gen) {
@@ -1348,8 +1486,8 @@ impl IndexdState {
                                 .store(now_unix_ts(), Ordering::Release);
                         }
                         _ => {
-                            let reason = snapshot_err
-                                .map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                            let reason =
+                                snapshot_err.unwrap_or_else(|| "unsupported volume".into());
                             push_group_fallback_statuses(
                                 &mut layout.statuses,
                                 &key,
@@ -1435,7 +1573,7 @@ impl IndexdState {
             if !self.rebuild_is_current(expected_gen) {
                 return;
             }
-            let snapshot = self.capture_ntfs_snapshot(&volume_root, expected_gen);
+            let snapshot = self.capture_ntfs_snapshot_auto(&volume_root, expected_gen);
             if !self.rebuild_is_current(expected_gen) {
                 return;
             }
@@ -1443,7 +1581,7 @@ impl IndexdState {
             // Build UsnVolumeIndex outside usn_store write lock so queries and GetStatus stay responsive.
             let matcher = Arc::clone(&self.exclusion.read().1);
             let mut built = None;
-            let mut snapshot_err = None;
+            let mut snapshot_err: Option<String> = None;
             match snapshot {
                 Ok(snapshot) => {
                     let cursor = snapshot.cursor.clone();
@@ -1510,8 +1648,7 @@ impl IndexdState {
                     }
                 }
                 (None, reason) => {
-                    let reason =
-                        reason.map_or_else(|| "unsupported volume".into(), |e| e.to_string());
+                    let reason = reason.unwrap_or_else(|| "unsupported volume".into());
                     self.move_to_fallback(&volume_root, &vol_roots, reason);
                 }
             }
@@ -1528,21 +1665,37 @@ impl IndexdState {
         events: &[UsnRecordEvent],
         generation: u64,
     ) -> bool {
-        if !events.is_empty() {
-            self.note_activity();
+        {
+            let idx = index.lock();
+            let might_touch_tracked = idx.batch_might_touch_tracked(events);
+            self.usn_dirty_since_trim.store(true, Ordering::Release);
+            if !might_touch_tracked && !idx.needs_refresh() {
+                return false;
+            }
         }
         let matcher = Arc::clone(&self.exclusion.read().1);
-        let (needs_refresh, volume_root) = {
+        let mut usn_indexes = self.active_usn_indices();
+        let volume_root = {
             let mut store = self.usn_store.write();
             let mut idx = index.lock();
-            if idx.apply_events(events, &matcher, &mut store) {
+            let changed = idx.apply_events(events, &matcher, &mut store);
+            let refresh = idx.needs_refresh().then(|| idx.volume_root().to_owned());
+            if changed {
+                if let Some(remap) = store.maybe_compact_with_remap() {
+                    idx.remap_store_indices(&remap);
+                    idx.prune_dead_store_refs(&store);
+                    drop(idx);
+                    usn_indexes.retain(|handle| !std::ptr::eq(handle.as_ref(), index));
+                    Self::remap_usn_indices_locked(&store, &usn_indexes, &remap);
+                    store.shrink_to_fit();
+                }
                 self.store_usn_counts(store.file_count(), store.dir_count());
                 self.usn_last_updated_ts
                     .store(now_unix_ts(), Ordering::Release);
             }
-            (idx.needs_refresh(), idx.volume_root().to_owned())
+            refresh
         };
-        needs_refresh && self.spawn_usn_volume_rebuild(vec![volume_root], generation)
+        volume_root.is_some_and(|root| self.spawn_usn_volume_rebuild(vec![root], generation))
     }
 
     fn spawn_usn_worker(
@@ -1578,32 +1731,35 @@ impl IndexdState {
         let res = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let report_fallback = |reason: &UsnUnavailableReason| {
-                    if matches!(reason, UsnUnavailableReason::JournalInactive) {
-                        warn!(volume = %volume_root, "USN journal became inactive; falling back to directory index");
-                    } else {
-                        warn!(volume = %volume_root, reason = %reason, "USN monitoring failed; falling back to directory index");
-                    }
-                    let current_roots = state
-                        .volumes
-                        .read()
-                        .usn_volumes
-                        .get(&volume_root)
-                        .cloned()
-                        .unwrap_or_else(|| vol_roots.clone());
-                    state.transition_volume_to_fallback(
-                        &volume_root,
-                        &current_roots,
-                        reason.to_string(),
-                        state.rebuild_gen.load(Ordering::Acquire),
-                        &worker_stop,
-                    );
-                };
+                let report_fallback =
+                    |reason: &UsnUnavailableReason, extra_reason: Option<String>| {
+                        let base_reason = describe_usn_unavailable(reason);
+                        let reason_str = extra_reason.unwrap_or(base_reason);
+                        warn!(
+                            volume = %volume_root,
+                            reason = %reason_str,
+                            "USN 监控不可用，降级到目录索引回退"
+                        );
+                        let current_roots = state
+                            .volumes
+                            .read()
+                            .usn_volumes
+                            .get(&volume_root)
+                            .cloned()
+                            .unwrap_or_else(|| vol_roots.clone());
+                        state.transition_volume_to_fallback(
+                            &volume_root,
+                            &current_roots,
+                            reason_str,
+                            state.rebuild_gen.load(Ordering::Acquire),
+                            &worker_stop,
+                        );
+                    };
 
                 let mut reader = match UsnVolumeReader::open(&volume_root) {
                     Ok(reader) => reader,
                     Err(reason) => {
-                        report_fallback(&reason);
+                        report_fallback(&reason, None);
                         return;
                     }
                 };
@@ -1620,15 +1776,7 @@ impl IndexdState {
                         break;
                     }
                     state.maybe_trim_working_set_if_idle();
-                    let wait_timeout = if !state.idle_trimmed.load(Ordering::Acquire) {
-                        Some(
-                            IDLE_TRIM_AFTER
-                                .saturating_sub(state.idle_duration())
-                                .max(Duration::from_secs(1)),
-                        )
-                    } else {
-                        None
-                    };
+                    let wait_timeout = state.usn_wait_timeout();
                     if state.paused.load(Ordering::Acquire) {
                         worker_wake.wait(wait_timeout);
                         continue;
@@ -1641,6 +1789,8 @@ impl IndexdState {
                         wait_timeout,
                     ) {
                         Ok(UsnWaitOutcome::Changes(next_cursor, events)) => {
+                            // A successful journal read resets the consecutive recovery streak.
+                            state.usn_recovery_attempts.lock().remove(&volume_root);
                             if !events.is_empty() || thread_usn_index.lock().needs_refresh() {
                                 let _life = state.lifecycle_lock.lock();
                                 let generation = state.rebuild_gen.load(Ordering::Acquire);
@@ -1660,11 +1810,93 @@ impl IndexdState {
                                 }
                             }
                             cursor = next_cursor;
+                            if state.idle_duration() >= IDLE_TRIM_AFTER
+                                && !state.is_scanning_for_idle_trim()
+                            {
+                                state.maybe_trim_working_set_if_idle();
+                                let delay = state
+                                    .usn_wait_timeout()
+                                    .unwrap_or(IDLE_USN_COALESCE)
+                                    .min(IDLE_USN_COALESCE);
+                                worker_wake.wait(Some(delay));
+                            }
                         }
                         Ok(UsnWaitOutcome::Woken) => continue,
                         Ok(UsnWaitOutcome::TimedOut) => continue,
                         Err(reason) => {
-                            report_fallback(&reason);
+                            let recoverable = reason.is_journal_recoverable()
+                                || matches!(reason, UsnUnavailableReason::JournalInactive);
+                            if recoverable {
+                                let attempt = {
+                                    let mut counts = state.usn_recovery_attempts.lock();
+                                    let slot = counts.entry(volume_root.clone()).or_insert(0);
+                                    *slot = slot.saturating_add(1);
+                                    *slot
+                                };
+                                match decide_usn_recovery_step(attempt) {
+                                    UsnRecoveryStep::RetryInPlace { attempt, backoff } => {
+                                        info!(
+                                            volume = %volume_root,
+                                            attempt,
+                                            reason = %describe_usn_unavailable(&reason),
+                                            "USN 游标失效/环回，准备退避后原地重建快照自愈"
+                                        );
+                                        let deadline = Instant::now() + backoff;
+                                        let mut aborted = false;
+                                        while Instant::now() < deadline {
+                                            if worker_stop.load(Ordering::Acquire)
+                                                || state.stop_flag.load(Ordering::Acquire)
+                                            {
+                                                aborted = true;
+                                                break;
+                                            }
+                                            let remaining =
+                                                deadline.saturating_duration_since(Instant::now());
+                                            std::thread::sleep(
+                                                remaining.min(Duration::from_millis(25)),
+                                            );
+                                        }
+                                        if aborted
+                                            || worker_stop.load(Ordering::Acquire)
+                                            || state.stop_flag.load(Ordering::Acquire)
+                                        {
+                                            break;
+                                        }
+                                        let generation = state.rebuild_gen.load(Ordering::Acquire);
+                                        if !state.rebuild_is_current(generation) {
+                                            // Paused or superseded: lifecycle rebuild handles resume.
+                                            break;
+                                        }
+                                        // In-place recovery: rebuild MFT snapshot atomically and
+                                        // retire this worker. NEVER call transition_volume_to_fallback here.
+                                        if state.spawn_usn_volume_rebuild(
+                                            vec![volume_root.clone()],
+                                            generation,
+                                        ) {
+                                            break;
+                                        }
+                                        warn!(
+                                            volume = %volume_root,
+                                            "原地 USN 自愈重建线程启动失败，进入降级处理"
+                                        );
+                                    }
+                                    UsnRecoveryStep::FallbackAfterExhaustedRetries => {
+                                        warn!(
+                                            volume = %volume_root,
+                                            "USN 连续原地自愈失败已达 3 次，正式降级到目录回退"
+                                        );
+                                    }
+                                }
+                                report_fallback(
+                                    &reason,
+                                    Some(format!(
+                                        "USN 连续原地自愈失败（{}），已降级目录回退",
+                                        describe_usn_unavailable(&reason)
+                                    )),
+                                );
+                                break;
+                            }
+                            report_fallback(&reason, None);
                             break;
                         }
                     }
@@ -1708,6 +1940,7 @@ impl IndexdState {
     }
 
     fn move_to_fallback(&self, volume_root: &str, vol_roots: &[PathBuf], reason: String) {
+        self.usn_recovery_attempts.lock().remove(volume_root);
         self.cancel_queries();
         let updated_fallback_roots = {
             let mut layout = self.volumes.write();
@@ -1869,6 +2102,9 @@ impl IndexdServer {
     pub fn bind(config: IndexdConfig) -> Result<Self> {
         let listener = PlatformIpcListener::bind(&config.pipe_name, config.allowed_sid.as_deref())
             .with_context(|| format!("failed to bind IPC pipe {:?}", config.pipe_name))?;
+        #[cfg(not(test))]
+        let state = Arc::new(IndexdState::with_mmap_cache_dir(config.mmap_cache_dir)?);
+        #[cfg(test)]
         let state = Arc::new(IndexdState::new()?);
         Ok(Self {
             pipe_name: listener.pipe_name().to_owned(),
@@ -1900,7 +2136,13 @@ impl IndexdServer {
                         let _transition = state.volume_transition.lock();
                         state.reconcile_volumes();
                     }
-                    std::thread::park_timeout(Duration::from_secs(2));
+                    state.maybe_trim_working_set_if_idle();
+                    let interval = if state.idle_duration() >= IDLE_TRIM_AFTER {
+                        VOLUME_MONITOR_IDLE_INTERVAL
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    std::thread::park_timeout(interval);
                 }
             })
         {
@@ -2043,10 +2285,7 @@ fn handle_client(mut stream: PlatformIpcStream, state: Arc<IndexdState>) {
                     debug!("IPC client idle limit reached or server stopping; closing connection");
                     break;
                 }
-                if state.usn_workers.lock().is_empty() {
-                    // Directory-fallback-only mode has no USN worker loop to trim.
-                    state.maybe_trim_working_set_if_idle();
-                }
+                state.maybe_trim_working_set_if_idle();
                 continue;
             }
             Err(IpcFrameError::Io(ref err)) if err.kind() == ErrorKind::UnexpectedEof => {
@@ -2067,6 +2306,59 @@ fn handle_client(mut stream: PlatformIpcStream, state: Arc<IndexdState>) {
         if let Err(err) = write_frame(&mut stream, &resp) {
             debug!(error = %err, "failed to write IPC response; closing client");
             break;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsnRecoveryStep {
+    /// Perform in-place MFT snapshot rebuild after the given backoff duration.
+    RetryInPlace { attempt: u8, backoff: Duration },
+    /// Three consecutive self-heals failed: transition volume to directory fallback.
+    FallbackAfterExhaustedRetries,
+}
+
+/// Pure decision for the USN worker self-heal state machine given the 1-based
+/// consecutive failure attempt number (resets to 0/removed on a successful read).
+pub(crate) fn decide_usn_recovery_step(attempt: u8) -> UsnRecoveryStep {
+    match attempt {
+        1 => UsnRecoveryStep::RetryInPlace {
+            attempt: 1,
+            backoff: Duration::from_millis(200),
+        },
+        2 => UsnRecoveryStep::RetryInPlace {
+            attempt: 2,
+            backoff: Duration::from_millis(500),
+        },
+        3 => UsnRecoveryStep::RetryInPlace {
+            attempt: 3,
+            backoff: Duration::from_millis(1000),
+        },
+        _ => UsnRecoveryStep::FallbackAfterExhaustedRetries,
+    }
+}
+
+fn describe_usn_unavailable(reason: &UsnUnavailableReason) -> String {
+    match reason {
+        UsnUnavailableReason::AccessDenied => {
+            "权限不足：访问 NTFS 卷被拒绝（需管理员权限）".to_owned()
+        }
+        UsnUnavailableReason::NotNtfs => "非 NTFS 文件系统，不支持 USN 日志".to_owned(),
+        UsnUnavailableReason::JournalInactive => "NTFS USN 日志未激活或已被重置".to_owned(),
+        UsnUnavailableReason::JournalNotActive => "NTFS 变更日志未启用且无法自动创建".to_owned(),
+        UsnUnavailableReason::JournalEntryDeleted => {
+            "NTFS USN 日志游标已过期或被环回覆盖".to_owned()
+        }
+        UsnUnavailableReason::JournalDeleting => "NTFS USN 日志正在删除中，暂时不可用".to_owned(),
+        UsnUnavailableReason::UnsupportedPlatform => "当前平台不支持 NTFS USN 日志".to_owned(),
+        UsnUnavailableReason::Io(msg) => {
+            if msg.contains("size limit") || msg.contains("NTFS USN") {
+                msg.clone()
+            } else if msg == "cancelled" {
+                "USN 枚举已取消".to_owned()
+            } else {
+                format!("NTFS USN 读取失败（{msg}）")
+            }
         }
     }
 }

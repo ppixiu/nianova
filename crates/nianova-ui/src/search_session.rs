@@ -1,4 +1,4 @@
-use nianova_ext_sdk::{FileCategory, SearchResultItem};
+use nianova_ext_sdk::{FileCategory, SearchResultItem, SearchResultPlacement};
 use nianova_index::browse::SearchRevision;
 use nianova_index::ranked_page::RankedPageCursor;
 use nianova_index::ranking::RankingContext;
@@ -121,6 +121,94 @@ pub(crate) fn provider_row(query: &str, item: SearchResultItem) -> SearchRow {
         nianova_index::literal_title_highlights(query, &item.title)
     };
     SearchRow::with_highlights(item, ranges)
+}
+
+pub(crate) fn ranked_provider_rows(query: &str, items: Vec<SearchResultItem>) -> Vec<SearchRow> {
+    let highlights = nianova_index::ranked_title_highlights(query, &items);
+    items
+        .into_iter()
+        .zip(highlights)
+        .map(|(item, ranges)| SearchRow::with_highlights(item, ranges))
+        .collect()
+}
+
+/// Effective placement bucket for merging provider results with indexed rows.
+pub(crate) fn effective_placement(item: &SearchResultItem) -> SearchResultPlacement {
+    match item.placement {
+        Some(placement) => placement,
+        None if item.is_top_row => SearchResultPlacement::Top,
+        None => SearchResultPlacement::Ranked,
+    }
+}
+
+pub(crate) struct ProviderGroups {
+    pub(crate) top: Vec<SearchRow>,
+    pub(crate) ranked: Vec<SearchRow>,
+    pub(crate) bottom: Vec<SearchRow>,
+}
+
+pub(crate) fn collect_provider_groups(query: &str, items: Vec<SearchResultItem>) -> ProviderGroups {
+    let mut top_items = Vec::new();
+    let mut ranked_items = Vec::new();
+    let mut bottom_items = Vec::new();
+    for item in items {
+        match effective_placement(&item) {
+            SearchResultPlacement::Top => top_items.push(item),
+            SearchResultPlacement::Ranked => ranked_items.push(item),
+            SearchResultPlacement::Bottom => bottom_items.push(item),
+        }
+    }
+    ProviderGroups {
+        top: top_items
+            .into_iter()
+            .map(|item| provider_row(query, item))
+            .collect(),
+        ranked: ranked_provider_rows(query, ranked_items),
+        bottom: bottom_items
+            .into_iter()
+            .map(|item| provider_row(query, item))
+            .collect(),
+    }
+}
+
+/// Merges provider Ranked rows with local indexed rows by `score` descending (stable).
+pub(crate) fn merge_ranked_by_score(
+    provider_ranked: Vec<SearchRow>,
+    index_rows: Vec<SearchRow>,
+) -> Vec<SearchRow> {
+    if provider_ranked.is_empty() {
+        return index_rows;
+    }
+    let mut merged = Vec::with_capacity(provider_ranked.len() + index_rows.len());
+    merged.extend(provider_ranked);
+    merged.extend(index_rows);
+    merged.sort_by(|a, b| b.item.score.cmp(&a.item.score));
+    merged
+}
+
+/// Assembles quick-search results: `Top + Ranked` capped to `limit - bottom.len()` followed by `bottom`.
+pub(crate) fn assemble_quick_results(
+    top: Vec<SearchRow>,
+    ranked: Vec<SearchRow>,
+    bottom: Vec<SearchRow>,
+    limit: usize,
+) -> Vec<SearchRow> {
+    let mut body = Vec::with_capacity(top.len() + ranked.len() + bottom.len());
+    body.extend(top);
+    body.extend(ranked);
+    body.truncate(limit.saturating_sub(bottom.len()));
+    body.extend(bottom);
+    body
+}
+
+/// Removes trailing `Bottom` rows from a previously published list before appending a continuation page.
+pub(crate) fn strip_trailing_bottom_rows(rows: &mut Vec<SearchRow>) {
+    while rows
+        .last()
+        .is_some_and(|row| effective_placement(&row.item) == SearchResultPlacement::Bottom)
+    {
+        rows.pop();
+    }
 }
 
 pub(crate) fn selected_row_index(
@@ -315,6 +403,8 @@ mod tests {
             score: 0,
             is_top_row: false,
             source_name: String::new(),
+            placement: None,
+            secondary_actions: Vec::new(),
         };
         let rows = vec![row("third"), row("selected"), row("first")];
         assert_eq!(selected_index(&rows, Some("selected"), 2), 1);
@@ -335,6 +425,8 @@ mod tests {
                 score: 0,
                 is_top_row: false,
                 source_name: String::new(),
+                placement: None,
+                secondary_actions: Vec::new(),
             },
             Vec::new(),
         )
@@ -582,6 +674,8 @@ fn highlighted_search_row_preserves_title_and_actions() {
         score: 1,
         is_top_row: true,
         source_name: "test".into(),
+        placement: None,
+        secondary_actions: Vec::new(),
     };
     let row = SearchRow::with_highlights(item.clone(), std::iter::once(6..12).collect::<Vec<_>>());
     assert_eq!(row.item, item);

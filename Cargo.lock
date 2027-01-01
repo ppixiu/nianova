@@ -3915,6 +3915,8 @@ dependencies = [
  "nianova-ext-context-menu",
  "nianova-ext-preview",
  "nianova-ext-sdk",
+ "nianova-ext-web-search",
+ "nianova-ext-win-settings",
  "nianova-index",
  "nianova-ocr",
  "nianova-platform",
@@ -4033,6 +4035,29 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nianova-ext-web-search"
+version = "0.4.2"
+dependencies = [
+ "gpui-kit",
+ "nianova-ext-sdk",
+ "nianova-ui-sdk",
+ "parking_lot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nianova-ext-win-settings"
+version = "0.4.2"
+dependencies = [
+ "ib-pinyin",
+ "nianova-ext-sdk",
+ "parking_lot",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

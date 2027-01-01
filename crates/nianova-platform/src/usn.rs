@@ -329,19 +329,50 @@ pub enum UsnUnavailableReason {
     AccessDenied,
     NotNtfs,
     JournalInactive,
+    /// `ERROR_JOURNAL_NOT_ACTIVE`: the volume has no active USN journal (can be created).
+    JournalNotActive,
+    /// `ERROR_JOURNAL_ENTRY_DELETED`: cursor was wrapped/overtaken by journal rotation;
+    /// recoverable by rebuilding the MFT snapshot in place.
+    JournalEntryDeleted,
+    /// `ERROR_JOURNAL_DELETE_IN_PROGRESS`: a journal deletion is currently underway.
+    JournalDeleting,
     UnsupportedPlatform,
     Io(String),
+}
+
+impl UsnUnavailableReason {
+    /// Returns `true` when an in-place snapshot rebuild can recover from this condition.
+    pub fn is_journal_recoverable(&self) -> bool {
+        matches!(self, Self::JournalEntryDeleted)
+    }
 }
 
 impl fmt::Display for UsnUnavailableReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AccessDenied => write!(f, "access denied opening NTFS volume"),
-            Self::NotNtfs => write!(f, "volume filesystem is not NTFS"),
-            Self::JournalInactive => write!(f, "NTFS USN journal is inactive or was reset"),
-            Self::UnsupportedPlatform => {
-                write!(f, "NTFS USN journal is not supported on this platform")
+            Self::AccessDenied => {
+                write!(f, "access denied opening NTFS volume (访问 NTFS 卷被拒绝)")
             }
+            Self::NotNtfs => write!(f, "volume filesystem is not NTFS (卷文件系统不是 NTFS)"),
+            Self::JournalInactive => write!(
+                f,
+                "NTFS USN journal is inactive or was reset (USN 日志未激活或已被重置)"
+            ),
+            Self::JournalNotActive => write!(
+                f,
+                "NTFS USN journal is not active (USN 日志未激活，可尝试自动创建)"
+            ),
+            Self::JournalEntryDeleted => write!(
+                f,
+                "NTFS USN journal entry deleted or cursor wrapped (USN 游标已过期，可原地重建快照恢复)"
+            ),
+            Self::JournalDeleting => {
+                write!(f, "NTFS USN journal is being deleted (USN 日志正在删除中)")
+            }
+            Self::UnsupportedPlatform => write!(
+                f,
+                "NTFS USN journal is not supported on this platform (当前平台不支持 NTFS USN 日志)"
+            ),
             Self::Io(msg) => write!(f, "NTFS USN I/O error: {msg}"),
         }
     }
@@ -480,9 +511,15 @@ pub fn usn_record_to_event(reason: u32, entry: UsnVolumeEntry) -> Option<UsnReco
 
 pub use crate::windows::usn::{UsnVolumeReader, UsnWaitOutcome, UsnWakeEvent};
 
+/// Ensures an active USN journal exists on the NTFS volume `volume_root` (requires admin).
+pub fn ensure_ntfs_usn_journal(volume_root: &str) -> std::result::Result<(), UsnUnavailableReason> {
+    crate::windows::usn::ensure_ntfs_usn_journal(volume_root)
+}
+
 /// Enumerates all non-reparse MFT entries on an NTFS volume and captures the journal cursor.
 ///
-/// When `cancel` is provided and becomes `true`, enumeration aborts between ioctl batches with
+/// When `cancel` is provided and becomes `true` (including while an overlapped ioctl is
+/// pending on a suspended/spinning HDD), enumeration cancels and drains I/O safely with
 /// `Err(UsnUnavailableReason::Io("cancelled".into()))`.
 pub fn snapshot_ntfs_volume(
     volume_root: &str,

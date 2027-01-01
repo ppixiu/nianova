@@ -395,6 +395,7 @@ impl HybridIndexEngine {
         observed: &[VolumeDescriptor],
     ) -> Vec<PathBuf> {
         *self.shared.volumes.write() = observed.to_vec();
+        self.shared.local_fallback.set_volume_descriptors(observed);
         let (paths, keys) = resolved_roots_and_keys(roots, observed);
         self.shared.local_fallback.set_snapshot_volume_keys(keys);
         paths
@@ -535,6 +536,9 @@ impl HybridIndexEngine {
             }
             let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
             let result = update(shared);
+            shared
+                .local_fallback
+                .set_volume_descriptors(&shared.volumes.read());
             shared.state_version.fetch_add(1, Ordering::AcqRel);
             result
         };
@@ -652,6 +656,11 @@ impl HybridIndexEngine {
             offline_roots: self.offline_root_count(),
             ..self.shared.local_fallback.stats()
         }
+    }
+
+    /// Returns the mounted volume descriptors already observed by the health loop.
+    pub fn observed_volumes(&self) -> Vec<VolumeDescriptor> {
+        self.shared.volumes.read().clone()
     }
 
     /// Returns per-volume backend statuses reported by `nianova-indexd`, or empty when disconnected.
@@ -780,7 +789,7 @@ impl HybridIndexEngine {
             let items = self
                 .shared
                 .local_fallback
-                .with_store(rank)
+                .search_ranked_page(request, &self.shared.query_gen, generation)
                 .ok_or(BrowseError::Cancelled)?;
             if client != self.search_revision() {
                 return Err(BrowseError::CursorInvalid);
@@ -875,7 +884,15 @@ impl HybridIndexEngine {
             return self
                 .shared
                 .local_fallback
-                .with_store(ranked)
+                .search_ranked_with_scores(
+                    &request.query,
+                    request.category,
+                    request.limit,
+                    &request.context,
+                    &HashSet::new(),
+                    &self.shared.query_gen,
+                    generation,
+                )
                 .map(|(rows, counts)| (rows.into_iter().map(|(item, _)| item).collect(), counts));
         }
         let (app_rows, app_counts) = ranked(&self.shared.apps_store.read())?;
@@ -917,19 +934,12 @@ impl HybridIndexEngine {
     ) -> Option<Vec<SearchResultItem>> {
         let stop = || !self.current_query(generation);
         if !self.shared.connected.load(Ordering::Acquire) {
-            return self
-                .shared
-                .local_fallback
-                .with_store(|store| {
-                    browse::recommendation_candidates(
-                        &[store],
-                        category,
-                        context,
-                        &HashSet::new(),
-                        &stop,
-                    )
-                })
-                .map(browse::select_recommendations);
+            return self.shared.local_fallback.quick_recommendations(
+                category,
+                context,
+                &self.shared.query_gen,
+                generation,
+            );
         }
         let rev = self.search_revision();
         let mut rows = browse::recommendation_candidates(
@@ -974,9 +984,12 @@ impl HybridIndexEngine {
             return Err(BrowseError::Cancelled);
         }
         if !self.shared.connected.load(Ordering::Acquire) {
-            return self.shared.local_fallback.with_store(|store| {
-                browse::browse_stores(&[store], request, self.search_revision(), &stop)
-            });
+            return self.shared.local_fallback.browse_page(
+                request,
+                self.search_revision(),
+                &self.shared.query_gen,
+                generation,
+            );
         }
         if request.cursor.as_ref().is_some_and(|cursor| {
             cursor.revision.session != revision.session
@@ -1139,6 +1152,38 @@ impl HybridIndexEngine {
         }
     }
 
+    /// Sets the local fallback mmap v5 directory and immediately hydrates matching cache.
+    pub fn set_mmap_dir(&self, dir: PathBuf) {
+        self.set_mmap_dir_with_roots(dir, &[]);
+    }
+
+    pub fn set_mmap_dir_with_roots(&self, dir: PathBuf, expected_roots: &[PathBuf]) {
+        self.shared
+            .local_fallback
+            .set_mmap_dir_with_roots(dir, expected_roots);
+        self.shared.state_version.fetch_add(1, Ordering::AcqRel);
+        notify_status(&self.shared.status_callback);
+    }
+
+    pub fn is_mmap_active(&self) -> bool {
+        self.shared.local_fallback.is_mmap_active()
+    }
+
+    /// Releases local fallback idle memory (unmaps mmap base or drops `FileLookup`).
+    pub fn release_idle_memory(&self) {
+        self.shared.local_fallback.release_idle_memory();
+    }
+
+    /// Returns `true` when currently connected to `nianova-indexd` over IPC.
+    pub fn is_service_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::Acquire)
+    }
+
+    /// Updates local fallback volume medium descriptors for HDD seek throttling.
+    pub fn set_volume_descriptors(&self, volumes: &[VolumeDescriptor]) {
+        self.shared.local_fallback.set_volume_descriptors(volumes);
+    }
+
     /// Stops background health polling, local fallback scanning, and closes any active IPC stream.
     pub fn stop(&self) {
         self.shared.stop_flag.store(true, Ordering::Release);
@@ -1233,12 +1278,18 @@ fn health_loop(shared: Arc<ClientShared>) {
                     let changed = {
                         let _life = shared.lifecycle_lock.lock();
                         let _suppress = TransitionGuard::enter(&shared.in_lifecycle_transition);
-                        *shared.volumes.write() = observed;
+                        let volumes_changed = {
+                            let mut volumes = shared.volumes.write();
+                            let changed = *volumes != observed;
+                            volumes.clone_from(&observed);
+                            changed
+                        };
+                        shared.local_fallback.set_volume_descriptors(&observed);
                         let outcome = reconcile_volumes_locked(&shared, false);
                         if outcome.changed {
                             shared.state_version.fetch_add(1, Ordering::AcqRel);
                         }
-                        outcome.changed
+                        outcome.changed || volumes_changed
                     };
                     if changed {
                         flush_snapshot_notification(&shared);
@@ -1461,7 +1512,12 @@ fn reconcile_volumes_locked(shared: &ClientShared, force: bool) -> crate::RootCh
         let _ = shared.local_fallback.apply_exclusion_config(config);
         shared.local_fallback.set_snapshot_volume_keys(keys);
         let outcome = shared.local_fallback.apply_roots(roots.clone());
-        if first && !outcome.changed && !roots.is_empty() {
+        if first
+            && !outcome.changed
+            && !outcome.pending
+            && !roots.is_empty()
+            && !shared.local_fallback.is_mmap_active()
+        {
             shared.local_fallback.start_full_scan(roots);
         }
         outcome

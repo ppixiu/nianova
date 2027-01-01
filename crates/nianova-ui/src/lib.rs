@@ -32,4 +32,6 @@ pub use settings_about::{
 };
 
 #[cfg(test)]
+mod phase_b_tests;
+#[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use nucleo_matcher::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    SearchEngine,
+    ParsedQuery, SearchEngine,
     exclusion::normalize_dir_key,
     has_cjk,
     search::{PINYIN_NOTATIONS, name_stem, pinyin_score, score_ascii_direct},
@@ -66,6 +66,11 @@ pub fn ranked_title_highlights(query: &str, hits: &[SearchResultItem]) -> Vec<Ve
     if query.is_empty() {
         return vec![Vec::new(); hits.len()];
     }
+    let parsed = ParsedQuery::parse(query);
+    if !parsed.is_simple_single_term() && !parsed.is_single_path_term() {
+        return advanced_title_highlights(&parsed, hits);
+    }
+
     let lower = query.to_lowercase();
     if query.contains(['/', '\\']) {
         let key = normalize_dir_key(query);
@@ -101,12 +106,7 @@ pub fn ranked_title_highlights(query: &str, hits: &[SearchResultItem]) -> Vec<Ve
             .map(|hit| literal_title_highlights(&lower, &hit.title))
             .collect();
     }
-    let pinyin = PinyinMatcher::builder(lower.as_str())
-        .pinyin_data(SearchEngine::new().pinyin_data)
-        .pinyin_notations(PINYIN_NOTATIONS)
-        .is_pattern_partial(true)
-        .analyze(true)
-        .build();
+    let pinyin = build_pinyin(lower.as_str());
     let atom = Atom::new(
         &lower,
         CaseMatching::Ignore,
@@ -119,44 +119,175 @@ pub fn ranked_title_highlights(query: &str, hits: &[SearchResultItem]) -> Vec<Ve
     let mut indices = Vec::new();
     hits.iter()
         .map(|hit| {
-            let title = hit.title.as_str();
             let is_dir = hit.file_entry.as_ref().is_some_and(|entry| entry.is_dir);
-            let stem = if is_dir { title } else { name_stem(title) };
-            let direct = score_ascii_direct(title, stem, is_dir, &lower);
-            if has_cjk(title) {
-                if let Some(m) = pinyin.find(title)
-                    && direct.is_none_or(|score| {
-                        pinyin_score(m.start(), m.end(), m.is_pattern_partial(), stem.len()) > score
-                    })
-                {
-                    return normalize_ranges(std::iter::once(m.start()..m.end()).collect(), title);
-                }
-                return direct.map_or_else(Vec::new, |_| literal_title_highlights(&lower, title));
-            }
-            if direct.is_some() {
-                return literal_title_highlights(&lower, title);
-            }
-            if lower.len() > title.len() {
-                return Vec::new();
-            }
-            indices.clear();
-            if atom
-                .indices(Utf32Str::new(title, &mut buffer), &mut fuzzy, &mut indices)
-                .is_none()
-            {
-                return Vec::new();
-            }
-            let graphemes: Vec<_> = title
-                .grapheme_indices(true)
-                .map(|(at, g)| at..at + g.len())
-                .collect();
-            normalize_ranges(
-                indices
-                    .iter()
-                    .filter_map(|idx| graphemes.get(*idx as usize).cloned())
-                    .collect(),
-                title,
+            highlight_one_term(
+                &lower,
+                Some(&pinyin),
+                Some(&atom),
+                is_dir,
+                &hit.title,
+                &mut fuzzy,
+                &mut buffer,
+                &mut indices,
             )
         })
         .collect()
+}
+
+fn build_pinyin(lower: &str) -> PinyinMatcher<'_> {
+    PinyinMatcher::builder(lower)
+        .pinyin_data(SearchEngine::new().pinyin_data)
+        .pinyin_notations(PINYIN_NOTATIONS)
+        .is_pattern_partial(true)
+        .analyze(true)
+        .build()
+}
+
+struct HighlightTerm {
+    lower: String,
+    literal_only: bool,
+}
+
+fn advanced_title_highlights(
+    parsed: &ParsedQuery,
+    hits: &[SearchResultItem],
+) -> Vec<Vec<Range<usize>>> {
+    let mut terms: Vec<HighlightTerm> = Vec::new();
+    let mut push_term = |candidate: &str, literal_only: bool| {
+        let c = candidate.trim().to_lowercase();
+        if c.is_empty() {
+            return;
+        }
+        if let Some(existing) = terms.iter_mut().find(|t| t.lower == c) {
+            existing.literal_only |= literal_only;
+            return;
+        }
+        terms.push(HighlightTerm {
+            lower: c,
+            literal_only,
+        });
+    };
+
+    for branch in &parsed.branches {
+        for term in &branch.positive {
+            if term.is_glob {
+                for piece in term.lower.split(['*', '?']) {
+                    let piece = piece.trim();
+                    if piece.chars().any(char::is_alphanumeric) {
+                        push_term(piece, false);
+                    }
+                }
+            } else if term.has_sep {
+                let leaf = term.lower.rsplit(['/', '\\']).next().unwrap_or_default();
+                push_term(leaf, term.is_quoted);
+            } else {
+                push_term(&term.lower, term.is_quoted);
+            }
+        }
+    }
+
+    if terms.is_empty() {
+        return vec![Vec::new(); hits.len()];
+    }
+
+    let pinyins: Vec<Option<PinyinMatcher<'_>>> = terms
+        .iter()
+        .map(|t| (!t.literal_only && t.lower.is_ascii()).then(|| build_pinyin(t.lower.as_str())))
+        .collect();
+    let atoms: Vec<Option<Atom>> = terms
+        .iter()
+        .map(|t| {
+            (!t.literal_only && t.lower.is_ascii()).then(|| {
+                Atom::new(
+                    t.lower.as_str(),
+                    CaseMatching::Ignore,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                    false,
+                )
+            })
+        })
+        .collect();
+
+    let mut fuzzy = Matcher::new(Config::DEFAULT.match_paths());
+    let mut buffer = Vec::new();
+    let mut indices = Vec::new();
+    hits.iter()
+        .map(|hit| {
+            let is_dir = hit.file_entry.as_ref().is_some_and(|entry| entry.is_dir);
+            let mut all = Vec::new();
+            for (i, term) in terms.iter().enumerate() {
+                if term.literal_only {
+                    all.extend(literal_title_highlights(&term.lower, &hit.title));
+                    continue;
+                }
+                all.extend(highlight_one_term(
+                    &term.lower,
+                    pinyins[i].as_ref(),
+                    atoms[i].as_ref(),
+                    is_dir,
+                    &hit.title,
+                    &mut fuzzy,
+                    &mut buffer,
+                    &mut indices,
+                ));
+            }
+            normalize_ranges(all, &hit.title)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn highlight_one_term(
+    lower: &str,
+    pinyin: Option<&PinyinMatcher<'_>>,
+    atom: Option<&Atom>,
+    is_dir: bool,
+    title: &str,
+    fuzzy: &mut Matcher,
+    buffer: &mut Vec<char>,
+    indices: &mut Vec<u32>,
+) -> Vec<Range<usize>> {
+    if !lower.is_ascii() {
+        return literal_title_highlights(lower, title);
+    }
+    let stem = if is_dir { title } else { name_stem(title) };
+    let direct = score_ascii_direct(title, stem, is_dir, lower);
+    if has_cjk(title) {
+        if let Some(m) = pinyin.and_then(|pm| pm.find(title))
+            && direct.is_none_or(|score| {
+                pinyin_score(m.start(), m.end(), m.is_pattern_partial(), stem.len()) > score
+            })
+        {
+            return normalize_ranges(std::iter::once(m.start()..m.end()).collect(), title);
+        }
+        return direct.map_or_else(Vec::new, |_| literal_title_highlights(lower, title));
+    }
+    if direct.is_some() {
+        return literal_title_highlights(lower, title);
+    }
+    if lower.len() > title.len() {
+        return Vec::new();
+    }
+    indices.clear();
+    let Some(atom) = atom else {
+        return Vec::new();
+    };
+    if atom
+        .indices(Utf32Str::new(title, buffer), fuzzy, indices)
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let graphemes: Vec<_> = title
+        .grapheme_indices(true)
+        .map(|(at, g)| at..at + g.len())
+        .collect();
+    normalize_ranges(
+        indices
+            .iter()
+            .filter_map(|idx| graphemes.get(*idx as usize).cloned())
+            .collect(),
+        title,
+    )
 }

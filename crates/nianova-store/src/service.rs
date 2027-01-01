@@ -47,6 +47,15 @@ pub trait AppStorage: Send + Sync {
     fn db(&self) -> &DbHandle;
     fn for_extension(&self, ext_id: &str) -> Result<Box<dyn ExtensionStorage>>;
     fn clear_bucket(&self, bucket: StorageBucket) -> Result<u64>;
+
+    /// Returns (creating if needed) the host-managed cache directory `<cache>/<namespace>`.
+    ///
+    /// Default implementation rejects the request so test mocks need not implement it.
+    fn cache_namespace_dir(&self, namespace: &str) -> Result<PathBuf> {
+        Err(NianovaError::Storage(format!(
+            "cache namespace directories are not supported by this AppStorage implementation (namespace: {namespace})"
+        )))
+    }
 }
 
 /// Default [`AppStorage`] backed by JSON KV files, filesystem blobs, and SQLite.
@@ -141,6 +150,13 @@ impl AppStorage for SqliteAppStorage {
                 format!("clearing protected storage bucket {bucket:?} is not allowed"),
             )),
         }
+    }
+
+    fn cache_namespace_dir(&self, namespace: &str) -> Result<PathBuf> {
+        validate_namespaced_id(namespace)?;
+        let dir = self.paths.bucket_dir(StorageBucket::Cache).join(namespace);
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 }
 

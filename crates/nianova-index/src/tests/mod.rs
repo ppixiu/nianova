@@ -138,6 +138,8 @@ mod arena;
 mod engine;
 mod incremental;
 mod ipc;
+mod launcher;
+mod phase_b;
 mod phase_m2;
 mod phase_m4;
 mod rules;

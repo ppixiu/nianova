@@ -1,0 +1,12 @@
+[package]
+name = "nianova-ext-win-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nianova-ext-sdk.workspace = true
+ib-pinyin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true

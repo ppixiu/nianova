@@ -116,8 +116,52 @@ mod tests {
                 score: 980,
                 is_top_row: false,
                 source_name: "index".into(),
+                placement: None,
+                secondary_actions: Vec::new(),
             },
             score: 980,
+        }
+    }
+
+    #[test]
+    fn search_result_phase_a_fields_round_trip_through_postcard() {
+        use nianova_ext_sdk::{SearchResultAction, SearchResultPlacement};
+
+        for placement in [
+            None,
+            Some(SearchResultPlacement::Top),
+            Some(SearchResultPlacement::Ranked),
+            Some(SearchResultPlacement::Bottom),
+        ] {
+            let mut hit = sample_search_hit();
+            hit.item.command_id = Some("plugin.run".into());
+            hit.item.payload = Some("arg1".into());
+            hit.item.placement = placement;
+            hit.item.secondary_actions = vec![
+                SearchResultAction {
+                    id: "a1".into(),
+                    label: "打开方式".into(),
+                    command_id: "plugin.open_alt".into(),
+                    payload: Some("--alt".into()),
+                    is_danger: false,
+                },
+                SearchResultAction {
+                    id: "a2".into(),
+                    label: "移除".into(),
+                    command_id: "plugin.remove".into(),
+                    payload: None,
+                    is_danger: true,
+                },
+            ];
+            let encoded = postcard::to_stdvec(&hit).expect("postcard serialize");
+            let decoded: SearchHitDto =
+                postcard::from_bytes(&encoded).expect("postcard deserialize");
+            assert_eq!(decoded, hit);
+
+            hit.item.secondary_actions.clear();
+            let encoded_empty = postcard::to_stdvec(&hit).unwrap();
+            let decoded_empty: SearchHitDto = postcard::from_bytes(&encoded_empty).unwrap();
+            assert_eq!(decoded_empty, hit);
         }
     }
 
@@ -218,6 +262,8 @@ mod tests {
                             score: 100,
                             is_top_row: true,
                             source_name: "core".into(),
+                            placement: None,
+                            secondary_actions: Vec::new(),
                         },
                         score: 100,
                     },

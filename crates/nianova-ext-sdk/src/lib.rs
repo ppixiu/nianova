@@ -19,10 +19,11 @@ pub use contributions::{
     ActionGroup, ChunkedTextSource, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
     CommandContribution, CommandHandler, ContextActionContribution, ContextActionSort,
     ContextMenuPolicy, FileChunkRead, FilePrefixRead, HostCapability, HostClipboard,
-    HostClipboardMonitor, HostFileReader, HostNotifier, HostThumbnailProvider, HotkeyContribution,
-    HotkeySlotInfo, PluginContributionSummary, PreviewContent, PreviewProvider,
-    PreviewProviderInfo, ResolvedContextAction, SearchProvider, SearchQuery, SearchResultItem,
-    SettingField, SettingFieldKind, TextChunk, TrayEntryContribution,
+    HostClipboardMonitor, HostFileReader, HostNotifier, HostShellLauncher, HostThumbnailProvider,
+    HotkeyContribution, HotkeySlotInfo, InstalledBrowserInfo, PluginContributionSummary,
+    PreviewContent, PreviewProvider, PreviewProviderInfo, ResolvedContextAction, SearchProvider,
+    SearchQuery, SearchResultAction, SearchResultItem, SearchResultPlacement, SettingField,
+    SettingFieldKind, TextChunk, TrayEntryContribution,
 };
 pub use error::{NianovaError, Result};
 pub use extension::{ExtensionHost, NianovaExtension};
@@ -36,6 +37,9 @@ pub use ocr::{
 };
 pub use storage::{BlobRef, ExtBlobBucket, ExtensionStorage, StorageBucket};
 pub use validation::{is_windows_reserved_name, validate_namespaced_id, validate_safe_segment};
+
+#[cfg(test)]
+mod phase_a_tests;
 
 #[cfg(test)]
 mod tests {
