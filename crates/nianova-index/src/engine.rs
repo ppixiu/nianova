@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nianova_ext_sdk::{FileCategory, FileEntry, Result, SearchResultItem};
 
 use nianova_platform::{VolumeDescriptor, bind_root};
-use notify::event::{ModifyKind, RemoveKind, RenameMode};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::{Mutex, RwLock};
 use tracing::{debug, warn};
@@ -128,7 +128,8 @@ pub(crate) static SCAN_RAYON_POOL: std::sync::LazyLock<rayon::ThreadPool> =
             .expect("failed to build scan rayon thread pool")
     });
 
-const STATUS_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
+const STATUS_NOTIFY_INTERVAL: Duration = Duration::from_secs(1);
+const WATCH_COALESCE_INTERVAL: Duration = Duration::from_millis(250);
 const MMAP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn monotonic_ms() -> u64 {
@@ -685,7 +686,8 @@ impl FallbackIndexEngine {
         }
         let generation = self.scan_gen.load(Ordering::Acquire);
         let worker = ScanWorker::new(self, generation, roots);
-        let (session, events) = WatchSession::new(&worker.roots);
+        let (session, events) =
+            WatchSession::new(&worker.roots, worker.keys.clone(), worker.matcher.clone());
         let queue = session.queue.clone();
         let previous = self.watcher.lock().replace(session);
         let queued = previous.map(|previous| {
@@ -751,6 +753,16 @@ impl FallbackIndexEngine {
                     };
                     match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                         Ok(()) if !worker.cancelled() => {
+                            let deadline = Instant::now() + WATCH_COALESCE_INTERVAL;
+                            while !worker.cancelled() {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() || events.recv_timeout(remaining).is_err() {
+                                    break;
+                                }
+                            }
+                            if worker.cancelled() {
+                                break;
+                            }
                             let batch = std::mem::take(&mut *queue.lock());
                             status_pending |= worker.process(batch);
                         }
@@ -1646,18 +1658,27 @@ struct WatchSession {
 }
 
 impl WatchSession {
-    fn new(roots: &[PathBuf]) -> (Self, mpsc::Receiver<()>) {
+    fn new(
+        roots: &[PathBuf],
+        root_keys: Vec<String>,
+        matcher: Arc<RwLock<Arc<ExclusionMatcher>>>,
+    ) -> (Self, mpsc::Receiver<()>) {
         let (wake, events) = mpsc::sync_channel(1);
         let queue = Arc::new(Mutex::new(PendingEvents::default()));
         let wake_worker = wake.clone();
         let pending = queue.clone();
         let watcher =
-            match notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if event
-                    .as_ref()
-                    .is_ok_and(|e| matches!(e.kind, EventKind::Access(_)))
-                {
-                    return;
+            match notify::recommended_watcher(move |mut event: notify::Result<notify::Event>| {
+                if let Ok(event) = &mut event {
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    if !event.need_rescan() && !event.paths.is_empty() {
+                        let matcher = matcher.read().clone();
+                        if !retain_watched_paths(event, &matcher, &root_keys) {
+                            return;
+                        }
+                    }
                 }
                 pending.lock().push(event);
                 let _ = wake_worker.try_send(());
@@ -1694,6 +1715,44 @@ impl WatchSession {
             Err(mpsc::TrySendError::Disconnected(_))
         )
     }
+}
+
+fn retain_watched_paths(
+    event: &mut notify::Event,
+    matcher: &ExclusionMatcher,
+    root_keys: &[String],
+) -> bool {
+    let is_dir = match event.kind {
+        EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder) => Some(true),
+        EventKind::Create(CreateKind::File)
+        | EventKind::Remove(RemoveKind::File)
+        | EventKind::Modify(ModifyKind::Data(_)) => Some(false),
+        _ => None,
+    };
+    let retain = |path: &PathBuf| !matcher.should_exclude_path_fast(path, is_dir, root_keys);
+    if matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both))
+    ) {
+        let keep_from = retain(&event.paths[0]);
+        let mut from = true;
+        event.paths.retain(|path| {
+            if std::mem::take(&mut from) {
+                keep_from
+            } else {
+                retain(path)
+            }
+        });
+        // Keep the surviving path's original role when the other side is excluded.
+        if !keep_from {
+            event.kind = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        } else if event.paths.len() == 1 {
+            event.kind = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+        }
+    } else {
+        event.paths.retain(retain);
+    }
+    !event.paths.is_empty()
 }
 
 /// A single ordered consumer per root generation. Watcher callbacks only enqueue
@@ -2236,10 +2295,11 @@ impl ScanWorker {
 
     fn process(&self, batch: PendingEvents) -> bool {
         if batch.overflow {
-            let guard = batch
-                .rescan
-                .map(|(_, guard)| guard)
-                .unwrap_or_else(|| self.scan_guard());
+            let guard = batch.rescan.map(|(_, guard)| guard).unwrap_or_else(|| {
+                let guard = self.scan_guard();
+                notify_status(&self.status_callback);
+                guard
+            });
             self.scan(None, guard);
             return false;
         }

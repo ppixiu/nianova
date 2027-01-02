@@ -36,6 +36,9 @@ use crate::ui::{CaptureWindows, dpi_scale};
 use crate::{CaptureImage, CaptureRuntime, ScrollStitcher, StitchStep};
 
 const FRAME_WAIT: Duration = Duration::from_millis(20);
+const EXIT_TAIL_WINDOW: Duration = Duration::from_millis(220);
+// A posted traditional-window step has taken 360 ms to deliver its first frame.
+const POSTED_EXIT_TAIL: Duration = Duration::from_millis(420);
 const INITIAL_TIMEOUT: Duration = Duration::from_secs(4);
 const REBUILD_RESERVE: Duration = Duration::from_millis(1100);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(1);
@@ -577,8 +580,17 @@ impl ScrollCapture {
         session: &mut dyn HostRegionCaptureSession,
     ) -> Result<bool> {
         match status {
-            ScrollTargetStatus::Ready => {
-                if auto.outside {
+            ScrollTargetStatus::Ready
+            | ScrollTargetStatus::Uncovered {
+                pointer_inside: true,
+                ..
+            } => {
+                if let Some((_, previous)) = auto.last_confirmed_motion
+                    && !matches!(status, ScrollTargetStatus::Uncovered { foreground, .. } if foreground == previous)
+                {
+                    auto.last_confirmed_motion = None;
+                }
+                if auto.outside || auto.exit_tail_until.is_some() {
                     let resumed_at = Instant::now();
                     session.reset_stream(true)?;
                     auto.resume(self.region, resumed_at);
@@ -587,13 +599,37 @@ impl ScrollCapture {
                 }
                 Ok(true)
             }
+            ScrollTargetStatus::Uncovered {
+                pointer_inside: false,
+                foreground,
+            } => {
+                self.show_message(revision, OUTSIDE_GUIDANCE);
+                let now = Instant::now();
+                if auto.can_drain_on_exit(now, foreground) {
+                    if auto.exit_tail_until.is_none() {
+                        tracing::debug!(
+                            stage = "pointer_exit_tail",
+                            "long capture stopped injecting and is draining"
+                        );
+                        auto.exit_tail_until = Some(now + EXIT_TAIL_WINDOW);
+                    }
+                    Ok(true)
+                } else {
+                    auto.leave(session)?;
+                    Ok(false)
+                }
+            }
             ScrollTargetStatus::Outside => {
                 auto.leave(session)?;
                 self.show_message(revision, OUTSIDE_GUIDANCE);
                 Ok(false)
             }
             ScrollTargetStatus::Unavailable => {
-                self.manual_fallback(revision, MANUAL_GUIDANCE);
+                if auto.exit_tail_until.is_some() {
+                    auto.leave(session)?;
+                } else {
+                    self.manual_fallback(revision, MANUAL_GUIDANCE);
+                }
                 Ok(false)
             }
         }
@@ -819,7 +855,7 @@ impl ScrollCapture {
             if next_revision != revision {
                 let running = run == RunState::Running;
                 let resumed_at = Instant::now();
-                if stream_running != running || auto.outside {
+                if stream_running != running || auto.outside || auto.exit_tail_until.is_some() {
                     session.reset_stream(running)?;
                     stream_running = running;
                 }
@@ -865,11 +901,25 @@ impl ScrollCapture {
             let sample = if initial {
                 first.take()
             } else {
-                let wait = if preview_dirty {
+                let mut wait = if preview_dirty {
                     FRAME_WAIT.min(preview_at.saturating_duration_since(Instant::now()))
                 } else {
                     FRAME_WAIT
                 };
+                if let Some(deadline) = auto.exit_tail_until {
+                    wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+                }
+                if let Some(pulse) = auto
+                    .pulse
+                    .as_ref()
+                    .filter(|pulse| pulse.last_sample_at.is_some())
+                    && auto.bottom_since.is_none()
+                {
+                    let due = pulse.next_due(auto.paced_cadence(pulse, conversion_time));
+                    if let Some(remaining) = due.checked_duration_since(Instant::now()) {
+                        wait = wait.min(remaining);
+                    }
+                }
                 session.next_frame(wait).inspect_err(|_| {
                     tracing::warn!(stage = "continuous_delivery", "long capture stream failed");
                 })?
@@ -897,13 +947,6 @@ impl ScrollCapture {
                     || automatic && auto.fresh_after.is_some_and(|start| sampled < start)
                 {
                     Some("before_revision")
-                } else if automatic
-                    && auto
-                        .pulse
-                        .as_ref()
-                        .is_some_and(|pulse| sampled < pulse.sent_at)
-                {
-                    Some("before_scroll")
                 } else if last_sample
                     .as_ref()
                     .is_some_and(|last| frame.same_sample(last))
@@ -934,6 +977,7 @@ impl ScrollCapture {
                 reason.is_none()
             });
             if let Some(frame) = sample {
+                let was_draining = auto.exit_tail_until.is_some();
                 let mut status = ScrollTargetStatus::Ready;
                 let mut checked_at_commit = false;
                 let footer_revision = stitcher.footer_revision();
@@ -943,7 +987,19 @@ impl ScrollCapture {
                         status = self.target_status();
                         checked_at_commit = true;
                     }
-                    if status == ScrollTargetStatus::Ready {
+                    let can_commit = match status {
+                        ScrollTargetStatus::Ready
+                        | ScrollTargetStatus::Uncovered {
+                            pointer_inside: true,
+                            ..
+                        } => auto.exit_tail_until.is_none(),
+                        ScrollTargetStatus::Uncovered {
+                            pointer_inside: false,
+                            foreground,
+                        } => auto.can_drain_on_exit(Instant::now(), foreground),
+                        _ => false,
+                    };
+                    if can_commit {
                         self.running_revision(revision)
                     } else {
                         None
@@ -958,7 +1014,7 @@ impl ScrollCapture {
                     gap_since = None;
                     continue;
                 }
-                if step.is_none() {
+                if step.is_none() || was_draining && auto.exit_tail_until.is_none() {
                     continue;
                 }
                 let now = Instant::now();
@@ -982,17 +1038,32 @@ impl ScrollCapture {
                         }
                         if !preparing {
                             state.dimensions = stitcher.dimensions();
-                            state.message = "";
+                            if auto.exit_tail_until.is_none() {
+                                state.message = "";
+                            }
                         }
                         preview_dirty = true;
                         gap_since = None;
                         auto.ready = true;
                         auto.static_probe_at = None;
-                        if let (Some(pulse), Some(StitchStep::Appended { added_rows, .. })) =
-                            (&mut auto.pulse, step)
+                        // Frames from the preceding animation can still extend the image.
+                        // Only post-dispatch samples can acknowledge this step.
+                        if auto.exit_tail_until.is_none()
+                            && let (Some(pulse), Some(StitchStep::Appended { added_rows, .. })) =
+                                (&mut auto.pulse, step)
                             && sampled_at >= pulse.sent_at
                         {
-                            pulse.record_motion(sampled_at, now, added_rows);
+                            pulse.record_motion(sampled_at, added_rows);
+                            auto.last_confirmed_motion = match status {
+                                ScrollTargetStatus::Uncovered {
+                                    pointer_inside: true,
+                                    foreground,
+                                } => Some((sampled_at, foreground)),
+                                _ => None,
+                            };
+                        }
+                        if auto.bottom_since.is_some() {
+                            auto.bottom_since = Some(now);
                         }
                     }
                     Some(StitchStep::NoChange) => {
@@ -1000,10 +1071,11 @@ impl ScrollCapture {
                         preview_dirty |= footer_revision != stitcher.footer_revision();
                         auto.ready = true;
                         auto.static_probe_at = None;
-                        if gap_since.take().is_some()
-                            || state.message == REWIND_GUIDANCE
-                            || state.message == FRESH_GUIDANCE
-                            || state.message == STALE_GUIDANCE
+                        if auto.exit_tail_until.is_none()
+                            && (gap_since.take().is_some()
+                                || state.message == REWIND_GUIDANCE
+                                || state.message == FRESH_GUIDANCE
+                                || state.message == STALE_GUIDANCE)
                         {
                             state.message = "";
                         }
@@ -1042,6 +1114,9 @@ impl ScrollCapture {
             if preparing {
                 continue;
             }
+            if auto.exit_tail_until.is_some() {
+                continue;
+            }
             if let Some(since) = gap_since {
                 if now.duration_since(since) >= auto.gap_grace {
                     if automatic {
@@ -1055,17 +1130,37 @@ impl ScrollCapture {
             if !automatic {
                 continue;
             }
+            if let Some(since) = auto.bottom_since {
+                if since.elapsed() >= auto.drain_interval(conversion_time)
+                    && let Some(mut state) = self.running_revision(revision)
+                {
+                    state.run = RunState::Finish;
+                    end_message = "已滚动到底部";
+                    break;
+                }
+                continue;
+            }
             if let Some(pulse) = &auto.pulse {
-                if let Some(last_motion) = pulse.last_motion {
-                    let quiet = auto
-                        .min_quiet
-                        .max(pulse.response_latency / 2)
-                        .max(conversion_time);
-                    if now.duration_since(last_motion) < quiet {
+                if let Some(sampled_at) = pulse.last_sample_at {
+                    let cadence = auto.paced_cadence(pulse, conversion_time);
+                    let age = now.saturating_duration_since(sampled_at);
+                    let freshness = cadence
+                        + auto
+                            .read_period
+                            .saturating_mul(2)
+                            .max(Duration::from_millis(100));
+                    // Meet the rate limit from the dispatch time. Continued animation
+                    // may supply fresh rows without continually moving the deadline.
+                    if now < pulse.next_due(cadence) || age > freshness {
+                        if age >= auto.response_timeout + conversion_time {
+                            tracing::debug!(
+                                stage = "stale_scroll_feedback",
+                                "long capture fell back to manual"
+                            );
+                            self.manual_fallback(revision, MANUAL_GUIDANCE);
+                        }
                         continue;
                     }
-                    auto.wheel_delta = auto.next_wheel_delta(pulse.rows);
-                    auto.pulse = None;
                 } else {
                     if now.duration_since(pulse.sent_at) >= auto.response_timeout + conversion_time
                     {
@@ -1104,12 +1199,24 @@ impl ScrollCapture {
             if now < auto.next_attempt {
                 continue;
             }
-            if !self.observe_automatic_target(revision, &mut auto, &mut *session)? {
+            let dispatch_status = self.target_status();
+            if !self.apply_target_status(dispatch_status, revision, &mut auto, &mut *session)?
+                || auto.exit_tail_until.is_some()
+            {
                 gap_since = None;
                 continue;
             }
+            let dispatch_foreground = match dispatch_status {
+                ScrollTargetStatus::Uncovered {
+                    pointer_inside: true,
+                    foreground,
+                } => Some(foreground),
+                _ => None,
+            };
             let capture = Arc::downgrade(self);
-            let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // 1 records a clean pointer exit. 2 also blocks any tail read after
+            // an obscured or unverified target was observed during dispatch.
+            let interrupted = Arc::new(std::sync::atomic::AtomicU8::new(0));
             let current = {
                 let interrupted = Arc::clone(&interrupted);
                 Arc::new(move || {
@@ -1118,53 +1225,102 @@ impl ScrollCapture {
                             return false;
                         }
                         match capture.target_status() {
-                            ScrollTargetStatus::Ready => {
-                                !interrupted.load(std::sync::atomic::Ordering::Acquire)
+                            ScrollTargetStatus::Ready if dispatch_foreground.is_none() => {
+                                interrupted.load(std::sync::atomic::Ordering::Acquire) == 0
                             }
-                            ScrollTargetStatus::Outside => {
-                                interrupted.store(true, std::sync::atomic::Ordering::Release);
+                            ScrollTargetStatus::Uncovered {
+                                pointer_inside: true,
+                                foreground,
+                            } if dispatch_foreground
+                                .is_none_or(|expected| expected == foreground) =>
+                            {
+                                interrupted.load(std::sync::atomic::Ordering::Acquire) == 0
+                            }
+                            ScrollTargetStatus::Uncovered {
+                                pointer_inside: false,
+                                foreground,
+                            } if dispatch_foreground
+                                .is_none_or(|expected| expected == foreground) =>
+                            {
+                                interrupted.fetch_max(1, std::sync::atomic::Ordering::AcqRel);
                                 false
                             }
-                            ScrollTargetStatus::Unavailable => false,
+                            _ => {
+                                interrupted.store(2, std::sync::atomic::Ordering::Release);
+                                false
+                            }
                         }
                     })
                 })
             };
-            let outcome =
-                backend.scroll_region(self.target_window, self.region, auto.wheel_delta, current);
+            let delta = auto.paced_wheel_delta();
+            let attempted_at = Instant::now();
+            let outcome = backend.scroll_region(self.target_window, self.region, delta, current);
             if self.running_revision(revision).is_none() {
                 continue;
             }
-            if interrupted.load(std::sync::atomic::Ordering::Acquire)
-                || matches!(outcome, Ok(RegionScroll::OutsideTarget))
-            {
-                auto.leave(&mut *session)?;
-                self.show_message(revision, OUTSIDE_GUIDANCE);
+            if let Ok(RegionScroll::Sent(sent_at)) = outcome {
+                tracing::trace!(
+                    delta,
+                    ?sent_at,
+                    previous_rows = auto.pulse.as_ref().map_or(0, |pulse| pulse.rows),
+                    dispatch_ms = ms(sent_at.saturating_duration_since(attempted_at)),
+                    "long capture scroll step sent"
+                );
+                if let Some(pulse) = &auto.pulse {
+                    auto.average_rows = auto.smoothed_rows(pulse.rows);
+                }
+                // A posted wheel may reach the target after the pointer leaves.
+                // Record confirmed dispatch before rechecking whether to drain or stop.
+                auto.wheel_delta = delta;
+                auto.ready = false;
+                auto.pulse = Some(ScrollPulse {
+                    attempted_at,
+                    foreground: dispatch_foreground,
+                    ..ScrollPulse::new(sent_at)
+                });
+            }
+            let interruption = interrupted.load(std::sync::atomic::Ordering::Acquire);
+            if interruption != 0 || matches!(outcome, Ok(RegionScroll::OutsideTarget)) {
+                let status = self.target_status();
+                if interruption < 2
+                    && matches!(
+                        status,
+                        ScrollTargetStatus::Uncovered {
+                            pointer_inside: false,
+                            ..
+                        }
+                    )
+                {
+                    self.apply_target_status(status, revision, &mut auto, &mut *session)?;
+                } else {
+                    auto.leave(&mut *session)?;
+                    self.show_message(revision, OUTSIDE_GUIDANCE);
+                }
                 continue;
             }
-            if !self.observe_automatic_target(revision, &mut auto, &mut *session)? {
+            if !self.observe_automatic_target(revision, &mut auto, &mut *session)?
+                || auto.exit_tail_until.is_some()
+            {
                 gap_since = None;
                 continue;
             }
             match outcome {
-                Ok(RegionScroll::Sent(sent_at)) => {
-                    auto.ready = false;
-                    auto.pulse = Some(ScrollPulse::new(sent_at));
-                    self.show_message(revision, "");
-                }
+                Ok(RegionScroll::Sent(_)) => self.show_message(revision, ""),
                 Ok(RegionScroll::AtEnd) => {
                     if stitcher.dimensions().1 <= self.region.height {
                         self.manual_fallback(revision, MANUAL_GUIDANCE);
                         continue;
                     }
-                    if let Some(mut state) = self.running_revision(revision) {
-                        state.run = RunState::Finish;
-                        end_message = "已滚动到底部";
-                        break;
-                    }
+                    auto.bottom_since = Some(Instant::now());
                 }
                 Ok(RegionScroll::OutsideTarget) => continue,
                 Ok(RegionScroll::Unavailable) | Err(_) => {
+                    tracing::debug!(
+                        stage = "scroll_dispatch",
+                        backend_error = outcome.is_err(),
+                        "long capture fell back to manual"
+                    );
                     self.manual_fallback(revision, MANUAL_GUIDANCE)
                 }
             }
@@ -1274,8 +1430,12 @@ struct AutomaticScroll {
     ready: bool,
     wheel_delta: i32,
     pulse: Option<ScrollPulse>,
+    bottom_since: Option<Instant>,
+    exit_tail_until: Option<Instant>,
+    last_confirmed_motion: Option<(Instant, u64)>,
     viewport_height: u32,
-    min_quiet: Duration,
+    average_rows: u32,
+    read_period: Duration,
     gap_grace: Duration,
     response_timeout: Duration,
     next_attempt: Instant,
@@ -1290,10 +1450,14 @@ impl AutomaticScroll {
         let read_period = Duration::from_millis(pixels.div_ceil(100_000).max(25));
         Self {
             ready: false,
-            wheel_delta: -120,
+            wheel_delta: if region.height < 160 { -30 } else { -45 },
             pulse: None,
+            bottom_since: None,
+            exit_tail_until: None,
+            last_confirmed_motion: None,
             viewport_height: region.height,
-            min_quiet: (read_period * 2).max(Duration::from_millis(70)),
+            average_rows: (region.height.min(800) / 16).max(1),
+            read_period,
             gap_grace: GAP_GRACE.max(read_period * 3),
             response_timeout: RESPONSE_TIMEOUT.max(read_period * 3),
             next_attempt: Instant::now() + UI_INTERVAL,
@@ -1308,32 +1472,105 @@ impl AutomaticScroll {
             session.reset_stream(false)?;
             self.outside = true;
             self.pulse = None;
+            self.bottom_since = None;
+            self.exit_tail_until = None;
+            self.last_confirmed_motion = None;
         }
         Ok(())
+    }
+
+    fn can_drain_on_exit(&self, now: Instant, foreground: u64) -> bool {
+        !self.outside
+            && self
+                .last_confirmed_motion
+                .is_some_and(|(sampled, previous_foreground)| {
+                    if foreground != previous_foreground {
+                        return false;
+                    }
+                    now < self.exit_tail_until.unwrap_or_else(|| {
+                        (sampled + EXIT_TAIL_WINDOW)
+                            .max(self.pending_exit_until(now, foreground).unwrap_or(sampled))
+                    })
+                })
+    }
+
+    fn pending_exit_until(&self, now: Instant, foreground: u64) -> Option<Instant> {
+        let (sampled, confirmed) = self.last_confirmed_motion?;
+        let pulse = self.pulse.as_ref()?;
+        (foreground == confirmed
+            && pulse.last_sample_at.is_none()
+            && pulse.foreground == Some(foreground)
+            && (sampled..=now).contains(&pulse.sent_at))
+        .then_some(pulse.sent_at + POSTED_EXIT_TAIL)
     }
 
     fn resume(&mut self, region: ScreenRect, now: Instant) {
         *self = Self::new(region);
         self.fresh_after = Some(now);
-        self.static_probe_at = Some(now + self.min_quiet.max(Duration::from_millis(120)));
+        self.static_probe_at = Some(now + self.drain_interval(Duration::ZERO));
+    }
+
+    fn drain_interval(&self, conversion_time: Duration) -> Duration {
+        let response = self
+            .pulse
+            .as_ref()
+            .map_or(Duration::ZERO, |pulse| pulse.response_latency);
+        (self.read_period + self.read_period.max(response) + conversion_time)
+            .max(Duration::from_millis(120))
+    }
+
+    fn cadence(&self, pulse: &ScrollPulse, conversion_time: Duration) -> Duration {
+        // Target at most about one viewport per second, capped for tall captures.
+        let rows_per_second = u64::from(self.viewport_height.clamp(1, 800));
+        let movement_budget =
+            Duration::from_millis((u64::from(pulse.rows) * 1000).div_ceil(rows_per_second));
+        movement_budget
+            .max(self.read_period + conversion_time)
+            .max(pulse.response_latency)
+            .max(Duration::from_millis(36))
+    }
+
+    fn smoothed_rows(&self, rows: u32) -> u32 {
+        // Attribute an animation's burst across steps rather than charging all
+        // trailing rows to whichever input happened to precede their delivery.
+        let ceiling = (self.viewport_height.min(800) / 8).max(1);
+        (self.average_rows * 3 + rows.min(ceiling)).div_ceil(4)
+    }
+
+    fn paced_cadence(&self, pulse: &ScrollPulse, conversion_time: Duration) -> Duration {
+        // A genuinely large displacement still gets the full safety delay.
+        // Normal feedback mixes this step with the completed-step average.
+        if pulse.rows > self.viewport_height / 3 {
+            return self.cadence(pulse, conversion_time);
+        }
+        let rows = self.smoothed_rows(pulse.rows).max(self.average_rows);
+        self.cadence(&ScrollPulse { rows, ..*pulse }, conversion_time)
+    }
+
+    fn paced_wheel_delta(&self) -> i32 {
+        self.next_wheel_delta(self.average_rows).clamp(-30, -24)
     }
 
     fn next_wheel_delta(&self, moved_rows: u32) -> i32 {
-        let desired = (self.viewport_height / 4).max(1);
+        let desired = (self.viewport_height / 10).clamp(1, 48);
         let magnitude = self.wheel_delta.unsigned_abs();
-        if moved_rows > desired {
-            return -((magnitude * desired / moved_rows).clamp(30, 120) as i32);
+        if moved_rows > desired + desired / 4 {
+            return -((magnitude * desired / moved_rows).clamp(15, 60) as i32);
         }
         if moved_rows < desired / 2 {
-            return -((magnitude + 15).min(120) as i32);
+            let limit = if self.viewport_height < 160 { 30 } else { 60 };
+            return -((magnitude + 5).min(limit) as i32);
         }
         self.wheel_delta
     }
 }
 
+#[derive(Clone, Copy)]
 struct ScrollPulse {
     sent_at: Instant,
-    last_motion: Option<Instant>,
+    attempted_at: Instant,
+    foreground: Option<u64>,
+    last_sample_at: Option<Instant>,
     response_latency: Duration,
     rows: u32,
 }
@@ -1342,17 +1579,25 @@ impl ScrollPulse {
     fn new(sent_at: Instant) -> Self {
         Self {
             sent_at,
-            last_motion: None,
+            attempted_at: sent_at,
+            foreground: None,
+            last_sample_at: None,
             response_latency: Duration::ZERO,
             rows: 0,
         }
     }
 
-    fn record_motion(&mut self, sampled_at: Instant, now: Instant, added_rows: u32) {
-        if self.last_motion.is_none() {
+    fn next_due(&self, cadence: Duration) -> Instant {
+        // Account for the time spent resolving the target and querying UIA
+        // without allowing closely spaced actual dispatches.
+        (self.attempted_at + cadence).max(self.sent_at + Duration::from_millis(36))
+    }
+
+    fn record_motion(&mut self, sampled_at: Instant, added_rows: u32) {
+        if self.last_sample_at.is_none() {
             self.response_latency = sampled_at.duration_since(self.sent_at);
         }
-        self.last_motion = Some(now);
+        self.last_sample_at = Some(sampled_at);
         self.rows = self.rows.saturating_add(added_rows);
     }
 }
@@ -2180,6 +2425,7 @@ mod tests {
     const TARGET: u64 = 42;
     type WorkerResult = Receiver<Result<Option<ResultPreview>>>;
     type FirstDelivery = Box<dyn FnOnce() -> CapturedRegionFrame + Send>;
+    type DispatchGates = (Receiver<()>, Receiver<()>);
 
     #[derive(Default)]
     struct StartupScript {
@@ -2205,8 +2451,11 @@ mod tests {
         incoming: Mutex<Option<Receiver<CapturedRegionFrame>>>,
         resets: Sender<bool>,
         outside: Arc<std::sync::atomic::AtomicBool>,
+        target_override: Arc<Mutex<Option<ScrollTargetStatus>>>,
+        dispatch_gates: Arc<Mutex<Option<DispatchGates>>>,
         at_end: Arc<std::sync::atomic::AtomicBool>,
-        wheels: Sender<i32>,
+        wheels: Sender<(i32, Instant)>,
+        bottom_checks: Sender<()>,
         dropped: Sender<()>,
     }
 
@@ -2284,6 +2533,9 @@ mod tests {
             use std::sync::atomic::Ordering::SeqCst;
             assert_eq!(window, TARGET);
             assert_eq!(region, self.frames[0].bounds());
+            if let Some(status) = *self.target_override.lock() {
+                return Ok(status);
+            }
             Ok(if self.outside.load(SeqCst) {
                 ScrollTargetStatus::Outside
             } else {
@@ -2309,10 +2561,21 @@ mod tests {
                 return Ok(RegionScroll::OutsideTarget);
             }
             if self.at_end.load(SeqCst) {
+                self.bottom_checks.send(()).unwrap();
                 return Ok(RegionScroll::AtEnd);
             }
+            let gates = self.dispatch_gates.lock().take();
+            if let Some((before, _)) = &gates {
+                before.recv_timeout(TIMEOUT).unwrap();
+                if !current() {
+                    return Ok(RegionScroll::OutsideTarget);
+                }
+            }
             let sent_at = Instant::now();
-            self.wheels.send(delta).unwrap();
+            self.wheels.send((delta, sent_at)).unwrap();
+            if let Some((_, after)) = gates {
+                after.recv_timeout(TIMEOUT).unwrap();
+            }
             Ok(RegionScroll::Sent(sent_at))
         }
     }
@@ -2321,11 +2584,14 @@ mod tests {
         capture: Arc<ScrollCapture>,
         startup: Arc<StartupScript>,
         manager: ExtensionManager,
-        wheels: Receiver<i32>,
+        wheels: Receiver<(i32, Instant)>,
+        bottom_checks: Receiver<()>,
         dropped: Receiver<()>,
         incoming: Sender<CapturedRegionFrame>,
         resets: Receiver<bool>,
         outside: Arc<std::sync::atomic::AtomicBool>,
+        target_override: Arc<Mutex<Option<ScrollTargetStatus>>>,
+        dispatch_gates: Arc<Mutex<Option<DispatchGates>>>,
         at_end: Arc<std::sync::atomic::AtomicBool>,
         _dir: tempfile::TempDir,
     }
@@ -2345,10 +2611,13 @@ mod tests {
         ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let (wheels, wheel_events) = mpsc::channel();
+            let (bottom_checks, bottom_events) = mpsc::channel();
             let (dropped, drop_events) = mpsc::channel();
             let (incoming, samples) = mpsc::channel();
             let (resets, reset_events) = mpsc::channel();
             let outside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let target_override = Arc::new(Mutex::new(None));
+            let dispatch_gates = Arc::new(Mutex::new(None));
             let at_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let region = frames[0].bounds();
             let startup = Arc::new(StartupScript::default());
@@ -2358,8 +2627,11 @@ mod tests {
                 incoming: Mutex::new(Some(samples)),
                 resets,
                 outside: Arc::clone(&outside),
+                target_override: Arc::clone(&target_override),
+                dispatch_gates: Arc::clone(&dispatch_gates),
                 at_end: Arc::clone(&at_end),
                 wheels,
+                bottom_checks,
                 dropped,
             });
             let (mut manager, service) = crate::tests::active_capture_with_backend(&dir, backend);
@@ -2396,10 +2668,13 @@ mod tests {
                 startup,
                 manager,
                 wheels: wheel_events,
+                bottom_checks: bottom_events,
                 dropped: drop_events,
                 incoming,
                 resets: reset_events,
                 outside,
+                target_override,
+                dispatch_gates,
                 at_end,
                 _dir: dir,
             }
@@ -2415,7 +2690,7 @@ mod tests {
         }
 
         fn expect_small_scroll(&self) {
-            let delta = self
+            let (delta, _) = self
                 .wheels
                 .recv_timeout(TIMEOUT)
                 .expect("targeted wheel step");
@@ -3154,6 +3429,437 @@ mod tests {
         for (x, y, pixel) in png.enumerate_pixels() {
             assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
         }
+    }
+
+    #[test]
+    fn exit_tail_uses_a_fixed_deadline_and_requires_the_confirmed_foreground() {
+        let mut auto = AutomaticScroll::new(viewport(0).bounds());
+        let now = Instant::now();
+        assert!(!auto.can_drain_on_exit(now, TARGET));
+        auto.last_confirmed_motion = Some((now, TARGET));
+        assert!(auto.can_drain_on_exit(now + Duration::from_millis(219), TARGET));
+        assert!(!auto.can_drain_on_exit(now + Duration::from_millis(220), TARGET));
+        assert!(!auto.can_drain_on_exit(now, TARGET + 1));
+        let exit = now + Duration::from_millis(100);
+        auto.exit_tail_until = Some(exit + EXIT_TAIL_WINDOW);
+        assert!(auto.can_drain_on_exit(exit + Duration::from_millis(219), TARGET));
+        assert!(!auto.can_drain_on_exit(exit + Duration::from_millis(220), TARGET));
+        auto.resume(viewport(0).bounds(), exit);
+        assert!(!auto.can_drain_on_exit(exit, TARGET));
+        assert_eq!(auto.fresh_after, Some(exit));
+    }
+
+    #[test]
+    fn slow_posted_step_grants_exit_eligibility_without_extending_the_tail() {
+        let mut auto = AutomaticScroll::new(viewport(0).bounds());
+        let confirmed_at = Instant::now();
+        let sent_at = confirmed_at + Duration::from_millis(50);
+        let exit = sent_at + Duration::from_millis(360);
+        let mut pending = ScrollPulse::new(sent_at);
+        pending.foreground = Some(TARGET);
+        auto.pulse = Some(pending);
+        assert!(!auto.can_drain_on_exit(exit, TARGET));
+
+        auto.last_confirmed_motion = Some((confirmed_at, TARGET));
+        assert!(auto.can_drain_on_exit(exit, TARGET));
+        assert!(!auto.can_drain_on_exit(exit, TARGET + 1));
+        assert!(auto.can_drain_on_exit(sent_at + Duration::from_millis(419), TARGET));
+        assert!(!auto.can_drain_on_exit(sent_at + Duration::from_millis(420), TARGET));
+
+        pending.foreground = Some(TARGET + 1);
+        auto.pulse = Some(pending);
+        assert!(!auto.can_drain_on_exit(exit, TARGET));
+        pending.foreground = Some(TARGET);
+        pending.record_motion(sent_at + Duration::from_millis(5), 26);
+        auto.pulse = Some(pending);
+        assert!(!auto.can_drain_on_exit(exit, TARGET));
+
+        auto.pulse = Some(ScrollPulse {
+            foreground: Some(TARGET),
+            ..ScrollPulse::new(sent_at)
+        });
+        auto.exit_tail_until = Some(exit + EXIT_TAIL_WINDOW);
+        assert!(auto.can_drain_on_exit(exit + Duration::from_millis(219), TARGET));
+        assert!(!auto.can_drain_on_exit(exit + Duration::from_millis(220), TARGET));
+        assert!(!auto.can_drain_on_exit(exit, TARGET + 1));
+    }
+
+    fn start_read_only_tail(fixture: &Fixture) -> (std::thread::JoinHandle<()>, WorkerResult) {
+        *fixture.target_override.lock() = Some(ScrollTargetStatus::Uncovered {
+            pointer_inside: true,
+            foreground: TARGET,
+        });
+        let worker = fixture.start();
+        fixture.expect_small_scroll();
+        fixture.send(12);
+        fixture.wait_for_dimensions((64, 76));
+        *fixture.target_override.lock() = Some(ScrollTargetStatus::Uncovered {
+            pointer_inside: false,
+            foreground: TARGET,
+        });
+        fixture.wait_for_message(OUTSIDE_GUIDANCE);
+        worker
+    }
+
+    #[test]
+    fn pointer_exit_collects_tail_once_without_input_and_return_resets_the_stream() {
+        let fixture = Fixture::new(&[0]);
+        let worker = start_read_only_tail(&fixture);
+        fixture.send(24);
+        fixture.wait_for_dimensions((64, 88));
+        assert!(fixture.wheels.try_recv().is_err());
+        assert!(!fixture.resets.recv_timeout(TIMEOUT).unwrap());
+        let old_frame = viewport(30);
+        *fixture.target_override.lock() = Some(ScrollTargetStatus::Uncovered {
+            pointer_inside: true,
+            foreground: TARGET,
+        });
+        assert!(fixture.resets.recv_timeout(TIMEOUT).unwrap());
+        fixture.incoming.send(old_frame).unwrap();
+        fixture.expect_small_scroll();
+        fixture.send(36);
+        fixture.wait_for_dimensions((64, 100));
+        assert_eq!(fixture.capture.state.lock().dimensions, (64, 100));
+        fixture.request_finish();
+        let result = fixture.await_result(worker).unwrap();
+        let png = image::load_from_memory(&result.image.png_bytes)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(png.dimensions(), (64, 100));
+        for (x, y, pixel) in png.enumerate_pixels() {
+            assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
+        }
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
+    fn posted_step_after_old_motion_allows_only_a_verified_exit_tail() {
+        let tall = |offset| frame(64, 800, |x, y| texture(x, y + offset));
+        let inside = ScrollTargetStatus::Uncovered {
+            pointer_inside: true,
+            foreground: TARGET,
+        };
+        let outside = ScrollTargetStatus::Uncovered {
+            pointer_inside: false,
+            foreground: TARGET,
+        };
+        for (confirmed, exit_status, cancel) in [
+            (true, outside, false),
+            (
+                true,
+                ScrollTargetStatus::Uncovered {
+                    pointer_inside: false,
+                    foreground: TARGET + 1,
+                },
+                false,
+            ),
+            (true, ScrollTargetStatus::Outside, false),
+            (true, outside, true),
+            (false, outside, false),
+        ] {
+            let fixture = Fixture::with_frames(vec![tall(0)]);
+            *fixture.target_override.lock() = Some(inside);
+            let (allow_post, before_post) = mpsc::channel();
+            let (allow_return, after_post) = mpsc::channel();
+            let mut gates = Some((before_post, after_post));
+            if !confirmed {
+                *fixture.dispatch_gates.lock() = gates.take();
+                allow_post.send(()).unwrap();
+            }
+            let worker = fixture.start();
+            fixture.expect_small_scroll();
+            if confirmed {
+                *fixture.dispatch_gates.lock() = gates.take();
+                let motion = tall(84).with_capture_time(Instant::now());
+                let sampled_at = motion.captured_at();
+                fixture.incoming.send(motion).unwrap();
+                fixture.wait_for_dimensions((64, 884));
+                std::thread::sleep(
+                    (sampled_at + EXIT_TAIL_WINDOW + Duration::from_millis(5))
+                        .saturating_duration_since(Instant::now()),
+                );
+                allow_post.send(()).unwrap();
+                let (_, posted_at) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+                assert!(posted_at - sampled_at > EXIT_TAIL_WINDOW);
+            }
+            let mut expected_height = if confirmed { 884 } else { 800 };
+            *fixture.target_override.lock() = Some(exit_status);
+            if cancel {
+                fixture.change(RunState::Cancel, ScrollMode::Automatic);
+            }
+            fixture
+                .incoming
+                .send(tall(expected_height - 800 + 84))
+                .unwrap();
+            allow_return.send(()).unwrap();
+            if cancel {
+                assert!(fixture.await_result(worker).is_none());
+                assert!(fixture.wheels.try_recv().is_err());
+                continue;
+            }
+            if confirmed && exit_status == outside {
+                expected_height += 84;
+                fixture.wait_for_message(OUTSIDE_GUIDANCE);
+                fixture.wait_for_dimensions((64, expected_height));
+            }
+            assert!(!fixture.resets.recv_timeout(TIMEOUT).unwrap());
+            fixture.request_finish();
+            let result = fixture.await_result(worker).unwrap();
+            let png = image::load_from_memory(&result.image.png_bytes)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(png.dimensions(), (64, expected_height));
+            for (x, y, pixel) in png.enumerate_pixels() {
+                assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
+            }
+            assert!(fixture.wheels.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn pointer_exit_without_accepted_motion_stops_reading_and_sends_no_second_step() {
+        let fixture = Fixture::new(&[0]);
+        *fixture.target_override.lock() = Some(ScrollTargetStatus::Uncovered {
+            pointer_inside: true,
+            foreground: TARGET,
+        });
+        let worker = fixture.start();
+        fixture.expect_small_scroll();
+        fixture.send(0);
+        *fixture.target_override.lock() = Some(ScrollTargetStatus::Uncovered {
+            pointer_inside: false,
+            foreground: TARGET,
+        });
+        assert_eq!(
+            fixture.resets.recv_timeout(Duration::from_millis(100)),
+            Ok(false)
+        );
+        fixture.wait_for_message(OUTSIDE_GUIDANCE);
+        fixture.request_finish();
+        assert_eq!(fixture.await_result(worker).unwrap().image.height, 64);
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
+    fn foreground_change_obstruction_or_pause_interrupts_the_read_only_tail() {
+        for status in [
+            Some(ScrollTargetStatus::Uncovered {
+                pointer_inside: false,
+                foreground: TARGET + 1,
+            }),
+            Some(ScrollTargetStatus::Unavailable),
+            None,
+        ] {
+            let fixture = Fixture::new(&[0]);
+            let worker = start_read_only_tail(&fixture);
+            if let Some(status) = status {
+                *fixture.target_override.lock() = Some(status);
+            } else {
+                fixture.change(RunState::Paused, ScrollMode::Automatic);
+            }
+            assert_eq!(
+                fixture.resets.recv_timeout(Duration::from_millis(100)),
+                Ok(false)
+            );
+            fixture.send(24);
+            assert!(fixture.wheels.try_recv().is_err());
+            assert_eq!(fixture.capture.state.lock().dimensions, (64, 76));
+            fixture.change(RunState::Cancel, ScrollMode::Automatic);
+            assert!(fixture.await_result(worker).is_none());
+            assert!(fixture.wheels.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn cadence_uses_accumulated_motion_and_conversion_without_waiting_for_stillness() {
+        let mut region = viewport(0).bounds();
+        region.width = 900;
+        region.height = 750;
+        let mut auto = AutomaticScroll::new(region);
+        let sent = Instant::now();
+        let mut pulse = ScrollPulse::new(sent);
+        pulse.record_motion(sent + Duration::from_millis(23), 15);
+        assert_eq!(
+            auto.cadence(&pulse, Duration::ZERO),
+            Duration::from_millis(36)
+        );
+        pulse.record_motion(sent + Duration::from_millis(56), 30);
+        assert_eq!(
+            auto.cadence(&pulse, Duration::ZERO),
+            Duration::from_millis(60)
+        );
+        assert_eq!(
+            auto.cadence(&pulse, Duration::from_millis(80)),
+            Duration::from_millis(105)
+        );
+        let mut slow = ScrollPulse::new(sent);
+        slow.record_motion(sent + Duration::from_millis(175), 15);
+        assert_eq!(
+            auto.cadence(&slow, Duration::ZERO),
+            Duration::from_millis(175)
+        );
+
+        assert_eq!(auto.wheel_delta, -45);
+        assert_eq!(auto.next_wheel_delta(58), -45);
+        pulse.attempted_at = sent - Duration::from_millis(24);
+        assert_eq!(
+            pulse.next_due(Duration::from_millis(75)),
+            sent + Duration::from_millis(51)
+        );
+        assert_eq!(
+            pulse.next_due(Duration::from_millis(36)),
+            sent + Duration::from_millis(36)
+        );
+        for _ in 0..8 {
+            auto.wheel_delta = auto.next_wheel_delta(4);
+        }
+        assert_eq!(auto.wheel_delta, -60);
+        assert_eq!(auto.next_wheel_delta(240), -15);
+        let short = AutomaticScroll::new(viewport(0).bounds());
+        assert_eq!(short.wheel_delta, -30);
+        assert_eq!(short.next_wheel_delta(1), -30);
+    }
+
+    #[test]
+    fn cross_step_pacing_damps_alternating_feedback_but_keeps_safety_delays() {
+        let mut region = viewport(0).bounds();
+        region.width = 900;
+        region.height = 750;
+        let mut auto = AutomaticScroll::new(region);
+        assert_eq!(auto.average_rows, 46);
+        let sent = Instant::now();
+        for (rows, next_average, spacing_ms) in
+            [(20, 40, 62), (72, 48, 64), (20, 41, 64), (93, 54, 72)]
+        {
+            let mut pulse = ScrollPulse::new(sent);
+            pulse.record_motion(sent + Duration::from_millis(20), rows);
+            assert_eq!(
+                auto.paced_cadence(&pulse, Duration::ZERO),
+                Duration::from_millis(spacing_ms)
+            );
+            let delta = auto.paced_wheel_delta();
+            assert!((-30..=-24).contains(&delta));
+            auto.average_rows = auto.smoothed_rows(rows);
+            assert_eq!(auto.average_rows, next_average);
+            auto.wheel_delta = delta;
+        }
+        assert_eq!(auto.paced_wheel_delta(), -30);
+        auto.average_rows = 80;
+        assert_eq!(auto.paced_wheel_delta(), -24);
+        assert_eq!(auto.smoothed_rows(900), 84);
+
+        let mut pulse = ScrollPulse::new(sent);
+        pulse.record_motion(sent + Duration::from_millis(20), 250);
+        assert_eq!(
+            auto.paced_cadence(&pulse, Duration::ZERO),
+            Duration::from_millis(112)
+        );
+        assert_eq!(
+            auto.paced_cadence(&pulse, Duration::from_millis(120)),
+            Duration::from_millis(145)
+        );
+        pulse.record_motion(sent + Duration::from_millis(30), 1);
+        assert_eq!(
+            auto.paced_cadence(&pulse, Duration::ZERO),
+            Duration::from_millis(335)
+        );
+    }
+
+    #[test]
+    fn a_frame_sampled_before_dispatch_extends_the_image_without_acknowledging_the_step() {
+        let fixture = Fixture::new(&[0]);
+        let worker = fixture.start();
+        let (delta, first_sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(delta, -30);
+        fixture
+            .incoming
+            .send(viewport(6).with_capture_time(first_sent - Duration::from_nanos(1)))
+            .unwrap();
+        fixture.wait_for_dimensions((64, 70));
+        assert_eq!(
+            fixture.wheels.recv_timeout(Duration::from_millis(125)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        fixture.send(12);
+        let (delta, sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+        assert!((-30..=-15).contains(&delta));
+        assert!(sent - first_sent >= Duration::from_millis(125));
+        fixture.request_finish();
+        let result = fixture.await_result(worker).unwrap();
+        assert_eq!(result.image.height, 76);
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
+    fn continuous_moving_frames_release_a_bounded_step_before_the_feed_ends() {
+        let frames: Vec<_> = (0..=12)
+            .map(|step| frame(64, 750, |x, y| texture(x, y + step * 4)))
+            .collect();
+        let fixture = Fixture::with_frames(vec![frames[0].clone()]);
+        let worker = fixture.start();
+        let (delta, first_sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(delta, -30);
+        let mut next = None;
+        for (index, frame) in frames.into_iter().enumerate().skip(1) {
+            let sample = CapturedRegionFrame::new(frame.bounds(), frame.rgba().to_vec()).unwrap();
+            fixture.incoming.send(sample).unwrap();
+            match fixture.wheels.recv_timeout(Duration::from_millis(12)) {
+                Ok((delta, at)) => {
+                    next = Some((index, delta, at - first_sent));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("mock wheel source disconnected: {error}"),
+            }
+        }
+        let (frames_sent, delta, gap) = next.expect("moving frames must release the next step");
+        assert!(frames_sent > 1 && frames_sent < 12);
+        assert!((-30..=-24).contains(&delta));
+        assert!(gap >= Duration::from_millis(36));
+        eprintln!("mock sustained-motion dispatch gap {gap:?} after {frames_sent} frames");
+        fixture.request_finish();
+        assert!(fixture.await_result(worker).unwrap().image.height > 750);
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
+    fn slow_conversion_defers_the_next_step_without_losing_accepted_rows() {
+        let fixture = Fixture::new(&[0]);
+        let worker = fixture.start();
+        let (_, sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+        let sampled = Instant::now();
+        std::thread::sleep(Duration::from_millis(120));
+        let delayed = viewport(5).with_capture_time(sampled);
+        let minimum = Duration::from_millis(25) + (delayed.delivered_at() - sampled);
+        fixture.incoming.send(delayed).unwrap();
+        let (delta, next) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
+        assert!(next - sent >= minimum);
+        assert!((-30..=-15).contains(&delta));
+        fixture.request_finish();
+        assert_eq!(fixture.await_result(worker).unwrap().image.height, 69);
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
+    fn bottom_confirmation_drains_late_rows_without_injecting_again() {
+        let fixture = Fixture::new(&[0]);
+        let worker = fixture.start();
+        fixture.expect_small_scroll();
+        fixture.at_end.store(true, SeqCst);
+        fixture.send(12);
+        fixture.bottom_checks.recv_timeout(TIMEOUT).unwrap();
+        fixture.send(24);
+        let result = fixture.await_result(worker).unwrap();
+        assert_eq!(result.message, "已滚动到底部");
+        let png = image::load_from_memory(&result.image.png_bytes)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(png.dimensions(), (64, 88));
+        for (x, y, pixel) in png.enumerate_pixels() {
+            assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
+        }
+        assert!(fixture.wheels.try_recv().is_err());
+        assert!(fixture.bottom_checks.try_recv().is_err());
     }
 
     #[test]

@@ -429,6 +429,57 @@ fn explicit_root_below_dev_preset_survives_pruning() {
 }
 
 #[test]
+fn watcher_reconciles_renames_across_exclusion_inside_explicit_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("node_modules/tool");
+    let excluded = root.join("scratch");
+    fs::create_dir_all(&excluded).unwrap();
+    let config = ExclusionConfig {
+        rules: preset_rule_packs()
+            .into_iter()
+            .chain([rule(
+                "scratch",
+                ExclusionRuleKind::Directory,
+                &excluded.to_string_lossy(),
+                true,
+            )])
+            .collect(),
+        ..cfg_default()
+    };
+    let engine = FallbackIndexEngine::new(config).unwrap();
+    let visible_file = root.join("move_probe.txt");
+    let excluded_file = excluded.join("move_probe.txt");
+    fs::write(&excluded_file, b"probe").unwrap();
+    engine.apply_roots(vec![root.clone()]);
+    wait_for_index(|| !engine.stats().is_scanning);
+    assert_eq!(engine.stats().file_count, 0);
+
+    fs::rename(&excluded_file, &visible_file).unwrap();
+    wait_for_index(|| engine.stats().file_count == 1);
+    let (hits, _) = engine
+        .search(
+            "move_probe",
+            FileCategory::Document,
+            10,
+            &HashMap::new(),
+            engine.next_query_gen(),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        PathBuf::from(&hits[0].file_entry.as_ref().unwrap().path),
+        visible_file
+    );
+
+    fs::rename(&visible_file, &excluded_file).unwrap();
+    let transient = root.join("transient.txt");
+    fs::write(&transient, b"temporary").unwrap();
+    fs::remove_file(&transient).unwrap();
+    wait_for_index(|| engine.stats().file_count == 0);
+    engine.stop();
+}
+
+#[test]
 fn stop_and_clear_files_preserves_apps() {
     let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
     engine.set_apps(vec![make_entry(

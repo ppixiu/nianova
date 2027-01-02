@@ -58,7 +58,7 @@ const SETTINGS_MIN_WIDTH_DP: f32 = 760.0;
 const SETTINGS_MIN_HEIGHT_DP: f32 = 520.0;
 const EXCLUSIONS_SEEDED_KEY: &str = "exclusions_seeded";
 const EXCLUSIONS_PRESET_VERSION_KEY: &str = "exclusions_preset_version";
-const CURRENT_EXCLUSIONS_PRESET_VERSION: u64 = 2;
+const CURRENT_EXCLUSIONS_PRESET_VERSION: u64 = 3;
 /// User-facing status hint shown when one or more global hotkeys fail OS registration.
 pub const HOTKEY_OCCUPIED_STATUS_MSG: &str =
     "部分全局快捷键被占用，可在「设置 → 功能 → 快捷键」重试";
@@ -198,9 +198,25 @@ pub fn seed_preset_exclusions_if_needed(storage: &dyn AppStorage) -> Result<bool
     let presets = if already_seeded {
         let ids: std::collections::HashSet<_> =
             existing.iter().map(|rule| rule.id.as_str()).collect();
+        let mut system_rules = existing
+            .iter()
+            .filter(|rule| rule.id.starts_with("preset.sys."));
+        let system_pack_disabled = system_rules
+            .next()
+            .is_some_and(|first| !first.enabled && system_rules.all(|rule| !rule.enabled));
         preset_rule_packs()
             .into_iter()
-            .filter(|rule| rule.id.starts_with("preset.sys.") && !ids.contains(rule.id.as_str()))
+            .filter(|rule| {
+                rule.id.starts_with("preset.sys.")
+                    && (version < 2 || rule.id.starts_with("preset.sys.v3."))
+                    && !ids.contains(rule.id.as_str())
+            })
+            .map(|mut rule| {
+                if system_pack_disabled && rule.id.starts_with("preset.sys.v3.") {
+                    rule.enabled = false;
+                }
+                rule
+            })
             .collect()
     } else if existing.is_empty() {
         preset_rule_packs()
@@ -625,6 +641,14 @@ pub fn effective_exclusions(
         ("runtime.index-mmap", cache_dir.join("index-mmap")),
         ("runtime.thumbnails", cache_dir.join("thumbnails")),
         ("runtime.app-icons", cache_dir.join("app-icons")),
+        (
+            "runtime.data",
+            storage.info().bucket_dir(StorageBucket::Data),
+        ),
+        (
+            "runtime.temp",
+            storage.info().bucket_dir(StorageBucket::Temp),
+        ),
         (
             "runtime.logs",
             storage.info().bucket_dir(StorageBucket::Logs),
@@ -3787,9 +3811,13 @@ impl UiController {
                 view.update(cx, |this, cx| {
                     if this.is_visible() {
                         this.set_status_message(message, cx);
+                    } else {
+                        tracing::warn!(message = %message, "status notification dropped while search window is hidden");
                     }
                 });
             });
+        } else {
+            tracing::warn!(message = %message, "status notification dropped while search window is hidden");
         }
     }
 
@@ -4076,7 +4104,9 @@ mod exclusion_regression_tests {
             "preset.sys.appdata_local_nvidia",
         ];
         original.retain(|row| {
-            !added_ids.contains(&row.id.as_str()) && row.id != "preset.dev.node_modules"
+            !added_ids.contains(&row.id.as_str())
+                && !row.id.starts_with("preset.sys.v3.")
+                && row.id != "preset.dev.node_modules"
         });
         original
             .iter_mut()
@@ -4096,10 +4126,16 @@ mod exclusion_regression_tests {
         assert!(seed_preset_exclusions_if_needed(&storage).unwrap());
         assert_eq!(
             db.get_app_setting("exclusions_preset_version").unwrap(),
-            Some(serde_json::json!(2))
+            Some(serde_json::json!(3))
         );
         let mut migrated = db.list_exclusion_rules().unwrap();
-        assert_eq!(migrated.len(), original.len() + added_ids.len());
+        let new_system_rules = preset_rule_packs()
+            .into_iter()
+            .filter(|rule| rule.id.starts_with("preset.sys.v3."));
+        assert_eq!(
+            migrated.len(),
+            original.len() + added_ids.len() + new_system_rules.count()
+        );
         for row in &original {
             let actual = migrated.iter().find(|actual| actual.id == row.id).unwrap();
             assert_eq!(actual.enabled, row.enabled, "{}", row.id);
@@ -4127,14 +4163,73 @@ mod exclusion_regression_tests {
     }
 
     #[test]
+    fn v2_exclusion_migration_preserves_disabled_and_deleted_rules() {
+        for disable_system_pack in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let storage = storage(temp.path());
+            let db = storage.db();
+            db.set_app_setting(EXCLUSIONS_SEEDED_KEY, &serde_json::json!(true))
+                .unwrap();
+            db.set_app_setting(EXCLUSIONS_PRESET_VERSION_KEY, &serde_json::json!(2))
+                .unwrap();
+            let presets = preset_rule_packs();
+            let mut original = exclusion_rules_to_records(&presets);
+            let deleted = ["preset.sys.appdata_local_nvidia", "preset.dev.node_modules"];
+            original.retain(|row| {
+                !row.id.starts_with("preset.sys.v3.") && !deleted.contains(&row.id.as_str())
+            });
+            for row in &mut original {
+                if row.pattern == "*.cache"
+                    || (disable_system_pack && row.id.starts_with("preset.sys."))
+                {
+                    row.enabled = false;
+                }
+            }
+            assert!(original.iter().any(|row| row.pattern == "*.cache"));
+            db.replace_exclusion_rules(&original).unwrap();
+
+            assert!(seed_preset_exclusions_if_needed(&storage).unwrap());
+            assert_eq!(
+                db.get_app_setting(EXCLUSIONS_PRESET_VERSION_KEY).unwrap(),
+                Some(serde_json::json!(3))
+            );
+            let migrated = db.list_exclusion_rules().unwrap();
+            let new_rules = presets
+                .iter()
+                .filter(|rule| rule.id.starts_with("preset.sys.v3."));
+            assert_eq!(migrated.len(), original.len() + new_rules.clone().count());
+            for row in &original {
+                let actual = migrated.iter().find(|actual| actual.id == row.id).unwrap();
+                assert_eq!(actual.pattern, row.pattern, "{}", row.id);
+                assert_eq!(actual.enabled, row.enabled, "{}", row.id);
+                assert_eq!(actual.created_at, row.created_at, "{}", row.id);
+            }
+            for id in deleted {
+                assert!(migrated.iter().all(|row| row.id != id), "{id}");
+            }
+            for rule in new_rules {
+                let row = migrated.iter().find(|row| row.id == rule.id).unwrap();
+                assert_eq!(row.enabled, !disable_system_pack, "{}", row.id);
+            }
+            assert!(!seed_preset_exclusions_if_needed(&storage).unwrap());
+        }
+    }
+
+    #[test]
     fn effective_exclusions_mask_runtime_caches_and_keep_adjacent_paths() {
         let temp = tempfile::TempDir::new().unwrap();
         let storage = storage(temp.path());
         let config = effective_exclusions(&storage, ExclusionConfig::default());
         let matcher = ExclusionMatcher::compile(&config).unwrap();
         let cache = storage.info().bucket_dir(StorageBucket::Cache);
-        for name in ["index-mmap", "thumbnails", "app-icons"] {
-            let path = cache.join(name);
+        for path in [
+            cache.join("index-mmap"),
+            cache.join("thumbnails"),
+            cache.join("app-icons"),
+            storage.info().bucket_dir(StorageBucket::Data),
+            storage.info().bucket_dir(StorageBucket::Temp),
+        ] {
+            let name = path.file_name().unwrap().to_str().unwrap();
             assert!(
                 matcher.should_exclude_dir(&path, name, false, false),
                 "{name}"

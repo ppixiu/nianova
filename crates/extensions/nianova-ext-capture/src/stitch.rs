@@ -7,6 +7,8 @@ use rayon::prelude::*;
 
 use crate::{CaptureImage, compose::encode_png};
 
+mod regional;
+
 const SIGNATURE_SAMPLES: usize = 24;
 const ANCHOR_COUNT: usize = 8;
 const CANDIDATE_COUNT: usize = 8;
@@ -103,9 +105,7 @@ impl ScrollStitcher {
             rgba: frame.rgba(),
             ..previous
         };
-        let (mut top, mut bottom) = self
-            .fixed
-            .unwrap_or_else(|| fixed_rows(previous, current, height));
+        let (mut top, mut bottom) = self.fixed.unwrap_or_default();
         let mut end = height - bottom;
         if similar(
             previous,
@@ -142,43 +142,113 @@ impl ScrollStitcher {
             .last_signatures
             .get_or_insert_with(|| signatures(previous, height));
         let current_signatures = signatures(current, height);
-        let moving_band = (top, end);
-        let forward = |top, end| {
-            displacement(
+        let fast = |start, stop| {
+            fast_displacement(
                 previous,
                 current,
-                &previous_signatures[top..end],
-                &current_signatures[top..end],
-                top,
-                (top, end) == moving_band,
+                &previous_signatures[start..stop],
+                &current_signatures[start..stop],
+                start,
             )
         };
-        let mut dy = forward(top, end);
-        // A stationary sidebar can make transient blank rows look like fixed edges.
-        if dy.is_none() && self.fixed.is_none() && (top != 0 || bottom != 0) {
-            dy = forward(0, height);
-            if dy.is_some() {
-                (top, bottom, end) = (0, 0, height);
+        let found = if let Some(dy) = fast(top, end).or_else(|| {
+            if self.fixed.is_some() {
+                return None;
+            }
+            let (header, footer) = fixed_rows(previous, current, height);
+            let dy = (header != 0 || footer != 0)
+                .then(|| fast(header, height - footer))
+                .flatten()?;
+            let (confirmed_top, confirmed_bottom) =
+                regional::fixed_edges(previous, current, height, dy, u16::MAX);
+            (confirmed_top >= header && confirmed_bottom >= footer).then_some(dy)
+        }) {
+            regional::Match::Shift(dy as isize, u16::MAX)
+        } else {
+            let rows = end - top;
+            let exact_seed = || {
+                let forward = unique_row_displacement(previous, current, top, rows);
+                let backward = unique_row_displacement(current, previous, top, rows);
+                match (forward, backward) {
+                    (Some(dy), None) => Some(dy as isize),
+                    (None, Some(dy)) => Some(-(dy as isize)),
+                    _ => None,
+                }
+            };
+            let prefix_rows = self.prefix.len() / previous.stride;
+            let history = prefix_rows
+                .saturating_sub(rows + top)
+                .min(regional::HISTORY_ROWS);
+            let reference = if history == 0 {
+                previous.starting_at(top)
+            } else {
+                // Borrow the known tail. Its endpoint is the seam after which
+                // net new rows may be committed, including after a rewind.
+                FrameRows {
+                    rgba: &self.prefix,
+                    ..previous
+                }
+                .starting_at(prefix_rows - rows - history)
+            };
+            if rows > regional::MAX_REGIONAL_ROWS || previous.compare == 4 {
+                // Keep the exact matcher available for heights outside the
+                // regional budget and widths with too little horizontal texture.
+                let cols = &previous_signatures[top..end];
+                let next = &current_signatures[top..end];
+                let dy = fast_displacement(current, previous, next, cols, top)
+                    .map(|dy| -(dy as isize))
+                    .or_else(|| {
+                        exact_seed().filter(|&dy| {
+                            let (a, b, shift) = if dy > 0 {
+                                (previous, current, dy as usize)
+                            } else {
+                                (current, previous, dy.unsigned_abs())
+                            };
+                            exact_overlap(a, b, top, rows, shift)
+                        })
+                    });
+                dy.map_or(regional::Match::Weak, |dy| {
+                    regional::Match::Shift(dy, u16::MAX)
+                })
+            } else {
+                regional::find(
+                    reference,
+                    previous.starting_at(top),
+                    current.starting_at(top),
+                    rows,
+                    history,
+                    exact_seed,
+                )
+            }
+        };
+        let (dy, moving) = match found {
+            regional::Match::Shift(dy, moving) if dy > 0 => (dy as usize, moving),
+            regional::Match::Shift(dy, _) if dy < 0 => return Ok(Some(StitchStep::BackScrolled)),
+            _ => return Ok(Some(StitchStep::MismatchTooFast)),
+        };
+        if self.fixed.is_none() {
+            (top, bottom) = regional::fixed_edges(previous, current, height, dy, moving);
+            end = height - bottom;
+            if end - top <= dy || end - top - dy < ((end - top) / 8).max(4) {
+                return Ok(Some(StitchStep::MismatchTooFast));
+            }
+            // A long, textured suffix on the first move can masquerade as a
+            // fixed footer when the compositor has only refreshed the top.
+            if bottom >= 24.max(dy / 2)
+                && regional::stale_tail(previous, current, top..height, dy, moving)
+                && !regional::footer_separator(previous, end, moving)
+            {
+                return Ok(Some(StitchStep::MismatchTooFast));
             }
         }
-        let Some(dy) = dy else {
-            return Ok(Some(
-                if displacement(
-                    current,
-                    previous,
-                    &current_signatures[top..end],
-                    &previous_signatures[top..end],
-                    top,
-                    true,
-                )
-                .is_some()
-                {
-                    StitchStep::BackScrolled
-                } else {
-                    StitchStep::MismatchTooFast
-                },
-            ));
-        };
+        if regional::stale_tail(previous, current, top..end, dy, moving) {
+            tracing::trace!(
+                dy,
+                end,
+                "long capture append tail still at previous position"
+            );
+            return Ok(Some(StitchStep::MismatchTooFast));
+        }
 
         let next_height = self.total_height + dy;
         if next_height > self.max_pixels / width {
@@ -412,9 +482,16 @@ struct FrameRows<'a> {
     compare: usize,
 }
 
-impl FrameRows<'_> {
-    fn row(&self, y: usize) -> &[u8] {
+impl<'a> FrameRows<'a> {
+    fn row(self, y: usize) -> &'a [u8] {
         &self.rgba[y * self.stride..][..self.compare]
+    }
+
+    fn starting_at(self, y: usize) -> Self {
+        Self {
+            rgba: &self.rgba[y * self.stride..],
+            ..self
+        }
     }
 
     fn columns(self, samples: &std::ops::Range<usize>) -> Self {
@@ -560,63 +637,72 @@ fn signatures(frame: FrameRows, height: usize) -> Vec<RowSignature> {
     }
 }
 
-fn displacement(
+fn fast_displacement(
     before: FrameRows,
     after: FrameRows,
     previous: &[RowSignature],
     current: &[RowSignature],
     top: usize,
-    moving: bool,
 ) -> Option<usize> {
-    match match_columns(
-        before,
-        after,
-        previous,
-        current,
-        top,
-        0..SIGNATURE_SAMPLES,
-        moving,
-    ) {
-        ColumnMatch::Shift(dy) => return Some(dy),
-        ColumnMatch::Ambiguous => return None,
-        ColumnMatch::NoMatch => {}
+    let cols = 0..SIGNATURE_SAMPLES;
+    let ColumnMatch::Shift(dy) =
+        match_columns(before, after, previous, current, top, cols.clone(), true)
+    else {
+        return None;
+    };
+    let band = current.len();
+    let overlap = band - dy;
+    let outliers = (overlap / 64).min(12);
+    // The signature matcher already checked the full overlap. The fast path
+    // also needs near-unanimous original rows, allowing isolated cursor pixels.
+    if (0..overlap)
+        .filter(|&y| before.row(top + y + dy) != after.row(top + y))
+        .take(outliers + 1)
+        .count()
+        > outliers
+    {
+        return None;
     }
-    if before.compare / 4 < 96 {
-        return unique_row_displacement(before, after, top, current.len());
-    }
-    // Narrow strips leave room for three independent votes even when a
-    // moving region's edges do not line up with the sampled columns.
-    // Stationary strips and strips without a reliable match abstain.
-    const SAMPLES_PER_STRIP: usize = 3;
-    let mut shifts = (0..SIGNATURE_SAMPLES)
-        .step_by(SAMPLES_PER_STRIP)
-        .filter_map(|start| {
-            match match_columns(
-                before,
-                after,
-                previous,
-                current,
-                top,
-                start..start + SAMPLES_PER_STRIP,
-                false,
-            ) {
-                ColumnMatch::Shift(dy) => Some(dy),
-                ColumnMatch::NoMatch | ColumnMatch::Ambiguous => None,
-            }
-        });
-    if let Some(first) = shifts.next() {
-        let mut votes = 1;
-        for dy in shifts {
-            if dy != first {
+    // Probe reverse aliases using signatures before comparing any pixels.
+    // Bound exact probes when blank samples leave too many plausible shifts.
+    let min_overlap = (band / 8).max(4).min(band.div_ceil(2));
+    let mut probes = 0;
+    let mut evidence_row = None;
+    for reverse in 1..=band - min_overlap {
+        let overlap = band - reverse;
+        if (0..8).all(|i| {
+            let y = (2 * i + 1) * overlap / 16;
+            sample_difference(&current[y + reverse], &previous[y], &cols) == 0
+        }) && *evidence_row.get_or_insert_with(|| {
+            (0..band)
+                .filter(|&y| {
+                    let row = &previous[y];
+                    let textured = row.samples.iter().any(|p| p[1] - p[0] >= 8)
+                        || sample_difference(row, &previous[y.saturating_sub(1)], &cols) >= 8;
+                    textured
+                        && sample_difference(row, &current[y], &cols) >= SIGNATURE_SAMPLES as u32
+                })
+                .nth(1)
+                .unwrap_or(band)
+        }) < overlap
+        {
+            probes += 1;
+            if probes > 4 || exact_overlap(after, before, top, band, reverse) {
                 return None;
             }
-            votes += 1;
-        }
-        if votes >= 3 {
-            return Some(first);
         }
     }
-    unique_row_displacement(before, after, top, current.len())
+    Some(dy)
+}
+
+fn exact_overlap(
+    a: FrameRows<'_>,
+    b: FrameRows<'_>,
+    top: usize,
+    rows: usize,
+    shift: usize,
+) -> bool {
+    (0..rows - shift).all(|y| a.row(top + y + shift) == b.row(top + y))
 }
 
 /// Recover a shift hidden by the coarse signature ranking. Exact, nonuniform rows

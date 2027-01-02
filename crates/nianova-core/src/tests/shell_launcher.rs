@@ -42,9 +42,11 @@ impl HostShellLauncher for MockShellBackend {
     }
 }
 
+type ShellLauncherResult = Result<Arc<dyn HostShellLauncher>>;
+
 struct ShellProbeExtension {
     manifest: ExtensionManifest,
-    slot: Arc<Mutex<Option<Result<Arc<dyn HostShellLauncher>>>>>,
+    slot: Arc<Mutex<Option<ShellLauncherResult>>>,
 }
 
 impl NianovaExtension for ShellProbeExtension {

@@ -103,6 +103,30 @@ pub fn preset_rule_packs() -> Vec<ExclusionRule> {
                 "AppData/Local/NVIDIA",
             ],
         ),
+        // Versioned IDs let migration add these rules without restoring deleted legacy rules.
+        (
+            "sys.v3",
+            "系统与缓存",
+            &[
+                "AppData/Local/Microsoft/EdgeWebView",
+                "AppData/Local/JetBrains",
+                "AppData/Local/pip",
+                "AppData/Local/npm-cache",
+                "AppData/Local/AMD",
+                "AppData/Local/Intel",
+                "AppData/Roaming/Code/Cache",
+                "AppData/Roaming/Code/CachedData",
+                "AppData/Roaming/Code/logs",
+                "PerfLogs",
+                "$Extend",
+                "*.wal",
+                "*.shm",
+                "*.etl",
+                "*.pf",
+                "*.dmp",
+                "*.ldb",
+            ],
+        ),
     ];
 
     let mut rules = Vec::new();
@@ -122,7 +146,7 @@ pub fn preset_rule_packs() -> Vec<ExclusionRule> {
                 id: format!("preset.{slug}.{id_key}"),
                 kind: ExclusionRuleKind::GlobPattern,
                 pattern: (*pattern).to_owned(),
-                enabled: !matches!(*pattern, "target" | "build" | "dist" | "*.cache"),
+                enabled: !matches!(*pattern, "target" | "build" | "dist"),
                 source_pack: Some((*pack_name).to_owned()),
             });
         }
@@ -270,6 +294,8 @@ impl ExclusionRule {
                         | "WinSxS"
                         | "Recovery"
                         | "MSOCache"
+                        | "PerfLogs"
+                        | "$Extend"
                 ) {
                     return GlobScope::ProtectedDirectory;
                 }
@@ -284,6 +310,15 @@ impl ExclusionRule {
                         | "AppData/Local/Google/Chrome/User Data"
                         | "AppData/Local/Microsoft/Edge/User Data"
                         | "AppData/Local/NVIDIA"
+                        | "AppData/Local/Microsoft/EdgeWebView"
+                        | "AppData/Local/JetBrains"
+                        | "AppData/Local/pip"
+                        | "AppData/Local/npm-cache"
+                        | "AppData/Local/AMD"
+                        | "AppData/Local/Intel"
+                        | "AppData/Roaming/Code/Cache"
+                        | "AppData/Roaming/Code/CachedData"
+                        | "AppData/Roaming/Code/logs"
                 ) {
                     return GlobScope::ChildOnlyDirectory;
                 }
@@ -523,6 +558,51 @@ impl ExclusionMatcher {
     /// and user exclusions always apply, even above the configured root.
     pub fn should_exclude_root_dir(&self, path: &Path, name: &str) -> bool {
         self.directory_rule_matches(path, name) || self.ancestor_excluded(path, false)
+    }
+
+    /// Checks watcher paths without reading attributes. Unknown entry types
+    /// still honor rules that apply to both files and directories.
+    pub(crate) fn should_exclude_path_fast(
+        &self,
+        path: &Path,
+        is_dir: Option<bool>,
+        root_keys: &[String],
+    ) -> bool {
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let key = normalize_path_for_match(path);
+        if root_keys.contains(&key) {
+            return self.should_exclude_root_dir(path, &name);
+        }
+        let excluded = match is_dir {
+            Some(true) => self.should_exclude_child_dir(path, &name, false, false),
+            Some(false) => {
+                let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                self.should_exclude_leaf_file(path, &name, ext, 0, false, false)
+            }
+            None => {
+                self.component_globs.is_match(name.as_ref()) || self.path_rule_matches(path, false)
+            }
+        };
+        if excluded {
+            return true;
+        }
+
+        for parent in path.ancestors().skip(1) {
+            let name = parent
+                .file_name()
+                .unwrap_or(parent.as_os_str())
+                .to_string_lossy();
+            if root_keys.contains(&normalize_path_for_match(parent)) {
+                return self.should_exclude_root_dir(parent, &name);
+            }
+            if self.should_exclude_child_dir(parent, &name, false, false) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns true if a file or an ancestor matches an exclusion.

@@ -425,7 +425,7 @@ fn ranked_pages_cover_1205_equal_score_hits() {
 }
 
 #[test]
-fn empty_ranked_pages_prioritize_recently_used_apps_then_new_or_modified_items() {
+fn empty_ranked_pages_prioritize_apps_and_preserve_old_open_history() {
     use crate::ranked_page::*;
     use crate::ranking::{DAY_MS, RankingContext, UsageStats};
     let now = 1_750_000_000_000;
@@ -476,7 +476,7 @@ fn empty_ranked_pages_prioritize_recently_used_apps_then_new_or_modified_items()
     context.usage.insert(
         crate::exclusion::normalize_dir_key("D:/test/used-file.txt"),
         UsageStats {
-            last_opened_at_ms: Some(now),
+            last_opened_at_ms: Some(now - 45 * DAY_MS),
             open_count: 100,
         },
     );
@@ -510,11 +510,11 @@ fn empty_ranked_pages_prioritize_recently_used_apps_then_new_or_modified_items()
         [
             "frequent.exe",
             "last-open.exe",
+            "old-history.exe",
+            "updated.exe",
             "used-file.txt",
             "copied.txt",
-            "updated.exe",
             "edited.txt",
-            "old-history.exe",
             "old.txt"
         ]
     );
@@ -929,13 +929,13 @@ fn empty_ranked_pages_five_bands_merge_and_category_filters() {
         "used-app-frequent.exe",
         "used-app-recent.exe",
         "used-indexed-app.exe",
+        "reinstalled.exe",
+        "other-app.exe",
+        "other-indexed-app.exe",
         "used-doc-a.txt",
         "used-doc-b.txt",
         "created-new.txt",
         "modified-new.txt",
-        "reinstalled.exe",
-        "other-app.exe",
-        "other-indexed-app.exe",
         "stale.txt",
         "ancient.txt",
     ];
@@ -1027,6 +1027,138 @@ fn empty_ranked_pages_five_bands_merge_and_category_filters() {
                 .is_none_or(|entry| entry.category == category)
         }));
     }
+}
+
+#[test]
+fn empty_ranked_pages_demote_recent_noise_and_keep_equal_scores_stable() {
+    use crate::ranked_page::{RankedPageRequest, result_key};
+    use crate::ranking::RankingContext;
+    use std::cmp::Reverse;
+
+    let now_ms = 1_750_000_000_000;
+    let now_sec = now_ms / 1_000;
+    let mut store = IndexStore::new();
+    let folder = make_entry("D:/docs/ordinary", "ordinary", "D:/docs", "", true);
+    store.upsert_entry_with_created(&folder, None);
+    for (dir, name, ext, age) in [
+        ("D:/docs", "b.txt", "txt", 14 * 86_400),
+        ("D:/docs", "a.txt", "txt", 14 * 86_400),
+        ("D:/docs", "older.txt", "txt", 14 * 86_400 + 1),
+        ("D:/docs/CACHEDDATA", "hidden-tier.txt", "txt", 0),
+        ("D:/docs", "trace.LOG", "LOG", 0),
+        ("D:/docs", "scratch.tmp", "tmp", 0),
+        ("D:/docs", "db.wal", "wal", 0),
+        ("D:/docs", "db.shm", "shm", 0),
+        ("D:/docs", "db.ldb", "ldb", 0),
+        ("D:/docs", "trace.etl", "etl", 0),
+        ("D:/docs", "prefetch.pf", "pf", 0),
+        ("D:/docs", "app.cache", "cache", 0),
+    ] {
+        let mut file = make_entry(&format!("{dir}/{name}"), name, dir, ext, false);
+        file.modified_ts = now_sec - age;
+        store.upsert_entry_with_created(&file, None);
+    }
+    let engine = SearchEngine::new();
+    let generation = AtomicU64::new(1);
+    let mut request = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 1,
+        context: RankingContext {
+            now_ms,
+            ..Default::default()
+        }
+        .into(),
+        session_id: 1,
+        cursor: None,
+    };
+    let candidates = engine
+        .search_ranked_page_in_store(&store, &request, &Default::default(), &generation, 1)
+        .unwrap();
+    assert_eq!(candidates.counts.all, 13);
+    assert_eq!(candidates.counts.folder, 1);
+    assert_eq!(candidates.counts.document, 4);
+    let items = collect_ranked_pages(&engine, &store, &request, &generation);
+    assert_eq!(items.len(), 12);
+    assert_eq!(items[0].title, "a.txt");
+    assert_eq!(items[1].title, "b.txt");
+    assert_eq!(items[0].score, items[1].score);
+    assert!(items.windows(2).all(|rows| {
+        (Reverse(rows[0].score), result_key(&rows[0]))
+            < (Reverse(rows[1].score), result_key(&rows[1]))
+    }));
+    assert!(items.iter().all(|item| item.title != "ordinary"));
+
+    request.category = FileCategory::Document;
+    let docs = collect_ranked_pages(&engine, &store, &request, &generation);
+    assert_eq!(
+        docs.iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["a.txt", "b.txt", "hidden-tier.txt", "older.txt"]
+    );
+}
+
+#[test]
+fn empty_ranked_pages_promote_opened_noise_and_demote_unopened_noise() {
+    use crate::ranked_page::RankedPageRequest;
+    use crate::ranking::{RankingContext, UsageStats};
+
+    let now_ms = 1_750_000_000_000;
+    let mut store = IndexStore::new();
+    let mut context = RankingContext {
+        now_ms,
+        ..Default::default()
+    };
+    for (dir, name, ext, opened) in [
+        ("D:/docs", "report.txt", "txt", false),
+        ("D:/docs", "trace.log", "log", true),
+        ("D:/docs/Cache", "cached.txt", "txt", true),
+        ("D:/docs", "unopened.log", "log", false),
+        ("D:/docs", "unopened.tmp", "tmp", false),
+        ("D:/docs", "unopened.cache", "cache", false),
+        ("D:/docs/Cache", "unopened.txt", "txt", false),
+    ] {
+        let path = format!("{dir}/{name}");
+        let mut entry = make_entry(&path, name, dir, ext, false);
+        entry.modified_ts = now_ms / 1_000;
+        store.upsert_entry_with_created(&entry, None);
+        if opened {
+            context.usage.insert(
+                crate::exclusion::normalize_dir_key(&path),
+                UsageStats {
+                    open_count: 1,
+                    last_opened_at_ms: Some(now_ms),
+                },
+            );
+        }
+    }
+    let request = RankedPageRequest {
+        query: String::new(),
+        category: FileCategory::All,
+        page_size: 1,
+        context: context.into(),
+        session_id: 1,
+        cursor: None,
+    };
+    let items = collect_ranked_pages(&SearchEngine::new(), &store, &request, &AtomicU64::new(1));
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "cached.txt",
+            "trace.log",
+            "report.txt",
+            "unopened.txt",
+            "unopened.cache",
+            "unopened.log",
+            "unopened.tmp",
+        ]
+    );
+    assert!(items[1].score > items[2].score);
+    assert!(items[2].score > items[3].score);
 }
 
 #[test]

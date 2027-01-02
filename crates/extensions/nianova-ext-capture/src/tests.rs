@@ -16,6 +16,7 @@ use nianova_store::{AppDataPaths, RunMode, SqliteAppStorage, StorageScope};
 use tempfile::TempDir;
 
 use super::*;
+mod scroll_alignment;
 
 fn point(x: i32, y: i32) -> ScreenPoint {
     ScreenPoint { x, y }
@@ -213,7 +214,10 @@ fn editor_tests_cover_tools_and_stack() {
         font_size: defaults.font_size,
     });
     assert_eq!(editor.annotations().len(), 4);
-    let rgba = render_png_pixels(&snapshot, &editor);
+    let rgba = {
+        let _fonts = compose::fonts_test_guard();
+        render_png_pixels(&snapshot, &editor)
+    };
     for (x, y) in [(0, 8), (30, 20), (38, 16), (9, 32)] {
         assert_ne!(rgba.get_pixel(x, y).0, base);
     }
@@ -555,7 +559,10 @@ fn capture_contributions_follow_lifecycle() {
     manager.set_enabled(GATE, true).unwrap();
     assert_eq!(actions(&manager, &image_file), 1);
 
-    manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    {
+        let _fonts = compose::fonts_test_guard();
+        manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    }
     assert!(service.runtime().is_none());
     assert!(!initial_runtime.is_active());
     assert_eq!(entries(&manager), 0);
@@ -894,6 +901,7 @@ fn styled_annotations_apply_color_stroke_fill_mosaic_and_text_options() {
     let text_color = [40, 180, 90];
     let mut glyph_heights = Vec::new();
     for font_size in [16_u16, 22, 30, 40] {
+        let _fonts = compose::fonts_test_guard();
         let layer = render_annotation_layer(
             &text_snapshot,
             rect(0, 0, 200, 180),
@@ -1380,7 +1388,10 @@ fn ocr_handle_is_permission_checked_and_revoked_permanently_on_deactivate() {
     assert_eq!(ocr.recognize(request.clone()).unwrap().text, "mock text");
     assert_eq!(backend.recognize_calls.load(Ordering::SeqCst), 1);
 
-    manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    {
+        let _fonts = compose::fonts_test_guard();
+        manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    }
     assert!(!runtime.is_active());
     assert!(service.runtime().is_none());
     assert!(ocr.list_engines().is_empty());

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -70,7 +70,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetLayeredWindowAttributes, GetPhysicalCursorPos, GetWindowDisplayAffinity, GetWindowLongW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, PostMessageW, WDA_EXCLUDEFROMCAPTURE,
-    WM_MOUSEWHEEL, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WindowFromPoint,
+    WM_MOUSEWHEEL, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::{AgileReference, BOOL, IInspectable, Interface, factory};
 
@@ -1744,6 +1745,20 @@ fn window_identity(hwnd: HWND) -> (u32, u32) {
 }
 
 impl ScrollTarget {
+    fn capture_foreground(self, own_pid: u32) -> Option<u64> {
+        // SAFETY: The foreground query requires no handle, and affinity is writable.
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut affinity = 0;
+        let tool_window = WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        let is_capture_surface = window_identity(foreground).1 == own_pid
+            && (unsafe { GetWindowLongW(foreground, GWL_EXSTYLE) } as u32 & tool_window)
+                == tool_window
+            && unsafe { GetWindowDisplayAffinity(foreground, &mut affinity) }.is_ok()
+            && affinity == WDA_EXCLUDEFROMCAPTURE.0;
+        (window_root(foreground).0 as usize as u64 == self.root || is_capture_surface)
+            .then_some(foreground.0 as usize as u64)
+    }
+
     fn cursor(self, is_current: &dyn Fn() -> bool) -> Option<ScreenPoint> {
         let point = pointer_position().ok()?;
         let root = HWND(self.root as usize as *mut _);
@@ -1808,41 +1823,91 @@ impl ScrollTarget {
     }
 }
 
-static UIA_SCROLL_BUSY: AtomicBool = AtomicBool::new(false);
+const UIA_SCROLL_IDLE: u8 = 0;
+const UIA_SCROLL_READ_ONLY: u8 = 1;
+const UIA_SCROLL_ACTION: u8 = 2;
+static UIA_SCROLL_BUSY: AtomicU8 = AtomicU8::new(UIA_SCROLL_IDLE);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UiaScrollState {
     Searching,
     Validated,
     Cancelled,
+    FinishedWithoutAction,
 }
 
 struct UiaScrollSlot;
 
 impl Drop for UiaScrollSlot {
     fn drop(&mut self) {
-        UIA_SCROLL_BUSY.store(false, Ordering::Release);
+        UIA_SCROLL_BUSY.store(UIA_SCROLL_IDLE, Ordering::Release);
+    }
+}
+
+struct UiaScrollWorker {
+    slot: Option<UiaScrollSlot>,
+    state: Arc<Mutex<UiaScrollState>>,
+}
+
+impl Drop for UiaScrollWorker {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if *state == UiaScrollState::Searching {
+            *state = UiaScrollState::FinishedWithoutAction;
+        }
+        // Keep the per-call lock through slot release. A late timeout must
+        // never downgrade a slot already acquired by the next worker.
+        drop(self.slot.take());
+    }
+}
+
+fn cancel_uia_search(action: &Mutex<UiaScrollState>) -> bool {
+    let mut state = action.lock().unwrap_or_else(|err| err.into_inner());
+    match *state {
+        UiaScrollState::Searching => {
+            *state = UiaScrollState::Cancelled;
+            UIA_SCROLL_BUSY.store(UIA_SCROLL_READ_ONLY, Ordering::Release);
+            true
+        }
+        UiaScrollState::Cancelled | UiaScrollState::FinishedWithoutAction => true,
+        UiaScrollState::Validated => false,
     }
 }
 
 fn scroll_via_uia(
     target: ScrollTarget,
     down: bool,
+    allow_step: bool,
     is_current: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Option<RegionScroll> {
-    if UIA_SCROLL_BUSY.swap(true, Ordering::AcqRel) {
-        return Some(RegionScroll::Unavailable);
+    let kind = if allow_step {
+        UIA_SCROLL_ACTION
+    } else {
+        UIA_SCROLL_READ_ONLY
+    };
+    if let Err(active) =
+        UIA_SCROLL_BUSY.compare_exchange(UIA_SCROLL_IDLE, kind, Ordering::AcqRel, Ordering::Acquire)
+    {
+        // A slow status query can never inject. A prior action may still be in flight.
+        tracing::trace!(
+            action_pending = active == UIA_SCROLL_ACTION,
+            "target UIA worker busy"
+        );
+        return (active == UIA_SCROLL_ACTION).then_some(RegionScroll::Unavailable);
     }
     let slot = UiaScrollSlot;
     let (sender, receiver) = sync_channel(1);
-    let deadline = Instant::now() + Duration::from_millis(180);
+    let deadline = Instant::now() + Duration::from_millis(if allow_step { 180 } else { 24 });
     let current = Arc::clone(&is_current);
     let action = Arc::new(Mutex::new(UiaScrollState::Searching));
     let provider_action = Arc::clone(&action);
+    let worker = UiaScrollWorker {
+        slot: Some(slot),
+        state: Arc::clone(&action),
+    };
     let spawned = std::thread::Builder::new()
         .name("nianova-uia-scroll".into())
         .spawn(move || {
-            let _slot = slot;
             let still_current = || {
                 Instant::now() < deadline
                     && current()
@@ -1856,6 +1921,7 @@ fn scroll_via_uia(
                     target.center,
                     target.pid,
                     down,
+                    allow_step,
                     || still_current() && target.cursor(&still_current).is_some(),
                     |rect| {
                         let cursor_in_pane = || {
@@ -1866,15 +1932,15 @@ fn scroll_via_uia(
                                     && point.y < rect.bottom
                             })
                         };
-                        if !cursor_in_pane() || !target.is_uncovered() || !cursor_in_pane() {
-                            return false;
-                        }
+                        cursor_in_pane() && target.is_uncovered() && cursor_in_pane()
+                    },
+                    || {
                         let mut action = provider_action
                             .lock()
                             .unwrap_or_else(|err| err.into_inner());
-                        if *action == UiaScrollState::Cancelled
-                            || Instant::now() >= deadline
+                        if *action != UiaScrollState::Searching
                             || !current()
+                            || Instant::now() >= deadline
                         {
                             return false;
                         }
@@ -1884,7 +1950,7 @@ fn scroll_via_uia(
                 )
             });
             // Make the slot available before waking the next caller.
-            drop(_slot);
+            drop(worker);
             let _ = sender.send(result);
         });
     if spawned.is_err() {
@@ -1893,20 +1959,37 @@ fn scroll_via_uia(
     while is_current() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            let mut action = action.lock().unwrap_or_else(|err| err.into_inner());
             // Once a provider passes pane validation, it may already have received
             // the scroll. A wheel fallback is safe only while it is still searching.
-            if *action == UiaScrollState::Searching {
-                *action = UiaScrollState::Cancelled;
+            let cancelled = cancel_uia_search(&action);
+            if !allow_step || cancelled {
+                tracing::trace!(allow_step, "target UIA deadline permits wheel fallback");
                 return None;
             }
+            tracing::debug!("target UIA action may still be in flight");
             return Some(RegionScroll::Unavailable);
         }
         match receiver.recv_timeout(remaining.min(Duration::from_millis(12))) {
+            Ok(Some(RegionScroll::OutsideTarget))
+                if Instant::now() >= deadline && (!allow_step || cancel_uia_search(&action)) =>
+            {
+                // A provider that stopped at its deadline may report OutsideTarget.
+                // The wheel path still revalidates the actual pointer and target.
+                return None;
+            }
             Ok(result) => return result,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Some(RegionScroll::Unavailable),
+            Err(RecvTimeoutError::Disconnected) => {
+                return (allow_step && !cancel_uia_search(&action))
+                    .then_some(RegionScroll::Unavailable);
+            }
         }
+    }
+    cancel_uia_search(&action);
+    if let Ok(Some(RegionScroll::Sent(sent_at))) = receiver.try_recv() {
+        // The caller left the target after the provider completed an action.
+        // Report the known dispatch without waiting for an unresolved provider.
+        return Some(RegionScroll::Sent(sent_at));
     }
     Some(RegionScroll::OutsideTarget)
 }
@@ -1932,9 +2015,6 @@ fn resolve_scroll_target(
     {
         return Err(ScrollTargetStatus::Unavailable);
     }
-    if !pointer_position().is_ok_and(|point| contains_point(region, point)) {
-        return Err(ScrollTargetStatus::Outside);
-    }
     let center = ScreenPoint {
         x: region.x.saturating_add((region.width / 2) as i32),
         y: region.y.saturating_add((region.height / 2) as i32),
@@ -1953,6 +2033,25 @@ fn resolve_scroll_target(
         region,
         center,
     };
+    if let Ok(point) = pointer_position()
+        && !contains_point(region, point)
+    {
+        if let Some(foreground) = target.capture_foreground(own_pid)
+            && target.is_uncovered()
+            && window_identity(root) == root_identity
+            && hit_window(center) == child
+            && window_identity(child) == (thread, pid)
+            && target.capture_foreground(own_pid) == Some(foreground)
+            && pointer_position().is_ok_and(|point| !contains_point(region, point))
+            && is_current()
+        {
+            return Err(ScrollTargetStatus::Uncovered {
+                pointer_inside: false,
+                foreground,
+            });
+        }
+        return Err(ScrollTargetStatus::Outside);
+    }
     if target.cursor(is_current).is_none() || !target.is_uncovered() {
         return Err(ScrollTargetStatus::Outside);
     }
@@ -1966,7 +2065,18 @@ pub(crate) fn scroll_target_status(
     region.checked_capture_pixels()?;
     let _dpi = ThreadDpi::enter()?;
     Ok(match resolve_scroll_target(window_id, region, &|| true) {
-        Ok(_) => ScrollTargetStatus::Ready,
+        Ok(target) => {
+            // SAFETY: GetCurrentProcessId has no inputs.
+            let own_pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+            target
+                .capture_foreground(own_pid)
+                .map_or(ScrollTargetStatus::Ready, |foreground| {
+                    ScrollTargetStatus::Uncovered {
+                        pointer_inside: true,
+                        foreground,
+                    }
+                })
+        }
         Err(status) => status,
     })
 }
@@ -1984,11 +2094,45 @@ pub(crate) fn scroll_region(
     let _dpi = ThreadDpi::enter()?;
     let target = match resolve_scroll_target(window_id, region, &*is_current) {
         Ok(target) => target,
-        Err(ScrollTargetStatus::Outside) => return Ok(RegionScroll::OutsideTarget),
+        Err(
+            ScrollTargetStatus::Outside
+            | ScrollTargetStatus::Uncovered {
+                pointer_inside: false,
+                ..
+            },
+        ) => {
+            return Ok(RegionScroll::OutsideTarget);
+        }
         Err(_) => return Ok(RegionScroll::Unavailable),
     };
     let child = HWND(target.child as *mut _);
-    if let Some(outcome) = scroll_via_uia(target, wheel_delta < 0, Arc::clone(&is_current)) {
+    let root = HWND(target.root as usize as *mut _);
+    let class_is = |hwnd, name: &str| {
+        let mut buffer = [0; 64];
+        // SAFETY: The supplied buffer is writable and the query tolerates a stale HWND.
+        let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+        len > 0
+            && buffer[..len as usize]
+                .iter()
+                .copied()
+                .eq(name.encode_utf16())
+    };
+    // Chromium and Electron render windows consume fractional wheel deltas.
+    // Unknown or traditional targets keep the full detent/UIA compatibility path.
+    let fractional =
+        class_is(root, "Chrome_WidgetWin_1") || class_is(child, "Chrome_RenderWidgetHostHWND");
+    let wheel_delta = if fractional {
+        wheel_delta
+    } else {
+        120 * wheel_delta.signum()
+    };
+    // UIA's SmallIncrement has no fractional magnitude. For a partial detent,
+    // query the end position only and leave the actual step to the wheel path.
+    let allow_step = wheel_delta.unsigned_abs() == 120;
+    if let Some(outcome) =
+        scroll_via_uia(target, wheel_delta < 0, allow_step, Arc::clone(&is_current))
+    {
+        tracing::trace!(path = "uia", ?outcome, "target scroll returned");
         return Ok(outcome);
     }
     let cursor_in_child = || {
@@ -2006,7 +2150,17 @@ pub(crate) fn scroll_region(
         return Ok(RegionScroll::OutsideTarget);
     }
     let sent_at = Instant::now();
-    post_wheel(child, point, wheel_delta)?;
+    let result = post_wheel(child, point, wheel_delta);
+    tracing::trace!(
+        path = "wheel",
+        delta = wheel_delta,
+        fractional,
+        ?sent_at,
+        posted = result.is_ok(),
+        post_elapsed_us = sent_at.elapsed().as_micros() as u64,
+        "target wheel post returned"
+    );
+    result?;
     Ok(RegionScroll::Sent(sent_at))
 }
 
@@ -2370,6 +2524,135 @@ mod tests {
         let mut sampler = ProcessGpuSampler::start().unwrap();
         let sample = sampler.sample().unwrap();
         eprintln!("GPU sampler PID {}: {sample:?}", std::process::id());
+    }
+
+    #[test]
+    fn busy_read_only_uia_allows_fallback_but_a_pending_action_blocks_it() {
+        let target = ScrollTarget {
+            root: 0,
+            root_identity: (0, 0),
+            child: 0,
+            thread: 0,
+            pid: 0,
+            region: ScreenRect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            center: ScreenPoint { x: 0, y: 0 },
+        };
+        let current: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(|| panic!("the busy branch must not inspect the target or dispatch anything"));
+        assert_eq!(
+            UIA_SCROLL_BUSY.compare_exchange(
+                UIA_SCROLL_IDLE,
+                UIA_SCROLL_READ_ONLY,
+                Ordering::AcqRel,
+                Ordering::Acquire
+            ),
+            Ok(UIA_SCROLL_IDLE)
+        );
+        let slot = UiaScrollSlot;
+        assert!(scroll_via_uia(target, true, false, Arc::clone(&current)).is_none());
+        assert!(scroll_via_uia(target, true, true, Arc::clone(&current)).is_none());
+        assert_eq!(
+            UIA_SCROLL_BUSY.load(Ordering::Acquire),
+            UIA_SCROLL_READ_ONLY
+        );
+        UIA_SCROLL_BUSY.store(UIA_SCROLL_ACTION, Ordering::Release);
+        for allow_step in [false, true] {
+            assert!(matches!(
+                scroll_via_uia(target, true, allow_step, Arc::clone(&current)),
+                Some(RegionScroll::Unavailable)
+            ));
+        }
+        drop(slot);
+        assert_eq!(UIA_SCROLL_BUSY.load(Ordering::Acquire), UIA_SCROLL_IDLE);
+
+        // Keep this in the same test so no other test can own the global slot.
+        for (initial, may_fallback) in [
+            (UiaScrollState::Searching, true),
+            (UiaScrollState::Validated, false),
+        ] {
+            let state = Arc::new(Mutex::new(initial));
+            assert_eq!(
+                UIA_SCROLL_BUSY.compare_exchange(
+                    UIA_SCROLL_IDLE,
+                    UIA_SCROLL_ACTION,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ),
+                Ok(UIA_SCROLL_IDLE)
+            );
+            let worker = UiaScrollWorker {
+                slot: Some(UiaScrollSlot),
+                state: Arc::clone(&state),
+            };
+            assert_eq!(cancel_uia_search(&state), may_fallback);
+            assert_eq!(
+                matches!(*state.lock().unwrap(), UiaScrollState::Cancelled),
+                may_fallback
+            );
+            assert_eq!(
+                UIA_SCROLL_BUSY.load(Ordering::Acquire),
+                if may_fallback {
+                    UIA_SCROLL_READ_ONLY
+                } else {
+                    UIA_SCROLL_ACTION
+                }
+            );
+            let concurrent = scroll_via_uia(target, true, true, Arc::clone(&current));
+            if may_fallback {
+                assert!(
+                    concurrent.is_none(),
+                    "cancelled search permits a revalidated wheel"
+                );
+            } else {
+                assert!(
+                    matches!(concurrent, Some(RegionScroll::Unavailable)),
+                    "claimed action prohibits another injection"
+                );
+            }
+            drop(worker);
+            assert_eq!(UIA_SCROLL_BUSY.load(Ordering::Acquire), UIA_SCROLL_IDLE);
+            UIA_SCROLL_BUSY.store(UIA_SCROLL_ACTION, Ordering::Release);
+            let replacement = UiaScrollSlot;
+            assert_eq!(cancel_uia_search(&state), may_fallback);
+            assert_eq!(UIA_SCROLL_BUSY.load(Ordering::Acquire), UIA_SCROLL_ACTION);
+            drop(replacement);
+        }
+
+        // The old worker can finish searching before its caller observes a timeout.
+        let finished = Arc::new(Mutex::new(UiaScrollState::Searching));
+        UIA_SCROLL_BUSY.store(UIA_SCROLL_ACTION, Ordering::Release);
+        drop(UiaScrollWorker {
+            slot: Some(UiaScrollSlot),
+            state: Arc::clone(&finished),
+        });
+        assert!(matches!(
+            *finished.lock().unwrap(),
+            UiaScrollState::FinishedWithoutAction
+        ));
+        assert_eq!(
+            UIA_SCROLL_BUSY.compare_exchange(
+                UIA_SCROLL_IDLE,
+                UIA_SCROLL_ACTION,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Ok(UIA_SCROLL_IDLE)
+        );
+        let replacement = UiaScrollSlot;
+        assert!(cancel_uia_search(&finished));
+        assert!(cancel_uia_search(&finished));
+        assert_eq!(UIA_SCROLL_BUSY.load(Ordering::Acquire), UIA_SCROLL_ACTION);
+        assert!(matches!(
+            scroll_via_uia(target, true, true, current),
+            Some(RegionScroll::Unavailable)
+        ));
+        drop(replacement);
+        assert_eq!(UIA_SCROLL_BUSY.load(Ordering::Acquire), UIA_SCROLL_IDLE);
     }
 
     #[test]

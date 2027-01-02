@@ -137,7 +137,6 @@ fn usn_unavailable_reason_display_and_recoverability() {
     };
     let recoverable = JournalEntryDeleted;
     assert!(recoverable.is_journal_recoverable());
-    assert_eq!(recoverable.is_journal_recoverable(), true);
 
     for reason in [
         JournalNotActive,

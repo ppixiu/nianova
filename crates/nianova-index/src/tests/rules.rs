@@ -3,7 +3,9 @@ use super::*;
 #[test]
 fn preset_packs_compile_and_contain_expected_entries() {
     let packs = preset_rule_packs();
-    assert_eq!(packs.len(), 28);
+    assert_eq!(packs.len(), 45);
+    let ids: std::collections::HashSet<_> = packs.iter().map(|rule| &rule.id).collect();
+    assert_eq!(ids.len(), packs.len());
     let cfg = ExclusionConfig {
         rules: packs,
         exclude_hidden: false,
@@ -18,6 +20,12 @@ fn preset_packs_compile_and_contain_expected_entries() {
         (r"C:\Windows", "Windows"),
         (r"C:\ProgramData", "ProgramData"),
         (r"C:\Users\me\AppData\Local\Temp", "Temp"),
+        (r"C:\PerfLogs", "PerfLogs"),
+        (r"C:\$Extend", "$Extend"),
+        (
+            r"C:\Users\me\AppData\Local\Microsoft\EdgeWebView",
+            "EdgeWebView",
+        ),
     ] {
         assert!(
             matcher.should_exclude_dir(Path::new(path), name, false, false),
@@ -60,7 +68,8 @@ fn preset_packs_compile_and_contain_expected_entries() {
     for (path, name, ext, expected) in [
         (r"C:\a\foo.tmp", "foo.tmp", "tmp", true),
         (r"C:\a\~$doc.docx", "~$doc.docx", "docx", true),
-        (r"C:\a\bar.cache", "bar.cache", "cache", false),
+        (r"C:\a\bar.cache", "bar.cache", "cache", true),
+        (r"C:\a\bar.WAL", "bar.WAL", "WAL", true),
         (r"C:\a\Thumbs.db", "Thumbs.db", "db", true),
         (r"C:\a\report.docx", "report.docx", "docx", false),
     ] {

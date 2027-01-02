@@ -89,7 +89,9 @@ impl FileOpsBackend for RecordingFileOps {
     }
 }
 
-struct RecordingHandler(Arc<Mutex<Vec<(String, Option<String>)>>>, String);
+type CommandCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+struct RecordingHandler(CommandCalls, String);
 
 impl CommandHandler for RecordingHandler {
     fn execute(&self, payload: Option<&str>) -> nianova_ext_sdk::Result<()> {
@@ -103,7 +105,7 @@ impl CommandHandler for RecordingHandler {
 struct RecExt {
     manifest: ExtensionManifest,
     command_ids: Vec<String>,
-    calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    calls: CommandCalls,
 }
 
 impl NianovaExtension for RecExt {
@@ -130,7 +132,7 @@ struct TestHarness {
     _temp: tempfile::TempDir,
     controller: UiController,
     mock_state: Arc<Mutex<MockFileOpsState>>,
-    command_calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    command_calls: CommandCalls,
 }
 
 fn make_harness(batches: Vec<AppDiscoveryBatch>, command_ids: &[&str]) -> TestHarness {
@@ -191,6 +193,108 @@ fn make_harness(batches: Vec<AppDiscoveryBatch>, command_ids: &[&str]) -> TestHa
         mock_state,
         command_calls,
     }
+}
+
+fn capture_search_status_warnings(
+    controller: &UiController,
+    status: &str,
+    cx: &mut gpui_kit::App,
+) -> Vec<String> {
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.level() == &Level::WARN && metadata.target().ends_with("::runtime")
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            struct MessageValues(Vec<String>);
+            impl Visit for MessageValues {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0.push(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut fields = MessageValues(Vec::new());
+            event.record(&mut fields);
+            self.0.lock().extend(fields.0);
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Warnings(Arc::clone(&warnings)), || {
+        controller.set_search_status(status.to_owned(), cx);
+    });
+    std::mem::take(&mut *warnings.lock())
+}
+
+#[test]
+fn search_status_without_a_window_logs_a_warning_with_the_message() {
+    let harness = make_harness(Vec::new(), &[]);
+    let status = "search action failed during test";
+    gpui_kit::platform::headless().run(move |cx| {
+        let warnings = capture_search_status_warnings(&harness.controller, status, cx);
+        cx.quit();
+        assert!(
+            warnings.iter().any(|message| message == status),
+            "captured warning messages: {warnings:?}"
+        );
+    });
+}
+
+#[test]
+#[ignore = "requires a Windows GPUI graphics session for a real search window"]
+fn hidden_search_window_logs_warnings_while_visible_search_window_does_not() {
+    let harness = make_harness(Vec::new(), &[]);
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        harness.controller.open_or_toggle_search(false, None, cx);
+        cx.spawn(async move |cx| {
+            let controller = &harness.controller;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !controller.is_search_window_visible() && Instant::now() < deadline {
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
+            }
+            cx.update(|cx| {
+                cx.quit();
+                assert!(
+                    controller.is_search_window_visible(),
+                    "search window must open for the test"
+                );
+                let visible = capture_search_status_warnings(controller, "shown status", cx);
+                assert!(visible.is_empty(), "visible window warnings: {visible:?}");
+
+                let windows_before_hide = cx.windows();
+                assert!(!windows_before_hide.is_empty());
+                controller.hide_search("test", cx);
+                assert!(!controller.is_search_window_visible());
+                assert_eq!(cx.windows(), windows_before_hide);
+                let status = "hidden search action failed during test";
+                let hidden = capture_search_status_warnings(controller, status, cx);
+                assert!(
+                    hidden.iter().any(|message| message == status),
+                    "hidden window warnings: {hidden:?}"
+                );
+            });
+        })
+        .detach();
+    });
 }
 
 fn file_entry(path: &Path, is_dir: bool) -> FileEntry {

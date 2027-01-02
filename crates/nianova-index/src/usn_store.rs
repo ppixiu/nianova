@@ -611,6 +611,7 @@ impl UsnVolumeIndex {
         store: &mut IndexStore,
     ) -> bool {
         let mut changed = false;
+        let mut needs_dead_ref_prune = false;
         let mut children = ChildrenIndex::default();
         let mut path_buf = String::new();
 
@@ -636,7 +637,8 @@ impl UsnVolumeIndex {
                         // FRN transitioned from directory to file: clean directory tree & subtree.
                         if self.get_node(entry.frn).is_some() {
                             let old_dir_path = self.resolve_raw_path(entry.frn);
-                            self.remove_dir_tracking(entry.frn, &mut children);
+                            needs_dead_ref_prune |=
+                                self.remove_dir_tracking(entry.frn, &mut children);
                             if let Some(ref p) = old_dir_path {
                                 changed |= remove_path_if_present(store, Path::new(p));
                             }
@@ -703,14 +705,18 @@ impl UsnVolumeIndex {
                     if let Some(ref old) = old_path
                         && new_path.as_deref() != Some(old.as_str())
                     {
-                        changed |= remove_path_if_present(store, Path::new(old));
+                        let removed = remove_path_if_present(store, Path::new(old));
+                        needs_dead_ref_prune |= removed;
+                        changed |= removed;
                     }
 
                     if let Some(resolved) = self.resolve_allowed_entry(entry.frn, matcher) {
                         upsert_dir_entry(store, &resolved, created_ts);
                         changed = true;
                     } else if let Some(ref p) = new_path {
-                        changed |= remove_path_if_present(store, Path::new(p));
+                        let removed = remove_path_if_present(store, Path::new(p));
+                        needs_dead_ref_prune |= removed;
+                        changed |= removed;
                         if old_path.is_none() && !self.is_ancestor_of_any_root_raw(p.as_str()) {
                             self.remove_single_node(entry.frn, &mut children);
                         }
@@ -719,7 +725,7 @@ impl UsnVolumeIndex {
                 UsnRecordEvent::Delete { frn } => {
                     if self.get_node(*frn).is_some() {
                         let old_path = self.resolve_raw_path(*frn);
-                        self.remove_dir_tracking(*frn, &mut children);
+                        needs_dead_ref_prune |= self.remove_dir_tracking(*frn, &mut children);
                         if let Some(path) = old_path {
                             changed |= remove_path_if_present(store, Path::new(&path));
                         }
@@ -743,7 +749,7 @@ impl UsnVolumeIndex {
                         // Leaf file rename/move: resolve old store slot in O(1), preserve created_ts.
                         if self.get_node(*frn).is_some() {
                             let old_dir_path = self.resolve_raw_path(*frn);
-                            self.remove_dir_tracking(*frn, &mut children);
+                            needs_dead_ref_prune |= self.remove_dir_tracking(*frn, &mut children);
                             if let Some(ref p) = old_dir_path {
                                 changed |= remove_path_if_present(store, Path::new(p));
                             }
@@ -798,7 +804,9 @@ impl UsnVolumeIndex {
                         changed |= store.remove_file_by_index(old_leaf as usize);
                     }
                     if let Some(path) = &old_path {
-                        changed |= remove_path_if_present(store, Path::new(path));
+                        let removed = remove_path_if_present(store, Path::new(path));
+                        needs_dead_ref_prune |= removed;
+                        changed |= removed;
                     }
 
                     // Moving into an untracked/excluded parent removes the node subtree from tracking.
@@ -806,7 +814,7 @@ impl UsnVolumeIndex {
                         && !is_root_frn(*parent_frn)
                         && !self.contains_frn(*parent_frn)
                     {
-                        self.remove_dir_tracking(*frn, &mut children);
+                        needs_dead_ref_prune |= self.remove_dir_tracking(*frn, &mut children);
                         continue;
                     }
 
@@ -815,7 +823,7 @@ impl UsnVolumeIndex {
                     }
                     children.on_insert(old_parent, *frn, *parent_frn);
 
-                    changed |= self.reindex_subtree(
+                    let (reindexed, removed) = self.reindex_subtree(
                         *frn,
                         was_visible,
                         &saved_leaves,
@@ -823,6 +831,8 @@ impl UsnVolumeIndex {
                         matcher,
                         store,
                     );
+                    changed |= reindexed;
+                    needs_dead_ref_prune |= removed;
                 }
                 UsnRecordEvent::BasicInfoChange(entry) => {
                     if entry.name.len() > u16::MAX as usize {
@@ -847,7 +857,8 @@ impl UsnVolumeIndex {
                             .and_then(|i| store.created_ts(i as usize));
                         if self.get_node(entry.frn).is_some() {
                             let old_dir_path = self.resolve_raw_path(entry.frn);
-                            self.remove_dir_tracking(entry.frn, &mut children);
+                            needs_dead_ref_prune |=
+                                self.remove_dir_tracking(entry.frn, &mut children);
                             if let Some(ref p) = old_dir_path {
                                 changed |= remove_path_if_present(store, Path::new(p));
                             }
@@ -900,9 +911,11 @@ impl UsnVolumeIndex {
                         && !self.contains_frn(entry.parent_frn)
                     {
                         if let Some(old) = self.resolve_raw_path(entry.frn) {
-                            changed |= remove_path_if_present(store, Path::new(&old));
+                            let removed = remove_path_if_present(store, Path::new(&old));
+                            needs_dead_ref_prune |= removed;
+                            changed |= removed;
                         }
-                        self.remove_dir_tracking(entry.frn, &mut children);
+                        needs_dead_ref_prune |= self.remove_dir_tracking(entry.frn, &mut children);
                         continue;
                     }
 
@@ -933,13 +946,17 @@ impl UsnVolumeIndex {
                     let new_path = self.resolve_raw_path(entry.frn);
                     let path_moved = old_path.as_deref() != new_path.as_deref();
                     if path_moved && let Some(ref old) = old_path {
-                        changed |= remove_path_if_present(store, Path::new(old));
+                        let removed = remove_path_if_present(store, Path::new(old));
+                        needs_dead_ref_prune |= removed;
+                        changed |= removed;
                     }
 
                     if let Some(ref p) = new_path {
-                        changed |= remove_path_if_present(store, Path::new(p));
+                        let removed = remove_path_if_present(store, Path::new(p));
+                        needs_dead_ref_prune |= removed;
+                        changed |= removed;
                     }
-                    changed |= self.reindex_subtree(
+                    let (reindexed, removed) = self.reindex_subtree(
                         entry.frn,
                         was_visible,
                         &saved_leaves,
@@ -947,11 +964,13 @@ impl UsnVolumeIndex {
                         matcher,
                         store,
                     );
+                    changed |= reindexed;
+                    needs_dead_ref_prune |= removed;
                 }
             }
         }
 
-        if changed {
+        if needs_dead_ref_prune {
             self.prune_dead_store_refs(store);
         }
         changed
@@ -1087,15 +1106,16 @@ impl UsnVolumeIndex {
         }
     }
 
-    fn remove_dir_tracking(&mut self, frn: u64, children: &mut ChildrenIndex) {
+    fn remove_dir_tracking(&mut self, frn: u64, children: &mut ChildrenIndex) -> bool {
         if self.get_node(frn).is_none() {
-            return;
+            return false;
         }
         let to_remove = collect_descendant_frns(frn, children.ensure(&self.nodes));
         children.invalidate();
         for victim_frn in to_remove {
             self.remove_single_node(victim_frn, children);
         }
+        true
     }
 
     fn created_ts(&self, frn: u64) -> Option<u64> {
@@ -1412,22 +1432,21 @@ impl UsnVolumeIndex {
         children: &mut ChildrenIndex,
         matcher: &ExclusionMatcher,
         store: &mut IndexStore,
-    ) -> bool {
+    ) -> (bool, bool) {
         let Some(root_entry) = self.resolve_allowed_entry(root_frn, matcher) else {
-            return false;
+            return (false, false);
         };
 
-        if !store.has_file_lookup() {
-            // Compact stores append folder/leaf slots in O(1) without `revive_file_index`.
-            // Clear any still-alive subtree entries first so reindexing cannot duplicate
-            // live `Folder` slots or lose `file_frn_to_store` targets mid-rebuild.
-            remove_path_if_present(store, Path::new(&root_entry.path));
-        }
+        // Compact stores append folder/leaf slots in O(1) without `revive_file_index`.
+        // Clear any still-alive subtree entries first so reindexing cannot duplicate
+        // live `Folder` slots or lose `file_frn_to_store` targets mid-rebuild.
+        let removed =
+            !store.has_file_lookup() && remove_path_if_present(store, Path::new(&root_entry.path));
 
         store.upsert_entry_with_created(&root_entry, self.created_ts(root_frn));
         if !was_visible {
             self.needs_refresh = true;
-            return true;
+            return (true, removed);
         }
         let children_by_parent = children.ensure(&self.nodes);
         let mut queue = VecDeque::new();
@@ -1454,7 +1473,7 @@ impl UsnVolumeIndex {
         }
 
         self.restore_subtree_leaves(store, &root_entry.path, saved_leaves, matcher);
-        true
+        (true, removed)
     }
 
     fn collect_subtree_leaves(&self, store: &IndexStore, root_dir_path: &str) -> Vec<LeafSubentry> {
@@ -1912,6 +1931,69 @@ mod tests {
             &mut store
         ));
         assert!(index.needs_refresh());
+    }
+
+    #[test]
+    fn leaf_events_keep_frn_refs_exact_without_a_global_prune() {
+        let matcher = ExclusionMatcher::compile(&ExclusionConfig::default()).unwrap();
+        for compact in [false, true] {
+            let mut store = IndexStore::new();
+            let mut index = UsnVolumeIndex::from_snapshot(
+                snapshot(r"D:\"),
+                &[PathBuf::from(r"D:\data")],
+                &matcher,
+                &mut store,
+            );
+            if compact {
+                store.drop_file_lookup();
+            }
+            // An unrelated out-of-bounds reference would disappear if the full map were swept.
+            let probe = 1000;
+            index.file_frn_to_store.insert(probe, u32::MAX);
+            let mut leaf = UsnVolumeEntry {
+                frn: 12,
+                parent_frn: 10,
+                name: "created.txt".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            };
+            let rename = UsnRecordEvent::Rename {
+                frn: leaf.frn,
+                parent_frn: leaf.parent_frn,
+                name: "renamed.txt".into(),
+                is_dir: false,
+                is_hidden: false,
+                is_system: false,
+            };
+            let create = UsnRecordEvent::Create(leaf.clone());
+            leaf.name = "renamed.txt".into();
+            leaf.is_hidden = true;
+            for (event, expected) in [
+                (create, Some("created.txt")),
+                (rename, Some("renamed.txt")),
+                (UsnRecordEvent::BasicInfoChange(leaf), Some("renamed.txt")),
+                (UsnRecordEvent::Delete { frn: 12 }, None),
+            ] {
+                assert!(index.apply_events(&[event], &matcher, &mut store));
+                assert_eq!(index.file_frn_to_store.get(probe), Some(u32::MAX));
+                let actual = index.file_frn_to_store.get(12).map(|slot| {
+                    let file = &store.files()[slot as usize];
+                    assert!(file.is_alive());
+                    store.pool_str(file.name_off, file.name_len)
+                });
+                assert_eq!(actual, expected);
+                assert_eq!(store.file_count(), 1 + usize::from(expected.is_some()));
+            }
+            assert!(index.apply_events(
+                &[UsnRecordEvent::Delete { frn: 10 }],
+                &matcher,
+                &mut store
+            ));
+            assert_eq!(index.file_frn_to_store.get(probe), None);
+            assert_eq!(index.file_frn_to_store.get(11), None);
+            assert_eq!(store.file_count(), 0);
+        }
     }
 
     #[test]

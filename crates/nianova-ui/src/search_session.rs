@@ -2,6 +2,7 @@ use nianova_ext_sdk::{FileCategory, SearchResultItem, SearchResultPlacement};
 use nianova_index::browse::SearchRevision;
 use nianova_index::ranked_page::RankedPageCursor;
 use nianova_index::ranking::RankingContext;
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +28,15 @@ pub(crate) fn source_changed(previous: SearchRevision, current: SearchRevision) 
         files: current.files,
         ..previous
     } != current
+}
+
+/// Ordinary index data changes only warrant a requery while awaiting the first results.
+pub(crate) fn should_auto_research_on_index_status(
+    structural_change: bool,
+    data_changed: bool,
+    awaiting_first_results: bool,
+) -> bool {
+    structural_change || (data_changed && awaiting_first_results)
 }
 
 #[derive(Default)]
@@ -182,7 +192,7 @@ pub(crate) fn merge_ranked_by_score(
     let mut merged = Vec::with_capacity(provider_ranked.len() + index_rows.len());
     merged.extend(provider_ranked);
     merged.extend(index_rows);
-    merged.sort_by(|a, b| b.item.score.cmp(&a.item.score));
+    merged.sort_by_key(|row| Reverse(row.item.score));
     merged
 }
 
@@ -603,6 +613,91 @@ mod tests {
             resolve_selected_row_index(&[], Some("target"), 8, ctx, "foo", FileCategory::Document,),
             Some(0)
         );
+    }
+}
+
+#[cfg(test)]
+mod index_status_tests {
+    use super::*;
+
+    #[test]
+    fn index_status_requery_covers_all_flag_combinations() {
+        for (structural_change, data_changed, awaiting_first_results, expected) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, true),
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            assert_eq!(
+                should_auto_research_on_index_status(
+                    structural_change,
+                    data_changed,
+                    awaiting_first_results
+                ),
+                expected,
+                "structural={structural_change}, data={data_changed}, awaiting={awaiting_first_results}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_revisions_distinguish_file_updates_from_structural_changes() {
+        let previous = SearchRevision::default();
+        let files_only = SearchRevision {
+            files: 1,
+            ..previous
+        };
+        assert!(!source_changed(previous, files_only));
+        assert!(!should_auto_research_on_index_status(
+            source_changed(previous, files_only),
+            true,
+            false
+        ));
+
+        for (field, current) in [
+            (
+                "config",
+                SearchRevision {
+                    config: 1,
+                    ..previous
+                },
+            ),
+            (
+                "volumes",
+                SearchRevision {
+                    volumes: 1,
+                    ..previous
+                },
+            ),
+            (
+                "session",
+                SearchRevision {
+                    session: 1,
+                    ..previous
+                },
+            ),
+            (
+                "apps",
+                SearchRevision {
+                    apps: 1,
+                    ..previous
+                },
+            ),
+        ] {
+            assert!(source_changed(previous, current), "{field}");
+            assert!(
+                should_auto_research_on_index_status(
+                    source_changed(previous, current),
+                    false,
+                    false
+                ),
+                "{field}"
+            );
+        }
     }
 }
 

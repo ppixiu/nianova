@@ -5,8 +5,8 @@ use nianova_ocr::{
 };
 use sha2::{Digest, Sha256};
 
-const OFFICIAL_DET_YML: &str = include_str!("fixtures/ppocrv6_tiny_det_inference.yml");
-const OFFICIAL_REC_YML: &str = include_str!("fixtures/ppocrv6_tiny_rec_inference.yml");
+const OFFICIAL_DET_YML: &str = include_str!("../fixtures/ppocrv6_tiny_det_inference.yml");
+const OFFICIAL_REC_YML: &str = include_str!("../fixtures/ppocrv6_tiny_rec_inference.yml");
 
 fn assert_fixture_sha256(yml: &str, expected_hex: &str) {
     let canonical = yml.replace("\r\n", "\n");

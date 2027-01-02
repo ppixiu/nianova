@@ -45,6 +45,7 @@ pub struct RankedQuery {
 
 const DEFAULT_CONNECT_RETRY: Duration = Duration::from_secs(5);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const TIMESTAMP_STATUS_NOTIFY_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const VOLUME_SAFETY_PROBE_INTERVAL: Duration = Duration::from_secs(600);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -1265,6 +1266,7 @@ impl Drop for HybridIndexEngine {
 
 fn health_loop(shared: Arc<ClientShared>) {
     let mut last_volume_probe: Option<Instant> = None;
+    let mut last_status_notify: Option<(Instant, i64)> = None;
     while !shared.stop_flag.load(Ordering::Acquire) {
         let check_volumes = shared.bound_roots.lock().is_some();
         if check_volumes {
@@ -1321,7 +1323,25 @@ fn health_loop(shared: Arc<ClientShared>) {
                             continue;
                         }
                         let mut guard = shared.remote_status.write();
-                        let diff = guard.as_ref() != Some(&status);
+                        let meaningful_change = guard.as_ref().is_none_or(|previous| {
+                            previous.mode != status.mode
+                                || previous.file_count != status.file_count
+                                || previous.dir_count != status.dir_count
+                                || previous.is_paused != status.is_paused
+                                || previous.is_scanning != status.is_scanning
+                                || previous.volumes != status.volumes
+                                || previous.service_version != status.service_version
+                                || previous.offline_roots != status.offline_roots
+                                || previous.volume_epoch != status.volume_epoch
+                        });
+                        let timestamp_due = last_status_notify.is_none_or(|(time, timestamp)| {
+                            timestamp != status.last_updated_ts
+                                && time.elapsed() >= TIMESTAMP_STATUS_NOTIFY_INTERVAL
+                        });
+                        let diff = meaningful_change || timestamp_due;
+                        if diff {
+                            last_status_notify = Some((Instant::now(), status.last_updated_ts));
+                        }
                         *guard = Some(status);
                         diff
                     };
@@ -1992,6 +2012,8 @@ mod phase_m1_client_tests {
         app_catalogs: Mutex<Vec<Vec<String>>>,
         reject_catalog: AtomicBool,
         get_status_calls: AtomicUsize,
+        file_count: AtomicUsize,
+        last_updated_ts: std::sync::atomic::AtomicI64,
     }
 
     struct MockServer {
@@ -2026,6 +2048,8 @@ mod phase_m1_client_tests {
                 app_catalogs: Mutex::new(Vec::new()),
                 reject_catalog: AtomicBool::new(false),
                 get_status_calls: AtomicUsize::new(0),
+                file_count: AtomicUsize::new(0),
+                last_updated_ts: std::sync::atomic::AtomicI64::new(0),
             });
             let thread_stop = Arc::clone(&stop);
             let thread_drop = Arc::clone(&drop_clients);
@@ -2134,9 +2158,9 @@ mod phase_m1_client_tests {
                             } else {
                                 IndexModeDto::ServiceConnected
                             },
-                            file_count: 0,
+                            file_count: state.file_count.load(Ordering::Acquire),
                             dir_count: 0,
-                            last_updated_ts: 0,
+                            last_updated_ts: state.last_updated_ts.load(Ordering::Acquire),
                             is_paused: paused,
                             is_scanning: false,
                             volumes: Vec::new(),
@@ -2305,6 +2329,57 @@ mod phase_m1_client_tests {
         engine.set_ui_active(false);
         assert!(!engine.shared.ui_active.load(Ordering::Acquire));
 
+        engine.stop();
+    }
+
+    #[test]
+    fn health_loop_caches_timestamps_before_notifying_and_passes_count_changes() {
+        let server = MockServer::start("timestamp-throttle");
+        let engine = make_engine(custom_config(), Some(server.pipe_name.clone()), Vec::new());
+        let (notify_tx, notify_rx) = std::sync::mpsc::channel();
+        engine.set_status_callback(Arc::new(move || {
+            let _ = notify_tx.send(());
+        }));
+        engine.apply_bound_roots(Vec::new());
+        let wait = |description: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !condition() {
+                assert!(Instant::now() < deadline, "waiting for {description}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("mock connection", &|| {
+            engine.shared.connected.load(Ordering::Acquire)
+        });
+
+        server.state.file_count.store(1, Ordering::Release);
+        wait("first file count", &|| engine.stats().file_count == 1);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = notify_rx.try_iter().count();
+        for ts in [101, 102] {
+            server.state.last_updated_ts.store(ts, Ordering::Release);
+            wait("timestamp-only status", &|| {
+                engine.stats().last_updated_ts == ts
+            });
+            assert!(matches!(
+                notify_rx.recv_timeout(Duration::from_millis(120)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        }
+        server.state.file_count.store(2, Ordering::Release);
+        notify_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(engine.stats().file_count, 2);
+
+        server.state.last_updated_ts.store(103, Ordering::Release);
+        wait("final timestamp-only status", &|| {
+            engine.stats().last_updated_ts == 103
+        });
+        assert!(matches!(
+            notify_rx.recv_timeout(Duration::from_millis(120)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        notify_rx.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert_eq!(engine.stats().last_updated_ts, 103);
         engine.stop();
     }
 

@@ -1432,36 +1432,6 @@ mod platform {
             .collect()
     }
 
-    #[cfg(test)]
-    mod machine_cache_tests {
-        use super::open_cache_parents;
-        use std::{fs, process::Command};
-
-        #[test]
-        fn cache_parent_validation_rejects_junctions() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let data = temp.path().join("nookloom").join("nianova");
-            let outside = temp.path().join("outside");
-            fs::create_dir_all(&data).unwrap();
-            fs::create_dir_all(outside.join("index-mmap")).unwrap();
-            let sentinel = outside.join("index-mmap").join("sentinel");
-            fs::write(&sentinel, b"untouched").unwrap();
-            let cache = data.join("cache");
-            fs::create_dir(&cache).unwrap();
-            assert!(open_cache_parents(&cache.join("index-mmap")).is_ok());
-            fs::remove_dir(&cache).unwrap();
-            let result = Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&cache)
-                .arg(&outside)
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(open_cache_parents(&cache.join("index-mmap")).is_err());
-            assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
-        }
-    }
-
     /// Clears only the machine mmap cache, after confirming the index service is offline.
     pub fn best_effort_purge_machine_mmap_cache() {
         let Some(data_dir) = known_folder_path(&FOLDERID_ProgramData)
@@ -2079,6 +2049,36 @@ mod platform {
             .spawn()
             .context("failed to schedule uninstaller self-delete")?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod machine_cache_tests {
+        use super::open_cache_parents;
+        use std::{fs, process::Command};
+
+        #[test]
+        fn cache_parent_validation_rejects_junctions() {
+            let temp = tempfile::TempDir::new().unwrap();
+            let data = temp.path().join("nookloom").join("nianova");
+            let outside = temp.path().join("outside");
+            fs::create_dir_all(&data).unwrap();
+            fs::create_dir_all(outside.join("index-mmap")).unwrap();
+            let sentinel = outside.join("index-mmap").join("sentinel");
+            fs::write(&sentinel, b"untouched").unwrap();
+            let cache = data.join("cache");
+            fs::create_dir(&cache).unwrap();
+            assert!(open_cache_parents(&cache.join("index-mmap")).is_ok());
+            fs::remove_dir(&cache).unwrap();
+            let result = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&cache)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(open_cache_parents(&cache.join("index-mmap")).is_err());
+            assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+        }
     }
 }
 

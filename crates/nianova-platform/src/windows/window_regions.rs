@@ -673,8 +673,10 @@ pub(super) fn try_scroll_uia(
     center: ScreenPoint,
     pid: u32,
     down: bool,
+    allow_step: bool,
     is_current: impl Fn() -> bool,
     cursor_in_pane: impl Fn(RECT) -> bool,
+    claim_step: impl Fn() -> bool,
 ) -> Option<RegionScroll> {
     let _com = ComMta::enter().ok()?;
     let deadline = Instant::now() + Duration::from_millis(90);
@@ -714,6 +716,9 @@ pub(super) fn try_scroll_uia(
                 if at_end {
                     return Some(RegionScroll::AtEnd);
                 }
+                if !allow_step {
+                    return None;
+                }
                 let step = if down {
                     ScrollAmount_SmallIncrement
                 } else {
@@ -721,6 +726,9 @@ pub(super) fn try_scroll_uia(
                 };
                 // Once invoked, a provider error can still mean it handled the action.
                 // Do not send an additional wheel event on an ambiguous response.
+                if !claim_step() {
+                    return Some(RegionScroll::OutsideTarget);
+                }
                 let sent_at = Instant::now();
                 return Some(if pattern.Scroll(ScrollAmount_NoAmount, step).is_ok() {
                     RegionScroll::Sent(sent_at)

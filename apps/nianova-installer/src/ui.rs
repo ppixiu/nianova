@@ -158,62 +158,6 @@ pub(crate) fn resolve_install_purge_data(
     }
 }
 
-#[cfg(test)]
-mod purge_option_tests {
-    use super::{UpgradeKind, resolve_install_purge_data, should_show_purge_old_data_toggle};
-
-    #[test]
-    fn install_purge_visibility_and_resolution_cover_all_upgrade_modes() {
-        let cases = [
-            UpgradeKind::Fresh,
-            UpgradeKind::InPlaceUpgrade {
-                from: "1.0.0".into(),
-                to: "1.1.0".into(),
-            },
-            UpgradeKind::Reinstall {
-                version: "1.0.0".into(),
-            },
-            UpgradeKind::IncompatibleMajorOrPolicy {
-                from: "1.0.0".into(),
-                to: "2.0.0".into(),
-                reason: "major upgrade".into(),
-            },
-            UpgradeKind::Downgrade {
-                from: "2.0.0".into(),
-                to: "1.0.0".into(),
-            },
-        ];
-        for (kind, visibility, purge_with_toggle, purge_on_uninstall) in [
-            (&cases[0], [false, true], [false, true], false),
-            (&cases[1], [true, true], [true, true], false),
-            (&cases[2], [true, true], [true, true], false),
-            (&cases[3], [false, false], [false, false], true),
-            (&cases[4], [false, false], [false, false], true),
-        ] {
-            for has_data in [false, true] {
-                assert_eq!(
-                    should_show_purge_old_data_toggle(kind, has_data),
-                    visibility[usize::from(has_data)],
-                    "{kind:?}, has_data={has_data}"
-                );
-                for uninstall in [false, true] {
-                    for keep in [false, true] {
-                        for opt_in in [false, true] {
-                            let expected = (opt_in && purge_with_toggle[usize::from(has_data)])
-                                || (purge_on_uninstall && uninstall && !keep);
-                            assert_eq!(
-                                resolve_install_purge_data(kind, uninstall, keep, opt_in, has_data),
-                                expected,
-                                "{kind:?}, has_data={has_data}, uninstall={uninstall}, keep={keep}, opt_in={opt_in}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Returns `true` when an existing `NianovaIndexd` service should be overwritten during install.
 pub fn should_replace_existing_service(
     no_service: bool,
@@ -2857,4 +2801,60 @@ pub fn run_uninstall_gui(exe_path: PathBuf, install_dir: PathBuf, scope: Install
             })
             .detach();
         });
+}
+
+#[cfg(test)]
+mod purge_option_tests {
+    use super::{UpgradeKind, resolve_install_purge_data, should_show_purge_old_data_toggle};
+
+    #[test]
+    fn install_purge_visibility_and_resolution_cover_all_upgrade_modes() {
+        let cases = [
+            UpgradeKind::Fresh,
+            UpgradeKind::InPlaceUpgrade {
+                from: "1.0.0".into(),
+                to: "1.1.0".into(),
+            },
+            UpgradeKind::Reinstall {
+                version: "1.0.0".into(),
+            },
+            UpgradeKind::IncompatibleMajorOrPolicy {
+                from: "1.0.0".into(),
+                to: "2.0.0".into(),
+                reason: "major upgrade".into(),
+            },
+            UpgradeKind::Downgrade {
+                from: "2.0.0".into(),
+                to: "1.0.0".into(),
+            },
+        ];
+        for (kind, visibility, purge_with_toggle, purge_on_uninstall) in [
+            (&cases[0], [false, true], [false, true], false),
+            (&cases[1], [true, true], [true, true], false),
+            (&cases[2], [true, true], [true, true], false),
+            (&cases[3], [false, false], [false, false], true),
+            (&cases[4], [false, false], [false, false], true),
+        ] {
+            for has_data in [false, true] {
+                assert_eq!(
+                    should_show_purge_old_data_toggle(kind, has_data),
+                    visibility[usize::from(has_data)],
+                    "{kind:?}, has_data={has_data}"
+                );
+                for uninstall in [false, true] {
+                    for keep in [false, true] {
+                        for opt_in in [false, true] {
+                            let expected = (opt_in && purge_with_toggle[usize::from(has_data)])
+                                || (purge_on_uninstall && uninstall && !keep);
+                            assert_eq!(
+                                resolve_install_purge_data(kind, uninstall, keep, opt_in, has_data),
+                                expected,
+                                "{kind:?}, has_data={has_data}, uninstall={uninstall}, keep={keep}, opt_in={opt_in}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -54,6 +54,7 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Continuous client/rebuild idle duration before the first working-set trim.
 const IDLE_TRIM_AFTER: Duration = Duration::from_secs(15);
 const IDLE_RETRIM_INTERVAL: Duration = Duration::from_secs(20);
+const ACTIVE_USN_COALESCE: Duration = Duration::from_millis(300);
 const IDLE_USN_COALESCE: Duration = Duration::from_secs(5);
 const VOLUME_MONITOR_IDLE_INTERVAL: Duration = Duration::from_secs(15);
 const WAKE_CONNECT_TIMEOUT_MS: u32 = 500;
@@ -1819,6 +1820,8 @@ impl IndexdState {
                                     .unwrap_or(IDLE_USN_COALESCE)
                                     .min(IDLE_USN_COALESCE);
                                 worker_wake.wait(Some(delay));
+                            } else if !events.is_empty() {
+                                worker_wake.wait(Some(ACTIVE_USN_COALESCE));
                             }
                         }
                         Ok(UsnWaitOutcome::Woken) => continue,

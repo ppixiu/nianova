@@ -249,7 +249,14 @@ pub enum RegionScroll {
 pub enum ScrollTargetStatus {
     /// The pointer is inside the bound, unobscured target.
     Ready,
-    /// The pointer has left the target or another window is in the way.
+    /// The bound target is unobscured and the foreground window is the target
+    /// or a host surface excluded from capture. The token identifies that foreground window.
+    /// Outside the selection, only a bounded read of pending motion is permitted.
+    Uncovered {
+        pointer_inside: bool,
+        foreground: u64,
+    },
+    /// The target is obscured or the pointer is outside without a verified foreground target.
     Outside,
     /// There is no usable bound target for automatic scrolling.
     Unavailable,

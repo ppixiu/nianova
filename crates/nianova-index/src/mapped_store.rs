@@ -699,21 +699,21 @@ impl MappedIndexStore {
             id
         };
 
-        bytes[self.layout.files_off
+        let (records, _) = bytes[self.layout.files_off
             ..self.layout.files_off + self.layout.files_count * MAPPED_FILE_NODE_BYTES]
-            .chunks_exact(MAPPED_FILE_NODE_BYTES)
-            .any(|record| {
-                let node = decode_mapped_file(record);
-                if node.parent != parent_id || node.is_dir() {
-                    return false;
-                }
-                let name = mapped_pool_str(pool, node.name_off, node.name_len);
-                if parent_id == NO_PARENT {
-                    normalize_dir_key(name) == file_name_key
-                } else {
-                    name_matches(name.trim_end(), file_name_key)
-                }
-            })
+            .as_chunks::<MAPPED_FILE_NODE_BYTES>();
+        records.iter().any(|record| {
+            let node = decode_mapped_file(record);
+            if node.parent != parent_id || node.is_dir() {
+                return false;
+            }
+            let name = mapped_pool_str(pool, node.name_off, node.name_len);
+            if parent_id == NO_PARENT {
+                normalize_dir_key(name) == file_name_key
+            } else {
+                name_matches(name.trim_end(), file_name_key)
+            }
+        })
     }
 
     /// Total `FileNode` slots in the base (includes folder entries).
@@ -1038,10 +1038,10 @@ fn build_file_path_bloom(bytes: &[u8], layout: &V5Layout, file_count: usize) -> 
         true
     });
 
-    for rec in bytes
+    let (records, _) = bytes
         [layout.files_off..layout.files_off + layout.files_count * MAPPED_FILE_NODE_BYTES]
-        .chunks_exact(MAPPED_FILE_NODE_BYTES)
-    {
+        .as_chunks::<MAPPED_FILE_NODE_BYTES>();
+    for rec in records {
         let node = decode_mapped_file(rec);
         if node.is_dir() {
             continue;
@@ -2421,15 +2421,12 @@ mod tests {
         for (i, entry) in entries.iter().enumerate() {
             let created = if i == 4 {
                 Some(recent_created_ts)
-            } else if i < 4 {
-                Some(entry.modified_ts as u64)
             } else {
-                Some((entry.modified_ts) as u64)
+                Some(entry.modified_ts as u64)
             };
             builder.push_entry(entry, created).unwrap();
         }
-        let store = builder.finish().expect("finish v5 builder");
-        store
+        builder.finish().expect("finish v5 builder")
     }
 
     fn file_entries_via_view(store: &MappedIndexStore) -> Vec<(String, i64)> {
@@ -2544,6 +2541,22 @@ mod tests {
         }
         let generation = AtomicU64::new(1);
         let engine = SearchEngine::new();
+        let request = crate::ranked_page::RankedPageRequest {
+            query: String::new(),
+            category: FileCategory::Document,
+            page_size: 1,
+            context: Default::default(),
+            session_id: 1,
+            cursor: None,
+        };
+        for (source, expected) in [(&view, 4), (&unmasked, 6)] {
+            let page = engine
+                .search_ranked_page_in_source(source, &request, &Default::default(), &generation, 1)
+                .unwrap();
+            assert_eq!(page.counts.document, expected);
+            assert_eq!(page.items.len(), 1);
+            assert!(page.has_more);
+        }
         let boosts = [
             "alpha_plain.txt",
             "docs/nested/deep_alpha_doc.md",

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::search_session::{
     FullSearchSession, SearchRow, assemble_quick_results, collect_provider_groups, indexed_rows,
     merge_ranked_by_score, resolve_selected_row_index, result_key,
-    should_animate_results_transition, source_changed, strip_trailing_bottom_rows,
+    should_animate_results_transition, should_auto_research_on_index_status, source_changed,
+    strip_trailing_bottom_rows,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle,
@@ -617,6 +618,9 @@ impl SearchView {
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |this, cx| this.hide("close", cx)).is_err()
         });
+        if view.index_stats.is_scanning {
+            view.ensure_scan_poll(cx);
+        }
         view.schedule_search(false, cx);
         view
     }
@@ -650,6 +654,10 @@ impl SearchView {
         self.visible = true;
         self.controller.set_search_window_visible(true);
         self.shown_at = t0;
+        self.index_stats = self.controller.services().index_engine.stats();
+        if self.index_stats.is_scanning {
+            self.ensure_scan_poll(cx);
+        }
         self.anim = None;
         self.anim_gen = self.anim_gen.wrapping_add(1);
         self.show_anim_gen = self.show_anim_gen.wrapping_add(1);
@@ -833,23 +841,40 @@ impl SearchView {
         cx.notify();
     }
 
-    /// Updates cached index stats and re-runs the active search/empty view while visible.
+    /// Updates cached index stats and refreshes the results when the active view needs it.
     pub fn refresh_index_status(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let previous = self.index_stats.clone();
+        self.update_index_status(cx);
+    }
+
+    fn quick_empty(&self) -> bool {
+        self.mode == SearchMode::Quick && self.query_text.trim().is_empty()
+    }
+
+    fn update_index_status(&mut self, cx: &mut Context<Self>) {
         let engine = &self.controller.services().index_engine;
-        let current = engine.search_revision();
-        self.index_stats = engine.stats();
+        let previous = std::mem::replace(&mut self.index_stats, engine.stats());
         if self.visible {
+            let current = engine.search_revision();
             if self.index_stats.is_scanning {
                 self.ensure_scan_poll(cx);
             }
-            if !(self.mode == SearchMode::Full
-                && self.browse.loading()
-                && !source_changed(self.source_revision, current)
-                && previous.mode == self.index_stats.mode
-                && previous.offline_roots == self.index_stats.offline_roots
-                && previous.file_count <= self.index_stats.file_count)
-            {
+            let structural_change = source_changed(self.source_revision, current)
+                || previous.mode != self.index_stats.mode
+                || previous.offline_roots != self.index_stats.offline_roots
+                || (previous.is_scanning && !self.index_stats.is_scanning);
+            let data_changed = previous.file_count != self.index_stats.file_count
+                || previous.dir_count != self.index_stats.dir_count
+                || previous.last_updated_ts != self.index_stats.last_updated_ts
+                || self.source_revision.files != current.files;
+            let awaiting_first_results = self.results.is_empty()
+                && (self.browse.failed
+                    || (previous.file_count == 0 && self.index_stats.file_count > 0)
+                    || (self.quick_empty() && self.query_gen.published.is_none()));
+            if should_auto_research_on_index_status(
+                structural_change,
+                data_changed,
+                awaiting_first_results,
+            ) {
                 self.schedule_search(false, cx);
             }
         }
@@ -1086,6 +1111,7 @@ impl SearchView {
         }
         self.browse = FullSearchSession::default();
         let services = self.controller.services().clone();
+        self.source_revision = services.index_engine.search_revision();
         let my_gen = services.index_engine.next_query_gen();
         self.query_gen.request(my_gen);
         self.show_loading_indicator = false;
@@ -1188,11 +1214,10 @@ impl SearchView {
                     rows.truncate(limit);
                     rows
                 };
-                let stats = index_engine.stats();
-                Some((merged, counts, stats))
+                Some((merged, counts))
             });
 
-            let Some((items, counts, stats)) = bg_task.await else {
+            let Some((items, counts)) = bg_task.await else {
                 let _ = weak.update(cx, |this, cx| {
                     if this.query_gen.requested == my_gen && this.query_gen.published.is_none() {
                         this.show_loading_indicator = false;
@@ -1234,15 +1259,11 @@ impl SearchView {
                 this.results_query = result_query;
                 this.results_category = category;
                 this.category_counts = counts;
-                this.index_stats = stats;
                 if this.selected_idx >= this.results.len() {
                     this.selected_idx = this.results.len().saturating_sub(1);
                 }
                 if this.mode == SearchMode::Full && this.show_preview {
                     this.schedule_preview(false, cx);
-                }
-                if this.visible && this.index_stats.is_scanning {
-                    this.ensure_scan_poll(cx);
                 }
                 cx.notify();
             });
@@ -1299,7 +1320,7 @@ impl SearchView {
             if latest.load(Ordering::Relaxed) != session_id {
                 return;
             }
-            let (result, stats, context) = cx
+            let (result, context) = cx
                 .background_executor()
                 .spawn(async move {
                     let context = context.unwrap_or_else(|| {
@@ -1357,7 +1378,7 @@ impl SearchView {
                         };
                         (body, groups.bottom, counts, cursor)
                     });
-                    (result, engine.stats(), context)
+                    (result, context)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -1436,11 +1457,7 @@ impl SearchView {
                                 this.select_index(next, cx);
                             }
                         }
-                        this.index_stats = stats;
                         this.status_message = None;
-                        if this.index_stats.is_scanning {
-                            this.ensure_scan_poll(cx);
-                        }
                     }
                     Err(error) => {
                         if reset {
@@ -1479,15 +1496,7 @@ impl SearchView {
                 if !this.visible {
                     return;
                 }
-                let prev_scanning = this.index_stats.is_scanning;
-                let prev_count = this.index_stats.file_count;
-                this.index_stats = this.controller.services().index_engine.stats();
-                if this.index_stats.is_scanning {
-                    this.ensure_scan_poll(cx);
-                } else if prev_scanning || this.index_stats.file_count != prev_count {
-                    this.schedule_search(false, cx);
-                }
-                cx.notify();
+                this.update_index_status(cx);
             });
         })
         .detach();
@@ -1963,8 +1972,7 @@ impl SearchView {
     fn open_command_context_menu(
         &mut self,
         secondary_actions: Vec<nianova_ext_sdk::SearchResultAction>,
-        command_id: Option<String>,
-        payload: Option<String>,
+        command: Option<(String, Option<String>)>,
         generation: u64,
         position: Point<Pixels>,
         window: &mut Window,
@@ -1973,9 +1981,10 @@ impl SearchView {
         if !self.query_gen.accepts(generation) || self.rename_target.is_some() {
             return;
         }
-        let fallback = match &command_id {
-            Some(cmd) if secondary_actions.is_empty() => Some((cmd.clone(), payload.clone())),
-            _ => None,
+        let fallback = if secondary_actions.is_empty() {
+            command
+        } else {
+            None
         };
         let weak = cx.weak_entity();
         self.present_context_menu(position, window, cx, move |menu, _, _| {
@@ -2938,8 +2947,7 @@ impl SearchView {
                                 } => {
                                     this.open_command_context_menu(
                                         secondary_actions,
-                                        command_id,
-                                        payload,
+                                        command_id.map(|id| (id, payload)),
                                         generation,
                                         ev.position,
                                         window,

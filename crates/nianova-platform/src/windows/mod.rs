@@ -457,7 +457,7 @@ fn read_reg_default_string(key: windows_sys::Win32::System::Registry::HKEY) -> O
             &mut bytes,
         )
     };
-    if status != ERROR_SUCCESS || !(2..=65_536).contains(&bytes) || bytes % 2 != 0 {
+    if status != ERROR_SUCCESS || !(2..=65_536).contains(&bytes) || !bytes.is_multiple_of(2) {
         return None;
     }
     let mut buf = vec![0u16; bytes as usize / 2];
@@ -514,10 +514,9 @@ fn extract_browser_exe_from_command(command: &str) -> Option<PathBuf> {
     let raw = if let Some(rest) = trimmed.strip_prefix('"') {
         let end = rest.find('"')?;
         &rest[..end]
-    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
-        &trimmed[..idx + 4]
     } else {
-        return None;
+        let idx = trimmed.to_ascii_lowercase().find(".exe")?;
+        &trimmed[..idx + 4]
     };
     if raw.trim().is_empty() {
         return None;

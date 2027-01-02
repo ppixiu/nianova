@@ -1107,7 +1107,7 @@ fn dir_fallback_reason_zh(reason: &str) -> String {
     }
     match reason.trim() {
         "unsupported volume" => "卷文件系统不支持 USN 日志".to_owned(),
-        other if other.is_empty() => "已降级为目录扫描模式".to_owned(),
+        "" => "已降级为目录扫描模式".to_owned(),
         other => format!("USN 不可用（{other}）"),
     }
 }

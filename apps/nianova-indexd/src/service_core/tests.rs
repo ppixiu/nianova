@@ -1676,6 +1676,76 @@ fn excluded_usn_noise_leaves_client_idle_and_allows_retrim_after_cooldown() {
 }
 
 #[test]
+fn unchanged_usn_basic_info_preserves_status_until_real_change() {
+    let state = Arc::new(IndexdState::new().unwrap());
+    let worker = dummy_usn_worker(Arc::new(UsnWakeEvent::new().unwrap()));
+    worker
+        .usn_index
+        .lock()
+        .update_roots(&[PathBuf::from(r"Q:\")]);
+    let generation = state.rebuild_gen.load(Ordering::Acquire);
+    let mut entry = nianova_platform::UsnVolumeEntry {
+        frn: 12,
+        parent_frn: 5,
+        name: "status.txt".into(),
+        is_dir: false,
+        is_hidden: false,
+        is_system: false,
+    };
+    assert!(!state.apply_usn_batch(
+        &worker.usn_index,
+        &[UsnRecordEvent::Create(entry.clone())],
+        generation
+    ));
+    let before = state.status_snapshot();
+    assert_eq!(before.file_count, 1);
+    state.usn_last_updated_ts.store(42, Ordering::Release);
+    assert!(!state.apply_usn_batch(
+        &worker.usn_index,
+        &[UsnRecordEvent::BasicInfoChange(entry.clone())],
+        generation
+    ));
+    let unchanged = state.status_snapshot();
+    assert_eq!(unchanged.file_count, before.file_count);
+    assert_eq!(unchanged.dir_count, before.dir_count);
+    assert_eq!(state.usn_last_updated_ts.load(Ordering::Acquire), 42);
+
+    entry.name = "changed.txt".into();
+    assert!(!state.apply_usn_batch(
+        &worker.usn_index,
+        &[UsnRecordEvent::BasicInfoChange(entry)],
+        generation
+    ));
+    assert!(state.usn_last_updated_ts.load(Ordering::Acquire) > 42);
+    assert_eq!(state.status_snapshot().file_count, 1);
+    state.stop_all();
+}
+
+#[test]
+fn stop_signals_the_active_usn_coalesce_wait() {
+    let state = IndexdState::new().unwrap();
+    let event = Arc::new(UsnWakeEvent::new().unwrap());
+    let mut worker = dummy_usn_worker(Arc::clone(&event));
+    let stopped = Arc::clone(&worker.stop_flag);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    worker.handle = Some(std::thread::spawn(move || {
+        entered_tx.send(()).unwrap();
+        let signaled = event.wait(Some(ACTIVE_USN_COALESCE));
+        result_tx
+            .send((signaled, stopped.load(Ordering::Acquire)))
+            .unwrap();
+    }));
+    state.usn_workers.lock().insert(r"Q:\".into(), worker);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    state.stop_all();
+    assert_eq!(
+        result_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        (true, true)
+    );
+}
+
+#[test]
 fn usn_delete_compaction_remaps_other_volume_for_queries_and_later_deletes() {
     use nianova_platform::UsnVolumeEntry;
 

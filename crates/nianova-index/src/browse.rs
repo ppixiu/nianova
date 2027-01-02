@@ -253,15 +253,15 @@ pub(crate) fn empty_ranked_page(
 ) -> Option<RankedPageCandidates> {
     const USED_WINDOW_MS: i64 = 30 * DAY_MS;
     const RECENT_WINDOW_SEC: i64 = 14 * 86_400;
-    // Larger than USED_WINDOW_MS so usage weight dominates the open-time tiebreak.
-    const OPENED_SCORE_SCALE: i64 = 1i64 << 32;
     // Every intra-band offset stays far below the 1<<56 band stride.
     const MAX_TS_OFFSET: i64 = 1i64 << 50;
+    const OPENED_SCORE_SCALE: i64 = 1i64 << 40;
+    const RECENT_APP_USAGE_OFFSET: i64 = 1i64 << 54;
 
     const BAND_USED_APP: i64 = 4i64 << 56;
-    const BAND_USED_FILE: i64 = 3i64 << 56;
-    const BAND_RECENT: i64 = 2i64 << 56;
-    const BAND_OTHER_APP: i64 = 1i64 << 56;
+    const BAND_OTHER_APP: i64 = 3i64 << 56;
+    const BAND_USED_FILE: i64 = 2i64 << 56;
+    const BAND_RECENT_FILE: i64 = 1i64 << 56;
     const BAND_OLD_FILE: i64 = 0;
 
     let now = request.context.now_ms.max(0);
@@ -281,13 +281,15 @@ pub(crate) fn empty_ranked_page(
             if now == 0 || stats.open_count == 0 {
                 return None;
             }
-            let opened = stats.last_opened_at_ms?.min(now).max(0);
-            if opened <= 0 || opened < opened_since {
-                return None;
-            }
+            let opened = stats.last_opened_at_ms.unwrap_or(0).clamp(0, now);
             let weight = frequency_bonus(stats.open_count) + opened_bonus(Some(opened), now);
-            let offset =
-                weight * OPENED_SCORE_SCALE + (opened - opened_since).clamp(0, USED_WINDOW_MS);
+            // Keep the tiebreak below one weight point and leave room for the app tier.
+            let offset = weight * OPENED_SCORE_SCALE + (opened / 1000).min(OPENED_SCORE_SCALE - 1);
+            let offset = if opened > 0 && opened >= opened_since {
+                offset + RECENT_APP_USAGE_OFFSET
+            } else {
+                offset
+            };
             Some((normalize_dir_key(path), offset))
         })
         .collect();
@@ -296,6 +298,7 @@ pub(crate) fn empty_ranked_page(
     let limit = usize::from(request.page_size);
     let mut heap: BinaryHeap<Ranked> = BinaryHeap::new();
     let mut counts = CategoryCounts::default();
+    let mut noisy_parents = HashMap::new();
     let after = request
         .cursor
         .as_ref()
@@ -326,6 +329,10 @@ pub(crate) fn empty_ranked_page(
         if !file.is_alive() || (!duplicate_files.is_empty() && duplicate_files.contains(&idx)) {
             continue;
         }
+        let name = store.pool_str(file.name_off, file.name_len);
+        if store.is_file_overlay_masked(file.parent, name) {
+            continue;
+        }
         let cat = file.category();
         counts.inc(cat);
         if cat != request.category && (request.category != FileCategory::All || file.is_dir()) {
@@ -339,28 +346,35 @@ pub(crate) fn empty_ranked_page(
             .max(modified_ts.max(0))
             .min(ts_cap)
             .clamp(0, MAX_TS_OFFSET);
-        let score = if let Some(offset) = file_usage.get(&idx).copied() {
-            (if is_app {
-                BAND_USED_APP
-            } else {
-                BAND_USED_FILE
-            }) + offset
-        } else if now > 0 && latest_sec > 0 && latest_sec >= recent_since_sec {
+        let score = if is_app {
+            file_usage
+                .get(&idx)
+                .copied()
+                .map_or(BAND_OTHER_APP + latest_sec, |offset| BAND_USED_APP + offset)
+        } else if let Some(offset) = file_usage.get(&idx).copied() {
+            BAND_USED_FILE + offset % RECENT_APP_USAGE_OFFSET
+        } else if now > 0
+            && latest_sec > 0
+            && latest_sec >= recent_since_sec
+            && !is_recent_file_noise(name, file.is_dir())
+            && !*noisy_parents.entry(file.parent).or_insert_with(|| {
+                store
+                    .materialize_path(file.parent, "")
+                    .split(['/', '\\'])
+                    .any(is_noise_dir)
+            })
+        {
             let created_offset = if created_sec.is_some_and(|ts| ts >= recent_since_sec) {
                 3_600
             } else {
                 0
             };
-            BAND_RECENT + latest_sec + created_offset
-        } else if is_app {
-            BAND_OTHER_APP + latest_sec
+            BAND_RECENT_FILE + latest_sec + created_offset
         } else {
             BAND_OLD_FILE + modified_ts.clamp(0, MAX_TS_OFFSET)
         };
         consider(store, score, Candidate::File(0, idx), &|| {
-            normalize_dir_key(
-                &store.materialize_path(file.parent, store.pool_str(file.name_off, file.name_len)),
-            )
+            normalize_dir_key(&store.materialize_path(file.parent, name))
         });
     }
     for (idx, app) in store.apps_slice().iter().enumerate() {
@@ -378,13 +392,7 @@ pub(crate) fn empty_ranked_page(
             .clamp(0, ts_cap)
             .clamp(0, MAX_TS_OFFSET);
         let score = if let Some(offset) = usage.get(&key).copied() {
-            (if app.category() == FileCategory::App {
-                BAND_USED_APP
-            } else {
-                BAND_USED_FILE
-            }) + offset
-        } else if now > 0 && activity_sec > 0 && activity_sec >= recent_since_sec {
-            BAND_RECENT + activity_sec
+            BAND_USED_APP + offset
         } else {
             BAND_OTHER_APP + activity_sec
         };
@@ -406,6 +414,54 @@ pub(crate) fn empty_ranked_page(
         counts,
         has_more,
     })
+}
+
+fn is_recent_file_noise(name: &str, is_dir: bool) -> bool {
+    const NOISE_EXTENSIONS: &[&str] = &[
+        "log",
+        "tmp",
+        "temp",
+        "wal",
+        "shm",
+        "ldb",
+        "lock",
+        "etl",
+        "pf",
+        "cache",
+        "bak",
+        "dmp",
+        "part",
+        "crdownload",
+    ];
+    if is_dir {
+        return is_noise_dir(name);
+    }
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        NOISE_EXTENSIONS
+            .iter()
+            .any(|noise| ext.eq_ignore_ascii_case(noise))
+    })
+}
+
+fn is_noise_dir(name: &str) -> bool {
+    const NOISE_DIRS: &[&str] = &[
+        "temp",
+        "tmp",
+        "cache",
+        "caches",
+        ".cache",
+        "cacheddata",
+        "code cache",
+        "gpucache",
+        "d3dscache",
+        "crashdumps",
+        "npm-cache",
+        "__pycache__",
+        "inetcache",
+    ];
+    NOISE_DIRS
+        .iter()
+        .any(|noise| name.eq_ignore_ascii_case(noise))
 }
 
 fn materialize(sources: &[&dyn SearchSource], row: Ranked) -> SearchResultItem {

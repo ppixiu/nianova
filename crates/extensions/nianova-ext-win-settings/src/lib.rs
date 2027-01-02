@@ -215,7 +215,7 @@ impl WinSettingsItem {
             let s = self.score_texts(token, token_pinyin.as_ref())?;
             min_score = min_score.min(s);
         }
-        Some(min_score.min(6_500).max(MIN_SCORE))
+        Some(min_score.clamp(MIN_SCORE, 6_500))
     }
 
     fn to_result(&self, score: i64) -> SearchResultItem {

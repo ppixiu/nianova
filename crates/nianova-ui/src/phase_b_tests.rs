@@ -173,7 +173,10 @@ fn three_section_ranked_merge_stable_score_desc_and_highlights() {
 
     // Local index rows merge with provider Ranked rows by score desc (stable ties).
     let local = vec![
-        SearchRow::with_highlights(item("i1", "local1.txt", 7000, None, false), vec![0..5]),
+        SearchRow::with_highlights(
+            item("i1", "local1.txt", 7000, None, false),
+            std::iter::once(0..5).collect(),
+        ),
         SearchRow::with_highlights(item("i2", "local2.txt", 5000, None, false), Vec::new()),
     ];
     let merged = merge_ranked_by_score(provider, local);
