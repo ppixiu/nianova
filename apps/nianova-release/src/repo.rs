@@ -13,6 +13,7 @@ use crate::askpass::{ASKPASS_ADDR_ENV, ASKPASS_ENV_FLAG, ASKPASS_TOKEN_ENV, Askp
 
 pub const RELEASE_META_FILENAME: &str = "release-meta.json";
 pub const DEFAULT_GITHUB_REPO_URL: &str = "https://github.com/ppixiu/nianova";
+pub const CI_PREFLIGHT_CHECKS: &str = "fmt + Clippy + 工作区测试";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitRemote {
@@ -635,7 +636,25 @@ fn run_capture_cmd(repo_root: &Path, program: &str, args: &[&str]) -> Result<std
         .with_context(|| format!("执行命令失败：{program} {}", args.join(" ")))
 }
 
-fn log_preflight_failure_output(output: &std::process::Output, log: &impl Fn(LogLevel, String)) {
+const PREFLIGHT_COMMANDS: &[&[&str]] = &[
+    &["fmt", "--all", "--", "--check"],
+    &[
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ],
+    &["test", "--locked", "--workspace"],
+];
+
+fn log_check_failure_output(
+    check: &str,
+    output: &std::process::Output,
+    log: &impl Fn(LogLevel, String),
+) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stderr
@@ -644,106 +663,92 @@ fn log_preflight_failure_output(output: &std::process::Output, log: &impl Fn(Log
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
         .collect();
-    let key_lines: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| {
-            l.contains("error")
-                || l.contains("warning")
-                || l.contains("-->")
-                || l.contains("note:")
-                || l.contains("help:")
-        })
-        .collect();
-    let selected: Vec<&str> = if key_lines.is_empty() {
-        lines
-    } else {
-        key_lines
+    let mut selected = match check {
+        "fmt" => lines.clone(),
+        "test" => {
+            let mut diagnostics = Vec::new();
+            let mut follows_panic = false;
+            for &line in &lines {
+                let trimmed = line.trim_start();
+                let panic = trimmed.contains("panicked at ");
+                if follows_panic
+                    || panic
+                    || trimmed.ends_with(" ... FAILED")
+                    || trimmed.starts_with("test result: FAILED")
+                    || trimmed.starts_with("error:")
+                    || trimmed.starts_with("error[")
+                    || trimmed.starts_with("Caused by:")
+                    || trimmed.starts_with("assertion ")
+                    || trimmed.starts_with("left:")
+                    || trimmed.starts_with("right:")
+                    || (trimmed.starts_with("---- ") && trimmed.ends_with(" ----"))
+                {
+                    diagnostics.push(line);
+                }
+                follows_panic = panic;
+            }
+            diagnostics
+        }
+        _ => lines
+            .iter()
+            .copied()
+            .filter(|line| {
+                ["error", "warning", "-->", "note:", "help:"]
+                    .iter()
+                    .any(|pattern| line.contains(*pattern))
+            })
+            .collect(),
     };
-    let max_lines = 120;
-    for line in selected.iter().take(max_lines) {
+    const MAX_LINES: usize = 120;
+    const MAX_LINE_CHARS: usize = 1000;
+    if selected.is_empty() {
+        selected.extend_from_slice(&lines[lines.len().saturating_sub(MAX_LINES)..]);
+    }
+    for line in selected.iter().take(MAX_LINES) {
         let level = if line.trim_start().starts_with("error") {
             LogLevel::Error
         } else {
             LogLevel::Warn
         };
-        log(level, line.to_string());
+        let mut chars = line.chars();
+        let mut text: String = chars.by_ref().take(MAX_LINE_CHARS).collect();
+        if chars.next().is_some() {
+            text.push('…');
+        }
+        log(level, text);
     }
-    if selected.len() > max_lines {
+    let omitted = lines.len() - selected.len().min(MAX_LINES);
+    if omitted > 0 {
         log(
             LogLevel::Warn,
-            format!(
-                "…其余 {} 行诊断输出已省略，可运行对应 cargo 命令查看完整日志",
-                selected.len() - max_lines
-            ),
+            format!("…已省略 {omitted} 行输出，重跑命令可查看完整日志"),
         );
     }
 }
 
-/// Runs the fast CI gate (`cargo fmt --check` + `cargo clippy -D warnings`) without modifying files.
+/// Runs the same three Cargo checks as Windows CI against the current workspace files.
 pub fn run_ci_preflight(repo_root: &Path, log: &impl Fn(LogLevel, String)) -> Result<()> {
-    log(
-        LogLevel::Step,
-        "预检 1/2：执行 cargo fmt --all -- --check …".into(),
-    );
-    let fmt_out = run_capture_cmd(repo_root, "cargo", &["fmt", "--all", "--", "--check"])?;
-    if !fmt_out.status.success() {
-        let diff = String::from_utf8_lossy(&fmt_out.stdout);
-        let diff_lines: Vec<&str> = diff.lines().filter(|l| !l.trim().is_empty()).collect();
-        if !diff_lines.is_empty() {
-            log(
-                LogLevel::Warn,
-                "检测到未格式化的代码差异（cargo fmt --check 输出）：".into(),
-            );
-            for line in diff_lines.iter().take(120) {
-                log(LogLevel::Info, line.to_string());
-            }
-            if diff_lines.len() > 120 {
-                log(
-                    LogLevel::Warn,
-                    format!("…其余 {} 行差异已省略", diff_lines.len() - 120),
-                );
-            }
-        }
-        let stderr = String::from_utf8_lossy(&fmt_out.stderr);
-        for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            log(LogLevel::Error, line.to_owned());
-        }
+    for (index, args) in PREFLIGHT_COMMANDS.iter().enumerate() {
+        let command = format!("cargo {}", args.join(" "));
         log(
-            LogLevel::Warn,
-            "提示：请先运行 cargo fmt --all 格式化工作区后再发布".into(),
+            LogLevel::Step,
+            format!(
+                "预检 {}/{} · 执行 {command}",
+                index + 1,
+                PREFLIGHT_COMMANDS.len()
+            ),
         );
-        bail!("门禁预检未通过：cargo fmt --all -- --check 存在格式差异");
+        let output = run_capture_cmd(repo_root, "cargo", args)?;
+        if !output.status.success() {
+            log_check_failure_output(args[0], &output, log);
+            if args[0] == "fmt" {
+                log(LogLevel::Warn, "可运行 cargo fmt --all 修复格式差异".into());
+            }
+            log(LogLevel::Warn, format!("重跑命令：{command}"));
+            bail!("门禁预检未通过：{command}（{}）", output.status);
+        }
+        log(LogLevel::Success, format!("{command} 通过"));
     }
-    log(LogLevel::Success, "cargo fmt --all -- --check 通过".into());
-
-    log(
-        LogLevel::Step,
-        "预检 2/2：执行 cargo clippy --locked --workspace --all-targets -- -D warnings …".into(),
-    );
-    let clippy_out = run_capture_cmd(
-        repo_root,
-        "cargo",
-        &[
-            "clippy",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-    if !clippy_out.status.success() {
-        log_preflight_failure_output(&clippy_out, log);
-        bail!(
-            "门禁预检未通过：cargo clippy --locked --workspace --all-targets -- -D warnings 报错"
-        );
-    }
-    log(
-        LogLevel::Success,
-        "cargo clippy --locked --workspace --all-targets -- -D warnings 通过".into(),
-    );
     Ok(())
 }
 
@@ -752,20 +757,13 @@ pub fn run_preflight_only(repo_root: &Path, tx: &Sender<WorkerMsg>) {
     let log = |level: LogLevel, msg: String| {
         let _ = tx.try_send(WorkerMsg::Log(level, msg));
     };
-    log(
-        LogLevel::Step,
-        "开始门禁预检（只读检查，不修改任何文件）…".into(),
-    );
     match run_ci_preflight(repo_root, &log) {
         Ok(()) => {
-            let msg = "门禁预检通过：fmt 与 clippy 检查全部合格".to_owned();
-            log(LogLevel::Success, msg.clone());
+            let msg = format!("门禁预检通过（{CI_PREFLIGHT_CHECKS}）");
             let _ = tx.try_send(WorkerMsg::Done(msg));
         }
         Err(err) => {
-            let msg = format!("{err:#}");
-            log(LogLevel::Error, msg.clone());
-            let _ = tx.try_send(WorkerMsg::Failed(msg));
+            let _ = tx.try_send(WorkerMsg::Failed(format!("{err:#}")));
         }
     }
 }
@@ -904,6 +902,12 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
         );
 
         let status = inspect_repo(&req.repo_root)?;
+        if status.current_version != req.current_version {
+            bail!(
+                "工作区版本已变为 v{}，请重新确认发布",
+                status.current_version
+            );
+        }
         if !status.dirty_files.is_empty() {
             bail!(
                 "工作区存在 {} 个未提交改动，请先提交或暂存后再发布",
@@ -924,52 +928,9 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             bail!("本地已存在标签 {tag}，请先撤回或使用更高版本号");
         }
 
-        if req.run_preflight_checks {
-            log(LogLevel::Step, "发布前执行门禁预检（fmt + clippy）…".into());
-            run_ci_preflight(&req.repo_root, &log)?;
-            log(
-                LogLevel::Success,
-                "发布前门禁预检全部通过，继续发布流程".into(),
-            );
-        }
-
-        let askpass = if req.push_to_remote {
-            match AskpassSession::start() {
-                Ok(s) => Some(s),
-                Err(err) => {
-                    log(
-                        LogLevel::Warn,
-                        format!("警告：临时密码缓存启动失败，本次将逐次提示输入：{err:#}"),
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let remote_name = req.remote_name.trim();
-        if req.push_to_remote {
-            if remote_name.is_empty() {
-                bail!("未选择目标远程仓库，请先配置或选择 git remote");
-            }
-            log(
-                LogLevel::Info,
-                format!("检查远程仓库 {remote_name} 是否已存在同名标签（若需认证将弹窗提示）…"),
-            );
-            let remote = run_git_remote_cmd(
-                &req.repo_root,
-                &[
-                    "ls-remote",
-                    "--tags",
-                    remote_name,
-                    &format!("refs/tags/{tag}"),
-                ],
-                askpass.as_ref(),
-            )?;
-            if !remote.trim().is_empty() {
-                bail!("远程仓库 {remote_name} 已存在标签 {tag}，请先撤回或使用更高版本号");
-            }
+        if req.push_to_remote && remote_name.is_empty() {
+            bail!("未选择目标远程仓库，请先配置或选择 git remote");
         }
 
         let orig_head = run_cmd(&req.repo_root, "git", &["rev-parse", "HEAD"])
@@ -980,11 +941,8 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
         let lock_path = req.repo_root.join("Cargo.lock");
         let meta_path = req.repo_root.join(RELEASE_META_FILENAME);
         let original_cargo_bytes = fs::read(&cargo_path).context("备份 Cargo.toml 失败")?;
-        let original_cargo =
-            String::from_utf8(original_cargo_bytes.clone()).context("Cargo.toml 不是有效 UTF-8")?;
         let original_lock_bytes = read_optional_bytes(&lock_path)?;
         let original_meta_bytes = read_optional_bytes(&meta_path)?;
-        let updated_cargo = replace_workspace_version(&original_cargo, &next_str)?;
         let commit_msg = format!("chore(release): {tag}");
 
         let state = rollback.insert(ReleaseRollbackState {
@@ -1002,14 +960,13 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             pushed_head: false,
         });
 
-        let reusing_version = next_str == req.current_version;
-        let mut wrote_any = false;
-
-        if !reusing_version || updated_cargo.as_bytes() != state.original_cargo.as_slice() {
+        if next_str != status.current_version {
+            let original_cargo =
+                std::str::from_utf8(&state.original_cargo).context("Cargo.toml 不是有效 UTF-8")?;
+            let updated_cargo = replace_workspace_version(original_cargo, &next_str)?;
             log(LogLevel::Step, format!("更新 Cargo.toml 版本为 {next_ver}"));
-            fs::write(&cargo_path, &updated_cargo)?;
             state.wrote_files = true;
-            wrote_any = true;
+            fs::write(&cargo_path, &updated_cargo)?;
 
             log(LogLevel::Info, "同步 Cargo.lock 工作区版本…".into());
             run_cmd(
@@ -1040,9 +997,8 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
         meta_json.push('\n');
         if state.original_meta.as_deref() != Some(meta_json.as_bytes()) {
             log(LogLevel::Info, format!("写入 {RELEASE_META_FILENAME}"));
-            write_release_meta(&req.repo_root, &meta)?;
             state.wrote_files = true;
-            wrote_any = true;
+            write_release_meta(&req.repo_root, &meta)?;
         } else {
             log(
                 LogLevel::Info,
@@ -1050,31 +1006,84 @@ pub fn execute_release(req: ReleaseRequest, tx: &Sender<WorkerMsg>) {
             );
         }
 
+        let preflight_passed = if req.run_preflight_checks {
+            log(
+                LogLevel::Step,
+                format!("对候选版本 {tag} 执行门禁预检（{CI_PREFLIGHT_CHECKS}）"),
+            );
+            run_ci_preflight(&req.repo_root, &log)?;
+            log(LogLevel::Success, "发布前门禁预检全部通过".into());
+            true
+        } else {
+            false
+        };
+
+        let askpass = if req.push_to_remote {
+            let session = match AskpassSession::start() {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    log(
+                        LogLevel::Warn,
+                        format!("警告：临时密码缓存启动失败，本次将逐次提示输入：{err:#}"),
+                    );
+                    None
+                }
+            };
+            log(
+                LogLevel::Info,
+                format!("检查远程仓库 {remote_name} 是否已存在同名标签（若需认证将弹窗提示）…"),
+            );
+            let remote = run_git_remote_cmd(
+                &req.repo_root,
+                &[
+                    "ls-remote",
+                    "--tags",
+                    remote_name,
+                    &format!("refs/tags/{tag}"),
+                ],
+                session.as_ref(),
+            )?;
+            if !remote.trim().is_empty() {
+                bail!("远程仓库 {remote_name} 已存在标签 {tag}，请先撤回或使用更高版本号");
+            }
+            session
+        } else {
+            None
+        };
+
         if req.run_local_build_check {
             log(
                 LogLevel::Step,
                 "执行本地打包校验（scripts/build-release.ps1 -EmitManifest）…".into(),
             );
-            let ps_script = req.repo_root.join("scripts").join("build-release.ps1");
-            run_cmd(
-                &req.repo_root,
-                "pwsh",
-                &[
-                    "-NoProfile",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    &ps_script.to_string_lossy(),
-                    "-Target",
-                    "all",
-                    "-Offline",
-                    "-EmitManifest",
-                ],
-            )?;
+            let mut args = vec![
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "scripts/build-release.ps1",
+                "-Target",
+                "all",
+                "-Offline",
+                "-EmitManifest",
+            ];
+            if preflight_passed {
+                args.push("-SkipTests");
+                log(
+                    LogLevel::Info,
+                    "工作区测试已通过，打包阶段复用本次门禁结果".into(),
+                );
+            }
+            let output = run_capture_cmd(&req.repo_root, "pwsh", &args)?;
+            if !output.status.success() {
+                log_check_failure_output("test", &output, &log);
+                log(LogLevel::Warn, format!("重跑命令：pwsh {}", args.join(" ")));
+                bail!("本地打包校验失败（{}）", output.status);
+            }
             log(LogLevel::Success, "本地打包校验完成".into());
         }
 
-        if wrote_any {
+        if state.wrote_files {
             run_cmd(
                 &req.repo_root,
                 "git",
@@ -1233,6 +1242,49 @@ pub fn open_github_url(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_runs_ci_commands_and_preserves_workspace_test_failure() {
+        use std::{cell::RefCell, os::windows::process::ExitStatusExt, process::Output};
+
+        assert_eq!(
+            PREFLIGHT_COMMANDS
+                .iter()
+                .map(|args| args.join(" "))
+                .collect::<Vec<_>>(),
+            [
+                "fmt --all -- --check",
+                "clippy --locked --workspace --all-targets -- -D warnings",
+                "test --locked --workspace",
+            ]
+        );
+
+        let output = Output {
+            status: std::process::ExitStatus::from_raw(101),
+            stdout: b"test discovery::bare_exe_dedup ... FAILED\n\
+                      test discovery::unrelated ... ok\n\
+                      thread 'discovery::bare_exe_dedup' panicked at tests/phase_a.rs:620:5:\n\
+                      bare exe should be removed by no-arg shortcut\n"
+                .to_vec(),
+            stderr: b"error: test failed, to rerun pass `-p nianova-platform --test phase_a`\n"
+                .to_vec(),
+        };
+        let logs = RefCell::new(Vec::new());
+        log_check_failure_output("test", &output, &|_, line| logs.borrow_mut().push(line));
+        let output = logs.into_inner().join("\n");
+        for diagnostic in [
+            "discovery::bare_exe_dedup ... FAILED",
+            "panicked at tests/phase_a.rs:620:5",
+            "bare exe should be removed by no-arg shortcut",
+            "-p nianova-platform --test phase_a",
+        ] {
+            assert!(
+                output.contains(diagnostic),
+                "missing diagnostic: {diagnostic}"
+            );
+        }
+        assert!(!output.contains("discovery::unrelated"));
+    }
 
     #[test]
     fn parse_and_replace_workspace_version_only_touches_workspace_package() {

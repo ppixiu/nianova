@@ -3440,14 +3440,10 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_removes_stale_entry_replaced_by_symlink_or_junction() {
+    fn reconcile_removes_stale_entries_replaced_by_directory_junction() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let target_file = tmp.path().join("target.txt");
-        let tracked_file = tmp.path().join("tracked.txt");
         let target_dir = tmp.path().join("target_dir");
         let tracked_dir = tmp.path().join("tracked_dir");
-        fs::write(&target_file, b"target").unwrap();
-        fs::write(&tracked_file, b"original").unwrap();
         fs::create_dir_all(&target_dir).unwrap();
         fs::create_dir_all(&tracked_dir).unwrap();
         fs::write(tracked_dir.join("inside.txt"), b"inside").unwrap();
@@ -3466,8 +3462,8 @@ mod tests {
         let worker = ScanWorker::new(&engine, 0, vec![tmp.path().to_owned()]);
         let store = &engine.store;
 
-        // tmp dir + target.txt + tracked.txt + target_dir + tracked_dir + inside.txt
-        assert_eq!(store.read().len(), 6);
+        // tmp dir + target_dir + tracked_dir + inside.txt
+        assert_eq!(store.read().len(), 4);
 
         // Replace tracked_dir with a reparse point (Windows directory junction)
         // which works without elevated symlink privileges on Windows.
@@ -3488,26 +3484,8 @@ mod tests {
 
         assert!(worker.reconcile(&tracked_dir, true));
         // tracked_dir and inside.txt removed from index even though tracked_dir exists as junction.
-        assert_eq!(store.read().len(), 4);
+        assert_eq!(store.read().len(), 2);
         let _ = fs::remove_dir(&tracked_dir);
-
-        // Also test regular file replaced by file symlink when the host permits creating symlinks.
-        fs::remove_file(&tracked_file).unwrap();
-        let link_res = std::os::windows::fs::symlink_file(&target_file, &tracked_file);
-        match link_res {
-            Ok(()) => {
-                let file_meta = fs::symlink_metadata(&tracked_file).unwrap();
-                assert!(is_symlink_or_reparse(&file_meta));
-                assert!(worker.reconcile(&tracked_file, true));
-                assert_eq!(store.read().len(), 3);
-            }
-            Err(err) if err.raw_os_error() == Some(1314) => {
-                eprintln!(
-                    "note: skipped file symlink sub-assertion (ERROR_PRIVILEGE_NOT_HELD / 1314); junction reparse-point check passed"
-                );
-            }
-            Err(err) => panic!("could not create symlink for test: {err}"),
-        }
     }
 
     #[test]

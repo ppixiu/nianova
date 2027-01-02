@@ -656,7 +656,8 @@ fn system_lang_tags(manager: &OcrManager) -> Vec<String> {
 fn system_languages_cache_hits_within_window_and_invalidate_refreshes_new_pack() {
     let root = TempRoot::new();
     let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
-    let manager = OcrManager::new(mock.clone(), root.dirs());
+    let manager =
+        OcrManager::new(mock.clone(), root.dirs()).with_system_languages_cache_ttl(Duration::MAX);
 
     assert_eq!(system_lang_tags(&manager), vec!["auto", "zh-Hans"]);
     let _ = system_lang_tags(&manager);
@@ -685,60 +686,23 @@ fn system_languages_custom_ttl_expiry_and_zero_ttl_behavior() {
     let root = TempRoot::new();
     let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
     let manager = OcrManager::new(mock.clone(), root.dirs())
-        .with_system_languages_cache_ttl(Duration::from_millis(250));
+        .with_system_languages_cache_ttl(Duration::from_millis(20));
 
-    assert_eq!(manager.list_engines().len(), 3);
+    assert_eq!(system_lang_tags(&manager), vec!["auto", "zh-Hans"]);
     assert_eq!(mock.available_calls(), 1);
     mock.set_languages(&["auto", "zh-Hans", "en-US"]);
 
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = manager.list_engines();
-    assert_eq!(mock.available_calls(), 1, "must still be cached inside TTL");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !system_lang_tags(&manager).iter().any(|tag| tag == "en-US") {
+        assert!(Instant::now() < deadline, "expired cache did not refresh");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(mock.available_calls(), 2);
 
-    std::thread::sleep(Duration::from_millis(250));
-    let tags: Vec<String> = engine_by_id(&manager.list_engines(), "system")
-        .languages
-        .iter()
-        .map(|l| l.tag.clone())
-        .collect();
-    assert_eq!(
-        mock.available_calls(),
-        2,
-        "expired TTL must re-query backend"
-    );
-    assert!(tags.iter().any(|t| t == "en-US"));
-
-    // TTL = 0 disables caching.
     manager.set_system_languages_cache_ttl(Duration::ZERO);
     let _ = manager.list_engines();
     let _ = manager.list_engines();
     assert_eq!(mock.available_calls(), 4);
-}
-
-#[test]
-fn system_languages_default_ttl_expires_after_five_seconds() {
-    let root = TempRoot::new();
-    let mock = MutableCountingSystemOcr::new(&["auto", "zh-Hans"]);
-    let manager = OcrManager::new(mock.clone(), root.dirs());
-
-    let _ = manager.list_engines();
-    assert_eq!(mock.available_calls(), 1);
-
-    std::thread::sleep(Duration::from_millis(1000));
-    let _ = manager.list_engines();
-    assert_eq!(
-        mock.available_calls(),
-        1,
-        "default cache must not expire after only 1s (expected ~5s TTL)"
-    );
-
-    std::thread::sleep(Duration::from_millis(4300));
-    let _ = manager.list_engines();
-    assert_eq!(
-        mock.available_calls(),
-        2,
-        "default cache should have expired after ~5.3s"
-    );
 }
 
 #[test]

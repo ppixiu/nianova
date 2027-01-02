@@ -1057,54 +1057,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires an external directory of controlled Monaco PNG pairs"]
-    fn monaco_png_pairs_append_exactly_200_rows() {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("NIANOVA_MONACO_TEST_DIR").expect("set NIANOVA_MONACO_TEST_DIR"),
-        );
-        for (width, height) in [(400, 300), (900, 750)] {
-            let size = format!("{width}x{height}");
-            let read = |phase| {
-                let name = format!("code-{size}-{phase}.png");
-                let png = image::open(root.join(&size).join(&name))
-                    .unwrap_or_else(|err| panic!("could not decode {name}: {err}"))
-                    .into_rgba8();
-                assert_eq!(png.dimensions(), (width, height));
-                png
-            };
-            let before = read("before");
-            let after = read("after");
-            let stride = width as usize * 4;
-            let len = before.as_raw().len();
-            let candidates: Vec<_> = (1..height as usize)
-                .filter(|shift| {
-                    let skip = shift * stride;
-                    before.as_raw()[skip..] == after.as_raw()[..len - skip]
-                })
-                .collect();
-            assert_eq!(candidates, [200], "unique exact overlap for {size}");
-
-            let mut stitcher = ScrollStitcher::new();
-            let first = frame(width, height, |x, y| before.get_pixel(x, y).0);
-            let moved = frame(width, height, |x, y| after.get_pixel(x, y).0);
-            assert_eq!(stitcher.push_frame(&first).unwrap(), StitchStep::Initial);
-            append(&mut stitcher, &moved, 200, height + 200);
-            assert_png(stitcher, |x, y| {
-                if y < height {
-                    before.get_pixel(x, y).0
-                } else {
-                    after.get_pixel(x, y - 200).0
-                }
-            });
-            eprintln!(
-                "{size}: appended 200 rows, overlap {}, PNG {width}x{}",
-                height - 200,
-                height + 200
-            );
-        }
-    }
-
-    #[test]
     fn exact_rows_recover_signature_collisions_and_resume_after_a_jump() {
         for (width, height) in [(400, 300), (900, 750)] {
             let compared = width as usize - scrollbar_margin(width as usize);
@@ -1224,26 +1176,6 @@ pub(crate) mod tests {
         );
         assert_eq!(stitcher.dimensions(), (width, height));
         assert_png(stitcher, texture);
-    }
-
-    #[test]
-    #[ignore = "opt-in timing sample on synthetic 4K frames"]
-    fn sample_4k_stitch_performance() {
-        use std::time::Instant;
-
-        let (width, height) = (3840, 2160);
-        let mut stitcher = ScrollStitcher::new();
-        assert_eq!(
-            stitcher.push_frame(&frame(width, height, texture)).unwrap(),
-            StitchStep::Initial
-        );
-        for index in 1..=5 {
-            let offset = 240 * index;
-            let viewport = frame(width, height, |x, y| texture(x, y + offset));
-            let start = Instant::now();
-            append(&mut stitcher, &viewport, 240, height + offset);
-            eprintln!("4K append {index}: {:.2?}", start.elapsed());
-        }
     }
 
     #[test]

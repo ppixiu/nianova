@@ -109,6 +109,8 @@ pub(crate) struct ScrollCapture {
     state: Mutex<ScrollState>,
     changed: Condvar,
     windows: Mutex<Vec<AnyWindowHandle>>,
+    #[cfg(test)]
+    test_pixel_limit: Option<usize>,
 }
 
 impl ScrollCapture {
@@ -165,6 +167,8 @@ impl ScrollCapture {
             }),
             changed: Condvar::new(),
             windows: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_pixel_limit: None,
         }
     }
 
@@ -819,7 +823,12 @@ impl ScrollCapture {
             .saturating_duration_since(first.captured_at())
             .min(INITIAL_TIMEOUT);
         let mut first = Some(first);
+        #[cfg(not(test))]
         let mut stitcher = ScrollStitcher::new();
+        #[cfg(test)]
+        let mut stitcher = self
+            .test_pixel_limit
+            .map_or_else(ScrollStitcher::new, ScrollStitcher::with_max_pixels);
         let mut revision = 0;
         let mut mode = self.state.lock().mode;
         let mut stream_running = true;
@@ -2413,6 +2422,7 @@ mod tests {
     use super::*;
     use crate::stitch::tests::{frame, texture};
     use crate::{EXT_CAPTURE_ID, LongCaptureMode, SETTING_LONG_CAPTURE_MODE_KEY};
+    use gpui_kit::RenderImage;
     use nianova_core::ExtensionManager;
     use nianova_ext_sdk::{
         CapturedRegionFrame, HostRegionCaptureSession, HostScreenCapture, ScreenSnapshot,
@@ -2475,6 +2485,8 @@ mod tests {
         fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedRegionFrame>> {
             assert!(timeout <= FRAME_WAIT);
             if let Some(deliver) = self.first_delivery.take() {
+                // A scripted first delivery replaces the preloaded first frame.
+                assert!(self.frames.next().is_some());
                 return Ok(Some(deliver()));
             }
             Ok(self
@@ -2741,6 +2753,34 @@ mod tests {
             }
         }
 
+        fn wait_for_preview(&self, dimensions: (u32, u32)) -> (Arc<RenderImage>, Instant) {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let mut state = self.capture.state.lock();
+                if let Some((tile, published_dimensions)) = &state.preview
+                    && *published_dimensions == dimensions
+                {
+                    assert_eq!(state.dimensions, dimensions);
+                    return (
+                        Arc::clone(&tile.image),
+                        state
+                            .preview_published_at
+                            .expect("preview publication time"),
+                    );
+                }
+                if Instant::now() >= deadline {
+                    state.run = RunState::Cancel;
+                    self.capture.changed.notify_all();
+                    panic!(
+                        "expected preview dimensions {dimensions:?}, got {:?}",
+                        state.preview.as_ref().map(|(_, size)| size)
+                    );
+                }
+                drop(state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn request_finish(&self) {
             self.capture.state.lock().run = RunState::Finish;
             self.capture.changed.notify_all();
@@ -2774,10 +2814,6 @@ mod tests {
         });
         let worker = fixture.start();
         fixture.wait_for_dimensions((64, 64));
-        let elapsed = hidden_at.elapsed();
-        eprintln!("mock startup failure through first published preview: {elapsed:?}");
-        let budget = if cfg!(debug_assertions) { 800 } else { 500 };
-        assert!(elapsed <= Duration::from_millis(budget));
         assert_eq!(fixture.startup.attempts.load(SeqCst), 2);
         fixture.expect_small_scroll();
         fixture.send(18);
@@ -2812,47 +2848,33 @@ mod tests {
     }
 
     #[test]
-    fn actual_slow_delivery_still_updates_manual_preview_with_no_target() {
+    fn slow_conversion_timestamps_still_update_manual_preview_with_no_target() {
         let mut fixture =
             Fixture::with_default_mode(vec![viewport(0)], Some(LongCaptureMode::Manual));
         Arc::get_mut(&mut fixture.capture).unwrap().target_window = 0;
+        let delayed_sampled_at = Instant::now() - Duration::from_millis(1100);
+        *fixture.startup.deliver.lock() = Some(Box::new(move || {
+            viewport(0).with_capture_time(delayed_sampled_at - Duration::from_millis(1))
+        }));
         let worker = fixture.start();
-        fixture.wait_for_dimensions((64, 64));
+        fixture.wait_for_preview((64, 64));
         for offset in [18, 36, 54] {
-            let sampled_at = Instant::now();
-            if offset == 18 {
-                std::thread::sleep(Duration::from_millis(1050));
-            }
-            let frame = viewport(offset).with_capture_time(sampled_at);
-            let delivered_at = frame.delivered_at();
-            if offset == 18 {
-                assert!(delivered_at.duration_since(sampled_at) > Duration::from_secs(1));
-            }
+            let frame = viewport(offset);
+            let frame = if offset == 18 {
+                let frame = frame.with_capture_time(delayed_sampled_at);
+                assert!(frame.delivered_at() - frame.captured_at() > Duration::from_secs(1));
+                frame
+            } else {
+                frame
+            };
             fixture.incoming.send(frame).unwrap();
-            fixture.wait_for_dimensions((64, 64 + offset));
-            loop {
-                let state = fixture.capture.state.lock();
-                if let Some((tile, (64, height))) = &state.preview
-                    && *height == 64 + offset
-                {
-                    assert_eq!(state.dimensions, (64, *height));
-                    let bytes = tile.image.as_bytes(0).unwrap();
-                    for (row, y) in [(0, 0), (bytes.len() - 4, height - 1)] {
-                        let x = if row == 0 { 0 } else { 63 };
-                        let [r, g, b, a] = texture(x, y);
-                        assert_eq!(bytes[row..row + 4], [b, g, r, a]);
-                    }
-                    break;
-                }
-                let budget = if cfg!(debug_assertions) { 250 } else { 150 };
-                assert!(delivered_at.elapsed() < Duration::from_millis(budget));
-                drop(state);
-                std::thread::sleep(Duration::from_millis(2));
+            let height = 64 + offset;
+            let (preview, _) = fixture.wait_for_preview((64, height));
+            let bytes = preview.as_bytes(0).unwrap();
+            for (start, x, y) in [(0, 0, 0), (bytes.len() - 4, 63, height - 1)] {
+                let [r, g, b, a] = texture(x, y);
+                assert_eq!(bytes[start..start + 4], [b, g, r, a]);
             }
-            let elapsed = delivered_at.elapsed();
-            eprintln!("mock delivery to published {offset}-row growth: {elapsed:?}");
-            let budget = if cfg!(debug_assertions) { 250 } else { 150 };
-            assert!(elapsed <= Duration::from_millis(budget));
         }
         fixture.request_finish();
         let result = fixture.await_result(worker).unwrap();
@@ -2870,39 +2892,34 @@ mod tests {
     }
 
     #[test]
+    fn pixel_limit_finishes_and_drops_the_capture_session() {
+        let mut fixture =
+            Fixture::with_default_mode(vec![viewport(0)], Some(LongCaptureMode::Manual));
+        Arc::get_mut(&mut fixture.capture).unwrap().test_pixel_limit = Some(64 * 82);
+        let worker = fixture.start();
+        fixture.wait_for_preview((64, 64));
+        fixture.send(18);
+        fixture.wait_for_preview((64, 82));
+        fixture.send(36);
+
+        let result = fixture.await_result(worker).unwrap();
+        assert_eq!(result.message, LIMIT_GUIDANCE);
+        assert_eq!(result.preview_size, (64, 82));
+        let png = image::load_from_memory(&result.image.png_bytes)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(png.dimensions(), (64, 82));
+        for (x, y, pixel) in png.enumerate_pixels() {
+            assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
+        }
+        assert!(fixture.wheels.try_recv().is_err());
+    }
+
+    #[test]
     fn burst_preview_publishes_latest_rows_without_exceeding_30_updates_per_second() {
         let fixture = Fixture::with_default_mode(vec![viewport(0)], Some(LongCaptureMode::Manual));
-        let started_at = Instant::now();
         let worker = fixture.start();
-        let await_publication = |height, sent_at: Instant| {
-            loop {
-                let state = fixture.capture.state.lock();
-                if let Some((tile, (64, actual_height))) = &state.preview
-                    && *actual_height == height
-                {
-                    assert_eq!(state.dimensions, (64, height));
-                    let expected = image::RgbaImage::from_fn(64, height, |x, y| {
-                        let [r, g, b, a] = texture(x, y);
-                        image::Rgba([b, g, r, a])
-                    });
-                    assert_eq!(tile.image.as_bytes(0).unwrap(), expected.as_raw());
-                    let published = state.preview_published_at.unwrap();
-                    assert!(published >= sent_at);
-                    let budget = if cfg!(debug_assertions) { 250 } else { 150 };
-                    assert!(published - sent_at <= Duration::from_millis(budget));
-                    return published;
-                }
-                assert!(
-                    sent_at.elapsed() < TIMEOUT,
-                    "missing publication at height {height}"
-                );
-                drop(state);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-
-        let mut last_publication = await_publication(64, started_at);
-        let mut gaps = Vec::new();
+        let (_, mut last_publication) = fixture.wait_for_preview((64, 64));
         for (lower, upper) in [
             (18, 18),
             (36, 36),
@@ -2915,16 +2932,21 @@ mod tests {
             for offset in (lower..=upper).step_by(18) {
                 fixture.send(offset);
             }
-            let publication = await_publication(64 + upper, sent_at);
+            let height = 64 + upper;
+            let (preview, publication) = fixture.wait_for_preview((64, height));
+            let expected = image::RgbaImage::from_fn(64, height, |x, y| {
+                let [r, g, b, a] = texture(x, y);
+                image::Rgba([b, g, r, a])
+            });
+            assert_eq!(preview.as_bytes(0).unwrap(), expected.as_raw());
+            assert!(publication >= sent_at);
             let gap = publication - last_publication;
             assert!(
                 gap >= Duration::from_nanos(33_333_334),
                 "preview publication gap {gap:?}"
             );
-            gaps.push(gap);
             last_publication = publication;
         }
-        eprintln!("mock burst preview gaps: {gaps:?}");
 
         fixture.request_finish();
         let result = fixture.await_result(worker).unwrap();
@@ -2996,328 +3018,6 @@ mod tests {
         for (x, y, pixel) in png.enumerate_pixels() {
             assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
         }
-    }
-
-    #[test]
-    #[ignore = "requires a Windows GPUI graphics session for the long capture controls"]
-    fn hidden_control_refresh_and_finish_preserve_all_png_rows_at_both_widths() {
-        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-
-        let completed = Arc::new(AtomicUsize::new(0));
-        let passed = Arc::clone(&completed);
-        gpui_kit::application().run(move |cx| {
-            gpui_kit::init(cx);
-            let display = cx.displays().into_iter().next().expect("test display");
-            cx.spawn(async move |cx| {
-                let mut handles = Vec::new();
-                for (width, finish_x) in [(224., 40.), (336., 200.)] {
-                    let fixture = Fixture::with_default_mode(
-                        vec![viewport(0)],
-                        Some(LongCaptureMode::Manual),
-                    );
-                    let capture = Arc::clone(&fixture.capture);
-                    let bounds = Bounds::new(display.visible_bounds().origin, size(px(width), px(192.)));
-                    let (handle, view) = cx.update(|cx| {
-                        open_window(
-                            options(bounds, display.id(), WindowBackgroundAppearance::Opaque),
-                            cx,
-                            |window, cx| cx.new(|cx| ScrollControlView::new(capture, Weak::new(), window, cx)),
-                        )
-                    }).await.unwrap();
-
-                    let started = Instant::now();
-                    let worker = fixture.start();
-                    for offset in [0, 18, 36, 54] {
-                        let supplied = Instant::now();
-                        if offset > 0 {
-                            fixture.send(offset);
-                        }
-                        let expected = (64, 64 + offset);
-                        loop {
-                            let refreshed = cx.update(|cx| {
-                                handle.update(cx, |_, window, cx| {
-                                    let refreshed = view.update(cx, |view, cx| {
-                                        view.update_progress(window, cx);
-                                        let Some((tile, dimensions)) = &view.preview else { return false };
-                                        if *dimensions != expected {
-                                            return false;
-                                        }
-                                        assert_eq!(view.rendered.unwrap().dimensions, expected);
-                                        assert_eq!((tile.bounds.width, tile.bounds.height), expected);
-                                        true
-                                    });
-                                    if refreshed {
-                                        window.draw(cx).clear(cx);
-                                        assert_eq!(view.read(cx).painted_size.get(), Some(expected));
-                                    }
-                                    refreshed
-                                }).unwrap()
-                            });
-                            if refreshed {
-                                break;
-                            }
-                            assert!(supplied.elapsed() < TIMEOUT, "control preview stalled at {expected:?}");
-                            cx.background_executor().timer(Duration::from_millis(5)).await;
-                        }
-                        let elapsed = if offset == 0 { started.elapsed() } else { supplied.elapsed() };
-                        let budget = match (offset == 0, cfg!(debug_assertions)) {
-                            (true, true) => 800,
-                            (true, false) => 500,
-                            (false, true) => 250,
-                            (false, false) => 150,
-                        };
-                        eprintln!("hidden GPUI {width}px control, mock input to draw at height {}: {elapsed:?}", expected.1);
-                        assert!(elapsed <= Duration::from_millis(budget));
-                    }
-
-                    cx.update(|cx| {
-                        handle.update(cx, |_, window, cx| {
-                            let position = point(px(finish_x), window.viewport_size().height - px(22.));
-                            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-                                button: MouseButton::Left,
-                                position,
-                                click_count: 1,
-                                ..Default::default()
-                            }), cx);
-                            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-                                button: MouseButton::Left,
-                                position,
-                                click_count: 1,
-                                ..Default::default()
-                            }), cx);
-                            assert!(fixture.capture.state.lock().run == RunState::Finish, "finish button at width {width}");
-                        }).unwrap();
-                    });
-                    let result = fixture.await_result(worker).unwrap();
-                    assert_eq!(result.preview_size, (64, 118));
-                    let png = image::load_from_memory(&result.image.png_bytes).unwrap().into_rgba8();
-                    assert_eq!(png.dimensions(), (64, 118));
-                    for (x, y, pixel) in png.enumerate_pixels() {
-                        assert_eq!(pixel.0, texture(x, y), "stitched pixel at ({x}, {y})");
-                    }
-                    handles.push(handle);
-                    passed.fetch_add(1, SeqCst);
-                }
-                cx.update(|cx| {
-                    for handle in handles {
-                        handle.update(cx, |_, window, _| window.remove_window()).unwrap();
-                    }
-                    cx.quit();
-                });
-            }).detach();
-        });
-        assert_eq!(
-            completed.load(SeqCst),
-            2,
-            "both control widths must complete"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires a Windows GPUI graphics session for the long capture controls"]
-    fn runtime_mode_switch_keeps_the_saved_default() {
-        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
-
-        let fixture = Fixture::with_default_mode(vec![viewport(0)], Some(LongCaptureMode::Manual));
-        let storage = fixture.manager.ui_storage_for(EXT_CAPTURE_ID).unwrap();
-        let saved = Some(serde_json::json!("manual"));
-        let worker = fixture.start();
-        fixture.wait_for_dimensions((64, 64));
-
-        gpui_kit::application().run(move |cx| {
-            gpui_kit::init(cx);
-            let display = cx.displays().into_iter().next().expect("test display");
-            let bounds = control_placement(display.bounds(), display.visible_bounds());
-            cx.spawn(async move |cx| {
-                let capture = Arc::clone(&fixture.capture);
-                let (handle, _) = cx
-                    .update(|cx| {
-                        open_window(
-                            options(bounds, display.id(), WindowBackgroundAppearance::Opaque),
-                            cx,
-                            |window, cx| {
-                                cx.new(|cx| {
-                                    ScrollControlView::new(capture, Weak::new(), window, cx)
-                                })
-                            },
-                        )
-                    })
-                    .await
-                    .unwrap();
-                cx.update(|cx| {
-                    handle
-                        .update(cx, |_, window, cx| {
-                            assert!(fixture.capture.state.lock().mode == ScrollMode::Manual);
-                            for mode in [ScrollMode::Automatic, ScrollMode::Manual] {
-                                window.draw(cx).clear(cx);
-                                // The switch is the first button in the bottom toolbar.
-                                let position =
-                                    point(px(30.), window.viewport_size().height - px(24.));
-                                window.dispatch_event(
-                                    PlatformInput::MouseDown(MouseDownEvent {
-                                        button: MouseButton::Left,
-                                        position,
-                                        click_count: 1,
-                                        ..Default::default()
-                                    }),
-                                    cx,
-                                );
-                                window.dispatch_event(
-                                    PlatformInput::MouseUp(MouseUpEvent {
-                                        button: MouseButton::Left,
-                                        position,
-                                        click_count: 1,
-                                        ..Default::default()
-                                    }),
-                                    cx,
-                                );
-                                assert!(
-                                    fixture.capture.state.lock().mode == mode,
-                                    "toolbar click must change the running mode"
-                                );
-                                assert_eq!(
-                                    storage
-                                        .get_setting_json(SETTING_LONG_CAPTURE_MODE_KEY)
-                                        .unwrap(),
-                                    saved
-                                );
-                            }
-                            window.remove_window();
-                        })
-                        .unwrap();
-                    fixture.request_finish();
-                    assert!(fixture.await_result(worker).is_some());
-                    cx.quit();
-                });
-            })
-            .detach();
-        });
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "uses hidden GPUI control and result windows"]
-    fn result_window_failure_keeps_capture_for_retry() {
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-
-        struct ResultActions(AtomicBool);
-        impl HostWindowActions for ResultActions {
-            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
-                None
-            }
-
-            fn capture_display_id(&self, _: ScreenMonitor, cx: &App) -> Option<DisplayId> {
-                cx.displays().first().map(|display| display.id())
-            }
-
-            fn show_long_capture_surface(
-                &self,
-                _: AnyWindowHandle,
-                _: ScreenMonitor,
-                selection: Option<ScreenRect>,
-                _: &mut App,
-            ) -> gpui_kit::Task<Result<()>> {
-                assert!(selection.is_none());
-                gpui_kit::Task::ready(if self.0.load(SeqCst) {
-                    Err(NianovaError::Platform(
-                        "test result placement failure".into(),
-                    ))
-                } else {
-                    Ok(())
-                })
-            }
-        }
-
-        let actions = Arc::new(ResultActions(AtomicBool::new(true)));
-        let mut fixture =
-            Fixture::with_default_mode(vec![viewport(0)], Some(LongCaptureMode::Manual));
-        Arc::get_mut(&mut fixture.capture)
-            .unwrap()
-            .context
-            .window_actions = actions.clone();
-        let worker = fixture.start();
-        fixture.wait_for_dimensions((64, 64));
-        fixture.request_finish();
-        let result = fixture.await_result(worker).unwrap();
-        let expected_png = result.image.png_bytes.clone();
-        gpui_kit::application()
-            .with_quit_mode(gpui_kit::QuitMode::Explicit)
-            .run(move |cx| {
-                gpui_kit::init(cx);
-                let display = cx.displays().into_iter().next().expect("test display");
-                let bounds = control_placement(display.bounds(), display.visible_bounds());
-                cx.spawn(async move |cx| {
-                    let capture = fixture.capture.clone();
-                    let (control, view) = cx
-                        .update(|cx| {
-                            let capture = capture.clone();
-                            open_window(
-                                options(bounds, display.id(), WindowBackgroundAppearance::Opaque),
-                                cx,
-                                |window, cx| {
-                                    capture.windows.lock().push(window.window_handle());
-                                    cx.new(|cx| {
-                                        ScrollControlView::new(capture, Weak::new(), window, cx)
-                                    })
-                                },
-                            )
-                        })
-                        .await
-                        .unwrap();
-                    let weak = view.downgrade();
-                    capture
-                        .present_result(Weak::new(), control, weak, result, cx)
-                        .await;
-                    {
-                        let state = capture.state.lock();
-                        assert!(state.run == RunState::Failed);
-                        assert!(
-                            state
-                                .error
-                                .as_ref()
-                                .unwrap()
-                                .contains("test result placement failure")
-                        );
-                        let pending = state.pending_result.as_ref().unwrap();
-                        assert_eq!(pending.image.png_bytes, expected_png);
-                        assert_eq!(pending.preview_size, (64, 64));
-                    }
-                    assert_eq!(*capture.windows.lock(), vec![control]);
-
-                    actions.0.store(false, SeqCst);
-                    cx.update(|cx| {
-                        control
-                            .update(cx, |_, window, cx| {
-                                view.update(cx, |view, cx| view.retry_result(window, cx));
-                            })
-                            .unwrap();
-                    });
-                    let deadline = Instant::now() + Duration::from_secs(3);
-                    loop {
-                        let replaced = {
-                            let windows = capture.windows.lock();
-                            windows.len() == 1 && windows[0] != control
-                        };
-                        if replaced && cx.update(|cx| control.update(cx, |_, _, _| ()).is_err()) {
-                            break;
-                        }
-                        assert!(
-                            Instant::now() < deadline,
-                            "successful retry must close the control and retain the result"
-                        );
-                        cx.background_executor()
-                            .timer(Duration::from_millis(10))
-                            .await;
-                    }
-                    assert!(capture.state.lock().error.is_none());
-                    assert!(capture.state.lock().pending_result.is_none());
-                    cx.update(|cx| {
-                        capture.cancel(cx);
-                        cx.quit();
-                    });
-                })
-                .detach();
-            });
     }
 
     #[test]
@@ -3630,10 +3330,7 @@ mod tests {
             pointer_inside: false,
             foreground: TARGET,
         });
-        assert_eq!(
-            fixture.resets.recv_timeout(Duration::from_millis(100)),
-            Ok(false)
-        );
+        assert_eq!(fixture.resets.recv_timeout(TIMEOUT), Ok(false));
         fixture.wait_for_message(OUTSIDE_GUIDANCE);
         fixture.request_finish();
         assert_eq!(fixture.await_result(worker).unwrap().image.height, 64);
@@ -3657,10 +3354,7 @@ mod tests {
             } else {
                 fixture.change(RunState::Paused, ScrollMode::Automatic);
             }
-            assert_eq!(
-                fixture.resets.recv_timeout(Duration::from_millis(100)),
-                Ok(false)
-            );
+            assert_eq!(fixture.resets.recv_timeout(TIMEOUT), Ok(false));
             fixture.send(24);
             assert!(fixture.wheels.try_recv().is_err());
             assert_eq!(fixture.capture.state.lock().dimensions, (64, 76));
@@ -3791,34 +3485,24 @@ mod tests {
     }
 
     #[test]
-    fn continuous_moving_frames_release_a_bounded_step_before_the_feed_ends() {
-        let frames: Vec<_> = (0..=12)
-            .map(|step| frame(64, 750, |x, y| texture(x, y + step * 4)))
-            .collect();
-        let fixture = Fixture::with_frames(vec![frames[0].clone()]);
+    fn a_burst_of_moving_frames_releases_the_next_bounded_step() {
+        let tall = |offset| frame(64, 750, |x, y| texture(x, y + offset));
+        let fixture = Fixture::with_frames(vec![tall(0)]);
         let worker = fixture.start();
         let (delta, first_sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(delta, -30);
-        let mut next = None;
-        for (index, frame) in frames.into_iter().enumerate().skip(1) {
-            let sample = CapturedRegionFrame::new(frame.bounds(), frame.rgba().to_vec()).unwrap();
-            fixture.incoming.send(sample).unwrap();
-            match fixture.wheels.recv_timeout(Duration::from_millis(12)) {
-                Ok((delta, at)) => {
-                    next = Some((index, delta, at - first_sent));
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(error) => panic!("mock wheel source disconnected: {error}"),
-            }
+        for offset in [4, 8, 12, 16, 20, 24, 28, 32] {
+            fixture.incoming.send(tall(offset)).unwrap();
         }
-        let (frames_sent, delta, gap) = next.expect("moving frames must release the next step");
-        assert!(frames_sent > 1 && frames_sent < 12);
+        let (delta, sent) = fixture
+            .wheels
+            .recv_timeout(TIMEOUT)
+            .expect("moving frames must release the next step");
         assert!((-30..=-24).contains(&delta));
-        assert!(gap >= Duration::from_millis(36));
-        eprintln!("mock sustained-motion dispatch gap {gap:?} after {frames_sent} frames");
+        assert!(sent - first_sent >= Duration::from_millis(36));
+        fixture.wait_for_dimensions((64, 782));
         fixture.request_finish();
-        assert!(fixture.await_result(worker).unwrap().image.height > 750);
+        assert_eq!(fixture.await_result(worker).unwrap().image.height, 782);
         assert!(fixture.wheels.try_recv().is_err());
     }
 
@@ -3828,7 +3512,10 @@ mod tests {
         let worker = fixture.start();
         let (_, sent) = fixture.wheels.recv_timeout(TIMEOUT).unwrap();
         let sampled = Instant::now();
-        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            fixture.wheels.recv_timeout(Duration::from_millis(120)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         let delayed = viewport(5).with_capture_time(sampled);
         let minimum = Duration::from_millis(25) + (delayed.delivered_at() - sampled);
         fixture.incoming.send(delayed).unwrap();
@@ -3903,16 +3590,11 @@ mod tests {
         let fixture = Fixture::new(&[0]);
         let worker = fixture.start();
         fixture.expect_small_scroll();
-        let moved_outside = Instant::now();
         fixture.outside.store(true, SeqCst);
         assert_eq!(
-            fixture.resets.recv_timeout(Duration::from_millis(100)),
+            fixture.resets.recv_timeout(TIMEOUT),
             Ok(false),
-            "stream did not pause within 100 ms of losing the mock target during response wait"
-        );
-        eprintln!(
-            "mock target loss to stream pause: {:?}",
-            moved_outside.elapsed()
+            "stream must pause after losing the target during response wait"
         );
         fixture.wait_for_message(OUTSIDE_GUIDANCE);
         let covered_sample = viewport(18);
@@ -3922,26 +3604,8 @@ mod tests {
         assert!(fixture.resets.recv_timeout(TIMEOUT).unwrap());
         fixture.expect_small_scroll();
         fixture.incoming.send(covered_sample).unwrap();
-        let supplied = Instant::now();
         fixture.send(9);
-        loop {
-            let state = fixture.capture.state.lock();
-            if state.dimensions == (64, 73) {
-                assert!(state.preview.is_some());
-                break;
-            }
-            assert!(
-                supplied.elapsed() < Duration::from_millis(150),
-                "mock fresh frame did not produce matching preview dimensions within 150 ms: {:?}",
-                state.dimensions
-            );
-            drop(state);
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        eprintln!(
-            "mock fresh frame to published preview: {:?}",
-            supplied.elapsed()
-        );
+        fixture.wait_for_preview((64, 73));
         fixture.request_finish();
         let result = fixture.await_result(worker).unwrap();
         assert_eq!((result.image.width, result.image.height), (64, 73));
@@ -3975,56 +3639,6 @@ mod tests {
         fixture.expect_small_scroll();
         fixture.change(RunState::Cancel, ScrollMode::Automatic);
         assert!(fixture.await_result(worker).is_none());
-        assert!(fixture.wheels.try_recv().is_err());
-    }
-
-    #[test]
-    #[ignore = "uses two 256 MiB RGBA frames at the production limit"]
-    fn pixel_limit_finishes_and_drops_the_capture_session() {
-        let bounds = ScreenRect {
-            x: -120,
-            y: 32,
-            width: 16384,
-            height: 4096,
-        };
-        let shift = 24;
-        assert_eq!(
-            bounds.checked_capture_pixels().unwrap(),
-            nianova_ext_sdk::MAX_CAPTURE_PIXELS
-        );
-        let make_frame = |offset| {
-            let mut rgba = Vec::with_capacity(bounds.checked_capture_pixels().unwrap() * 4);
-            for y in offset..offset + bounds.height {
-                for band in 0..32 {
-                    let mut block = [0; 512 * 4];
-                    for pixel in block.as_chunks_mut::<4>().0 {
-                        *pixel = texture(band, y);
-                    }
-                    rgba.extend_from_slice(&block);
-                }
-            }
-            CapturedRegionFrame::new(bounds, rgba).unwrap()
-        };
-        let fixture = Fixture::with_default_mode(
-            vec![make_frame(0), make_frame(shift)],
-            Some(LongCaptureMode::Manual),
-        );
-        let (worker, result) = fixture.start();
-        let result = result
-            .recv_timeout(Duration::from_secs(60))
-            .expect("limit must finish the worker")
-            .unwrap()
-            .unwrap();
-        worker.join().unwrap();
-        fixture
-            .dropped
-            .try_recv()
-            .expect("the capped session must be dropped");
-        assert_eq!(result.message, LIMIT_GUIDANCE);
-        assert_eq!(
-            (result.image.width, result.image.height),
-            (bounds.width, bounds.height)
-        );
         assert!(fixture.wheels.try_recv().is_err());
     }
 

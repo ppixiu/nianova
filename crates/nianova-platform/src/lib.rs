@@ -463,57 +463,10 @@ mod tests {
     }
 
     #[test]
-    fn windows_app_dirs_and_thumbnail_provider() {
-        let dirs = PlatformAppDirs;
-        let user_dir = dirs.user_data_base_dir();
-        let machine_dir = dirs.machine_data_base_dir();
-        assert!(user_dir.is_some(), "expected LOCALAPPDATA base dir");
-        assert!(machine_dir.is_some(), "expected ProgramData base dir");
-
-        let thumbs = PlatformThumbnails;
-        assert!(
-            thumbs
-                .thumbnail_png(std::path::Path::new("nonexistent.mp4"), 128)
-                .unwrap()
-                .is_none()
-        );
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let img_path = dir.path().join("sample.png");
-        let img = image::RgbaImage::from_pixel(200, 100, image::Rgba([30, 160, 120, 255]));
-        img.save(&img_path).unwrap();
-
-        let png_bytes = thumbs
-            .thumbnail_png(&img_path, 64)
-            .unwrap()
-            .expect("expected PNG thumbnail bytes");
-        let decoded = image::load_from_memory(&png_bytes).unwrap();
-        assert!(decoded.width() > 0 && decoded.width() <= 64);
-        assert!(decoded.height() > 0 && decoded.height() <= 64);
-    }
-
-    #[test]
     fn file_icon_png_returns_none_for_missing_path() {
         let thumbs = PlatformThumbnails;
-        let missing = std::path::Path::new(r"C:\definitely-nonexistent-nianova-icon-target.exe");
-        assert!(thumbs.file_icon_png(missing, 32).unwrap().is_none());
-    }
-
-    #[test]
-    #[ignore = "requires a Windows desktop with Notepad and Shell icon extraction"]
-    fn windows_file_icon_png_extracts_notepad_icon() {
-        let notepad =
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
-                .join("System32/notepad.exe");
-        assert!(notepad.is_file(), "missing {}", notepad.display());
-        let thumbs = PlatformThumbnails;
-        let png_bytes = thumbs
-            .file_icon_png(&notepad, 32)
-            .unwrap()
-            .expect("expected PNG icon bytes for notepad.exe");
-        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let decoded = image::load_from_memory(&png_bytes).unwrap();
-        assert!(decoded.width() > 0 && decoded.width() <= 32);
-        assert!(decoded.height() > 0 && decoded.height() <= 32);
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.exe");
+        assert!(thumbs.file_icon_png(&missing, 32).unwrap().is_none());
     }
 }

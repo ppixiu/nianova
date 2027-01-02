@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use crate::exclusion::{ExclusionConfig, ExclusionMatcher, ExclusionRule, ExclusionRuleKind};
 use crate::snapshot::{
-    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotLoadStatus, V4HeaderInfo,
+    LimitedWriter, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotLoadStatus, V4HeaderInfo,
     category_to_u8, exclusion_config_hash, normalize_root_set, read_snapshot_stream,
     write_snapshot_stream, write_v4_header,
 };
@@ -1259,60 +1259,35 @@ fn m4_persist_snapshot_stream_dirty_and_delete_stale_semantics() {
     engine.stop();
 }
 
-struct CountingWriter {
-    bytes: usize,
-}
-impl Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
-fn m4_write_snapshot_stream_respects_128mib_cap() {
+fn m4_write_snapshot_stream_reports_size_limit_and_keeps_the_written_prefix() {
     let mut store = IndexStore::new();
-    let d = store.insert_dir(NO_PARENT, "d", false, false);
-    // 1,000,000 files with 129-byte names => ~129 MB pool + 12 MB records > 128 MiB cap.
-    let base_name = format!("{}_{}", "n".repeat(120), "x");
-    assert_eq!(base_name.len(), 122);
-    for i in 0..1_000_000usize {
-        let name = format!("{i:07}_{base_name}");
-        store.insert_file_returning_index(
-            d,
-            &name,
-            "txt",
-            FileCategory::Document,
-            0,
-            0,
-            false,
-            false,
-        );
-    }
+    let dir = store.insert_dir(NO_PARENT, "d", false, false);
+    insert_files(
+        &mut store,
+        dir,
+        &[("file.txt", "txt", FileCategory::Document, 1, 2)],
+    );
     let root = PathBuf::from(r"D:\m4_oversize_root");
     let cfg = cfg_default();
-    let mut cw = CountingWriter { bytes: 0 };
-    let t0 = std::time::Instant::now();
+    let complete = encode_store_v4(&store, std::slice::from_ref(&root), &cfg, &[]);
+    const FIXTURE_LIMIT: usize = 64;
+    assert!(complete.len() > FIXTURE_LIMIT);
+
+    let mut written = Vec::new();
     let wrote = write_snapshot_stream(
-        &mut cw,
+        &mut LimitedWriter::<_, FIXTURE_LIMIT>::new(&mut written),
         &store,
-        1_700_000_000,
+        1_700_000_123,
         std::slice::from_ref(&root),
         exclusion_config_hash(&cfg),
         &[],
     )
     .unwrap();
-    let elapsed = t0.elapsed();
-    assert!(!wrote, "oversized snapshot must return Ok(false)");
-    assert!(
-        cw.bytes <= MAX_SNAPSHOT_BYTES && MAX_SNAPSHOT_BYTES - cw.bytes < 12,
-        "LimitedWriter must stop within one 12-byte record of 128 MiB cap, got {}",
-        cw.bytes
-    );
-    assert!(elapsed.as_secs() < 60);
+
+    assert!(!wrote, "size-limited snapshot must return Ok(false)");
+    assert!((1..=FIXTURE_LIMIT).contains(&written.len()));
+    assert!(complete.starts_with(&written));
 }
 
 #[test]

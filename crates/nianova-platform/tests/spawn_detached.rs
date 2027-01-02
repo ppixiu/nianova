@@ -2,16 +2,19 @@
 
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nianova_platform::spawn_detached;
 use tempfile::TempDir;
 
-fn system_cmd_exe() -> PathBuf {
-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
-    Path::new(&windir).join("System32").join("cmd.exe")
+const CHILD_EXE: &str = "nianova-test-child.exe";
+const CHILD_TEST: &str = "spawn_detached_launches_normal_child_process";
+const MARKER: &str = "child-marker.txt";
+
+fn child_args() -> [String; 2] {
+    ["--exact".into(), CHILD_TEST.into()]
 }
 
 fn wait_for_file_content(path: &Path, expected: &str, timeout: Duration) -> bool {
@@ -29,25 +32,19 @@ fn wait_for_file_content(path: &Path, expected: &str, timeout: Duration) -> bool
 
 #[test]
 fn spawn_detached_launches_normal_child_process() {
-    let dir = TempDir::new().unwrap();
-    let cmd = system_cmd_exe();
-    assert!(cmd.is_file());
-
-    spawn_detached(
-        &cmd,
-        &["/C".to_owned(), "echo ok> marker.txt".to_owned()],
-        Some(dir.path()),
-    )
-    .expect("spawn_detached should launch cmd.exe");
-
-    assert!(
-        wait_for_file_content(
-            &dir.path().join("marker.txt"),
-            "ok",
-            Duration::from_secs(10)
-        ),
-        "detached child did not write marker file"
-    );
+    let current = std::env::current_exe().unwrap();
+    if current.file_name().is_some_and(|name| name == CHILD_EXE) {
+        fs::write(MARKER, "ok").unwrap();
+    } else {
+        let dir = TempDir::new().unwrap();
+        let child = dir.path().join(CHILD_EXE);
+        fs::copy(current, &child).unwrap();
+        spawn_detached(&child, &child_args(), Some(dir.path())).unwrap();
+        assert!(
+            wait_for_file_content(&dir.path().join(MARKER), "ok", Duration::from_secs(10)),
+            "detached child did not write its marker in the requested working directory"
+        );
+    }
 }
 
 #[test]
@@ -69,8 +66,8 @@ fn spawn_detached_missing_executable_fails_fast_without_retry_stall() {
 #[test]
 fn spawn_detached_retries_briefly_share_locked_executable() {
     let dir = TempDir::new().unwrap();
-    let exe_copy = dir.path().join("child-copy.exe");
-    fs::copy(system_cmd_exe(), &exe_copy).unwrap();
+    let exe_copy = dir.path().join(CHILD_EXE);
+    fs::copy(std::env::current_exe().unwrap(), &exe_copy).unwrap();
 
     let (locked_tx, locked_rx) = mpsc::channel();
     let lock_target = exe_copy.clone();
@@ -88,14 +85,7 @@ fn spawn_detached_retries_briefly_share_locked_executable() {
 
     locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let started = Instant::now();
-    let result = spawn_detached(
-        &exe_copy,
-        &[
-            "/C".to_owned(),
-            "echo locked_ok> lock_marker.txt".to_owned(),
-        ],
-        Some(dir.path()),
-    );
+    let result = spawn_detached(&exe_copy, &child_args(), Some(dir.path()));
     let elapsed = started.elapsed();
     locker.join().unwrap();
     result.expect("spawn_detached should retry past a 250ms share-mode(0) lock");
@@ -105,11 +95,7 @@ fn spawn_detached_retries_briefly_share_locked_executable() {
         "spawn_detached retry stalled too long: {elapsed:?}"
     );
     assert!(
-        wait_for_file_content(
-            &dir.path().join("lock_marker.txt"),
-            "locked_ok",
-            Duration::from_secs(10),
-        ),
+        wait_for_file_content(&dir.path().join(MARKER), "ok", Duration::from_secs(10),),
         "detached child after lock release did not write marker file"
     );
 }

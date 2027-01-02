@@ -1980,317 +1980,6 @@ mod tests {
     use super::{ExportResult, RequestLifetime, dpi_scale, point_in_desktop};
     use crate::overlay::OverlayEdit;
 
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires a Windows GPUI graphics session for hidden long-capture controls"]
-    fn long_capture_handoff_restores_or_commits_the_same_overlay() {
-        use super::*;
-        use gpui_kit::{AnyWindowHandle, DisplayId, Task};
-        use nianova_ext_sdk::{CapturedRegionFrame, HostRegionCaptureSession, HostScreenCapture};
-        use nianova_ui_sdk::{
-            CaptureBorder, HostWindowActions, RestoreCaptureWindows, WindowAnchorRect,
-        };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-        use std::time::{Duration, Instant};
-
-        #[derive(Default)]
-        struct Backend {
-            deliver: Arc<parking_lot::Mutex<Option<Instant>>>,
-            sessions: AtomicUsize,
-        }
-        struct Session {
-            region: ScreenRect,
-            deliver: Arc<parking_lot::Mutex<Option<Instant>>>,
-        }
-        impl HostRegionCaptureSession for Session {
-            fn grab_frame(&mut self) -> Result<CapturedRegionFrame> {
-                panic!("use region stream")
-            }
-            fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedRegionFrame>> {
-                if let Some(sampled_at) = self.deliver.lock().take() {
-                    return Ok(Some(
-                        CapturedRegionFrame::new(
-                            self.region,
-                            vec![255; self.region.checked_capture_pixels()? * 4],
-                        )?
-                        .with_capture_time(sampled_at),
-                    ));
-                }
-                std::thread::sleep(timeout);
-                Ok(None)
-            }
-        }
-        impl HostScreenCapture for Backend {
-            fn capture_desktop(&self) -> Result<ScreenSnapshot> {
-                panic!("test supplies a frozen desktop")
-            }
-            fn start_region_session(
-                &self,
-                _: u64,
-                rect: ScreenRect,
-            ) -> Result<Box<dyn HostRegionCaptureSession>> {
-                self.sessions.fetch_add(1, SeqCst);
-                Ok(Box::new(Session {
-                    region: rect,
-                    deliver: self.deliver.clone(),
-                }))
-            }
-        }
-
-        #[derive(Default)]
-        struct Actions {
-            fail_control: AtomicBool,
-            controls: AtomicUsize,
-            borders: AtomicUsize,
-            hides: AtomicUsize,
-            restores: Arc<AtomicUsize>,
-        }
-        impl HostWindowActions for Actions {
-            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
-                None
-            }
-            fn capture_display_id(&self, _: ScreenMonitor, cx: &App) -> Option<DisplayId> {
-                cx.displays().first().map(|display| display.id())
-            }
-            fn show_long_capture_surface(
-                &self,
-                _: AnyWindowHandle,
-                _: ScreenMonitor,
-                selection: Option<ScreenRect>,
-                _: &mut App,
-            ) -> Task<Result<()>> {
-                assert!(selection.is_some());
-                self.controls.fetch_add(1, SeqCst);
-                Task::ready(if self.fail_control.load(SeqCst) {
-                    Err(NianovaError::Platform(
-                        "test control placement failure".into(),
-                    ))
-                } else {
-                    Ok(())
-                })
-            }
-            fn show_capture_border(
-                &self,
-                _: ScreenMonitor,
-                _: ScreenRect,
-            ) -> Result<Option<CaptureBorder>> {
-                self.borders.fetch_add(1, SeqCst);
-                Err(NianovaError::Platform("test native border failure".into()))
-            }
-            fn hide_capture_overlays(
-                &self,
-                _: Vec<AnyWindowHandle>,
-                _: AnyWindowHandle,
-                _: &mut App,
-            ) -> Task<Result<RestoreCaptureWindows>> {
-                self.hides.fetch_add(1, SeqCst);
-                let restores = self.restores.clone();
-                Task::ready(Ok(Box::new(move |_| {
-                    restores.fetch_add(1, SeqCst);
-                    Task::ready(())
-                })))
-            }
-        }
-
-        gpui_kit::application()
-            .with_quit_mode(gpui_kit::QuitMode::Explicit)
-            .run(|cx| {
-                gpui_kit::init(cx);
-                cx.spawn(async move |cx| {
-                    let dir = tempfile::tempdir().unwrap();
-                    let backend = Arc::new(Backend::default());
-                    let (mut manager, service) =
-                        crate::tests::active_capture_with_backend(&dir, backend.clone());
-                    let owner = CaptureWindows::new(service.clone());
-                    let actions = Arc::new(Actions::default());
-                    let desktop = Arc::new(desktop());
-                    let monitor = desktop.frames()[0].monitor();
-                    let make_overlay = |id| {
-                        let storage = manager.ui_storage_for(crate::EXT_CAPTURE_ID).unwrap();
-                        Arc::new(OverlaySession::new(
-                            id,
-                            desktop.clone(),
-                            service.runtime().unwrap(),
-                            WindowSlotContext::new(
-                                ExtensionUiContext::new(
-                                    crate::EXT_CAPTURE_ID,
-                                    storage,
-                                    None,
-                                    None,
-                                    Arc::new(|_| {}),
-                                ),
-                                actions.clone(),
-                                false,
-                            ),
-                        ))
-                    };
-                    let overlay = make_overlay(1);
-                    let start = |cx: &mut App, overlay: &Arc<OverlaySession>| {
-                        owner.start_long_capture(overlay, monitor, monitor.bounds, cx);
-                        let capture = owner.scroll.lock().clone().unwrap();
-                        owner.start_long_capture(overlay, monitor, monitor.bounds, cx);
-                        assert!(Arc::ptr_eq(owner.scroll.lock().as_ref().unwrap(), &capture));
-                        capture
-                    };
-                    let wait =
-                        async |condition: &dyn Fn() -> bool,
-                               label: &'static str,
-                               executor: gpui_kit::BackgroundExecutor| {
-                            let deadline = Instant::now() + Duration::from_secs(6);
-                            while !condition() {
-                                assert!(Instant::now() < deadline, "{label}");
-                                executor.timer(Duration::from_millis(10)).await;
-                            }
-                        };
-                    let executor = cx.background_executor().clone();
-                    owner.state.lock().session = Some(overlay.clone());
-
-                    actions.fail_control.store(true, SeqCst);
-                    let failed = cx.update(|cx| start(cx, &overlay));
-                    wait(
-                        &|| owner.long_capture_overlays(&failed).is_none(),
-                        "placement failure must release the startup slot",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert!(failed.is_cancelled());
-                    assert!(Arc::ptr_eq(
-                        owner.state.lock().session.as_ref().unwrap(),
-                        &overlay
-                    ));
-                    assert_eq!(actions.hides.load(SeqCst), 0);
-                    assert_eq!(backend.sessions.load(SeqCst), 0);
-                    assert_eq!(actions.controls.load(SeqCst), 1);
-
-                    actions.fail_control.store(false, SeqCst);
-                    let timed_out = cx.update(|cx| start(cx, &overlay));
-                    wait(
-                        &|| actions.hides.load(SeqCst) == 1,
-                        "timeout case must hide the overlay first",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert!(owner.long_capture_overlays(&timed_out).is_some());
-                    wait(
-                        &|| owner.long_capture_overlays(&timed_out).is_none(),
-                        "missing first frame must time out",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert!(timed_out.is_cancelled());
-                    assert_eq!(backend.sessions.load(SeqCst), 2);
-                    assert_eq!(actions.restores.load(SeqCst), 1);
-                    assert!(Arc::ptr_eq(
-                        owner.state.lock().session.as_ref().unwrap(),
-                        &overlay
-                    ));
-                    wait(
-                        &|| owner.try_scroll_worker().is_ok(),
-                        "timed out worker must drop its lock",
-                        executor.clone(),
-                    )
-                    .await;
-
-                    let cancelled = cx.update(|cx| start(cx, &overlay));
-                    wait(
-                        &|| backend.sessions.load(SeqCst) == 3,
-                        "cancel case must begin collecting",
-                        executor.clone(),
-                    )
-                    .await;
-                    cx.update(|cx| owner.close_long_capture(Some(&cancelled), cx));
-                    assert!(cancelled.is_cancelled());
-                    wait(
-                        &|| owner.long_capture_overlays(&cancelled).is_none(),
-                        "cancel must clear the preparation marker",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert_eq!(actions.restores.load(SeqCst), 2);
-                    assert!(Arc::ptr_eq(
-                        owner.state.lock().session.as_ref().unwrap(),
-                        &overlay
-                    ));
-                    wait(
-                        &|| owner.try_scroll_worker().is_ok(),
-                        "cancelled worker must drop its lock",
-                        executor.clone(),
-                    )
-                    .await;
-
-                    let before_handoff = Instant::now();
-                    let committed = cx.update(|cx| start(cx, &overlay));
-                    wait(
-                        &|| backend.sessions.load(SeqCst) == 4,
-                        "commit case must wait for a frame",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert!(Arc::ptr_eq(
-                        owner.state.lock().session.as_ref().unwrap(),
-                        &overlay
-                    ));
-                    *backend.deliver.lock() = Some(before_handoff);
-                    wait(
-                        &|| backend.deliver.lock().is_none(),
-                        "the worker must receive the old sample",
-                        executor.clone(),
-                    )
-                    .await;
-                    executor.timer(Duration::from_millis(100)).await;
-                    assert!(
-                        owner.long_capture_overlays(&committed).is_some(),
-                        "a pre-handoff sample must not commit"
-                    );
-                    *backend.deliver.lock() = Some(Instant::now());
-                    wait(
-                        &|| owner.state.lock().session.is_none(),
-                        "first frame must commit the handoff",
-                        executor.clone(),
-                    )
-                    .await;
-                    assert!(!committed.is_cancelled());
-                    assert_eq!(actions.borders.load(SeqCst), 3);
-                    assert_eq!(actions.restores.load(SeqCst), 2);
-                    cx.update(|cx| owner.close_long_capture(Some(&committed), cx));
-                    wait(
-                        &|| owner.try_scroll_worker().is_ok(),
-                        "committed worker must drop its lock",
-                        executor.clone(),
-                    )
-                    .await;
-
-                    let overlay = make_overlay(2);
-                    owner.state.lock().session = Some(overlay.clone());
-                    let disabled = cx.update(|cx| start(cx, &overlay));
-                    wait(
-                        &|| backend.sessions.load(SeqCst) == 5,
-                        "disable case must begin collecting",
-                        executor.clone(),
-                    )
-                    .await;
-                    manager.set_enabled(crate::EXT_CAPTURE_ID, false).unwrap();
-                    wait(
-                        &|| owner.long_capture_overlays(&disabled).is_none(),
-                        "disabling must clear preparation",
-                        executor,
-                    )
-                    .await;
-                    assert!(disabled.is_cancelled());
-                    assert_eq!(
-                        actions.restores.load(SeqCst),
-                        2,
-                        "do not restore via a revoked generation"
-                    );
-                    cx.update(|cx| {
-                        owner.close_overlay(None, cx);
-                        cx.quit();
-                    });
-                })
-                .detach();
-            });
-    }
-
     fn desktop() -> ScreenSnapshot {
         let bounds = ScreenRect {
             x: 0,
@@ -2481,7 +2170,8 @@ mod phase_m3_font_guard_tests {
     use crate::compose;
     use crate::{Annotation, Editor};
     use nianova_ext_sdk::{ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     fn warm_font_cache() {
         let bounds = ScreenRect {
@@ -2556,22 +2246,20 @@ mod phase_m3_font_guard_tests {
         let windows = CaptureWindows::new(Arc::new(crate::CaptureService::default()));
 
         let held_by_thread = FontRenderGuard::new(&windows);
-        let barrier = Arc::new(Barrier::new(2));
-        let b = barrier.clone();
+        let (release, finish) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             let _inner_guard = held_by_thread;
-            b.wait();
-            // Keep _inner_guard alive until main thread finishes its check.
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = finish.recv_timeout(Duration::from_secs(10));
         });
 
-        barrier.wait();
         windows.release_fonts_if_idle();
+        let loaded_while_held = compose::fonts_cache_loaded();
+        release.send(()).unwrap();
+        handle.join().unwrap();
         assert!(
-            compose::fonts_cache_loaded(),
+            loaded_while_held,
             "fonts must stay loaded while another thread holds a render guard"
         );
-        handle.join().unwrap();
         assert_eq!(windows.state.lock().active_renders, 0);
         assert!(!compose::fonts_cache_loaded());
     }

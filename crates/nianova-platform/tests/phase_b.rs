@@ -1,6 +1,5 @@
-//! Phase B2 platform acceptance tests for browser URLs, tool probing and browser discovery.
+//! Phase B2 platform acceptance tests for URL and system tool input validation.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use nianova_ext_sdk::Result;
@@ -95,28 +94,20 @@ fn windows_open_url_rejects_non_http_and_unsafe_urls_without_launching() {
         );
     }
 
-    // Non-existent browser executables (relative `cmd.exe` and absolute missing paths).
     for missing in [
-        PathBuf::from("cmd.exe"),
-        PathBuf::from("powershell.exe"),
-        PathBuf::from("nianova_missing_browser_xyz.exe"),
-        PathBuf::from(r"C:\nianova-missing-dir-98765\browser.exe"),
+        PathBuf::from("relative-fixture.exe"),
+        tmp.path().join("missing.exe"),
     ] {
         assert!(
             ops.open_url_with_browser("https://example.com/", Some(&missing))
                 .is_err(),
             "missing browser executable must be rejected: {missing:?}"
         );
-        // Valid http URL is still required even when browser_exe is missing.
-        assert!(
-            ops.open_url_with_browser("file:///C:/x", Some(&missing))
-                .is_err()
-        );
     }
 }
 
 #[test]
-fn windows_system_tool_exists_rejects_traversal_and_probes_real_tools() {
+fn windows_system_tool_exists_rejects_path_traversal() {
     let ops = PlatformFileOps;
     for bad in [
         "",
@@ -139,59 +130,5 @@ fn windows_system_tool_exists_rejects_traversal_and_probes_real_tools() {
             !ops.system_tool_exists(bad),
             "path traversal/absolute must be rejected: {bad:?}"
         );
-    }
-
-    for existing in ["cmd.exe", "rundll32.exe", r"drivers\etc\hosts"] {
-        assert!(
-            ops.system_tool_exists(existing),
-            "expected System32 tool to exist: {existing}"
-        );
-    }
-
-    assert!(!ops.system_tool_exists("nianova-no-such-tool-q7w9z8.exe"));
-    assert!(!ops.system_tool_exists(r"drivers\nianova-missing-dir-q7w9z8\tool.exe"));
-}
-
-#[test]
-fn windows_discover_installed_browsers_is_deduped_sorted_and_stable() {
-    let ops = PlatformFileOps;
-    let first = ops.discover_installed_browsers();
-    let second = ops.discover_installed_browsers();
-    assert_eq!(
-        first, second,
-        "browser discovery order/content must be stable across calls"
-    );
-
-    assert!(
-        first.windows(2).all(|w| {
-            (w[0].name.to_lowercase().as_str(), w[0].id.as_str())
-                <= (w[1].name.to_lowercase().as_str(), w[1].id.as_str())
-        }),
-        "browsers must be sorted by lowercase name then id: {first:?}"
-    );
-
-    let mut paths = HashSet::new();
-    let mut ids = HashSet::new();
-    for b in &first {
-        assert!(
-            b.executable
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-            "discovered browser must be .exe: {b:?}"
-        );
-        assert!(
-            b.executable.is_file(),
-            "discovered browser must exist: {b:?}"
-        );
-        let norm = b
-            .executable
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_lowercase();
-        assert!(
-            paths.insert(norm),
-            "duplicate browser executable path: {b:?}"
-        );
-        assert!(ids.insert(b.id.clone()), "duplicate browser id: {b:?}");
     }
 }

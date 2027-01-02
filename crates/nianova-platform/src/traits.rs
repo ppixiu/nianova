@@ -163,12 +163,27 @@ fn is_system_alias_entry(entry: &FileEntry, app: &DiscoveredApp) -> bool {
 
 /// Projects independently refreshed sources into a single launcher catalog.
 pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     let flat: Vec<&DiscoveredApp> = batches
         .iter()
         .flat_map(|batch| batch.entries.iter())
         .collect();
+
+    // Cache possible DOS aliases for this merge. Entry identities and sort order use raw paths.
+    let mut short_path_keys = HashMap::new();
+    let mut launch_path_key = |path: &Path| {
+        if !path.as_os_str().as_encoded_bytes().contains(&b'~') {
+            return app_path_key(path);
+        }
+        short_path_keys
+            .entry(path.as_os_str().to_owned())
+            .or_insert_with(|| {
+                let expanded = crate::windows::expand_app_short_path(path);
+                app_path_key(expanded.as_deref().unwrap_or(path))
+            })
+            .clone()
+    };
 
     // Packaged UWP apps without an executable launch target win over System32 / WindowsApps aliases.
     let uwp_names: HashSet<String> = flat
@@ -212,37 +227,27 @@ pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> 
             .then_with(|| app_path_key(Path::new(&lf.path)).cmp(&app_path_key(Path::new(&rf.path))))
     });
     let mut kept_lnk = HashSet::new();
-    let mut claimed_targets: HashSet<(String, String)> = HashSet::new();
+    let mut shortcuts: HashSet<(String, String)> = HashSet::new();
     for idx in lnk_candidates {
         let app = flat[idx];
         let target = app.launch_target.as_ref().unwrap();
         let args = normalized_launch_args(target.arguments.as_deref()).to_owned();
         let keys: Vec<(String, String)> = target
             .paths()
-            .map(|path| (app_path_key(path), args.clone()))
+            .map(|path| (launch_path_key(path), args.clone()))
             .collect();
-        if keys.iter().any(|key| claimed_targets.contains(key)) {
+        if keys.iter().any(|key| shortcuts.contains(key)) {
             continue;
         }
-        claimed_targets.extend(keys);
+        shortcuts.extend(keys);
         kept_lnk.insert(idx);
     }
 
-    let mut shortcuts = HashSet::new();
     let mut bare_executables = HashSet::new();
-    for (idx, app) in flat.iter().enumerate() {
+    for app in &flat {
         let Some(file) = app.file() else { continue };
         if file.extension.eq_ignore_ascii_case("exe") {
-            bare_executables.insert(app_path_key(Path::new(&file.path)));
-        } else if kept_lnk.contains(&idx)
-            && let Some(target) = &app.launch_target
-        {
-            let arguments = normalized_launch_args(target.arguments.as_deref()).to_owned();
-            shortcuts.extend(
-                target
-                    .paths()
-                    .map(|path| (app_path_key(path), arguments.clone())),
-            );
+            bare_executables.insert(launch_path_key(Path::new(&file.path)));
         }
     }
 
@@ -257,14 +262,14 @@ pub fn merge_app_discovery(batches: &[AppDiscoveryBatch]) -> Vec<DiscoveredApp> 
                         || is_uwp_alias_file(app)
                 }
                 DiscoveredAppTarget::File(entry) if entry.extension.eq_ignore_ascii_case("exe") => {
-                    shortcuts.contains(&(app_path_key(Path::new(&entry.path)), String::new()))
+                    shortcuts.contains(&(launch_path_key(Path::new(&entry.path)), String::new()))
                         || is_uwp_alias_file(app)
                 }
                 DiscoveredAppTarget::File(_) => is_uwp_alias_file(app),
                 DiscoveredAppTarget::Shell { .. } => {
                     app.launch_target.as_ref().is_some_and(|target| {
                         let arguments = normalized_launch_args(target.arguments.as_deref());
-                        target.paths().map(app_path_key).any(|path| {
+                        target.paths().map(&mut launch_path_key).any(|path| {
                             (arguments.is_empty() && bare_executables.contains(&path))
                                 || shortcuts.contains(&(path, arguments.to_owned()))
                         })

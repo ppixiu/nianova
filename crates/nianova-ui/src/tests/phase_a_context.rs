@@ -256,47 +256,6 @@ fn search_status_without_a_window_logs_a_warning_with_the_message() {
     });
 }
 
-#[test]
-#[ignore = "requires a Windows GPUI graphics session for a real search window"]
-fn hidden_search_window_logs_warnings_while_visible_search_window_does_not() {
-    let harness = make_harness(Vec::new(), &[]);
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        harness.controller.open_or_toggle_search(false, None, cx);
-        cx.spawn(async move |cx| {
-            let controller = &harness.controller;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !controller.is_search_window_visible() && Instant::now() < deadline {
-                cx.background_executor()
-                    .timer(Duration::from_millis(20))
-                    .await;
-            }
-            cx.update(|cx| {
-                cx.quit();
-                assert!(
-                    controller.is_search_window_visible(),
-                    "search window must open for the test"
-                );
-                let visible = capture_search_status_warnings(controller, "shown status", cx);
-                assert!(visible.is_empty(), "visible window warnings: {visible:?}");
-
-                let windows_before_hide = cx.windows();
-                assert!(!windows_before_hide.is_empty());
-                controller.hide_search("test", cx);
-                assert!(!controller.is_search_window_visible());
-                assert_eq!(cx.windows(), windows_before_hide);
-                let status = "hidden search action failed during test";
-                let hidden = capture_search_status_warnings(controller, status, cx);
-                assert!(
-                    hidden.iter().any(|message| message == status),
-                    "hidden window warnings: {hidden:?}"
-                );
-            });
-        })
-        .detach();
-    });
-}
-
 fn file_entry(path: &Path, is_dir: bool) -> FileEntry {
     let ext = path
         .extension()

@@ -21,10 +21,10 @@ use nianova_design::{
 };
 
 use crate::repo::{
-    BumpKind, DEFAULT_GITHUB_REPO_URL, GitRemote, LogLevel, ReleaseRequest, RepoStatus, WorkerMsg,
-    bump_version, compute_effective_min_compat, default_remote_index, derive_github_repo_url,
-    execute_release, inspect_repo, open_github_url, rollback_release_tag, run_preflight_only,
-    validate_release_version, validate_release_version_with_mode,
+    BumpKind, CI_PREFLIGHT_CHECKS, DEFAULT_GITHUB_REPO_URL, GitRemote, LogLevel, ReleaseRequest,
+    RepoStatus, WorkerMsg, bump_version, compute_effective_min_compat, default_remote_index,
+    derive_github_repo_url, execute_release, inspect_repo, open_github_url, rollback_release_tag,
+    run_preflight_only, validate_release_version, validate_release_version_with_mode,
 };
 
 const NIANOVA_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/nianova.png");
@@ -602,11 +602,7 @@ impl ReleaseView {
         }
         let root = self.status.repo_root.clone();
         let (tx, rx) = async_channel::unbounded();
-        self.spawn_worker(
-            "手动触发门禁预检（cargo fmt --all -- --check + cargo clippy -D warnings）…".into(),
-            rx,
-            cx,
-        );
+        self.spawn_worker(format!("开始手动门禁预检（{CI_PREFLIGHT_CHECKS}）"), rx, cx);
         std::thread::Builder::new()
             .name("nianova-release-preflight".into())
             .spawn(move || run_preflight_only(&root, &tx))
@@ -1076,7 +1072,7 @@ impl Render for ReleaseView {
             .child(setting_row(
                 "rel-local-build-row",
                 "提交前本地打包校验",
-                Some("运行 build-release.ps1 -Offline".into()),
+                Some("离线构建发布产物，门禁已通过时复用工作区测试结果".into()),
                 Switch::new("rel-local-build-switch")
                     .checked(self.run_local_build_check)
                     .disabled(self.busy)
@@ -1088,8 +1084,8 @@ impl Render for ReleaseView {
             ))
             .child(setting_row(
                 "rel-preflight-row",
-                "发布前门禁检查（fmt + clippy）",
-                Some("与 CI 对齐：cargo fmt --check 与 clippy -D warnings，失败零改动中止".into()),
+                "发布前门禁检查",
+                Some(format!("对候选版本执行 {CI_PREFLIGHT_CHECKS}，失败则撤回候选改动").into()),
                 Switch::new("rel-preflight-switch")
                     .checked(self.run_preflight_checks)
                     .disabled(self.busy)
@@ -1115,7 +1111,7 @@ impl Render for ReleaseView {
                 ))
             })
             .child(
-                tonal_button("rel-preflight-btn", "门禁预检（只读，不修改文件）", cx)
+                tonal_button("rel-preflight-btn", "门禁预检（检查当前源码）", cx)
                     .w_full()
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.run_preflight(cx))),
@@ -1133,7 +1129,7 @@ impl Render for ReleaseView {
                     format!("升级版本：v{} → v{}", req.current_version, req.new_version)
                 };
                 let summary = format!(
-                    "版本：v{}\n版本号模式：{}\n远程：{}\n破坏性更新：{}\n最低兼容版本：{}\n发布模式：{}\n门禁预检（fmt + clippy）：{}\n推送远程：{}",
+                    "版本：v{}\n版本号模式：{}\n远程：{}\n破坏性更新：{}\n最低兼容版本：{}\n发布模式：{}\n门禁预检（{CI_PREFLIGHT_CHECKS}）：{}\n推送远程：{}",
                     req.new_version,
                     version_mode,
                     if req.remote_name.is_empty() {

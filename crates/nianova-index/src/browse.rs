@@ -770,48 +770,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "synthetic 2M entry benchmark; run explicitly in release mode"]
-    fn bench_browse_page() {
-        let mut store = IndexStore::new();
-        for group in 0..2000 {
-            let parent =
-                store.insert_dir(crate::NO_PARENT, &format!("group-{group:04}"), false, false);
-            for idx in 0..1000 {
-                let time = ((idx * 27 + group * 13) % 10_000) as i64;
-                store.insert_file(
-                    parent,
-                    &format!("fixture-{idx:04}.txt"),
-                    "txt",
-                    FileCategory::Document,
-                    1,
-                    time,
-                    false,
-                    false,
-                );
-            }
-        }
-        let request = BrowseRequest {
-            category: FileCategory::All,
-            page_size: 100,
-            cursor: None,
-        };
-        let time_page = || {
-            let start = std::time::Instant::now();
-            let page =
-                browse_stores(&[&store], &request, SearchRevision::default(), &|| false).unwrap();
-            assert_eq!(page.items.len(), 100);
-            start.elapsed().as_secs_f64() * 1000.0
-        };
-        let _ = time_page();
-        let mut times: Vec<_> = (0..20).map(|_| time_page()).collect();
-        times.sort_by(f64::total_cmp);
-        eprintln!(
-            "browse first page, 2M entries: p50={:.2}ms p95={:.2}ms",
-            times[9], times[18]
-        );
-    }
-
-    #[test]
     fn browse_all_1205_entries() {
         let mut store = IndexStore::new();
         let parent = store.insert_dir(crate::NO_PARENT, "browse-fixture", false, false);

@@ -14,7 +14,7 @@ use windows_sys::Win32::{
         ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND,
         ERROR_SUCCESS,
     },
-    Storage::FileSystem::GetDriveTypeW,
+    Storage::FileSystem::{GetDriveTypeW, GetLongPathNameW},
     System::{
         Environment::ExpandEnvironmentStringsW, Registry::*,
         SystemInformation::GetWindowsDirectoryW, WindowsProgramming::DRIVE_REMOTE,
@@ -377,6 +377,44 @@ pub(super) fn local_drive_path(path: &Path) -> bool {
         // The input is an absolute drive root encoded as a NUL-terminated Windows path.
         (unsafe { GetDriveTypeW(wide.as_ptr()) }) != DRIVE_REMOTE
     })
+}
+
+pub(crate) fn expand_app_short_path(path: &Path) -> Option<PathBuf> {
+    let has_short_component = path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        name.to_str().is_some_and(|name| {
+            let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+            stem.chars().count() <= 8
+                && extension.chars().count() <= 3
+                && !extension.contains('.')
+                && stem.rsplit_once('~').is_some_and(|(_, suffix)| {
+                    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+    });
+    if !has_short_component || !local_drive_path(path) {
+        return None;
+    }
+
+    let wide = path_to_wide_null(path).ok()?;
+    let mut buffer = [0; 260];
+    // The input is NUL-terminated and the buffer length is in UTF-16 code units.
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    match len as usize {
+        0 => None,
+        len if len < buffer.len() => Some(PathBuf::from(OsString::from_wide(&buffer[..len]))),
+        required => {
+            // On insufficient space, the returned size includes the terminating NUL.
+            let mut buffer = vec![0; required];
+            let len = unsafe {
+                GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+            } as usize;
+            (len > 0 && len < buffer.len())
+                .then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
+        }
+    }
 }
 
 pub(super) fn is_install_directory(path: &Path, broad_roots: &[PathBuf]) -> bool {

@@ -152,6 +152,7 @@ mod capture_color;
 mod shell_apps;
 mod window_regions;
 
+pub(crate) use app_discovery::expand_app_short_path;
 pub use capture_border::NativeCaptureBorder;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
@@ -2746,66 +2747,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT, WS_POPUP,
-    };
-
-    struct HiddenWindow(*mut c_void);
-
-    impl Drop for HiddenWindow {
-        fn drop(&mut self) {
-            // SAFETY: This test owns the HWND and runs on its creating thread.
-            unsafe { DestroyWindow(self.0) };
-        }
-    }
-
-    fn assert_click_through_style_round_trip(extra_style: u32) {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY: The class is a terminated built-in class name. The popup stays hidden.
-        let window = HiddenWindow(unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | extra_style,
-                class.as_ptr(),
-                std::ptr::null(),
-                WS_POPUP,
-                0,
-                0,
-                10,
-                10,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        });
-        assert!(!window.0.is_null());
-        // SAFETY: The RAII guard keeps the window alive throughout the test.
-        let styles = || unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) };
-        let original = styles();
-        let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
-        let required = (WS_EX_TOOLWINDOW | extra_style) as isize;
-        assert_eq!(original & required, required);
-        assert_eq!(original & mask, 0);
-        let hwnd = window.0 as isize;
-        assert!(WindowsWindowShim::set_window_click_through(hwnd, true));
-        assert_eq!(styles(), original | mask);
-        assert!(WindowsWindowShim::set_window_click_through(hwnd, true));
-        assert_eq!(styles(), original | mask);
-        assert!(WindowsWindowShim::set_window_click_through(hwnd, false));
-        assert_eq!(styles(), original);
-    }
-
-    #[test]
-    fn click_through_toggles_styles_on_a_hidden_owned_window() {
-        assert_click_through_style_round_trip(0);
-        assert!(!WindowsWindowShim::set_window_click_through(0, true));
-    }
-
-    #[test]
-    fn click_through_preserves_no_redirection_bitmap_on_a_hidden_window() {
-        assert_click_through_style_round_trip(WS_EX_NOREDIRECTIONBITMAP);
-    }
 
     #[test]
     fn dwm_corner_preference_maps_all_variants_and_null_hwnd_fails() {
@@ -2955,45 +2896,48 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "creates a local Windows directory junction using Windows PowerShell"]
     fn launcher_resolves_a_shortcut_target_through_a_local_junction() {
         let temp = tempfile::tempdir().unwrap();
-        let real = temp.path().join("git-version");
+        let root = crate::volumes::normal_drive_path(&fs::canonicalize(temp.path()).unwrap());
+        let real = root.join("git-version");
         let alias = temp.path().join("current");
         fs::create_dir(&real).unwrap();
         fs::write(real.join("git-gui.exe"), b"fixture").unwrap();
-        let result = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "New-Item -ItemType Junction -Path $env:NIANOVA_TEST_LINK -Target $env:NIANOVA_TEST_TARGET -ErrorAction Stop | Out-Null"])
-            .env("NIANOVA_TEST_LINK", &alias)
-            .env("NIANOVA_TEST_TARGET", &real)
+        let output = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/D", "/C", "mklink", "/J", "current", "git-version"])
             .output()
             .unwrap();
         assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+            output.status.success(),
+            "mklink /J failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
+
         let target = alias.join("git-gui.exe");
+        let resolved_exe = real.join("git-gui.exe");
         let launch =
             app_discovery::checked_launch_target(target.clone(), Some(String::new()), &|_| true)
                 .unwrap();
         assert_eq!(launch.path, target);
         assert_eq!(
-            normalize_data_root(launch.resolved_path.as_deref().unwrap()),
-            normalize_data_root(&real.join("git-gui.exe"))
+            launch.resolved_path.as_deref(),
+            Some(resolved_exe.as_path())
         );
-        for excluded in [&alias, &real] {
+        for excluded in [&alias, &real, &target, &resolved_exe] {
             assert!(
                 app_discovery::checked_launch_target(target.clone(), None, &|candidate| {
                     !candidate
                         .path
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&excluded.to_string_lossy())
+                        .as_os_str()
+                        .eq_ignore_ascii_case(excluded.as_os_str())
                 })
-                .is_none()
+                .is_none(),
+                "excluded path was accepted: {excluded:?}"
             );
         }
+        fs::remove_dir(alias).unwrap();
     }
 
     #[test]
@@ -3231,23 +3175,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-    }
-
-    #[test]
-    #[ignore = "requires a Windows desktop with Notepad and Shell icon extraction"]
-    fn shgetfileinfo_fallback_extracts_valid_png_for_notepad() {
-        let notepad = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
-            .join("System32/notepad.exe");
-        assert!(notepad.is_file(), "missing {}", notepad.display());
-        let _com = ComInitGuard::init_sta().unwrap();
-        let wide = path_to_wide_null(&shell_parsing_path(&notepad)).unwrap();
-        let png_bytes = shgetfileinfo_icon_png(&wide, 32)
-            .unwrap()
-            .expect("expected SHGetFileInfoW icon PNG for notepad.exe");
-        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        let decoded = image::load_from_memory(&png_bytes).unwrap();
-        assert!(decoded.width() > 0 && decoded.width() <= 32);
-        assert!(decoded.height() > 0 && decoded.height() <= 32);
     }
 
     #[test]

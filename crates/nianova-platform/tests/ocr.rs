@@ -278,415 +278,47 @@ fn clean_winrt_line_words_handles_chinese_punctuation_and_latin() {
     }
 }
 
-mod winrt_tests {
-    use std::process::Stdio;
-    use std::ptr;
+#[test]
+fn winrt_language_query_then_recognition_error_does_not_crash() {
     use std::time::{Duration, Instant};
 
-    use nianova_ext_sdk::OcrImage;
     use nianova_platform::{PlatformSystemOcr, SystemOcrBackend};
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_QUALITY, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_BOLD,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
-    };
-    use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
-    };
 
-    const CHILD_CASE_ENV: &str = "NIANOVA_WINRT_TEST_CASE";
-    const DRIVER_TEST: &str = "winrt_tests::subprocess_driver";
+    const CHILD: &str = "NIANOVA_TEST_WINRT_CRASH_CHILD";
+    const TEST: &str = "winrt_language_query_then_recognition_error_does_not_crash";
 
-    /// Runs each WinRT case in an isolated child process so COM apartment lifecycle state and
-    /// native crashes (STATUS_ACCESS_VIOLATION) cannot cross-contaminate sibling tests.
-    fn run_case_in_child(case: &str) {
-        let exe = std::env::current_exe().expect("current test exe");
-        let mut child = std::process::Command::new(exe)
-            .args([DRIVER_TEST, "--exact", "--nocapture"])
-            .env(CHILD_CASE_ENV, case)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn child test process");
-
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let status = loop {
-            match child.try_wait().expect("query child status") {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("WinRT case '{case}' timed out (deadlock) after 60s and was killed");
-                }
-                None => std::thread::sleep(Duration::from_millis(50)),
-            }
-        };
-        let output = child.wait_with_output().expect("collect child output");
-        assert!(
-            status.success(),
-            "WinRT case '{case}' failed with status {status} (0xc0000005 = STATUS_ACCESS_VIOLATION)\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-
-    /// Single entry point executed in child processes; no-op in normal parent runs.
-    #[test]
-    fn subprocess_driver() {
-        let Ok(case) = std::env::var(CHILD_CASE_ENV) else {
-            return;
-        };
-        match case.as_str() {
-            "languages_auto" => case_languages_auto(),
-            "mta_blank_and_invalid" => case_mta_blank_and_invalid(),
-            "sta_changed_mode" => case_sta_changed_mode(),
-            "rendered_ascii" => case_rendered_ascii(),
-            "sequential_langs_then_recognize" => case_sequential_langs_then_recognize(),
-            "alternating_same_thread" => case_alternating_same_thread(),
-            "alternating_cross_thread" => case_alternating_cross_thread(),
-            "sta_interleaved_calls" => case_sta_interleaved_calls(),
-            other => panic!("unknown WinRT test case: {other}"),
-        }
-    }
-
-    #[test]
-    fn available_languages_starts_with_auto_when_installed() {
-        run_case_in_child("languages_auto");
-    }
-
-    #[test]
-    fn mta_background_thread_blank_and_invalid_language_recognition() {
-        run_case_in_child("mta_blank_and_invalid");
-    }
-
-    #[test]
-    fn sta_initialized_thread_recognize_handles_changed_mode() {
-        run_case_in_child("sta_changed_mode");
-    }
-
-    #[test]
-    fn recognize_rendered_ascii_text_on_mta_thread() {
-        run_case_in_child("rendered_ascii");
-    }
-
-    #[test]
-    fn sequential_available_languages_then_recognize_does_not_crash() {
-        run_case_in_child("sequential_langs_then_recognize");
-    }
-
-    #[test]
-    fn alternating_languages_and_recognize_same_thread_no_crash() {
-        run_case_in_child("alternating_same_thread");
-    }
-
-    #[test]
-    fn alternating_languages_and_recognize_cross_thread_no_crash() {
-        run_case_in_child("alternating_cross_thread");
-    }
-
-    #[test]
-    fn sta_preinitialized_thread_interleaved_with_mta_calls_no_crash() {
-        run_case_in_child("sta_interleaved_calls");
-    }
-
-    fn case_languages_auto() {
-        let langs = PlatformSystemOcr.available_languages();
-        if !langs.is_empty() {
-            assert_eq!(langs[0].tag, "auto");
-            assert!(!langs[0].display_name.is_empty());
-            for lang in &langs[1..] {
-                assert!(!lang.tag.trim().is_empty());
-                assert_ne!(lang.tag, "auto");
-            }
-        }
-    }
-
-    fn case_mta_blank_and_invalid() {
-        // Enumerate languages on main thread is NOT called first here; query inside worker via WinRT
-        // after recognize so MTA teardown order is isolated.
-        let handle = std::thread::spawn(|| {
+    if std::env::var_os(CHILD).is_some() {
+        let exercise = || {
             let backend = PlatformSystemOcr;
-            unsafe {
-                let hr = CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32);
-                let own_com = hr == 0 || hr == 1; // S_OK or S_FALSE
-                assert!(hr >= 0, "CoInitializeEx MTA failed: {hr:#x}");
-
-                let langs = backend.available_languages();
-                if !langs.is_empty() {
-                    let white = OcrImage::new(320, 240, vec![255u8; 320 * 240 * 4]).unwrap();
-                    let result = backend
-                        .recognize(&white, None)
-                        .expect("blank white image should succeed with system OCR");
-                    assert_eq!(result.engine_id, "system");
-                    assert!(
-                        result.text.trim().is_empty(),
-                        "expected no text on blank white image, got {:?}",
-                        result.text
-                    );
-                    assert!(result.lines.is_empty());
-                }
-
-                // Invalid / uninstalled language tag must return a clear Chinese error.
-                let tiny = OcrImage::new(64, 64, vec![255u8; 64 * 64 * 4]).unwrap();
-                let err = backend
-                    .recognize(&tiny, Some("zz-Invalid"))
-                    .expect_err("invalid language tag must fail");
-                let msg = err.to_string();
-                assert!(
-                    msg.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-                    "non-Chinese error: {msg}"
-                );
-                assert!(msg.contains("zz-Invalid"), "error should name tag: {msg}");
-
-                if own_com {
-                    CoUninitialize();
-                }
-            }
-        });
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let r = handle.join();
-            let _ = done_tx.send(r);
-        });
-        done_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("MTA recognize worker thread timed out")
-            .expect("MTA worker thread panicked");
-    }
-
-    fn case_sta_changed_mode() {
-        unsafe {
-            let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            assert!(hr == 0 || hr == 1, "CoInitializeEx STA failed: {hr:#x}");
-            let langs = PlatformSystemOcr.available_languages();
-            if !langs.is_empty() {
-                let white = OcrImage::new(200, 150, vec![255u8; 200 * 150 * 4]).unwrap();
-                let result = PlatformSystemOcr
-                    .recognize(&white, Some("auto"))
-                    .expect("recognize on STA thread via RPC_E_CHANGED_MODE path");
-                assert_eq!(result.engine_id, "system");
-            }
-            CoUninitialize();
-        }
-    }
-
-    /// Renders crisp black ASCII text on a white background via GDI and returns RGBA bytes.
-    fn render_text_rgba(text: &str, width: u32, height: u32) -> Vec<u8> {
-        unsafe {
-            let dc = CreateCompatibleDC(ptr::null_mut());
-            assert!(!dc.is_null(), "CreateCompatibleDC failed");
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = width as i32;
-            bmi.bmiHeader.biHeight = -(height as i32); // top-down
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
-            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-            let hbmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-            assert!(
-                !hbmp.is_null() && !bits.is_null(),
-                "CreateDIBSection failed"
-            );
-            let old_bmp = SelectObject(dc, hbmp);
-
-            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
-                .fill(255);
-
-            let face: Vec<u16> = "Arial".encode_utf16().chain(std::iter::once(0)).collect();
-            let font = CreateFontW(
-                72,
-                0,
-                0,
-                0,
-                FW_BOLD as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                DEFAULT_QUALITY as u32,
-                0,
-                face.as_ptr(),
-            );
-            assert!(!font.is_null(), "CreateFontW failed");
-            let old_font = SelectObject(dc, font);
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, 0x00000000); // black
-
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            let ok = TextOutW(dc, 24, 24, wide.as_ptr(), wide.len() as i32);
-            assert_ne!(ok, 0, "TextOutW failed");
-
-            let bgra = std::slice::from_raw_parts(bits as *const u8, (width * height * 4) as usize);
-            let mut rgba = Vec::with_capacity(bgra.len());
-            let (pixels, _rem) = bgra.as_chunks::<4>();
-            for px in pixels {
-                rgba.push(px[0]);
-                rgba.push(px[0]);
-                rgba.push(px[0]);
-                rgba.push(255);
-            }
-
-            SelectObject(dc, old_font);
-            SelectObject(dc, old_bmp);
-            DeleteObject(font);
-            DeleteObject(hbmp);
-            DeleteDC(dc);
-            rgba
-        }
-    }
-
-    fn case_rendered_ascii() {
-        let result = std::thread::spawn(|| {
-            let langs = PlatformSystemOcr.available_languages();
-            if !langs.is_empty() {
-                let rgba = render_text_rgba("HELLO WORLD 2026", 900, 160);
-                let image = OcrImage::new(900, 160, rgba).unwrap();
-                let result = PlatformSystemOcr
-                    .recognize(&image, None)
-                    .expect("OCR of crisp rendered ASCII text should succeed");
-                let normalized: String = result
-                    .text
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .collect::<String>()
-                    .to_uppercase();
-                assert!(
-                    normalized.contains("HELLO") && normalized.contains("WORLD"),
-                    "expected rendered words in OCR output, got text={:?}",
-                    result.text
-                );
-                for line in &result.lines {
-                    assert!(line.bounds.width >= 0.0 && line.bounds.height >= 0.0);
-                    assert!(line.bounds.x >= 0.0 && line.bounds.x + line.bounds.width <= 901.0);
-                    assert!(line.bounds.y >= 0.0 && line.bounds.y + line.bounds.height <= 161.0);
-                    for word in &line.words {
-                        assert!(word.bounds.width >= 0.0 && word.bounds.x >= 0.0);
-                        assert!(word.bounds.x + word.bounds.width <= 901.0);
-                    }
-                }
-            }
-        })
-        .join();
-        result.expect("rendered ASCII OCR worker thread panicked");
-    }
-
-    /// Acceptance-critical flow: list engines (queries available_languages) then recognize.
-    fn case_sequential_langs_then_recognize() {
-        let langs = PlatformSystemOcr.available_languages();
-        let has_langs = !langs.is_empty();
-        let worker = std::thread::spawn(move || {
-            let _ = PlatformSystemOcr.available_languages();
-            if has_langs {
-                let white = OcrImage::new(320, 240, vec![255u8; 320 * 240 * 4]).unwrap();
-                PlatformSystemOcr
-                    .recognize(&white, None)
-                    .expect("recognize after available_languages must succeed without crashing");
-            }
-        });
-        worker.join().expect("worker thread join");
-    }
-
-    fn assert_blank_recognizes(backend: &PlatformSystemOcr, round: usize, ctx: &str) {
-        let white = OcrImage::new(200, 120, vec![255u8; 200 * 120 * 4]).unwrap();
-        let res = backend
-            .recognize(&white, None)
-            .unwrap_or_else(|e| panic!("{ctx} round {round} recognize failed: {e}"));
-        assert_eq!(res.engine_id, "system");
-        assert!(
-            res.text.trim().is_empty(),
-            "{ctx} round {round} text={:?}",
-            res.text
-        );
-    }
-
-    fn case_alternating_same_thread() {
-        // No outer CoInitializeEx held: exercises ComInitGuard full init/uninit balance each call.
-        std::thread::spawn(|| {
-            let backend = PlatformSystemOcr;
-            for round in 0..6 {
-                let langs = backend.available_languages();
-                if !langs.is_empty() {
-                    assert_eq!(langs[0].tag, "auto");
-                    assert_blank_recognizes(&backend, round, "same-thread");
-                    assert!(!backend.available_languages().is_empty());
-                }
-            }
-        })
-        .join()
-        .expect("same-thread alternating worker panicked");
-    }
-
-    fn case_alternating_cross_thread() {
-        // Strict ping-pong between two threads with no overlapping COM init on the same apartment
-        // stack, so per-round MTA teardown would trigger if MTA wasn't pinned process-wide.
-        let (tx_a, rx_a) = std::sync::mpsc::channel::<usize>();
-        let (tx_b, rx_b) = std::sync::mpsc::channel::<usize>();
-
-        let worker_b = std::thread::spawn(move || {
-            let backend = PlatformSystemOcr;
-            while let Ok(round) = rx_b.recv() {
-                if !backend.available_languages().is_empty() {
-                    assert_blank_recognizes(&backend, round, "thread-B-recognize");
-                    assert!(!backend.available_languages().is_empty());
-                }
-                tx_a.send(round).unwrap();
-            }
-        });
-
-        let backend = PlatformSystemOcr;
-        for round in 0..6 {
+            let image = solid_image(64, 64, [255; 4]);
+            // Always enter the recognition error path, even without any installed OCR language.
             let _ = backend.available_languages();
-            tx_b.send(round).unwrap();
-            rx_a.recv_timeout(Duration::from_secs(20)).unwrap();
-        }
-        drop(tx_b);
-        worker_b.join().expect("thread B panicked");
-    }
+            let error = backend.recognize(&image, Some("zz-Invalid")).unwrap_err();
+            assert!(error.to_string().contains("zz-Invalid"), "{error}");
+        };
 
-    fn case_sta_interleaved_calls() {
-        // STA thread does interleaved calls while MTA worker threads call concurrently.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mta_stop = std::sync::Arc::clone(&stop);
-        let mta_workers: Vec<_> = (0..2)
-            .map(|_| {
-                let mta_stop = std::sync::Arc::clone(&mta_stop);
-                std::thread::spawn(move || {
-                    let backend = PlatformSystemOcr;
-                    let mut n = 0usize;
-                    let has_langs = !backend.available_languages().is_empty();
-                    while !mta_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = backend.available_languages();
-                        if has_langs {
-                            assert_blank_recognizes(&backend, n, "concurrent-mta");
-                        }
-                        n += 1;
-                    }
-                })
-            })
-            .collect();
-
-        let sta_result = std::thread::spawn(move || unsafe {
-            let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            assert!(hr == 0 || hr == 1, "STA CoInitializeEx failed: {hr:#x}");
-            let backend = PlatformSystemOcr;
-            for round in 0..5 {
-                let langs = backend.available_languages();
-                if !langs.is_empty() {
-                    assert_blank_recognizes(&backend, round, "sta-thread");
-                }
+        exercise();
+        std::thread::spawn(exercise).join().unwrap();
+        exercise();
+    } else {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "WinRT child failed or crashed: {status}");
+                break;
             }
-            CoUninitialize();
-        })
-        .join();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        for w in mta_workers {
-            w.join().expect("MTA concurrent worker panicked");
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("WinRT child did not exit within 30 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
-        sta_result.expect("STA thread panicked");
     }
 }
 

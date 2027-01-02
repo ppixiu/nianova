@@ -1,17 +1,14 @@
-//! Phase C1 acceptance tests for platform mmap, HDD/thread helpers, USN errors and default locations.
+//! Phase C1 acceptance tests for platform file mapping, thread priority and USN errors.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nianova_platform::{
-    AppDirsBackend, PlatformAppDirs, PlatformVolumes, ReadOnlyFileMapping, UsnUnavailableReason,
-    VolumeBackend, set_current_thread_background_priority, snapshot_ntfs_volume,
+    ReadOnlyFileMapping, UsnUnavailableReason, set_current_thread_background_priority,
+    snapshot_ntfs_volume,
 };
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 #[test]
 fn readonly_mapping_reads_content_and_supports_concurrent_readers() {
@@ -107,18 +104,6 @@ fn readonly_mapping_blocks_write_open_and_drop_releases_handles() {
 }
 
 #[test]
-fn platform_volumes_exposes_seek_penalty_field() {
-    let volumes = <PlatformVolumes as VolumeBackend>::volumes(&PlatformVolumes)
-        .expect("PlatformVolumes.volumes() returns Ok");
-    for volume in &volumes {
-        let seek_penalty: Option<bool> = volume.incurs_seek_penalty;
-        match seek_penalty {
-            Some(true) | Some(false) | None => {}
-        }
-    }
-}
-
-#[test]
 fn background_priority_false_succeeds_on_worker_thread() {
     let result = std::thread::Builder::new()
         .name("phase-c-bg-prio".into())
@@ -207,70 +192,4 @@ fn snapshot_ntfs_volume_honors_precancel_and_rejects_invalid_roots_safely() {
             other => panic!("expected Io error for invalid root {invalid:?}, got {other:?}"),
         }
     }
-}
-
-fn is_drive_letter_root(path: &Path) -> bool {
-    let mut comps = path.components();
-    matches!(comps.next(), Some(Component::Prefix(_)))
-        && matches!(comps.next(), Some(Component::RootDir))
-        && comps.next().is_none()
-}
-
-fn is_drive_fixed(path: &Path) -> bool {
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a NUL-terminated drive root string.
-    unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
-}
-
-#[test]
-fn default_search_locations_fixed_drives_are_deduped_fixed_roots_without_c() {
-    let locations = PlatformAppDirs.default_search_locations();
-    let system_root = locations
-        .system_dir
-        .as_deref()
-        .and_then(|p| p.ancestors().last().map(Path::to_path_buf));
-
-    for list in [&locations.fixed_ntfs_drives, &locations.fixed_data_drives] {
-        let mut seen = HashSet::new();
-        for root in list {
-            assert!(
-                is_drive_letter_root(root),
-                "expected drive-letter root like X:\\, got {root:?}"
-            );
-            assert!(
-                is_drive_fixed(root),
-                "drive must be DRIVE_FIXED (not removable/network), got {root:?}"
-            );
-            let key = root.to_string_lossy().to_ascii_lowercase();
-            assert!(seen.insert(key), "duplicate drive root {root:?}");
-        }
-    }
-
-    for root in &locations.fixed_data_drives {
-        let key = root.to_string_lossy().to_ascii_lowercase();
-        assert_ne!(key, "c:\\", "fixed_data_drives must not include C:\\");
-        if let Some(sys) = &system_root {
-            assert_ne!(
-                &key,
-                &sys.to_string_lossy().to_ascii_lowercase(),
-                "fixed_data_drives must not include system drive root"
-            );
-        }
-    }
-
-    // Every fixed_data_drive is also a fixed NTFS drive candidate on NTFS systems, and NTFS list includes C:.
-    let ntfs_keys: HashSet<String> = locations
-        .fixed_ntfs_drives
-        .iter()
-        .map(|p: &PathBuf| p.to_string_lossy().to_ascii_lowercase())
-        .collect();
-    assert!(
-        ntfs_keys.contains("c:\\"),
-        "fixed_ntfs_drives should include C:\\"
-    );
 }

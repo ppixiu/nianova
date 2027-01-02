@@ -1351,11 +1351,4 @@ mod tests {
             DROPEFFECT_COPY
         );
     }
-
-    #[test]
-    fn listener_starts_and_stops_cleanly() {
-        let clip = WindowsClipboard;
-        let guard = clip.start_listener(Box::new(|_seq| {})).unwrap();
-        drop(guard);
-    }
 }

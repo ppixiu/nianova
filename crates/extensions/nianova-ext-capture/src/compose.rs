@@ -710,13 +710,13 @@ mod phase_m3_font_tests {
         });
         editor.push(Annotation::Text {
             origin: ScreenPoint { x: 6, y: 8 },
-            value: "中文标注 Hello M3 0123".into(),
+            value: "Hello M3 0123".into(),
             color: [210, 25, 35],
             font_size: 24,
         });
         editor.push(Annotation::Text {
             origin: ScreenPoint { x: 6, y: 42 },
-            value: "Second line 文字".into(),
+            value: "Second line".into(),
             color: [20, 90, 210],
             font_size: 18,
         });

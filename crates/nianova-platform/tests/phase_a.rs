@@ -190,49 +190,33 @@ fn win32_shell_with_non_empty_args_keeps_distinct_arg_shortcuts() {
 }
 
 #[test]
-fn duplicate_lnks_prefer_user_roaming_start_menu_over_programdata() {
-    let exe = r"C:\Tools\Editor\editor.exe";
-    let program_data = lnk_app(
-        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Editor.lnk",
-        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
-        exe,
-        None,
-    );
-    let user_roaming = lnk_app(
-        r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Editor.lnk",
-        r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
-        exe,
-        Some("  "),
-    );
-    for batches in [
-        vec![
-            batch(
-                AppDiscoverySource::StartMenu(PathBuf::from(r"C:\ProgramData\...")),
-                vec![program_data.clone()],
-            ),
-            batch(
-                AppDiscoverySource::StartMenu(PathBuf::from(r"C:\Users\...")),
-                vec![user_roaming.clone()],
-            ),
-        ],
-        // Reverse input order: preference must be order-independent.
-        vec![
-            batch(
-                AppDiscoverySource::StartMenu(PathBuf::from(r"C:\Users\...")),
-                vec![user_roaming.clone()],
-            ),
-            batch(
-                AppDiscoverySource::StartMenu(PathBuf::from(r"C:\ProgramData\...")),
-                vec![program_data.clone()],
-            ),
-        ],
-    ] {
-        let merged = merge_app_discovery(&batches);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(
-            merged[0].file().unwrap().path,
-            r"C:\Users\Alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Editor.lnk"
-        );
+fn launch_key_keeps_distinct_paths_when_short_name_expansion_is_unavailable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_str().unwrap();
+    let local = format!(r"{root}\MISSING~1\App.exe");
+    let other = format!(r"{root}\MISSING~2\App.exe");
+    let entries = [
+        (local.as_str(), other.as_str()),
+        (
+            r"\\nianova-fixture.invalid\share\MISSING~1\App.exe",
+            r"\\nianova-fixture.invalid\share\MISSING~2\App.exe",
+        ),
+    ];
+    for (exe, distinct) in entries {
+        let verbatim = format!(r"\\?\{exe}");
+        let equivalent = if exe == local { verbatim.as_str() } else { exe };
+        let shortcut = r"C:\Start\App.lnk";
+        let merged = merge_app_discovery(&[batch(
+            AppDiscoverySource::AppsFolder,
+            vec![
+                lnk_app(shortcut, r"C:\Start", equivalent, Some("")),
+                file_app(exe, "App", "exe", BuiltinAppScope::InstalledApps),
+                file_app(distinct, "App", "exe", BuiltinAppScope::InstalledApps),
+            ],
+        )]);
+        let mut expected = [distinct.to_lowercase(), shortcut.to_lowercase()];
+        expected.sort_unstable();
+        assert_eq!(app_keys(&merged), expected);
     }
 }
 
@@ -538,113 +522,173 @@ fn windows_file_ops_open_shell_target_rejects_empty_and_whitespace_targets() {
     }
 }
 
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+fn windows_path_spelling(
+    path: &Path,
+    get_path: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
+) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let path = wide_path(path);
+    let mut buffer = vec![0; 32_768];
+    // The input is terminated and the buffer capacity is measured in UTF-16 code units.
+    let len = unsafe { get_path(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (len > 0 && len < buffer.len()).then(|| OsString::from_wide(&buffer[..len]).into())
+}
+
 #[test]
 fn real_lnk_without_args_normalizes_to_empty_string_and_dedups_bare_exe() {
+    use std::collections::BTreeMap;
+    use std::fs;
+
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        IPersistFile,
+        CoUninitialize, IPersistFile,
     };
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{Interface, PCWSTR};
+    use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // This guard is created after successful initialization on this test thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+    let _com = ComApartment;
 
     let temp = tempfile::tempdir().unwrap();
-    let bin_dir = temp.path().join("bin");
-    let public_start = temp.path().join("ProgramData").join("Start Menu");
-    let user_start = temp
-        .path()
-        .join("AppData")
-        .join("Roaming")
-        .join("Start Menu");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&public_start).unwrap();
-    std::fs::create_dir_all(&user_start).unwrap();
+    let root = windows_path_spelling(temp.path(), GetLongPathNameW).expect("expand temp root");
+    let bin_dir = root.join("Application Binaries With Spaces");
+    let public_start = root.join("ProgramData").join("Start Menu");
+    let user_start = root.join("AppData").join("Roaming").join("Start Menu");
+    for dir in [&bin_dir, &public_start, &user_start] {
+        fs::create_dir_all(dir).unwrap();
+    }
     let exe = bin_dir.join("MyTool.exe");
-    std::fs::write(&exe, b"fake exe fixture").unwrap();
+    fs::write(&exe, b"fake exe fixture").unwrap();
 
     let write_lnk = |dir: &Path, name: &str, args: Option<&str>| {
-        let lnk_path = dir.join(format!("{name}.lnk"));
-        let wide = |p: &Path| -> Vec<u16> {
-            use std::os::windows::ffi::OsStrExt;
-            p.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
+        let lnk_path = dir.join(name);
+        // All UTF-16 buffers live through their COM calls, within the initialized apartment.
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
-            let target_w = wide(&exe);
-            link.SetPath(PCWSTR(target_w.as_ptr())).unwrap();
-            let work_w = wide(&bin_dir);
-            link.SetWorkingDirectory(PCWSTR(work_w.as_ptr())).unwrap();
+            link.SetPath(PCWSTR(wide_path(&exe).as_ptr())).unwrap();
+            link.SetWorkingDirectory(PCWSTR(wide_path(&bin_dir).as_ptr()))
+                .unwrap();
             if let Some(args) = args {
-                let mut args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
-                link.SetArguments(PCWSTR(args_w.as_mut_ptr())).unwrap();
+                let args: Vec<u16> = args.encode_utf16().chain([0]).collect();
+                link.SetArguments(PCWSTR(args.as_ptr())).unwrap();
             }
             let persist: IPersistFile = link.cast().unwrap();
-            let lnk_w = wide(&lnk_path);
-            persist.Save(PCWSTR(lnk_w.as_ptr()), true).unwrap();
+            persist
+                .Save(PCWSTR(wide_path(&lnk_path).as_ptr()), true)
+                .unwrap();
         }
         lnk_path
     };
 
-    let pub_lnk = write_lnk(&public_start, "MyTool", None);
-    let user_lnk = write_lnk(&user_start, "MyTool", None);
-    let profile_lnk = write_lnk(&user_start, "MyTool Dev", Some("--profile=dev"));
+    let public = write_lnk(&public_start, "MyTool.lnk", None);
+    let user = write_lnk(&user_start, "MyTool.lnk", None);
+    let profile = write_lnk(&user_start, "MyTool Dev.lnk", Some("--profile=dev"));
 
-    let ops = nianova_platform::PlatformFileOps;
-    // Discover batches directly via public discover_app_batches (include_registered=false avoids
-    // AppsFolder COM enumeration and registry reads).
-    let batches = ops.discover_app_batches(
-        &AppDiscoveryOptions {
-            include_registered: false,
-            start_menu: vec![public_start.clone(), user_start.clone()],
-            install_roots: vec![bin_dir.clone()],
-            system_dir: None,
-        },
-        &|_| true,
-    );
-    let merged = merge_app_discovery(&batches);
-    let paths: Vec<String> = merged
-        .iter()
-        .filter_map(|app| app.file().map(|f| f.path.clone()))
-        .collect();
+    let short_dir = windows_path_spelling(&bin_dir, GetShortPathNameW)
+        .filter(|short| short.file_name() != bin_dir.file_name());
+    if let Some(short) = &short_dir {
+        assert_ne!(short, &bin_dir);
+        assert_eq!(
+            fs::canonicalize(short).unwrap(),
+            fs::canonicalize(&bin_dir).unwrap()
+        );
+        eprintln!("Testing mixed paths: {short:?} and {bin_dir:?}");
+    }
 
-    // The two no-arg shortcuts collapse to one (user start menu preferred), bare MyTool.exe is
-    // deduplicated by the surviving no-arg shortcut, and --profile=dev stays distinct.
-    assert!(
-        paths.iter().any(|p| Path::new(p) == profile_lnk),
-        "{paths:?}"
-    );
-    assert!(
-        !paths.iter().any(|p| Path::new(p) == exe),
-        "bare exe should be removed by no-arg shortcut: {paths:?}"
-    );
-    let surviving_pub = paths.iter().any(|p| Path::new(p) == pub_lnk);
-    let surviving_user = paths.iter().any(|p| Path::new(p) == user_lnk);
-    assert!(
-        !(surviving_pub && surviving_user),
-        "duplicate shortcuts must not both survive: {paths:?}"
-    );
-    assert!(
-        surviving_user,
-        "expected user start menu lnk to win: {paths:?}"
-    );
-
-    // Verify raw discovery normalized missing PKEY_Link_Arguments to Some("").
-    for batch in &batches {
-        for app in &batch.entries {
-            if let Some(file) = app.file()
-                && Path::new(&file.path) == pub_lnk
-            {
-                assert_eq!(
-                    app.launch_target
-                        .as_ref()
-                        .and_then(|t| t.arguments.as_deref()),
-                    Some("")
+    // The long path always runs. When 8.3 exists, scan the same EXE via its short
+    // directory while the real shortcuts still point to the long path.
+    for install_dir in std::iter::once(&bin_dir).chain(short_dir.as_ref()) {
+        let mut batches = nianova_platform::PlatformFileOps.discover_app_batches(
+            &AppDiscoveryOptions {
+                include_registered: false,
+                start_menu: vec![public_start.clone(), user_start.clone()],
+                install_roots: vec![install_dir.clone()],
+                system_dir: None,
+            },
+            &|_| true,
+        );
+        let entries: BTreeMap<_, _> = batches
+            .iter()
+            .flat_map(|batch| &batch.entries)
+            .map(|app| (Path::new(&app.file().unwrap().path), app))
+            .collect();
+        let scanned_exe = install_dir.join("MyTool.exe");
+        assert!(entries.contains_key(scanned_exe.as_path()), "{entries:?}");
+        for (path, args) in [(&public, ""), (&user, ""), (&profile, "--profile=dev")] {
+            let target = entries[path.as_path()].launch_target.as_ref().unwrap();
+            assert_eq!(target.arguments.as_deref(), Some(args), "{path:?}");
+            assert_eq!(
+                fs::canonicalize(&target.path).unwrap(),
+                fs::canonicalize(&exe).unwrap()
+            );
+            if install_dir != &bin_dir {
+                assert_ne!(
+                    target.path, scanned_exe,
+                    "the merge must see different path spellings"
                 );
             }
         }
+
+        let mut expected = [user.as_path(), profile.as_path()];
+        expected.sort_unstable();
+        for _ in 0..2 {
+            let merged = merge_app_discovery(&batches);
+            let mut paths: Vec<_> = merged
+                .iter()
+                .map(|app| Path::new(&app.file().unwrap().path))
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(
+                paths, expected,
+                "incorrect deduplication with install root {install_dir:?}"
+            );
+            batches.reverse();
+        }
+
+        // A Shell launch target uses the scan spelling. Only matching arguments
+        // should collapse into the real .lnk, including for a verbatim drive path.
+        let shell_exe = format!(r"\\?\{}", scanned_exe.display());
+        let root = root.to_str().unwrap();
+        batches.push(batch(
+            AppDiscoverySource::AppsFolder,
+            vec![
+                shell_app(
+                    "Fixture.Match",
+                    "MyTool Dev",
+                    root,
+                    Some((&shell_exe, Some("--profile=dev"))),
+                ),
+                shell_app(
+                    "Fixture.Other",
+                    "MyTool Other",
+                    root,
+                    Some((&shell_exe, Some("--profile=other"))),
+                ),
+            ],
+        ));
+        let mut expected = vec![
+            user.to_str().unwrap().to_lowercase(),
+            profile.to_str().unwrap().to_lowercase(),
+            "shell:fixture.other".to_owned(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(app_keys(&merge_app_discovery(&batches)), expected);
     }
 }

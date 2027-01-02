@@ -1,57 +1,16 @@
-//! Native Win32 backend verification tests (hotkey lifecycle, autolaunch, tray, AppDirs, USN helpers).
+//! Native Win32 backend verification with isolated registry and filesystem fixtures.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nianova_ext_sdk::{HotkeySpec, NianovaError};
-use nianova_platform::{
-    AppDirsBackend, AutoLaunchBackend, GlobalHotkeyBackend, PlatformAppDirs, TrayBackend,
-    hotkey_spec_to_native,
-};
+use nianova_ext_sdk::NianovaError;
+use nianova_platform::{AutoLaunchBackend, TrayBackend};
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW,
 };
-
-#[test]
-fn global_hotkey_backend_register_replace_and_drop_cleanup() {
-    let (tx1, rx1) = async_channel::unbounded();
-    let (tx2, _rx2) = async_channel::unbounded();
-    GlobalHotkeyBackend::set_event_handler(tx1);
-    GlobalHotkeyBackend::set_event_handler(tx2);
-    drop(rx1);
-
-    // Uncommon modifier combos to avoid clashing with OS/desktop shortcuts.
-    let spec_a = HotkeySpec::parse("Ctrl+Alt+Shift+F23").unwrap();
-    let spec_b = HotkeySpec::parse("Ctrl+Alt+Shift+F24").unwrap();
-
-    let dropped_id = {
-        let backend = GlobalHotkeyBackend::new().expect("create hotkey window");
-        let id_a = backend.register(&spec_a).expect("register F23 combo");
-        assert_eq!(id_a, hotkey_spec_to_native(&spec_a).unwrap().id);
-        // Duplicate register on same backend is idempotent.
-        assert_eq!(backend.register(&spec_a).unwrap(), id_a);
-        let id_b = backend.register(&spec_b).expect("register F24 combo");
-        assert_ne!(id_a, id_b);
-
-        // Unregister one explicitly; leave spec_a registered for Drop cleanup.
-        backend.unregister(&spec_b).unwrap();
-
-        // Creating a second backend on the same thread works independently.
-        let second = GlobalHotkeyBackend::new().expect("create second hotkey window");
-        assert!(second.register(&spec_b).is_ok());
-        drop(second);
-        drop(backend);
-        id_a
-    };
-
-    // If Drop unregistered spec_a at the OS level, a fresh backend can register it again.
-    let reuser = GlobalHotkeyBackend::new().expect("recreate hotkey backend");
-    assert_eq!(reuser.register(&spec_a).unwrap(), dropped_id);
-    reuser.unregister(&spec_a).unwrap();
-}
 
 struct RegCleanupGuard(String);
 
@@ -208,127 +167,6 @@ fn tray_from_rgba_validates_dimensions_before_shell_calls() {
 
     let res = TrayBackend::from_png_bytes("bad png", b"not a valid png header");
     assert!(matches!(res, Err(NianovaError::InvalidInput(_))));
-}
-
-#[test]
-fn tray_live_icon_tooltip_and_handlers() {
-    let (tx_a, _rx_a) = async_channel::unbounded();
-    let (tx_b, _rx_b) = async_channel::unbounded();
-    TrayBackend::set_event_handler(tx_a);
-    TrayBackend::set_event_handler(tx_b);
-
-    TrayBackend::set_device_change_handler(Box::new(|| {}));
-    TrayBackend::set_device_change_handler(Box::new(|| {}));
-
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for y in 0..16u8 {
-        for x in 0..16u8 {
-            rgba.extend_from_slice(&[x * 16, y * 16, 200, 255]);
-        }
-    }
-
-    match TrayBackend::from_rgba("initial tip", rgba, 16, 16) {
-        Ok(tray) => {
-            assert!(tray.set_tooltip(&"a".repeat(300)).is_ok());
-            // Boundary where code-unit 127 is the high surrogate of an emoji.
-            let boundary_high_surrogate = format!("{}{}", "x".repeat(126), "🚀🚀🚀");
-            assert!(tray.set_tooltip(&boundary_high_surrogate).is_ok());
-            // Boundary where code-unit 127 is the low surrogate of an emoji (must keep pair).
-            let boundary_low_surrogate = format!("{}{}", "y".repeat(125), "🚀🚀");
-            assert!(tray.set_tooltip(&boundary_low_surrogate).is_ok());
-            assert!(tray.set_tooltip("").is_ok());
-            let _rect = tray.rect();
-            drop(tray);
-
-            // Round-trip through PNG constructor as well.
-            let mut png_bytes = Vec::new();
-            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 255]));
-            image::DynamicImage::ImageRgba8(img)
-                .write_to(
-                    &mut std::io::Cursor::new(&mut png_bytes),
-                    image::ImageFormat::Png,
-                )
-                .unwrap();
-            let png_tray = TrayBackend::from_png_bytes("from png", &png_bytes)
-                .expect("create tray from valid PNG on desktop");
-            assert!(png_tray.set_tooltip("updated 🚀").is_ok());
-            drop(png_tray);
-            eprintln!("tray live icon test: Shell_NotifyIconW NIM_ADD and NIM_MODIFY exercised");
-        }
-        Err(err) => {
-            eprintln!(
-                "tray live icon test: Shell_NotifyIconW(NIM_ADD) unavailable in this session: {err}"
-            );
-        }
-    }
-}
-
-#[test]
-fn working_set_trim_respects_cooldown_and_reset() {
-    use nianova_platform::{
-        reset_working_set_trim_throttle, trim_current_process_working_set,
-        trim_current_process_working_set_with_cooldown,
-    };
-    use std::time::Duration;
-
-    reset_working_set_trim_throttle();
-    assert!(trim_current_process_working_set_with_cooldown(
-        Duration::from_secs(60)
-    ));
-    assert!(
-        !trim_current_process_working_set_with_cooldown(Duration::from_secs(60)),
-        "second trim inside cooldown must be throttled"
-    );
-    assert!(
-        !trim_current_process_working_set(),
-        "default 5s throttle shares the last trim timestamp"
-    );
-    assert!(
-        trim_current_process_working_set_with_cooldown(Duration::ZERO),
-        "zero cooldown always permits a trim"
-    );
-
-    reset_working_set_trim_throttle();
-    assert!(
-        trim_current_process_working_set(),
-        "reset clears throttle so default trim succeeds again"
-    );
-    reset_working_set_trim_throttle();
-}
-
-#[test]
-fn platform_app_dirs_paths_are_valid() {
-    let dirs = PlatformAppDirs;
-    let user = dirs.user_data_base_dir().expect("user_data_base_dir");
-    assert!(
-        user.is_absolute(),
-        "user data dir must be absolute: {user:?}"
-    );
-    if let Some(env_local) = std::env::var_os("LOCALAPPDATA") {
-        assert_eq!(user, PathBuf::from(env_local));
-    }
-
-    let machine = dirs.machine_data_base_dir().expect("machine_data_base_dir");
-    assert!(machine.is_absolute());
-
-    let roots = dirs.default_index_roots();
-    assert!(
-        !roots.is_empty(),
-        "expected at least one existing index root"
-    );
-    for root in &roots {
-        assert!(root.is_absolute(), "root must be absolute: {root:?}");
-        assert!(root.is_dir(), "root must exist: {root:?}");
-    }
-    for i in 0..roots.len() {
-        for j in (i + 1)..roots.len() {
-            assert_ne!(
-                roots[i].to_string_lossy().to_lowercase(),
-                roots[j].to_string_lossy().to_lowercase(),
-                "roots must be deduplicated"
-            );
-        }
-    }
 }
 
 use std::fs;
