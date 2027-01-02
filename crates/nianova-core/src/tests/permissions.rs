@@ -808,6 +808,322 @@ fn screen_capture_is_permission_and_generation_scoped() {
 }
 
 #[test]
+fn window_region_detection_forwards_only_during_its_activation() {
+    use nianova_ext_sdk::{HostScreenCapture, ScreenRect, ScreenSnapshot};
+
+    struct RegionProbe(Arc<Mutex<Vec<(u64, ScreenRect)>>>, ScreenRect);
+    impl HostScreenCapture for RegionProbe {
+        fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+            panic!("region detection should use its dedicated host method");
+        }
+
+        fn detect_window_regions(&self, id: u64, bounds: ScreenRect) -> Result<Vec<ScreenRect>> {
+            self.0.lock().push((id, bounds));
+            Ok(vec![self.1])
+        }
+    }
+
+    let (_dir, _storage, mut manager) = open_manager();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let bounds = ScreenRect {
+        x: -100,
+        y: 10,
+        width: 160,
+        height: 120,
+    };
+    let pane = ScreenRect {
+        width: 40,
+        height: 30,
+        ..bounds
+    };
+    manager.set_screen_capture_backend(Arc::new(RegionProbe(Arc::clone(&calls), pane)));
+    let id = "capture.window-regions";
+    let handle = screen_probe(&mut manager, id, true, false);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+
+    let old = handle.lock().clone().unwrap();
+    assert_eq!(old.detect_window_regions(71, bounds).unwrap(), [pane]);
+    manager.set_enabled(id, false).unwrap();
+    assert_permission_denied!(old.detect_window_regions(72, bounds));
+    manager.set_enabled(id, true).unwrap();
+    assert_permission_denied!(old.detect_window_regions(73, bounds));
+    let current = handle.lock().clone().unwrap();
+    assert_eq!(current.detect_window_regions(74, bounds).unwrap(), [pane]);
+    assert_eq!(*calls.lock(), [(71, bounds), (74, bounds)]);
+}
+
+#[test]
+fn staged_probe_and_scroll_status_discard_inflight_results_across_reactivation() {
+    use nianova_ext_sdk::{
+        HostScreenCapture, ScreenPoint, ScreenRect, ScreenSnapshot, ScrollTargetStatus,
+        WindowRegion, WindowRegionKind, WindowRegionStage,
+    };
+    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+    use std::time::Duration;
+
+    struct Backend {
+        entered: SyncSender<()>,
+        resume: Mutex<Receiver<()>>,
+        calls: AtomicUsize,
+    }
+
+    impl HostScreenCapture for Backend {
+        fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+            panic!("the status and probe paths are read-only");
+        }
+
+        fn probe_window_regions(
+            &self,
+            id: u64,
+            bounds: ScreenRect,
+            point: ScreenPoint,
+            stage: WindowRegionStage,
+        ) -> Result<Vec<WindowRegion>> {
+            assert_eq!(id, 93);
+            assert_eq!(point, ScreenPoint { x: -770, y: 140 });
+            assert_eq!(stage, WindowRegionStage::Accessibility);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(vec![WindowRegion {
+                bounds,
+                kind: WindowRegionKind::Document,
+                depth: 5,
+                scrollable: Some(true),
+            }])
+        }
+
+        fn scroll_target_status(&self, id: u64, _: ScreenRect) -> Result<ScrollTargetStatus> {
+            assert_eq!(id, 93);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(ScrollTargetStatus::Outside)
+        }
+
+        fn scroll_wheel_at(&self, _: ScreenPoint, _: i32) -> Result<()> {
+            panic!("checking the target must not inject input");
+        }
+    }
+
+    let (_dir, _storage, mut manager) = open_manager();
+    let (entered, wait_entered) = sync_channel(1);
+    let (resume, wait_resume) = sync_channel(1);
+    let backend = Arc::new(Backend {
+        entered,
+        resume: Mutex::new(wait_resume),
+        calls: AtomicUsize::new(0),
+    });
+    manager.set_screen_capture_backend(backend.clone());
+    let id = "capture.staged-probe";
+    let denied = screen_probe(&mut manager, "capture.staged-denied", false, false);
+    let handle = screen_probe(&mut manager, id, true, false);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(denied.lock().is_none());
+    let bounds = ScreenRect {
+        x: -1000,
+        y: -80,
+        width: 900,
+        height: 700,
+    };
+    let point = ScreenPoint { x: -770, y: 140 };
+    let stage = WindowRegionStage::Accessibility;
+    let old = handle.lock().clone().unwrap();
+    let in_flight = {
+        let old = old.clone();
+        std::thread::spawn(move || old.probe_window_regions(93, bounds, point, stage))
+    };
+    wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    manager.set_enabled(id, false).unwrap();
+    manager.set_enabled(id, true).unwrap();
+    resume.send(()).unwrap();
+    assert_permission_denied!(in_flight.join().unwrap());
+    assert_permission_denied!(old.scroll_target_status(93, bounds));
+    assert_permission_denied!(old.probe_window_regions(93, bounds, point, stage));
+
+    let current = handle.lock().clone().unwrap();
+    let in_flight = {
+        let current = current.clone();
+        std::thread::spawn(move || current.scroll_target_status(93, bounds))
+    };
+    wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    manager.set_enabled(id, false).unwrap();
+    manager.set_enabled(id, true).unwrap();
+    resume.send(()).unwrap();
+    assert_permission_denied!(in_flight.join().unwrap());
+    assert_permission_denied!(current.scroll_target_status(93, bounds));
+    let latest = handle.lock().clone().unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        latest.scroll_target_status(93, bounds).unwrap(),
+        ScrollTargetStatus::Outside
+    );
+    wait_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn region_capture_and_wheel_are_revoked_with_activation_generation() {
+    use nianova_ext_sdk::capture::RegionScroll;
+    use nianova_ext_sdk::{
+        CapturedRegionFrame, HostRegionCaptureSession, HostScreenCapture, ScreenPoint, ScreenRect,
+        ScreenSnapshot,
+    };
+
+    #[derive(Default)]
+    struct Calls {
+        starts: AtomicUsize,
+        frames: AtomicUsize,
+        wheels: AtomicUsize,
+        resets: AtomicUsize,
+        targeted: AtomicUsize,
+    }
+
+    struct Capture(Arc<Calls>);
+    struct Session(Arc<Calls>, ScreenRect);
+    impl HostRegionCaptureSession for Session {
+        fn grab_frame(&mut self) -> Result<CapturedRegionFrame> {
+            self.0.frames.fetch_add(1, Ordering::SeqCst);
+            CapturedRegionFrame::new(self.1, vec![10, 20, 30, 255])
+        }
+
+        fn next_frame(&mut self, wait: std::time::Duration) -> Result<Option<CapturedRegionFrame>> {
+            assert_eq!(wait, std::time::Duration::from_millis(17));
+            self.grab_frame().map(Some)
+        }
+
+        fn reset_stream(&mut self, streaming: bool) -> Result<()> {
+            assert!(!streaming);
+            self.0.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    impl HostScreenCapture for Capture {
+        fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+            panic!("region capture must use the region backend");
+        }
+
+        fn start_region_session(
+            &self,
+            monitor: u64,
+            region: ScreenRect,
+        ) -> Result<Box<dyn HostRegionCaptureSession>> {
+            assert_eq!(monitor, 9);
+            self.0.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Session(Arc::clone(&self.0), region)))
+        }
+
+        fn scroll_wheel_at(&self, point: ScreenPoint, delta: i32) -> Result<()> {
+            assert_eq!(point, ScreenPoint { x: -3, y: 7 });
+            assert_eq!(delta, -120);
+            self.0.wheels.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn scroll_region(
+            &self,
+            window: u64,
+            region: ScreenRect,
+            delta: i32,
+            current: Arc<dyn Fn() -> bool + Send + Sync>,
+        ) -> Result<RegionScroll> {
+            assert_eq!((window, region.x, region.y, delta), (42, -3, 7, -30));
+            self.0.targeted.fetch_add(1, Ordering::SeqCst);
+            Ok(if current() {
+                RegionScroll::AtEnd
+            } else {
+                RegionScroll::OutsideTarget
+            })
+        }
+    }
+
+    let (_dir, _storage, mut manager) = open_manager();
+    let calls = Arc::new(Calls::default());
+    manager.set_screen_capture_backend(Arc::new(Capture(Arc::clone(&calls))));
+    let denied = screen_probe(&mut manager, "region.denied", false, false);
+    let granted = screen_probe(&mut manager, "region.granted", true, false);
+    manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
+    assert!(denied.lock().is_none());
+    assert!(manager.list_statuses().iter().any(|status| {
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("ScreenCapture"))
+    }));
+
+    let region = ScreenRect {
+        x: -3,
+        y: 7,
+        width: 1,
+        height: 1,
+    };
+    let point = ScreenPoint { x: -3, y: 7 };
+    let backend = granted.lock().clone().unwrap();
+    let mut session = backend.start_region_session(9, region).unwrap();
+    assert_eq!(session.grab_frame().unwrap().bounds(), region);
+    let timeout = std::time::Duration::from_millis(17);
+    assert_eq!(
+        session.next_frame(timeout).unwrap().unwrap().bounds(),
+        region
+    );
+    session.reset_stream(false).unwrap();
+    backend.scroll_wheel_at(point, -120).unwrap();
+    assert_eq!(
+        backend
+            .scroll_region(42, region, -30, Arc::new(|| true))
+            .unwrap(),
+        RegionScroll::AtEnd
+    );
+    assert_eq!(
+        backend
+            .scroll_region(42, region, -30, Arc::new(|| false))
+            .unwrap(),
+        RegionScroll::OutsideTarget
+    );
+
+    manager.set_enabled("region.granted", false).unwrap();
+    assert_permission_denied!(session.grab_frame());
+    assert_permission_denied!(session.next_frame(timeout));
+    assert_permission_denied!(session.reset_stream(true));
+    assert_permission_denied!(backend.scroll_region(42, region, -30, Arc::new(|| true)));
+    assert_permission_denied!(backend.scroll_wheel_at(point, -120));
+    assert_permission_denied!(backend.start_region_session(9, region));
+    assert_eq!(calls.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.frames.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.wheels.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.resets.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.targeted.load(Ordering::SeqCst), 2);
+
+    manager.set_enabled("region.granted", true).unwrap();
+    assert_permission_denied!(session.grab_frame());
+    assert_permission_denied!(session.next_frame(timeout));
+    assert_permission_denied!(session.reset_stream(true));
+    assert_permission_denied!(backend.scroll_region(42, region, -30, Arc::new(|| true)));
+    assert_permission_denied!(backend.scroll_wheel_at(point, -120));
+    let new_backend = granted.lock().clone().unwrap();
+    let mut new_session = new_backend.start_region_session(9, region).unwrap();
+    assert_eq!(new_session.grab_frame().unwrap().rgba(), [10, 20, 30, 255]);
+    new_backend.scroll_wheel_at(point, -120).unwrap();
+    assert_eq!(
+        new_backend
+            .scroll_region(42, region, -30, Arc::new(|| true))
+            .unwrap(),
+        RegionScroll::AtEnd
+    );
+    assert_eq!(calls.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.frames.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.wheels.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.resets.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.targeted.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn failed_activation_revokes_screen_capture() {
     struct NeverCapture;
     impl nianova_ext_sdk::HostScreenCapture for NeverCapture {

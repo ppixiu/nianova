@@ -147,8 +147,12 @@ pub fn set_current_thread_background_priority(low_io: bool) -> bool {
 
 mod app_discovery;
 pub(crate) mod capture;
+mod capture_border;
 mod capture_color;
 mod shell_apps;
+mod window_regions;
+
+pub use capture_border::NativeCaptureBorder;
 
 fn as_hwnd(hwnd: isize) -> *mut c_void {
     hwnd as *mut c_void
@@ -733,6 +737,41 @@ fn outer_for_client(desired: PhysRect, outer: PhysRect, client: PhysRect) -> Opt
 }
 
 impl PlatformWindowShim for WindowsWindowShim {
+    fn get_client_rect_phys(hwnd: isize) -> Option<PhysRect> {
+        window_client_rect_phys(hwnd)
+    }
+
+    fn last_window_error() -> u32 {
+        unsafe { GetLastError() }
+    }
+
+    fn window_capture_exclusion(hwnd: isize) -> std::result::Result<bool, u32> {
+        use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity;
+        windows::core::link!("ntdll.dll" "system" fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32);
+
+        let mut affinity = 0;
+        if unsafe { GetWindowDisplayAffinity(as_hwnd(hwnd), &mut affinity) } == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        if affinity != WDA_EXCLUDEFROMCAPTURE {
+            return Ok(false);
+        }
+        // Older Windows builds only mask the window like WDA_MONITOR.
+        static FULL_EXCLUSION: OnceLock<std::result::Result<bool, u32>> = OnceLock::new();
+        *FULL_EXCLUSION.get_or_init(|| {
+            let mut info = OSVERSIONINFOW {
+                dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+                ..Default::default()
+            };
+            let status = unsafe { RtlGetVersion(&mut info) };
+            if status < 0 {
+                return Err(status as u32);
+            }
+            Ok(info.dwBuildNumber >= 19041)
+        })
+    }
+
     fn extract_hwnd(window: &impl HasWindowHandle) -> Option<isize> {
         let handle = window.window_handle().ok()?;
         match handle.as_raw() {
@@ -915,6 +954,46 @@ impl PlatformWindowShim for WindowsWindowShim {
         // SAFETY: SetWindowDisplayAffinity validates hwnd and only succeeds for top-level windows
         // belonging to the current process; returns 0 on unsupported OS builds (< Win10 2004).
         unsafe { SetWindowDisplayAffinity(as_hwnd(hwnd), affinity) != 0 }
+    }
+
+    fn set_window_click_through(hwnd: isize, click_through: bool) -> bool {
+        use windows_sys::Win32::Foundation::SetLastError;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+        };
+
+        let hwnd = as_hwnd(hwnd);
+        let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        // SAFETY: Both calls validate the HWND. Reset last error to distinguish
+        // a successful zero previous value from failure.
+        unsafe {
+            SetLastError(0);
+            let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if old == 0 && GetLastError() != 0 {
+                return false;
+            }
+            let new = if click_through {
+                old | mask
+            } else {
+                old & !mask
+            };
+            SetLastError(0);
+            if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new) == 0 && GetLastError() != 0 {
+                return false;
+            }
+            // Initialize opacity for traditional layered windows. DirectComposition
+            // windows with WS_EX_NOREDIRECTIONBITMAP reject this call.
+            if click_through
+                && old & WS_EX_LAYERED as isize == 0
+                && old & WS_EX_NOREDIRECTIONBITMAP as isize == 0
+                && SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) == 0
+            {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old);
+                return false;
+            }
+            true
+        }
     }
 
     fn set_window_corner_style(hwnd: isize, style: WindowCornerStyle) -> bool {
@@ -2668,6 +2747,66 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    struct HiddenWindow(*mut c_void);
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: This test owns the HWND and runs on its creating thread.
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    fn assert_click_through_style_round_trip(extra_style: u32) {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: The class is a terminated built-in class name. The popup stays hidden.
+        let window = HiddenWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | extra_style,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+        // SAFETY: The RAII guard keeps the window alive throughout the test.
+        let styles = || unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) };
+        let original = styles();
+        let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+        let required = (WS_EX_TOOLWINDOW | extra_style) as isize;
+        assert_eq!(original & required, required);
+        assert_eq!(original & mask, 0);
+        let hwnd = window.0 as isize;
+        assert!(WindowsWindowShim::set_window_click_through(hwnd, true));
+        assert_eq!(styles(), original | mask);
+        assert!(WindowsWindowShim::set_window_click_through(hwnd, true));
+        assert_eq!(styles(), original | mask);
+        assert!(WindowsWindowShim::set_window_click_through(hwnd, false));
+        assert_eq!(styles(), original);
+    }
+
+    #[test]
+    fn click_through_toggles_styles_on_a_hidden_owned_window() {
+        assert_click_through_style_round_trip(0);
+        assert!(!WindowsWindowShim::set_window_click_through(0, true));
+    }
+
+    #[test]
+    fn click_through_preserves_no_redirection_bitmap_on_a_hidden_window() {
+        assert_click_through_style_round_trip(WS_EX_NOREDIRECTIONBITMAP);
+    }
 
     #[test]
     fn dwm_corner_preference_maps_all_variants_and_null_hwnd_fails() {

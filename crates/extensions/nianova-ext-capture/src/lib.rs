@@ -15,6 +15,10 @@ use parking_lot::RwLock;
 mod compose;
 mod editor;
 mod ocr_text;
+mod stitch;
+
+#[cfg(feature = "ui-gpui")]
+mod scroll;
 
 #[cfg(feature = "ui-gpui")]
 mod ocr_window;
@@ -35,6 +39,7 @@ pub use editor::{
     move_selection, resize_selection, selection_from_drag,
 };
 pub use ocr_text::merge_line_breaks;
+pub use stitch::{ScrollStitcher, StitchStep};
 
 pub const EXT_CAPTURE_ID: &str = "official.capture";
 pub const CMD_CAPTURE_START: &str = "official.capture.start";
@@ -45,6 +50,7 @@ pub const HOTKEY_CAPTURE_PIN: &str = "official.capture.pin_hotkey";
 pub const TRAY_CAPTURE_ENTRY: &str = "official.capture.tray";
 pub const ACTION_CAPTURE_PIN_IMAGE: &str = "official.capture.pin_image_action";
 pub const SETTING_HIDE_OWN_WINDOWS_KEY: &str = "hide_own_windows";
+pub const SETTING_LONG_CAPTURE_MODE_KEY: &str = "long_capture_mode";
 pub const SETTING_OCR_ENGINE_KEY: &str = "ocr_engine";
 pub const SETTING_OCR_LANGUAGE_KEY: &str = "ocr_language";
 pub const SETTING_OCR_AUTO_COPY_KEY: &str = "ocr_auto_copy";
@@ -54,6 +60,30 @@ const DEFAULT_START_HOTKEY: &str = "Alt+A";
 const DEFAULT_PIN_HOTKEY: &str = "Alt+P";
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"];
 
+/// Initial scrolling mode for a long capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LongCaptureMode {
+    #[default]
+    Automatic,
+    Manual,
+}
+
+impl LongCaptureMode {
+    pub fn as_setting_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn from_setting_str(value: &str) -> Self {
+        match value {
+            "manual" => Self::Manual,
+            _ => Self::Automatic,
+        }
+    }
+}
+
 /// Persisted user configuration for the capture extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaptureConfig {
@@ -61,6 +91,8 @@ pub struct CaptureConfig {
     /// Defaults to `false` so pressing the screenshot hotkey freezes the screen as-is without
     /// Nianova windows disappearing from the frozen view.
     pub hide_own_windows: bool,
+    /// Default scrolling mode for new long captures.
+    pub long_capture_mode: LongCaptureMode,
     /// Default OCR engine identifier used for recognition.
     pub ocr_engine: String,
     /// Default OCR language tag used for recognition.
@@ -73,6 +105,7 @@ impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             hide_own_windows: false,
+            long_capture_mode: LongCaptureMode::Automatic,
             ocr_engine: OCR_ENGINE_SYSTEM.to_owned(),
             ocr_language: OCR_LANGUAGE_AUTO.to_owned(),
             ocr_auto_copy: false,
@@ -89,6 +122,13 @@ impl CaptureConfig {
             .flatten()
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
+        let long_capture_mode = host
+            .storage()
+            .get_setting_json(SETTING_LONG_CAPTURE_MODE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(LongCaptureMode::from_setting_str))
+            .unwrap_or_default();
         let ocr_engine = host
             .storage()
             .get_setting_json(SETTING_OCR_ENGINE_KEY)
@@ -114,6 +154,7 @@ impl CaptureConfig {
             .unwrap_or(false);
         Self {
             hide_own_windows,
+            long_capture_mode,
             ocr_engine,
             ocr_language,
             ocr_auto_copy,
@@ -156,6 +197,10 @@ impl CaptureService {
 
     pub fn hide_own_windows(&self) -> bool {
         self.config.read().hide_own_windows
+    }
+
+    pub fn long_capture_mode(&self) -> LongCaptureMode {
+        self.config.read().long_capture_mode
     }
 }
 

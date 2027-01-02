@@ -458,8 +458,16 @@ fn register_capture(manager: &mut ExtensionManager) -> Arc<CaptureService> {
 }
 
 /// Registers capture, runs `activate_all` (enabled by default), and verifies active runtime.
-fn active_capture(dir: &TempDir) -> (ExtensionManager, Arc<CaptureService>) {
+pub(super) fn active_capture(dir: &TempDir) -> (ExtensionManager, Arc<CaptureService>) {
+    active_capture_with_backend(dir, Arc::new(TestScreenCapture))
+}
+
+pub(super) fn active_capture_with_backend(
+    dir: &TempDir,
+    backend: Arc<dyn HostScreenCapture>,
+) -> (ExtensionManager, Arc<CaptureService>) {
     let mut manager = manager(dir);
+    manager.set_screen_capture_backend(backend);
     let service = register_capture(&mut manager);
     manager.activate_all(&BTreeSet::new(), &BTreeMap::new());
     assert!(service.runtime().is_some_and(|rt| rt.is_active()));
@@ -1222,6 +1230,73 @@ fn m3_capture_deactivate_releases_fonts_and_reactivate_renders_identically() {
 
     manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
     assert!(!compose::fonts_cache_loaded());
+}
+
+#[test]
+fn long_capture_mode_setting_strings_round_trip() {
+    for (mode, value) in [
+        (LongCaptureMode::Automatic, "auto"),
+        (LongCaptureMode::Manual, "manual"),
+    ] {
+        assert_eq!(mode.as_setting_str(), value);
+        assert_eq!(LongCaptureMode::from_setting_str(value), mode);
+    }
+    assert_eq!(
+        LongCaptureMode::from_setting_str("invalid"),
+        LongCaptureMode::Automatic
+    );
+}
+
+#[test]
+fn long_capture_config_reloads_settings_and_survives_reactivation() {
+    let dir = TempDir::new().unwrap();
+    let (mut manager, service) = active_capture(&dir);
+    let storage = manager.ui_storage_for(EXT_CAPTURE_ID).unwrap();
+    assert_eq!(
+        storage
+            .get_setting_json(SETTING_LONG_CAPTURE_MODE_KEY)
+            .unwrap(),
+        None
+    );
+    assert_eq!(service.long_capture_mode(), LongCaptureMode::Automatic);
+
+    for (value, expected) in [
+        (serde_json::json!("manual"), LongCaptureMode::Manual),
+        (serde_json::json!("auto"), LongCaptureMode::Automatic),
+        (serde_json::json!("manual"), LongCaptureMode::Manual),
+        (serde_json::json!("invalid"), LongCaptureMode::Automatic),
+        (serde_json::json!("manual"), LongCaptureMode::Manual),
+        (serde_json::json!(42), LongCaptureMode::Automatic),
+    ] {
+        storage
+            .set_setting_json(SETTING_LONG_CAPTURE_MODE_KEY, value.clone())
+            .unwrap();
+        manager.notify_settings_changed(EXT_CAPTURE_ID);
+        assert_eq!(
+            service.long_capture_mode(),
+            expected,
+            "stored value: {value}"
+        );
+    }
+
+    storage
+        .set_setting_json(SETTING_LONG_CAPTURE_MODE_KEY, serde_json::json!("manual"))
+        .unwrap();
+    manager.notify_settings_changed(EXT_CAPTURE_ID);
+    assert_eq!(service.long_capture_mode(), LongCaptureMode::Manual);
+    {
+        let _fonts = compose::fonts_test_guard();
+        manager.set_enabled(EXT_CAPTURE_ID, false).unwrap();
+    }
+    drop(storage);
+    drop(service);
+    drop(manager);
+
+    let (_restarted_manager, restarted_service) = active_capture(&dir);
+    assert_eq!(
+        restarted_service.long_capture_mode(),
+        LongCaptureMode::Manual
+    );
 }
 
 #[test]

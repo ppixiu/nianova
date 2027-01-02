@@ -8,17 +8,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nianova_ext_sdk::capture::RegionScroll;
 use nianova_ext_sdk::{
-    ActionGroup, BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
-    CommandContribution, ContextActionContribution, ContextActionSort, ContextMenuPolicy,
-    ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest, ExtensionStorage,
-    FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard, HostClipboardMonitor,
-    HostFileExporter, HostFileReader, HostNotifier, HostOcr, HostScreenCapture, HostShellLauncher,
-    HostThumbnailProvider, HotkeyContribution, HotkeySlotInfo, HotkeySpec, InstalledBrowserInfo,
-    NianovaError, NianovaExtension, OcrEngineInfo, OcrRequest, OcrResult, OcrStatusSubscription,
-    Permission, PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
-    ResolvedContextAction, Result, ScreenSnapshot, SearchProvider, SettingField,
-    TrayEntryContribution, validate_namespaced_id,
+    ActionGroup, BlobRef, CapturedRegionFrame, ClipboardPayload, ClipboardReadResult,
+    ClipboardSubscription, CommandContribution, ContextActionContribution, ContextActionSort,
+    ContextMenuPolicy, ExtBlobBucket, ExtensionHost, ExtensionKind, ExtensionManifest,
+    ExtensionStorage, FileChunkRead, FileEntry, FilePrefixRead, HostCapability, HostClipboard,
+    HostClipboardMonitor, HostFileExporter, HostFileReader, HostNotifier, HostOcr,
+    HostRegionCaptureSession, HostScreenCapture, HostShellLauncher, HostThumbnailProvider,
+    HotkeyContribution, HotkeySlotInfo, HotkeySpec, InstalledBrowserInfo, NianovaError,
+    NianovaExtension, OcrEngineInfo, OcrRequest, OcrResult, OcrStatusSubscription, Permission,
+    PluginContributionSummary, PreviewContent, PreviewProvider, PreviewProviderInfo,
+    ResolvedContextAction, Result, ScreenPoint, ScreenRect, ScreenSnapshot, ScrollTargetStatus,
+    SearchProvider, SettingField, TrayEntryContribution, WindowRegion, WindowRegionStage,
+    validate_namespaced_id,
 };
 use nianova_store::{AppStorage, write_atomic};
 use parking_lot::Mutex;
@@ -70,6 +73,43 @@ impl HostThumbnailProvider for UnavailableThumbnailProvider {
     }
 }
 
+fn ensure_capture_active(ext_id: &str, active: &AtomicBool) -> Result<()> {
+    if active.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        Err(NianovaError::PermissionDenied(format!(
+            "extension {ext_id} is not active"
+        )))
+    }
+}
+
+struct PermissionCheckedRegionSession {
+    ext_id: String,
+    active: Arc<AtomicBool>,
+    inner: Box<dyn HostRegionCaptureSession>,
+}
+
+impl HostRegionCaptureSession for PermissionCheckedRegionSession {
+    fn grab_frame(&mut self) -> Result<CapturedRegionFrame> {
+        ensure_capture_active(&self.ext_id, &self.active)?;
+        let result = self.inner.grab_frame();
+        ensure_capture_active(&self.ext_id, &self.active)?;
+        result
+    }
+
+    fn next_frame(&mut self, timeout: std::time::Duration) -> Result<Option<CapturedRegionFrame>> {
+        ensure_capture_active(&self.ext_id, &self.active)?;
+        let result = self.inner.next_frame(timeout);
+        ensure_capture_active(&self.ext_id, &self.active)?;
+        result
+    }
+
+    fn reset_stream(&mut self, streaming: bool) -> Result<()> {
+        ensure_capture_active(&self.ext_id, &self.active)?;
+        self.inner.reset_stream(streaming)
+    }
+}
+
 struct PermissionCheckedScreenCapture {
     ext_id: String,
     active: Arc<AtomicBool>,
@@ -78,13 +118,7 @@ struct PermissionCheckedScreenCapture {
 
 impl PermissionCheckedScreenCapture {
     fn ensure_active(&self) -> Result<()> {
-        if self.active.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        Err(NianovaError::PermissionDenied(format!(
-            "extension {} is not active",
-            self.ext_id
-        )))
+        ensure_capture_active(&self.ext_id, &self.active)
     }
 }
 
@@ -92,6 +126,84 @@ impl HostScreenCapture for PermissionCheckedScreenCapture {
     fn capture_desktop(&self) -> Result<ScreenSnapshot> {
         self.ensure_active()?;
         let result = self.inner.capture_desktop();
+        self.ensure_active()?;
+        result
+    }
+
+    fn detect_window_regions(
+        &self,
+        window_id: u64,
+        window_bounds: ScreenRect,
+    ) -> Result<Vec<ScreenRect>> {
+        self.ensure_active()?;
+        let result = self.inner.detect_window_regions(window_id, window_bounds);
+        self.ensure_active()?;
+        result
+    }
+
+    fn probe_window_regions(
+        &self,
+        window_id: u64,
+        window_bounds: ScreenRect,
+        point: ScreenPoint,
+        stage: WindowRegionStage,
+    ) -> Result<Vec<WindowRegion>> {
+        self.ensure_active()?;
+        let result = self
+            .inner
+            .probe_window_regions(window_id, window_bounds, point, stage);
+        self.ensure_active()?;
+        result
+    }
+
+    fn scroll_target_status(
+        &self,
+        window_id: u64,
+        region: ScreenRect,
+    ) -> Result<ScrollTargetStatus> {
+        self.ensure_active()?;
+        let result = self.inner.scroll_target_status(window_id, region);
+        self.ensure_active()?;
+        result
+    }
+
+    fn start_region_session(
+        &self,
+        monitor_id: u64,
+        region: ScreenRect,
+    ) -> Result<Box<dyn HostRegionCaptureSession>> {
+        self.ensure_active()?;
+        let inner = self.inner.start_region_session(monitor_id, region);
+        self.ensure_active()?;
+        Ok(Box::new(PermissionCheckedRegionSession {
+            ext_id: self.ext_id.clone(),
+            active: Arc::clone(&self.active),
+            inner: inner?,
+        }))
+    }
+
+    fn scroll_region(
+        &self,
+        window_id: u64,
+        region: ScreenRect,
+        wheel_delta: i32,
+        is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<RegionScroll> {
+        self.ensure_active()?;
+        let active = Arc::clone(&self.active);
+        let result = self.inner.scroll_region(
+            window_id,
+            region,
+            wheel_delta,
+            Arc::new(move || active.load(Ordering::Acquire) && is_current()),
+        );
+        self.ensure_active()?;
+        result
+    }
+
+    fn scroll_wheel_at(&self, point: ScreenPoint, wheel_delta: i32) -> Result<()> {
+        self.ensure_active()?;
+        let result = self.inner.scroll_wheel_at(point, wheel_delta);
         self.ensure_active()?;
         result
     }

@@ -18,12 +18,14 @@ use nianova_core::{
     CMD_FILE_REVEAL, CMD_SEARCH_FULL, CMD_SEARCH_TOGGLE, CMD_SETTINGS_OPEN, CoreCommandCallback,
     CoreEvent, EventBus, ExtensionManager,
 };
+use nianova_ext_sdk::capture::RegionScroll;
 use nianova_ext_sdk::{
     BlobRef, ClipboardPayload, ClipboardReadResult, ClipboardSubscription, FileCategory, FileEntry,
-    HostClipboard, HostClipboardMonitor, HostNotifier, HostOcr, HostScreenCapture,
-    HostShellLauncher, HostThumbnailProvider, InstalledBrowserInfo, NianovaError,
-    OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo, OcrEngineStatus, OcrLanguageInfo,
-    OcrRequest, OcrResult, OcrStatusSubscription, ScreenFrame, ScreenSnapshot, StorageBucket,
+    HostClipboard, HostClipboardMonitor, HostNotifier, HostOcr, HostRegionCaptureSession,
+    HostScreenCapture, HostShellLauncher, HostThumbnailProvider, InstalledBrowserInfo,
+    NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO, OcrEngineInfo, OcrEngineStatus,
+    OcrLanguageInfo, OcrRequest, OcrResult, OcrStatusSubscription, ScreenFrame, ScreenPoint,
+    ScreenRect, ScreenSnapshot, ScrollTargetStatus, StorageBucket, WindowRegion, WindowRegionStage,
 };
 use nianova_index::{DEFAULT_PIPE_NAME, HybridIndexEngine, SnapshotLoadStatus};
 use nianova_ocr::{OcrManager, OcrStorageDirs};
@@ -85,6 +87,56 @@ struct NativeScreenCapture(PlatformScreenCapture);
 impl HostScreenCapture for NativeScreenCapture {
     fn capture_desktop(&self) -> nianova_ext_sdk::Result<ScreenSnapshot> {
         self.0.capture_desktop()
+    }
+
+    fn detect_window_regions(
+        &self,
+        window_id: u64,
+        window_bounds: ScreenRect,
+    ) -> nianova_ext_sdk::Result<Vec<ScreenRect>> {
+        self.0.detect_window_regions(window_id, window_bounds)
+    }
+
+    fn probe_window_regions(
+        &self,
+        window_id: u64,
+        window_bounds: ScreenRect,
+        point: ScreenPoint,
+        stage: WindowRegionStage,
+    ) -> nianova_ext_sdk::Result<Vec<WindowRegion>> {
+        self.0
+            .probe_window_regions(window_id, window_bounds, point, stage)
+    }
+
+    fn scroll_target_status(
+        &self,
+        window_id: u64,
+        region: ScreenRect,
+    ) -> nianova_ext_sdk::Result<ScrollTargetStatus> {
+        self.0.scroll_target_status(window_id, region)
+    }
+
+    fn start_region_session(
+        &self,
+        monitor_id: u64,
+        region: ScreenRect,
+    ) -> nianova_ext_sdk::Result<Box<dyn HostRegionCaptureSession>> {
+        self.0.start_region_session(monitor_id, region)
+    }
+
+    fn scroll_region(
+        &self,
+        window_id: u64,
+        region: ScreenRect,
+        wheel_delta: i32,
+        is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> nianova_ext_sdk::Result<RegionScroll> {
+        self.0
+            .scroll_region(window_id, region, wheel_delta, is_current)
+    }
+
+    fn scroll_wheel_at(&self, point: ScreenPoint, wheel_delta: i32) -> nianova_ext_sdk::Result<()> {
+        self.0.scroll_wheel_at(point, wheel_delta)
     }
 }
 
@@ -1543,6 +1595,42 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn native_capture_bridge_forwards_stages_and_target_status() {
+        let native = NativeScreenCapture(PlatformScreenCapture);
+        let bounds = ScreenRect {
+            x: -1100,
+            y: -70,
+            width: 800,
+            height: 640,
+        };
+        let point = ScreenPoint { x: -640, y: 170 };
+        for stage in [WindowRegionStage::Native, WindowRegionStage::Accessibility] {
+            assert!(
+                native
+                    .probe_window_regions(0, bounds, point, stage)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                native.probe_window_regions(
+                    0,
+                    ScreenRect {
+                        height: 0,
+                        ..bounds
+                    },
+                    point,
+                    stage
+                ),
+                Err(nianova_ext_sdk::NianovaError::InvalidInput(_)),
+            ));
+        }
+        assert_eq!(
+            native.scroll_target_status(0, bounds).unwrap(),
+            ScrollTargetStatus::Unavailable,
+        );
+    }
 
     #[test]
     fn parse_cli_args_handles_valid_flags_and_errors() {

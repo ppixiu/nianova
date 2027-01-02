@@ -22,6 +22,23 @@ pub type SettingsChangedCallback = Arc<dyn Fn(&mut App) + Send + Sync>;
 /// Restores still-open windows after a desktop snapshot has been taken or cancelled.
 pub type RestoreCaptureWindows = Box<dyn FnOnce(&mut App) -> Task<()> + Send>;
 
+/// Owns a native capture outline on the UI thread. Dropping it closes the outline.
+pub struct CaptureBorder(Option<Box<dyn FnOnce()>>);
+
+impl CaptureBorder {
+    pub fn new(close: impl FnOnce() + 'static) -> Self {
+        Self(Some(Box::new(close)))
+    }
+}
+
+impl Drop for CaptureBorder {
+    fn drop(&mut self) {
+        if let Some(close) = self.0.take() {
+            close();
+        }
+    }
+}
+
 #[derive(Default)]
 struct DesktopCaptureWindowHiding(usize);
 impl Global for DesktopCaptureWindowHiding {}
@@ -45,6 +62,16 @@ pub fn is_hiding_windows_for_desktop_capture(cx: &App) -> bool {
     cx.try_global::<DesktopCaptureWindowHiding>().is_some()
 }
 
+/// Returns the suggested PNG filename for the current local time.
+pub fn default_capture_png_filename() -> String {
+    format_capture_png_filename(chrono::Local::now().naive_local())
+}
+
+/// Formats a local wall-clock time as the suggested capture filename.
+pub fn format_capture_png_filename(datetime: chrono::NaiveDateTime) -> String {
+    datetime.format("nianova-%Y%m%d-%H%M%S.png").to_string()
+}
+
 /// Prompts for a PNG destination and writes to the exact path the user confirms.
 /// Returns false when the dialog is cancelled.
 pub fn prompt_save_png(
@@ -52,7 +79,8 @@ pub fn prompt_save_png(
     png: Arc<[u8]>,
     cx: &mut App,
 ) -> Task<Result<bool>> {
-    let picked = cx.prompt_for_new_path(Path::new(""), Some("截图.png"));
+    let filename = default_capture_png_filename();
+    let picked = cx.prompt_for_new_path(Path::new(""), Some(&filename));
     cx.background_executor().spawn(async move {
         let path = picked
             .await
@@ -86,6 +114,45 @@ mod save_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn capture_filename_zero_pads_local_time_across_leap_day() {
+        for (day, h, m, s, expected) in [
+            (28, 23, 59, 59, "nianova-20240228-235959.png"),
+            (29, 0, 0, 0, "nianova-20240229-000000.png"),
+            (29, 1, 2, 3, "nianova-20240229-010203.png"),
+        ] {
+            let time = chrono::NaiveDate::from_ymd_opt(2024, 2, day)
+                .unwrap()
+                .and_hms_opt(h, m, s)
+                .unwrap();
+            assert_eq!(format_capture_png_filename(time), expected);
+        }
+    }
+
+    #[test]
+    fn default_capture_filename_uses_the_local_clock() {
+        let before = chrono::Local::now().naive_local();
+        let filename = default_capture_png_filename();
+        let after = chrono::Local::now().naive_local();
+        let timestamp = filename
+            .strip_prefix("nianova-")
+            .and_then(|name| name.strip_suffix(".png"))
+            .unwrap();
+        assert_eq!(timestamp.len(), 15);
+        for (index, byte) in timestamp.bytes().enumerate() {
+            assert!(if index == 8 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            });
+        }
+        let parsed = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%d-%H%M%S").unwrap();
+        assert!(
+            (before.and_utc().timestamp()..=after.and_utc().timestamp())
+                .contains(&parsed.and_utc().timestamp())
+        );
+    }
+
+    #[test]
     fn cancelled_png_picker_writes_nothing() {
         struct RecordingWriter(AtomicUsize);
 
@@ -101,9 +168,12 @@ mod save_tests {
         let writer = RecordingWriter(AtomicUsize::new(0));
         assert!(!save_selected_png(&writer, b"sample PNG", None).unwrap());
         assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-        assert!(
-            save_selected_png(&writer, b"sample PNG", Some(PathBuf::from("保存.jpg"))).is_err()
-        );
+        for name in ["保存.jpg", "保存", "保存.png.exe"] {
+            assert!(matches!(
+                save_selected_png(&writer, b"sample PNG", Some(PathBuf::from(name))),
+                Err(NianovaError::InvalidInput(_))
+            ));
+        }
         assert_eq!(writer.0.load(Ordering::Relaxed), 0);
         assert!(
             save_selected_png(&writer, b"sample PNG", Some(PathBuf::from("保存.PNG"))).unwrap()
@@ -285,6 +355,24 @@ pub trait HostWindowActions: Send + Sync {
         false
     }
 
+    fn set_window_excluded_from_capture(
+        &self,
+        _window: &Window,
+        _excluded: bool,
+        _cx: &mut App,
+    ) -> bool {
+        false
+    }
+
+    fn set_window_click_through(
+        &self,
+        _window: &Window,
+        _click_through: bool,
+        _cx: &mut App,
+    ) -> bool {
+        false
+    }
+
     /// Resolves the exact GPUI display for a platform snapshot monitor, without nearest-display fallback.
     fn capture_display_id(&self, _monitor: ScreenMonitor, _cx: &App) -> Option<DisplayId> {
         None
@@ -299,6 +387,42 @@ pub trait HostWindowActions: Send + Sync {
         _cx: &mut App,
     ) -> Task<Result<()>> {
         Task::ready(Err(NianovaError::Platform("宿主不支持捕获遮罩定位".into())))
+    }
+
+    /// Shows a long-capture control or result window at physical client bounds.
+    /// A control that overlaps `capture_region` requires verified capture exclusion.
+    fn show_long_capture_surface(
+        &self,
+        window: AnyWindowHandle,
+        monitor: ScreenMonitor,
+        capture_region: Option<ScreenRect>,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if capture_region.is_some() {
+            return Task::ready(Err(NianovaError::Platform(
+                "宿主不支持验证长截图控制栏的捕获隔离".into(),
+            )));
+        }
+        self.show_capture_surface(window, monitor, true, cx)
+    }
+
+    /// Temporarily hides only the given overlay windows. The caller can restore them on failure.
+    fn hide_capture_overlays(
+        &self,
+        _windows: Vec<AnyWindowHandle>,
+        _control: AnyWindowHandle,
+        _cx: &mut App,
+    ) -> Task<Result<RestoreCaptureWindows>> {
+        Task::ready(Err(NianovaError::Platform("宿主不支持暂隐截图遮罩".into())))
+    }
+
+    /// Shows a click-through outline outside the selected physical pixels.
+    fn show_capture_border(
+        &self,
+        _monitor: ScreenMonitor,
+        _region: ScreenRect,
+    ) -> Result<Option<CaptureBorder>> {
+        Ok(None)
     }
 }
 

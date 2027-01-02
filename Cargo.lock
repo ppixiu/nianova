@@ -3980,9 +3980,11 @@ dependencies = [
  "nianova-ui-sdk",
  "parking_lot",
  "png",
+ "rayon",
  "serde_json",
  "tempfile",
  "tiny-skia",
+ "tracing",
 ]
 
 [[package]]
@@ -4157,7 +4159,9 @@ dependencies = [
  "image",
  "nianova-ext-sdk",
  "raw-window-handle",
+ "rayon",
  "tempfile",
+ "tracing",
  "windows",
  "windows-sys 0.101.0",
 ]
@@ -4215,6 +4219,7 @@ dependencies = [
 name = "nianova-ui-sdk"
 version = "0.4.2"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "nianova-design",
  "nianova-ext-sdk",

@@ -358,6 +358,16 @@ pub trait PlatformWindowShim {
     /// Returns the outer window rectangle in physical pixels.
     fn get_window_rect_phys(hwnd: isize) -> Option<PhysRect>;
 
+    /// Returns the drawable client rectangle in physical desktop coordinates.
+    fn get_client_rect_phys(_hwnd: isize) -> Option<PhysRect> {
+        None
+    }
+
+    /// Returns the native error immediately after a window operation fails.
+    fn last_window_error() -> u32 {
+        0
+    }
+
     /// Places a window so its drawable client rectangle matches physical pixels.
     fn set_client_bounds_phys(_hwnd: isize, _rect: PhysRect, _dpi: u32) -> bool {
         false
@@ -382,6 +392,15 @@ pub trait PlatformWindowShim {
     /// Excludes or re-includes a top-level window from OS desktop capture without hiding it on
     /// screen (e.g. `WDA_EXCLUDEFROMCAPTURE` on Windows 10 2004+). Returns `false` when unsupported.
     fn set_window_excluded_from_capture(_hwnd: isize, _excluded: bool) -> bool {
+        false
+    }
+
+    /// Reads back full capture exclusion, including on systems that only honor WDA_MONITOR.
+    fn window_capture_exclusion(_hwnd: isize) -> std::result::Result<bool, u32> {
+        Err(0)
+    }
+
+    fn set_window_click_through(_hwnd: isize, _click_through: bool) -> bool {
         false
     }
 

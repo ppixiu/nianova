@@ -10,6 +10,8 @@ async-channel.workspace = true
 raw-window-handle.workspace = true
 image.workspace = true
 half.workspace = true
+rayon.workspace = true
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Foundation_Collections",
     "Globalization",
@@ -31,6 +33,7 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

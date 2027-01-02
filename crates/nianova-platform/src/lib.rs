@@ -16,6 +16,7 @@ pub mod usn;
 pub mod volumes;
 
 pub mod windows;
+pub use windows::NativeCaptureBorder;
 
 pub use autolaunch::AutoLaunchBackend;
 pub use capture::{PlatformScreenCapture, ScreenCaptureBackend, desktop_monitor_layout};

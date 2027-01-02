@@ -51,7 +51,7 @@ fn pixmap(width: u32, height: u32) -> Result<Pixmap> {
     Pixmap::new(width, height).ok_or_else(|| image_error("无效的图像尺寸"))
 }
 
-fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<CaptureImage> {
+pub(crate) fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<CaptureImage> {
     let mut png_bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);

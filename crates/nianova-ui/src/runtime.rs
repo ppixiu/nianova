@@ -30,16 +30,16 @@ use nianova_index::{
 };
 use nianova_platform::{
     AppDiscoveryBatch, AppDiscoverySource, AutoLaunchBackend, DiscoveredApp, FileOpsBackend,
-    GlobalHotkeyBackend, PhysRect, PlatformVolumes, PlatformWindow, PlatformWindowShim as _,
-    ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity, WindowCornerStyle,
-    compute_cursor_popup_rect, compute_search_rects, compute_tray_popover_rect, dp_to_px,
-    merge_app_discovery,
+    GlobalHotkeyBackend, NativeCaptureBorder, PhysRect, PlatformVolumes, PlatformWindow,
+    PlatformWindowShim as _, ThumbnailProvider, VolumeBackend, VolumeDescriptor, VolumeIdentity,
+    WindowCornerStyle, compute_cursor_popup_rect, compute_search_rects, compute_tray_popover_rect,
+    dp_to_px, merge_app_discovery,
 };
 use nianova_store::{AppStorage, ExclusionRuleRecord};
 use nianova_ui_sdk::{
-    ExtensionUiContext, HostWindowActions, PopupWindowPlacement, RestoreCaptureWindows,
-    UiContributionRegistry, WindowAnchorRect, WindowCornerPreference, WindowSlotContext,
-    set_desktop_capture_window_hiding,
+    CaptureBorder, ExtensionUiContext, HostWindowActions, PopupWindowPlacement,
+    RestoreCaptureWindows, UiContributionRegistry, WindowAnchorRect, WindowCornerPreference,
+    WindowSlotContext, set_desktop_capture_window_hiding,
 };
 use parking_lot::RwLock;
 
@@ -796,7 +796,154 @@ fn capture_hwnd(handle: AnyWindowHandle, cx: &mut App) -> Option<isize> {
         .flatten()
 }
 
+fn show_capture_window(
+    window: AnyWindowHandle,
+    monitor: ScreenMonitor,
+    role: &'static str,
+    capture_region: Option<ScreenRect>,
+    focus: bool,
+    cx: &mut App,
+) -> gpui_kit::Task<nianova_ext_sdk::Result<()>> {
+    cx.spawn(async move |cx| {
+        let hwnd = cx.update(|cx| capture_hwnd(window, cx));
+        let expected = monitor.bounds;
+        let failure = |step, native_error| {
+            let actual = hwnd.and_then(PlatformWindow::get_client_rect_phys);
+            let actual_dpi = hwnd.map(PlatformWindow::dpi_for_window);
+            tracing::warn!(
+                role,
+                monitor_id = monitor.id,
+                expected_dpi = monitor.dpi,
+                ?actual_dpi,
+                ?expected,
+                ?actual,
+                step,
+                native_error,
+                "capture surface setup failed"
+            );
+            NianovaError::Platform(format!("无法就绪截图窗口（{role} / {step}）"))
+        };
+        let hwnd = hwnd.ok_or_else(|| failure("HWND", 0))?;
+        let (Ok(w), Ok(h)) = (
+            i32::try_from(expected.width),
+            i32::try_from(expected.height),
+        ) else {
+            return Err(failure("client size", 0));
+        };
+        let rect = PhysRect {
+            x: expected.x,
+            y: expected.y,
+            w,
+            h,
+        };
+        let set_error = capture_region.and_then(|_| try_capture_exclusion(hwnd));
+        // Native sizing and visibility changes can synchronously call GPUI.
+        if !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi) {
+            return Err(failure(
+                "initial client bounds",
+                PlatformWindow::last_window_error(),
+            ));
+        }
+        if !PlatformWindow::show_window_without_activation(hwnd) {
+            return Err(failure(
+                "show without activation",
+                PlatformWindow::last_window_error(),
+            ));
+        }
+        if !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi) {
+            return Err(failure(
+                "visible client bounds",
+                PlatformWindow::last_window_error(),
+            ));
+        }
+        if let Some(region) = capture_region {
+            // Use the actual outer rectangle for the isolation check. A missing rectangle
+            // cannot establish that the control stays out of the captured pixels.
+            let isolated = PlatformWindow::get_window_rect_phys(hwnd)
+                .is_some_and(|outer| capture_rects_disjoint(outer, region));
+            if !verify_capture_exclusion(hwnd, role, monitor, set_error, isolated) {
+                PlatformWindow::hide_window(hwnd);
+                return Err(NianovaError::Platform(
+                    "控制栏会覆盖选区且无法确认捕获排除，请缩小选区后重试".into(),
+                ));
+            }
+        }
+        if focus {
+            PlatformWindow::force_foreground(hwnd);
+        }
+        if role != "overlay" {
+            tracing::debug!(
+                role, monitor_id = monitor.id, expected_dpi = monitor.dpi,
+                actual_dpi = PlatformWindow::dpi_for_window(hwnd), ?expected,
+                actual = ?PlatformWindow::get_client_rect_phys(hwnd), "capture surface ready"
+            );
+        }
+        Ok(())
+    })
+}
+
+fn capture_rects_disjoint(outer: PhysRect, region: ScreenRect) -> bool {
+    let (x, y) = (i64::from(outer.x), i64::from(outer.y));
+    let (left, top) = (i64::from(region.x), i64::from(region.y));
+    outer.w > 0
+        && outer.h > 0
+        && (x + i64::from(outer.w) <= left
+            || left + i64::from(region.width) <= x
+            || y + i64::from(outer.h) <= top
+            || top + i64::from(region.height) <= y)
+}
+
+fn try_capture_exclusion(hwnd: isize) -> Option<u32> {
+    (!PlatformWindow::set_window_excluded_from_capture(hwnd, true))
+        .then(PlatformWindow::last_window_error)
+}
+
+fn verify_capture_exclusion(
+    hwnd: isize,
+    role: &'static str,
+    monitor: ScreenMonitor,
+    set_error: Option<u32>,
+    isolated: bool,
+) -> bool {
+    let readback = PlatformWindow::window_capture_exclusion(hwnd);
+    let status = match readback {
+        Ok(true) => "verified",
+        Ok(false) => "not effective",
+        Err(_) => "unknown",
+    };
+    if set_error.is_some() || readback != Ok(true) {
+        tracing::warn!(
+            role, monitor_id = monitor.id, expected_dpi = monitor.dpi,
+            actual_dpi = PlatformWindow::dpi_for_window(hwnd), expected = ?monitor.bounds,
+            actual = ?PlatformWindow::get_client_rect_phys(hwnd),
+            step = "capture exclusion", ?set_error, read_error = ?readback.err(),
+            status, isolated, "capture surface exclusion diagnostic"
+        );
+    }
+    isolated || readback == Ok(true)
+}
+
 impl HostWindowActions for PlatformHostWindowActions {
+    fn set_window_excluded_from_capture(
+        &self,
+        window: &Window,
+        excluded: bool,
+        _cx: &mut App,
+    ) -> bool {
+        PlatformWindow::extract_hwnd(window)
+            .is_some_and(|hwnd| PlatformWindow::set_window_excluded_from_capture(hwnd, excluded))
+    }
+
+    fn set_window_click_through(
+        &self,
+        window: &Window,
+        click_through: bool,
+        _cx: &mut App,
+    ) -> bool {
+        PlatformWindow::extract_hwnd(window)
+            .is_some_and(|hwnd| PlatformWindow::set_window_click_through(hwnd, click_through))
+    }
+
     fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
         let (work, dpi) = PlatformWindow::monitor_work_area_and_dpi_for_cursor();
         if work.w <= 0 || work.h <= 0 {
@@ -989,36 +1136,138 @@ impl HostWindowActions for PlatformHostWindowActions {
         focus: bool,
         cx: &mut App,
     ) -> gpui_kit::Task<nianova_ext_sdk::Result<()>> {
+        show_capture_window(window, monitor, "overlay", None, focus, cx)
+    }
+
+    fn show_long_capture_surface(
+        &self,
+        window: AnyWindowHandle,
+        monitor: ScreenMonitor,
+        capture_region: Option<ScreenRect>,
+        cx: &mut App,
+    ) -> gpui_kit::Task<nianova_ext_sdk::Result<()>> {
+        let role = if capture_region.is_some() {
+            "control"
+        } else {
+            "result"
+        };
+        show_capture_window(
+            window,
+            monitor,
+            role,
+            capture_region,
+            capture_region.is_none(),
+            cx,
+        )
+    }
+
+    fn hide_capture_overlays(
+        &self,
+        windows: Vec<AnyWindowHandle>,
+        control: AnyWindowHandle,
+        cx: &mut App,
+    ) -> gpui_kit::Task<nianova_ext_sdk::Result<RestoreCaptureWindows>> {
         cx.spawn(async move |cx| {
-            let hwnd = cx
-                .update(|cx| capture_hwnd(window, cx))
+            let overlays = cx
+                .update(|cx| {
+                    windows
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .update(cx, |_, window, _| {
+                                    PlatformWindow::extract_hwnd(window)
+                                        .map(|hwnd| (handle, hwnd, window.is_window_active()))
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|overlays| !overlays.is_empty())
                 .ok_or_else(|| NianovaError::Platform("截图遮罩已关闭".into()))?;
-            let (Ok(w), Ok(h)) = (
-                i32::try_from(monitor.bounds.width),
-                i32::try_from(monitor.bounds.height),
-            ) else {
-                return Err(NianovaError::InvalidInput("截图遮罩大小无效".into()));
-            };
-            let rect = PhysRect {
-                x: monitor.bounds.x,
-                y: monitor.bounds.y,
-                w,
-                h,
-            };
-            // Native sizing and visibility changes can synchronously call GPUI.
-            if !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi)
-                || !PlatformWindow::show_window_without_activation(hwnd)
-                || !PlatformWindow::set_client_bounds_phys(hwnd, rect, monitor.dpi)
-            {
-                return Err(NianovaError::Platform(
-                    "无法在原显示器上放置截图遮罩".into(),
-                ));
+            let control = cx
+                .update(|cx| capture_hwnd(control, cx))
+                .ok_or_else(|| NianovaError::Platform("长截图控制栏已关闭".into()))?;
+            let mut hidden = Vec::new();
+            for (handle, hwnd, active) in overlays {
+                if !PlatformWindow::is_window_visible(hwnd) {
+                    continue;
+                }
+                PlatformWindow::hide_window(hwnd);
+                if PlatformWindow::is_window_visible(hwnd) {
+                    let native_error = PlatformWindow::last_window_error();
+                    tracing::warn!(
+                        role = "overlay",
+                        step = "hide",
+                        native_error,
+                        "capture surface setup failed"
+                    );
+                    restore_capture_overlays(&hidden);
+                    return Err(NianovaError::Platform("无法暂隐当前截图遮罩".into()));
+                }
+                hidden.push((handle, hwnd, active));
             }
-            if focus {
-                PlatformWindow::force_foreground(hwnd);
+            // Esc remains available while the original selection is hidden.
+            if !PlatformWindow::force_foreground(control) {
+                tracing::warn!(
+                    role = "control",
+                    step = "focus during handoff",
+                    native_error = PlatformWindow::last_window_error(),
+                    "capture control focus failed"
+                );
             }
-            Ok(())
+            let restore: RestoreCaptureWindows = Box::new(move |cx| {
+                cx.spawn(async move |cx| {
+                    let hidden = cx.update(|cx| {
+                        hidden
+                            .into_iter()
+                            .filter(|(handle, hwnd, _)| capture_hwnd(*handle, cx) == Some(*hwnd))
+                            .collect::<Vec<_>>()
+                    });
+                    restore_capture_overlays(&hidden);
+                })
+            });
+            Ok(restore)
         })
+    }
+
+    fn show_capture_border(
+        &self,
+        monitor: ScreenMonitor,
+        region: ScreenRect,
+    ) -> nianova_ext_sdk::Result<Option<CaptureBorder>> {
+        match NativeCaptureBorder::open(monitor, region) {
+            Ok(border) => Ok(border.map(|border| {
+                let hwnd = border.hwnd();
+                let set_error = try_capture_exclusion(hwnd);
+                // The platform verified the outer rectangle and transferred a clipped ring to Win32.
+                verify_capture_exclusion(hwnd, "border", monitor, set_error, true);
+                CaptureBorder::new(move || drop(border))
+            })),
+            Err(error) => {
+                tracing::warn!(
+                    role = "border", monitor_id = monitor.id, dpi = monitor.dpi,
+                    expected = ?region, %error, "capture border setup failed"
+                );
+                Err(error)
+            }
+        }
+    }
+}
+
+fn restore_capture_overlays(hidden: &[(AnyWindowHandle, isize, bool)]) {
+    for &(_, hwnd, _) in hidden {
+        if !PlatformWindow::show_window_without_activation(hwnd) {
+            tracing::warn!(
+                role = "overlay",
+                step = "restore",
+                native_error = PlatformWindow::last_window_error(),
+                "capture overlay restore failed"
+            );
+        }
+    }
+    if let Some((_, hwnd, _)) = hidden.iter().find(|(_, _, active)| *active) {
+        PlatformWindow::force_foreground(*hwnd);
     }
 }
 
@@ -1094,9 +1343,14 @@ fn ensure_windowed(cx: &mut App) -> bool {
             return true;
         }
         let t0 = Instant::now();
-        let task = cx.request_windowing(gpui_kit::WindowingRequest::Windowed(
-            gpui_kit::GraphicalEnvironment::detect(),
-        ));
+        let environment = gpui_kit::GraphicalEnvironment::detect();
+        let detected_at = Instant::now();
+        let task = cx.request_windowing(gpui_kit::WindowingRequest::Windowed(environment));
+        tracing::debug!(
+            detect_ms = detected_at.duration_since(t0).as_millis() as u64,
+            request_ms = detected_at.elapsed().as_millis() as u64,
+            "GPUI cold windowing request returned"
+        );
         cx.spawn(async move |_| {
             if let Err(err) = task.await {
                 tracing::error!(%err, "failed to attach GPUI graphics session");
@@ -3287,7 +3541,14 @@ impl UiController {
         let cmd_id = cmd_id.to_owned();
         let payload = payload.map(str::to_owned);
         let controller = self.clone();
+        let queued_at = std::time::Instant::now();
         cx.defer(move |cx| {
+            let dispatched_at = Instant::now();
+            tracing::debug!(
+                cmd_id,
+                queue_ms = dispatched_at.duration_since(queued_at).as_millis() as u64,
+                "plugin window command dispatched"
+            );
             let result = (|| -> Result<()> {
                 verify_activation()?;
                 let ext_id = factory.extension_id();
@@ -3300,9 +3561,25 @@ impl UiController {
                     !controller.smoke_mode(),
                 )
                 .with_hotkey_hint(controller.hotkey_hint_for_command(&cmd_id));
-                if !ensure_windowed(cx) {
+                let graphics_ready = cx.graphical_environment().is_some();
+                let ensure_at = Instant::now();
+                let attached = ensure_windowed(cx);
+                tracing::debug!(
+                    cmd_id,
+                    graphics_ready,
+                    attached,
+                    context_ms = ensure_at.duration_since(dispatched_at).as_millis() as u64,
+                    ensure_windowed_ms = ensure_at.elapsed().as_millis() as u64,
+                    "plugin window graphics ready check returned"
+                );
+                if !attached {
                     return Err(anyhow!("无法恢复 GPUI 图形会话以打开窗口：{cmd_id}"));
                 }
+                tracing::debug!(
+                    cmd_id,
+                    elapsed_ms = queued_at.elapsed().as_millis() as u64,
+                    "plugin window factory ready"
+                );
                 factory.open_with_context(payload.as_deref(), &slot_ctx, cx)?;
                 controller.cancel_idle_memory_release();
                 Ok(())

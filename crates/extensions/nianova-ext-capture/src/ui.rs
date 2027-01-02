@@ -15,8 +15,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, DisplayId,
     ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
-    open_window, point, px, size,
+    Styled as _, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    div, open_window, point, px, size,
 };
 use nianova_ext_sdk::{
     ClipboardPayload, HostFileExporter, NianovaError, OCR_ENGINE_SYSTEM, OCR_LANGUAGE_AUTO,
@@ -32,6 +32,7 @@ use nianova_ui_sdk::{
     WindowSlotFactory, prompt_save_png,
 };
 use parking_lot::Mutex;
+use rayon::prelude::*;
 
 use crate::ocr_window::{
     ModelAction, OcrWindowAnchor, download_progress_percent, format_mb, ocr_engine_status_label,
@@ -39,17 +40,20 @@ use crate::ocr_window::{
 };
 use crate::overlay::{OverlaySession, OverlayView, display_images};
 use crate::pin::{PinAnchor, PreparedPin, open_pin};
+use crate::scroll::ScrollCapture;
 use crate::{
     CMD_CAPTURE_PIN, CMD_CAPTURE_PIN_IMAGE, CMD_CAPTURE_START, CaptureRuntime, CaptureService,
-    EXT_CAPTURE_ID, Editor, SETTING_HIDE_OWN_WINDOWS_KEY, SETTING_OCR_AUTO_COPY_KEY,
-    SETTING_OCR_ENGINE_KEY, SETTING_OCR_LANGUAGE_KEY, compose_png, crop_for_ocr,
-    decode_png_for_ocr, load_image_png,
+    EXT_CAPTURE_ID, Editor, LongCaptureMode, SETTING_HIDE_OWN_WINDOWS_KEY,
+    SETTING_LONG_CAPTURE_MODE_KEY, SETTING_OCR_AUTO_COPY_KEY, SETTING_OCR_ENGINE_KEY,
+    SETTING_OCR_LANGUAGE_KEY, compose_png, crop_for_ocr, decode_png_for_ocr, load_image_png,
 };
 
 /// Shared coordinator for the plugin's capture windows and active selection.
 pub struct CaptureWindows {
     service: Arc<CaptureService>,
     state: Mutex<WindowState>,
+    scroll: Mutex<Option<Arc<ScrollCapture>>>,
+    scroll_worker: Mutex<()>,
     pins: Mutex<PinState<AnyWindowHandle>>,
     ocr_windows: Mutex<PinState<AnyWindowHandle>>,
 }
@@ -58,6 +62,7 @@ pub struct CaptureWindows {
 struct WindowState {
     lifetime: RequestLifetime,
     session: Option<Arc<OverlaySession>>,
+    starting_scroll: Option<Arc<ScrollCapture>>,
     windows: Vec<AnyWindowHandle>,
     next_export: u64,
     active_renders: usize,
@@ -209,6 +214,8 @@ impl CaptureWindows {
         Arc::new(Self {
             service,
             state: Mutex::new(WindowState::default()),
+            scroll: Mutex::new(None),
+            scroll_worker: Mutex::new(()),
             pins: Mutex::new(PinState::default()),
             ocr_windows: Mutex::new(PinState::default()),
         })
@@ -220,6 +227,10 @@ impl CaptureWindows {
             .runtime()
             .filter(|runtime| runtime.is_active())
             .ok_or_else(|| NianovaError::PermissionDenied("截图插件尚未启用".into()))?;
+        if self.state.lock().starting_scroll.is_some() {
+            return Ok(());
+        }
+        self.close_long_capture(None, cx);
         let mut state = self.state.lock();
         if state.session.is_some() {
             let windows = state.windows.clone();
@@ -231,7 +242,7 @@ impl CaptureWindows {
                         .update(cx, |_, window, _| window.is_window_active())
                         .unwrap_or(false)
                 });
-                if !active && let Some(handle) = windows.last() {
+                if !active && let Some(handle) = windows.first() {
                     let _ = handle.update(cx, |_, window, cx| {
                         actions.force_foreground_window(window, cx)
                     });
@@ -261,6 +272,165 @@ impl CaptureWindows {
         Ok(())
     }
 
+    pub(crate) fn start_long_capture(
+        self: &Arc<Self>,
+        overlay: &Arc<OverlaySession>,
+        monitor: ScreenMonitor,
+        region: ScreenRect,
+        cx: &mut App,
+    ) {
+        {
+            let state = self.state.lock();
+            if !overlay.runtime.is_active()
+                || state.starting_scroll.is_some()
+                || !state
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, overlay))
+            {
+                return;
+            }
+            // The handoff must see a stable window list, including in-flight native shows.
+            if state.lifetime.is_current(overlay.id) {
+                drop(state);
+                overlay
+                    .set_long_capture_pending(false, Some("正在准备其他显示器，请稍后重试".into()));
+                self.refresh_overlays(cx);
+                return;
+            }
+        }
+        self.close_long_capture(None, cx);
+        let target = overlay.long_capture_target_window(region);
+        let capture = Arc::new(
+            ScrollCapture::with_mode(
+                Arc::clone(&overlay.runtime),
+                overlay.context.clone(),
+                monitor,
+                region,
+                self.service.long_capture_mode(),
+            )
+            .with_target_window(target),
+        );
+        *self.scroll.lock() = Some(Arc::clone(&capture));
+        self.state.lock().starting_scroll = Some(Arc::clone(&capture));
+        overlay.set_long_capture_pending(true, Some("正在准备长截图…".into()));
+        self.refresh_overlays(cx);
+        let owner = Arc::clone(self);
+        cx.defer(move |cx| capture.open(owner, cx));
+    }
+
+    pub(crate) fn long_capture_overlays(
+        &self,
+        expected: &ScrollCapture,
+    ) -> Option<Vec<AnyWindowHandle>> {
+        let state = self.state.lock();
+        state
+            .starting_scroll
+            .as_deref()
+            .is_some_and(|capture| std::ptr::eq(capture, expected))
+            .then(|| state.windows.clone())
+    }
+
+    pub(crate) fn try_scroll_worker(&self) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        self.scroll_worker
+            .try_lock()
+            .ok_or_else(|| NianovaError::Conflict("上一轮长截图仍在释放采集资源".into()))
+    }
+
+    pub(crate) fn commit_long_capture(&self, expected: &ScrollCapture, cx: &mut App) -> bool {
+        if expected.is_cancelled() {
+            return false;
+        }
+        let id = {
+            let mut state = self.state.lock();
+            if !state
+                .starting_scroll
+                .as_deref()
+                .is_some_and(|capture| std::ptr::eq(capture, expected))
+            {
+                return false;
+            }
+            let Some(id) = state.session.as_ref().map(|session| session.id) else {
+                return false;
+            };
+            state.starting_scroll = None;
+            id
+        };
+        self.close_overlay(Some(id), cx);
+        true
+    }
+
+    pub(crate) fn restore_long_capture(
+        &self,
+        expected: &ScrollCapture,
+        feedback: Option<String>,
+        cx: &mut App,
+    ) {
+        let session = {
+            let mut state = self.state.lock();
+            if !state
+                .starting_scroll
+                .as_deref()
+                .is_some_and(|capture| std::ptr::eq(capture, expected))
+            {
+                return;
+            }
+            state.starting_scroll = None;
+            state.session.clone()
+        };
+        if let Some(session) = session.filter(|session| session.runtime.is_active()) {
+            session.set_long_capture_pending(false, feedback);
+            self.refresh_overlays(cx);
+        }
+    }
+
+    pub(crate) fn close_long_capture(&self, expected: Option<&ScrollCapture>, cx: &mut App) {
+        let mut slot = self.scroll.lock();
+        if let Some(expected) = expected
+            && !slot
+                .as_ref()
+                .is_some_and(|capture| std::ptr::eq(capture.as_ref(), expected))
+        {
+            return;
+        }
+        let capture = slot.take();
+        drop(slot);
+        if let Some(capture) = capture {
+            capture.cancel(cx);
+        }
+    }
+
+    pub(crate) fn pin_scroll_image(
+        self: &Arc<Self>,
+        image: crate::CaptureImage,
+        capture: Arc<ScrollCapture>,
+        anchor: PinAnchor,
+        runtime: Arc<CaptureRuntime>,
+        context: WindowSlotContext,
+        cx: &mut App,
+    ) -> Task<Result<bool>> {
+        let request = self.pins.lock().start();
+        let owner = Arc::clone(self);
+        let prepare = cx
+            .background_executor()
+            .spawn(async move { PreparedPin::new(image) });
+        cx.spawn(async move |cx| {
+            let result = match prepare.await {
+                Ok(pin) if !capture.is_cancelled() => {
+                    owner
+                        .show_prepared_pin(pin, Some(anchor), runtime, &context, request, cx)
+                        .await
+                }
+                Ok(_) => Ok(false),
+                Err(error) => Err(error),
+            };
+            if !matches!(result, Ok(true)) {
+                owner.forget_pin(request);
+            }
+            result
+        })
+    }
+
     fn is_opening(&self, id: u64, runtime: &CaptureRuntime) -> bool {
         runtime.is_active() && self.state.lock().lifetime.is_current(id)
     }
@@ -275,6 +445,8 @@ impl CaptureWindows {
         if !self.is_opening(id, runtime) {
             return Ok(());
         }
+        let start = Instant::now();
+        tracing::debug!(request = id, "capture overlay request started");
         let hide_own_windows = self.service.hide_own_windows();
         let restore = if hide_own_windows {
             Some(
@@ -287,6 +459,13 @@ impl CaptureWindows {
             cx.foreground_executor().spawn(async {}).await;
             None
         };
+        let elapsed = || start.elapsed().as_millis() as u64;
+        tracing::debug!(
+            request = id,
+            elapsed_ms = elapsed(),
+            hide_own_windows,
+            "capture visibility prepared"
+        );
         let captured = if self.is_opening(id, runtime) {
             let backend = Arc::clone(&runtime.screen_capture);
             cx.background_executor()
@@ -296,6 +475,12 @@ impl CaptureWindows {
         } else {
             Ok(None)
         };
+        tracing::debug!(
+            request = id,
+            elapsed_ms = elapsed(),
+            success = captured.is_ok(),
+            "desktop capture returned"
+        );
         // Restore capture exclusion / visibility before presenting a new topmost overlay.
         if let Some(restore) = restore {
             cx.update(restore).await;
@@ -307,44 +492,63 @@ impl CaptureWindows {
             return Ok(());
         }
         let desktop = Arc::new(desktop);
-        let frames = Arc::clone(&desktop);
-        let mut prepared = cx
-            .background_executor()
-            .spawn(async move {
-                frames
-                    .frames()
-                    .iter()
-                    .map(|frame| {
-                        let monitor = frame.monitor();
-                        Ok((monitor, display_images(monitor.bounds, frame.rgba())?))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .await?;
-        if !self.is_opening(id, runtime) {
-            return Ok(());
-        }
         let cursor = desktop.cursor();
-        let focused = prepared
+        let focused = desktop
+            .frames()
             .iter()
-            .find(|(monitor, _)| crate::overlay::contains(monitor.bounds, cursor))
-            .or_else(|| prepared.first())
-            .map(|(monitor, _)| monitor.id);
-        prepared.sort_by_key(|(monitor, _)| Some(monitor.id) == focused);
+            .position(|frame| crate::overlay::contains(frame.monitor().bounds, cursor))
+            .unwrap_or(0);
+        let mut indices: Vec<_> = (0..desktop.frames().len()).collect();
+        if indices.is_empty() {
+            return Err(NianovaError::Platform("没有可用的截图显示器".into()));
+        }
+        indices.swap(0, focused);
         // Resolve every destination before showing the first window.
         let displays = cx.update(|cx| {
-            prepared
+            indices
                 .iter()
-                .map(|(monitor, _)| {
+                .map(|&index| {
+                    let monitor = desktop.frames()[index].monitor();
                     context
                         .window_actions
-                        .capture_display_id(*monitor, cx)
+                        .capture_display_id(monitor, cx)
                         .ok_or_else(|| {
                             NianovaError::Platform("显示器配置已更改，请重试截图".into())
                         })
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
+        let frame_desktop = Arc::clone(&desktop);
+        let first = cx
+            .background_executor()
+            .spawn(async move {
+                let frame = &frame_desktop.frames()[focused];
+                display_images(frame.monitor().bounds, frame.rgba())
+            })
+            .await?;
+        tracing::debug!(
+            request = id,
+            elapsed_ms = elapsed(),
+            focused = true,
+            "capture preview prepared"
+        );
+        if !self.is_opening(id, runtime) {
+            return Ok(());
+        }
+        let secondary = &indices[1..];
+        let frame_desktop = Arc::clone(&desktop);
+        let secondary_images = (!secondary.is_empty()).then(|| {
+            let secondary = secondary.to_vec();
+            cx.background_executor().spawn(async move {
+                secondary
+                    .par_iter()
+                    .map(|&index| {
+                        let frame = &frame_desktop.frames()[index];
+                        display_images(frame.monitor().bounds, frame.rgba())
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+        });
         let session = Arc::new(OverlaySession::new(
             id,
             desktop,
@@ -352,14 +556,35 @@ impl CaptureWindows {
             context.clone(),
         ));
         self.state.lock().session = Some(Arc::clone(&session));
-        for ((monitor, images), display) in prepared.into_iter().zip(displays) {
+        let mut first = Some(first);
+        let mut secondary_images = secondary_images;
+        let mut prepared = Vec::new().into_iter();
+        for (position, (index, display)) in indices.into_iter().zip(displays).enumerate() {
             if !self.is_opening(id, runtime) {
                 self.remove_session(id, cx);
                 return Ok(());
             }
             let view_owner = Arc::clone(self);
             let view_session = Arc::clone(&session);
-            let focus = Some(monitor.id) == focused;
+            let focus = position == 0;
+            let monitor = session.desktop.frames()[index].monitor();
+            let images = if focus {
+                first.take().expect("cursor display preview")
+            } else {
+                if let Some(task) = secondary_images.take() {
+                    prepared = task.await?.into_iter();
+                    tracing::debug!(
+                        request = id,
+                        elapsed_ms = elapsed(),
+                        focused = false,
+                        "capture previews prepared"
+                    );
+                    if !self.is_opening(id, runtime) {
+                        return Ok(());
+                    }
+                }
+                prepared.next().expect("secondary display preview")
+            };
             let opened = cx
                 .update(|cx| {
                     let window_actions = Arc::clone(&context.window_actions);
@@ -375,21 +600,36 @@ impl CaptureWindows {
                     })
                 })
                 .await;
-            let (handle, _) =
+            let (handle, view) =
                 opened.map_err(|err| NianovaError::Platform(format!("无法打开截图遮罩：{err}")))?;
-            if self.is_opening(id, runtime) {
-                self.state.lock().windows.push(handle);
-                cx.update(|cx| {
-                    context
-                        .window_actions
-                        .show_capture_surface(handle, monitor, focus, cx)
-                })
-                .await?;
-            } else {
+            tracing::debug!(
+                request = id,
+                elapsed_ms = elapsed(),
+                focused = focus,
+                "capture overlay window created"
+            );
+            if !self.is_opening(id, runtime) {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                 self.remove_session(id, cx);
                 return Ok(());
             }
+            self.state.lock().windows.push(handle);
+            cx.update(|cx| {
+                context
+                    .window_actions
+                    .show_capture_surface(handle, monitor, focus, cx)
+            })
+            .await?;
+            if !self.is_opening(id, runtime) {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return Ok(());
+            }
+            cx.update(|cx| {
+                handle.update(cx, |_, _, cx| {
+                    view.update(cx, |view, cx| view.surface_shown(start, focus, cx));
+                })
+            })
+            .map_err(|_| NianovaError::Platform("截图遮罩在显示时已关闭".into()))?;
         }
         cx.update(|cx| self.refresh_overlays(cx));
         Ok(())
@@ -412,8 +652,12 @@ impl CaptureWindows {
         }
         state.lifetime.cancel();
         let session = state.session.take();
+        let starting_scroll = state.starting_scroll.take();
         let handles = std::mem::take(&mut state.windows);
         drop(state);
+        if let Some(capture) = starting_scroll {
+            self.close_long_capture(Some(&capture), cx);
+        }
         if let Some(session) = session {
             session.clear_preview(cx);
         }
@@ -902,7 +1146,10 @@ impl WindowSlotFactory for CaptureWindowFactory {
     }
     fn close_window(&self, cx: &mut App) {
         match self.command_id {
-            CMD_CAPTURE_START => self.windows.close_overlay(None, cx),
+            CMD_CAPTURE_START => {
+                self.windows.close_long_capture(None, cx);
+                self.windows.close_overlay(None, cx);
+            }
             CMD_CAPTURE_PIN | CMD_CAPTURE_PIN_IMAGE => self.windows.close_pins(cx),
             _ => {}
         }
@@ -1567,6 +1814,54 @@ impl SettingsPanelFactory for CaptureSettingsPanel {
                 cx.refresh_windows();
             });
 
+        let long_capture_mode = ctx
+            .storage
+            .get_setting_json(SETTING_LONG_CAPTURE_MODE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_str().map(LongCaptureMode::from_setting_str))
+            .unwrap_or_default();
+        let automatic_label = "自动滚动";
+        let manual_label = "手动滚动";
+        let selected_label = match long_capture_mode {
+            LongCaptureMode::Automatic => automatic_label,
+            LongCaptureMode::Manual => manual_label,
+        };
+        let mode_menu_ctx = ctx.clone();
+        let mode_control = dropdown_select_button(
+            "capture-long-capture-mode-select",
+            selected_label,
+            "长截图默认滚动方式",
+            140.0,
+            move |mut menu, _, _| {
+                for (mode, label) in [
+                    (LongCaptureMode::Automatic, automatic_label),
+                    (LongCaptureMode::Manual, manual_label),
+                ] {
+                    let item_ctx = mode_menu_ctx.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(mode == long_capture_mode)
+                            .on_click(move |_, _, cx| {
+                                if let Err(err) = item_ctx.storage.set_setting_json(
+                                    SETTING_LONG_CAPTURE_MODE_KEY,
+                                    serde_json::json!(mode.as_setting_str()),
+                                ) {
+                                    if let Some(notifier) = &item_ctx.notifier {
+                                        notifier.notify(&format!("保存截图设置失败：{err}"));
+                                    }
+                                    return;
+                                }
+                                item_ctx.notify_settings_changed(cx);
+                                cx.refresh_windows();
+                            }),
+                    );
+                }
+                menu
+            },
+            cx,
+        );
+
         div()
             .w_full()
             .flex()
@@ -1579,6 +1874,15 @@ impl SettingsPanelFactory for CaptureSettingsPanel {
                     "开启后开始截图时将 Nianova 窗口从截取画面中排除；关闭则直接冻结当前所见画面（可截取 Nianova 界面与贴图）",
                 )),
                 control,
+                cx,
+            ))
+            .child(setting_row(
+                "capture-setting-long-capture-mode",
+                "长截图默认滚动方式",
+                Some(SharedString::from(
+                    "开始长截图时的默认滚动模式；长截图过程中仍可在悬浮控制栏随时切换",
+                )),
+                mode_control,
                 cx,
             ))
             .child(render_ocr_settings(&self.service, ctx, cx))
@@ -1675,6 +1979,317 @@ mod tests {
 
     use super::{ExportResult, RequestLifetime, dpi_scale, point_in_desktop};
     use crate::overlay::OverlayEdit;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows GPUI graphics session for hidden long-capture controls"]
+    fn long_capture_handoff_restores_or_commits_the_same_overlay() {
+        use super::*;
+        use gpui_kit::{AnyWindowHandle, DisplayId, Task};
+        use nianova_ext_sdk::{CapturedRegionFrame, HostRegionCaptureSession, HostScreenCapture};
+        use nianova_ui_sdk::{
+            CaptureBorder, HostWindowActions, RestoreCaptureWindows, WindowAnchorRect,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Backend {
+            deliver: Arc<parking_lot::Mutex<Option<Instant>>>,
+            sessions: AtomicUsize,
+        }
+        struct Session {
+            region: ScreenRect,
+            deliver: Arc<parking_lot::Mutex<Option<Instant>>>,
+        }
+        impl HostRegionCaptureSession for Session {
+            fn grab_frame(&mut self) -> Result<CapturedRegionFrame> {
+                panic!("use region stream")
+            }
+            fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedRegionFrame>> {
+                if let Some(sampled_at) = self.deliver.lock().take() {
+                    return Ok(Some(
+                        CapturedRegionFrame::new(
+                            self.region,
+                            vec![255; self.region.checked_capture_pixels()? * 4],
+                        )?
+                        .with_capture_time(sampled_at),
+                    ));
+                }
+                std::thread::sleep(timeout);
+                Ok(None)
+            }
+        }
+        impl HostScreenCapture for Backend {
+            fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+                panic!("test supplies a frozen desktop")
+            }
+            fn start_region_session(
+                &self,
+                _: u64,
+                rect: ScreenRect,
+            ) -> Result<Box<dyn HostRegionCaptureSession>> {
+                self.sessions.fetch_add(1, SeqCst);
+                Ok(Box::new(Session {
+                    region: rect,
+                    deliver: self.deliver.clone(),
+                }))
+            }
+        }
+
+        #[derive(Default)]
+        struct Actions {
+            fail_control: AtomicBool,
+            controls: AtomicUsize,
+            borders: AtomicUsize,
+            hides: AtomicUsize,
+            restores: Arc<AtomicUsize>,
+        }
+        impl HostWindowActions for Actions {
+            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+                None
+            }
+            fn capture_display_id(&self, _: ScreenMonitor, cx: &App) -> Option<DisplayId> {
+                cx.displays().first().map(|display| display.id())
+            }
+            fn show_long_capture_surface(
+                &self,
+                _: AnyWindowHandle,
+                _: ScreenMonitor,
+                selection: Option<ScreenRect>,
+                _: &mut App,
+            ) -> Task<Result<()>> {
+                assert!(selection.is_some());
+                self.controls.fetch_add(1, SeqCst);
+                Task::ready(if self.fail_control.load(SeqCst) {
+                    Err(NianovaError::Platform(
+                        "test control placement failure".into(),
+                    ))
+                } else {
+                    Ok(())
+                })
+            }
+            fn show_capture_border(
+                &self,
+                _: ScreenMonitor,
+                _: ScreenRect,
+            ) -> Result<Option<CaptureBorder>> {
+                self.borders.fetch_add(1, SeqCst);
+                Err(NianovaError::Platform("test native border failure".into()))
+            }
+            fn hide_capture_overlays(
+                &self,
+                _: Vec<AnyWindowHandle>,
+                _: AnyWindowHandle,
+                _: &mut App,
+            ) -> Task<Result<RestoreCaptureWindows>> {
+                self.hides.fetch_add(1, SeqCst);
+                let restores = self.restores.clone();
+                Task::ready(Ok(Box::new(move |_| {
+                    restores.fetch_add(1, SeqCst);
+                    Task::ready(())
+                })))
+            }
+        }
+
+        gpui_kit::application()
+            .with_quit_mode(gpui_kit::QuitMode::Explicit)
+            .run(|cx| {
+                gpui_kit::init(cx);
+                cx.spawn(async move |cx| {
+                    let dir = tempfile::tempdir().unwrap();
+                    let backend = Arc::new(Backend::default());
+                    let (mut manager, service) =
+                        crate::tests::active_capture_with_backend(&dir, backend.clone());
+                    let owner = CaptureWindows::new(service.clone());
+                    let actions = Arc::new(Actions::default());
+                    let desktop = Arc::new(desktop());
+                    let monitor = desktop.frames()[0].monitor();
+                    let make_overlay = |id| {
+                        let storage = manager.ui_storage_for(crate::EXT_CAPTURE_ID).unwrap();
+                        Arc::new(OverlaySession::new(
+                            id,
+                            desktop.clone(),
+                            service.runtime().unwrap(),
+                            WindowSlotContext::new(
+                                ExtensionUiContext::new(
+                                    crate::EXT_CAPTURE_ID,
+                                    storage,
+                                    None,
+                                    None,
+                                    Arc::new(|_| {}),
+                                ),
+                                actions.clone(),
+                                false,
+                            ),
+                        ))
+                    };
+                    let overlay = make_overlay(1);
+                    let start = |cx: &mut App, overlay: &Arc<OverlaySession>| {
+                        owner.start_long_capture(overlay, monitor, monitor.bounds, cx);
+                        let capture = owner.scroll.lock().clone().unwrap();
+                        owner.start_long_capture(overlay, monitor, monitor.bounds, cx);
+                        assert!(Arc::ptr_eq(owner.scroll.lock().as_ref().unwrap(), &capture));
+                        capture
+                    };
+                    let wait =
+                        async |condition: &dyn Fn() -> bool,
+                               label: &'static str,
+                               executor: gpui_kit::BackgroundExecutor| {
+                            let deadline = Instant::now() + Duration::from_secs(6);
+                            while !condition() {
+                                assert!(Instant::now() < deadline, "{label}");
+                                executor.timer(Duration::from_millis(10)).await;
+                            }
+                        };
+                    let executor = cx.background_executor().clone();
+                    owner.state.lock().session = Some(overlay.clone());
+
+                    actions.fail_control.store(true, SeqCst);
+                    let failed = cx.update(|cx| start(cx, &overlay));
+                    wait(
+                        &|| owner.long_capture_overlays(&failed).is_none(),
+                        "placement failure must release the startup slot",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert!(failed.is_cancelled());
+                    assert!(Arc::ptr_eq(
+                        owner.state.lock().session.as_ref().unwrap(),
+                        &overlay
+                    ));
+                    assert_eq!(actions.hides.load(SeqCst), 0);
+                    assert_eq!(backend.sessions.load(SeqCst), 0);
+                    assert_eq!(actions.controls.load(SeqCst), 1);
+
+                    actions.fail_control.store(false, SeqCst);
+                    let timed_out = cx.update(|cx| start(cx, &overlay));
+                    wait(
+                        &|| actions.hides.load(SeqCst) == 1,
+                        "timeout case must hide the overlay first",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert!(owner.long_capture_overlays(&timed_out).is_some());
+                    wait(
+                        &|| owner.long_capture_overlays(&timed_out).is_none(),
+                        "missing first frame must time out",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert!(timed_out.is_cancelled());
+                    assert_eq!(backend.sessions.load(SeqCst), 2);
+                    assert_eq!(actions.restores.load(SeqCst), 1);
+                    assert!(Arc::ptr_eq(
+                        owner.state.lock().session.as_ref().unwrap(),
+                        &overlay
+                    ));
+                    wait(
+                        &|| owner.try_scroll_worker().is_ok(),
+                        "timed out worker must drop its lock",
+                        executor.clone(),
+                    )
+                    .await;
+
+                    let cancelled = cx.update(|cx| start(cx, &overlay));
+                    wait(
+                        &|| backend.sessions.load(SeqCst) == 3,
+                        "cancel case must begin collecting",
+                        executor.clone(),
+                    )
+                    .await;
+                    cx.update(|cx| owner.close_long_capture(Some(&cancelled), cx));
+                    assert!(cancelled.is_cancelled());
+                    wait(
+                        &|| owner.long_capture_overlays(&cancelled).is_none(),
+                        "cancel must clear the preparation marker",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert_eq!(actions.restores.load(SeqCst), 2);
+                    assert!(Arc::ptr_eq(
+                        owner.state.lock().session.as_ref().unwrap(),
+                        &overlay
+                    ));
+                    wait(
+                        &|| owner.try_scroll_worker().is_ok(),
+                        "cancelled worker must drop its lock",
+                        executor.clone(),
+                    )
+                    .await;
+
+                    let before_handoff = Instant::now();
+                    let committed = cx.update(|cx| start(cx, &overlay));
+                    wait(
+                        &|| backend.sessions.load(SeqCst) == 4,
+                        "commit case must wait for a frame",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert!(Arc::ptr_eq(
+                        owner.state.lock().session.as_ref().unwrap(),
+                        &overlay
+                    ));
+                    *backend.deliver.lock() = Some(before_handoff);
+                    wait(
+                        &|| backend.deliver.lock().is_none(),
+                        "the worker must receive the old sample",
+                        executor.clone(),
+                    )
+                    .await;
+                    executor.timer(Duration::from_millis(100)).await;
+                    assert!(
+                        owner.long_capture_overlays(&committed).is_some(),
+                        "a pre-handoff sample must not commit"
+                    );
+                    *backend.deliver.lock() = Some(Instant::now());
+                    wait(
+                        &|| owner.state.lock().session.is_none(),
+                        "first frame must commit the handoff",
+                        executor.clone(),
+                    )
+                    .await;
+                    assert!(!committed.is_cancelled());
+                    assert_eq!(actions.borders.load(SeqCst), 3);
+                    assert_eq!(actions.restores.load(SeqCst), 2);
+                    cx.update(|cx| owner.close_long_capture(Some(&committed), cx));
+                    wait(
+                        &|| owner.try_scroll_worker().is_ok(),
+                        "committed worker must drop its lock",
+                        executor.clone(),
+                    )
+                    .await;
+
+                    let overlay = make_overlay(2);
+                    owner.state.lock().session = Some(overlay.clone());
+                    let disabled = cx.update(|cx| start(cx, &overlay));
+                    wait(
+                        &|| backend.sessions.load(SeqCst) == 5,
+                        "disable case must begin collecting",
+                        executor.clone(),
+                    )
+                    .await;
+                    manager.set_enabled(crate::EXT_CAPTURE_ID, false).unwrap();
+                    wait(
+                        &|| owner.long_capture_overlays(&disabled).is_none(),
+                        "disabling must clear preparation",
+                        executor,
+                    )
+                    .await;
+                    assert!(disabled.is_cancelled());
+                    assert_eq!(
+                        actions.restores.load(SeqCst),
+                        2,
+                        "do not restore via a revoked generation"
+                    );
+                    cx.update(|cx| {
+                        owner.close_overlay(None, cx);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+    }
 
     fn desktop() -> ScreenSnapshot {
         let bounds = ScreenRect {

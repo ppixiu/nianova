@@ -1,5 +1,6 @@
 //! GPUI capture overlay and editor input.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::assets::{IconName, icon_assets};
@@ -14,13 +15,14 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, AssetSource as _, BorderStyle,
     Bounds, ContentMask, Context, CursorStyle, DispatchPhase, ElementId, Entity, FocusHandle, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render,
-    RenderImage, Role, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas,
-    div, ease_out_quint, fill, outline, point, px, rgb, size,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point,
+    Render, RenderImage, Role, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, canvas, div, ease_out_quint, fill, outline, point, px, rgb,
+    size,
 };
 use image::{Frame, RgbaImage};
 use nianova_ext_sdk::{
-    NianovaError, Result, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
+    DetectedWindow, NianovaError, Result, ScreenMonitor, ScreenPoint, ScreenRect, ScreenSnapshot,
 };
 use nianova_ui_sdk::WindowSlotContext;
 use nianova_ui_sdk::design::{MOTION_FAST, MOTION_INSTANT, design_tokens};
@@ -35,6 +37,11 @@ use crate::editor::{
 use crate::ui::{CaptureWindows, ExportDestination, ExportResult, dpi_scale, point_in_desktop};
 use crate::{Annotation, CaptureRuntime, Editor, selection_from_drag};
 
+mod smart_selection;
+
+use rayon::prelude::*;
+use smart_selection::{ProbeCache, detected_panes};
+
 const TILE_EDGE: usize = 2048;
 const TOOLBAR_ICON_BUTTON_SIZE: f32 = 32.0;
 const TOOLBAR_OPTION_BUTTON_SIZE: f32 = 28.0;
@@ -48,7 +55,7 @@ icon_assets!(
     pub(crate) CaptureIconAssets,
     [
         Crop, Square, ArrowUpRight, Pencil, Grid3x3, Type, Undo2, Redo2, Copy, Save, Pin, ScanText, X,
-        Check,
+        ChevronsDown,
     ]
 );
 
@@ -68,7 +75,7 @@ pub(crate) const TOOLBAR_ICON_NAMES: [IconName; 14] = [
     IconName::Pin,
     IconName::ScanText,
     IconName::X,
-    IconName::Check,
+    IconName::ChevronsDown,
 ];
 
 pub(crate) fn capture_icon(icon_name: IconName, size_px: f32) -> Icon {
@@ -95,12 +102,54 @@ impl OverlaySession {
         runtime: Arc<CaptureRuntime>,
         context: WindowSlotContext,
     ) -> Self {
+        let pos = desktop.cursor();
+        let hovered_window = detect_window_at(&desktop, pos);
+        let edit = OverlayEdit {
+            hovered_window,
+            hover_pos: hovered_window.map(|_| pos),
+            hover_scope: monitor_at(&desktop, pos)
+                .map(|monitor| (monitor.id, frontmost_window_at(&desktop, pos))),
+            hover_monitor: monitor_at(&desktop, pos).map(|monitor| monitor.id),
+            ..OverlayEdit::default()
+        };
         Self {
             id,
             desktop,
             runtime,
             context,
-            edit: Mutex::new(OverlayEdit::default()),
+            edit: Mutex::new(edit),
+        }
+    }
+
+    pub(crate) fn long_capture_target_window(&self, region: ScreenRect) -> u64 {
+        let center = ScreenPoint {
+            x: region.x.saturating_add((region.width / 2) as i32),
+            y: region.y.saturating_add((region.height / 2) as i32),
+        };
+        let Some(window) = self
+            .desktop
+            .windows()
+            .iter()
+            .find(|window| intersection(window.bounds, region).is_some())
+        else {
+            return 0;
+        };
+        // The snapshot is in z-order. A partial hit could be an overlapping window
+        // above the center target, so require the topmost intersecting root to cover all of it.
+        if frontmost_window_at(&self.desktop, center) == Some(*window)
+            && intersection(window.bounds, region) == Some(region)
+        {
+            window.id
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn set_long_capture_pending(&self, pending: bool, feedback: Option<String>) {
+        let mut edit = self.edit.lock();
+        if !edit.closed {
+            edit.preparing = pending;
+            edit.feedback = feedback;
         }
     }
 
@@ -165,7 +214,9 @@ impl OverlaySession {
                     let replacement = match rendered {
                         Ok(images) => images,
                         Err(error) => {
-                            edit.feedback = Some(format!("无法预览标注：{error}"));
+                            if !edit.preparing {
+                                edit.feedback = Some(format!("无法预览标注：{error}"));
+                            }
                             Vec::new()
                         }
                     };
@@ -198,32 +249,89 @@ pub(crate) fn display_images(bounds: ScreenRect, rgba: &[u8]) -> Result<Vec<Plac
         return Err(NianovaError::InvalidInput("截图像素长度错误".into()));
     }
     let (width, height) = (bounds.width as usize, bounds.height as usize);
-    let mut placed = Vec::new();
-    for y in (0..height).step_by(TILE_EDGE) {
-        for x in (0..width).step_by(TILE_EDGE) {
-            let tile_width = (width - x).min(TILE_EDGE);
-            let tile_height = (height - y).min(TILE_EDGE);
-            let mut bgra = Vec::with_capacity(tile_width * tile_height * 4);
-            for row in y..y + tile_height {
-                let start = (row * width + x) * 4;
-                for pixel in rgba[start..start + tile_width * 4].as_chunks::<4>().0 {
-                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                }
-            }
-            let tile = RgbaImage::from_raw(tile_width as u32, tile_height as u32, bgra)
-                .ok_or_else(|| NianovaError::Platform("无法准备截图预览".into()))?;
-            placed.push(PlacedImage {
-                bounds: ScreenRect {
-                    x: bounds.x + x as i32,
-                    y: bounds.y + y as i32,
-                    width: tile_width as u32,
-                    height: tile_height as u32,
-                },
-                image: Arc::new(RenderImage::new([Frame::new(tile)])),
-            });
+    let columns = width.div_ceil(TILE_EDGE);
+    let make_tile = |index: usize| {
+        let y = (index / columns) * TILE_EDGE;
+        let x = (index % columns) * TILE_EDGE;
+        let tile_width = (width - x).min(TILE_EDGE);
+        let tile_height = (height - y).min(TILE_EDGE);
+        let stride = tile_width * 4;
+        let mut bgra = vec![0; stride * tile_height];
+        let convert = |(row, output): (usize, &mut [u8])| {
+            let start = ((y + row) * width + x) * 4;
+            rgba_to_bgra(&rgba[start..start + stride], output);
+        };
+        if stride * tile_height >= 512 * 1024 {
+            bgra.par_chunks_mut(stride)
+                .with_min_len(16)
+                .enumerate()
+                .for_each(convert);
+        } else {
+            bgra.chunks_exact_mut(stride).enumerate().for_each(convert);
+        }
+        let tile = RgbaImage::from_raw(tile_width as u32, tile_height as u32, bgra)
+            .ok_or_else(|| NianovaError::Platform("无法准备截图预览".into()))?;
+        Ok(PlacedImage {
+            bounds: ScreenRect {
+                x: bounds.x + x as i32,
+                y: bounds.y + y as i32,
+                width: tile_width as u32,
+                height: tile_height as u32,
+            },
+            image: Arc::new(RenderImage::new([Frame::new(tile)])),
+        })
+    };
+    let tiles = 0..columns * height.div_ceil(TILE_EDGE);
+    if tiles.len() > 1 && pixels >= 512 * 1024 {
+        tiles.into_par_iter().map(make_tile).collect()
+    } else {
+        tiles.map(make_tile).collect()
+    }
+}
+
+fn rgba_to_bgra(source: &[u8], output: &mut [u8]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let processed = if source.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 is available and both slices cover all complete blocks.
+        unsafe { shuffle_bgra(source, output) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let processed = 0;
+
+    for (source, output) in source[processed..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output[processed..].as_chunks_mut::<4>().0)
+    {
+        *output = [source[2], source[1], source[0], source[3]];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn shuffle_bgra(source: &[u8], output: &mut [u8]) -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    for (source, output) in source
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<16>().0)
+    {
+        // SAFETY: These blocks have 16 readable and writable bytes, respectively.
+        unsafe {
+            let rgba = _mm_loadu_si128(source.as_ptr().cast());
+            _mm_storeu_si128(output.as_mut_ptr().cast(), _mm_shuffle_epi8(rgba, mask));
         }
     }
-    Ok(placed)
+    source.len() / 16 * 16
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -239,7 +347,10 @@ pub(crate) enum Tool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DragKind {
-    NewSelection,
+    NewSelection {
+        candidate: Option<ScreenRect>,
+        dragging: bool,
+    },
     ResizeSelection {
         initial: ScreenRect,
         handle: SelectionHandle,
@@ -262,17 +373,22 @@ pub(crate) struct Drag {
 }
 
 impl Drag {
-    fn update(&mut self, end: ScreenPoint) {
+    fn update(&mut self, end: ScreenPoint, dpi: u32) {
         self.end = end;
-        if let DragKind::Annotate {
-            tool: Tool::Brush,
-            brush,
-            ..
-        } = &mut self.kind
-            && brush.last() != Some(&end)
-            && brush.len() < MAX_BRUSH_POINTS
-        {
-            brush.push(end);
+        match &mut self.kind {
+            DragKind::NewSelection { dragging, .. } if !*dragging => {
+                let threshold = drag_threshold_px(dpi) as u32;
+                *dragging = self.start.x.abs_diff(end.x) >= threshold
+                    || self.start.y.abs_diff(end.y) >= threshold;
+            }
+            DragKind::Annotate {
+                tool: Tool::Brush,
+                brush,
+                ..
+            } if brush.last() != Some(&end) && brush.len() < MAX_BRUSH_POINTS => {
+                brush.push(end);
+            }
+            _ => {}
         }
     }
 
@@ -328,10 +444,19 @@ pub(crate) struct OverlayEdit {
     editor: Option<Editor>,
     tool: Tool,
     drag: Option<Drag>,
+    hovered_window: Option<ScreenRect>,
+    hover_monitor: Option<u64>,
+    hover_pos: Option<ScreenPoint>,
+    hover_level: usize,
+    hover_scope: Option<(u64, Option<DetectedWindow>)>,
+    manual_hover: Option<ScreenRect>,
+    probes: ProbeCache,
+    window_regions: HashMap<u64, Vec<ScreenRect>>,
     text_at: Option<(u64, ScreenPoint)>,
     pub(crate) options: ToolOptions,
     pub(crate) toolbar_monitor: u64,
     busy: Option<u64>,
+    preparing: bool,
     feedback: Option<String>,
     redo_depth: usize,
     revision: u64,
@@ -343,6 +468,95 @@ pub(crate) struct OverlayEdit {
 }
 
 impl OverlayEdit {
+    fn hover_candidates(&mut self, desktop: &ScreenSnapshot) -> Vec<ScreenRect> {
+        let Some(pos) = self.hover_pos else {
+            self.hover_scope = None;
+            self.manual_hover = None;
+            return Vec::new();
+        };
+        let Some(monitor) = monitor_at(desktop, pos) else {
+            self.hover_scope = None;
+            self.manual_hover = None;
+            return Vec::new();
+        };
+        let window = frontmost_window_at(desktop, pos);
+        let scope = Some((monitor.id, window));
+        if self.hover_scope != scope {
+            self.hover_scope = scope;
+            self.manual_hover = None;
+        }
+        let mut candidates = hover_candidates_at(desktop, &self.window_regions, pos);
+        let Some(window) = window else {
+            self.hover_level = 0;
+            return candidates;
+        };
+        let preferred = if self.window_regions.contains_key(&window.id) {
+            candidates
+                .iter()
+                .copied()
+                .take_while(|&bounds| bounds != window.bounds)
+                .find(|&bounds| substantial_pane(bounds, window.bounds))
+        } else {
+            let (mut panes, preferred) =
+                detected_panes(&self.probes, window, monitor.id, monitor.dpi, pos);
+            panes.extend(candidates);
+            candidates = panes;
+            preferred
+        };
+        let manual = self.manual_hover.filter(|&bounds| contains(bounds, pos));
+        if let Some(bounds) = manual
+            && !candidates.contains(&bounds)
+        {
+            let area = |rect: ScreenRect| u64::from(rect.width) * u64::from(rect.height);
+            let index = candidates
+                .iter()
+                .position(|&candidate| candidate == window.bounds || area(candidate) > area(bounds))
+                .unwrap_or(candidates.len());
+            candidates.insert(index, bounds);
+        }
+        self.manual_hover = manual;
+        self.hover_level = manual
+            .or(preferred)
+            .and_then(|bounds| candidates.iter().position(|&candidate| candidate == bounds))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .position(|&bounds| bounds == window.bounds)
+            })
+            .unwrap_or(0);
+        candidates
+    }
+
+    fn resolve_hover(&mut self, candidates: &[ScreenRect], level: usize) -> bool {
+        let previous = self.hovered_window;
+        let resolved = resolve_hover_rect(candidates, level);
+        self.hover_level = resolved.map_or(0, |(_, level)| level);
+        self.hovered_window = resolved.map(|(rect, _)| rect);
+        self.manual_hover = self.hovered_window;
+        self.hovered_window != previous
+    }
+
+    fn update_hover(&mut self, desktop: &ScreenSnapshot) -> bool {
+        let previous = self.hovered_window;
+        let scope = self.hover_scope;
+        let had_manual_level = self.manual_hover.is_some();
+        let candidates = self.hover_candidates(desktop);
+        if !had_manual_level
+            && scope == self.hover_scope
+            && let (Some(bounds), Some(pos), Some((_, Some(window)))) =
+                (previous, self.hover_pos, scope)
+            && bounds != window.bounds
+            && !contains(bounds, pos)
+            && let Some(monitor) = monitor_at(desktop, pos)
+            && bounds != monitor.bounds
+            && within_hover_margin(bounds, pos, monitor.dpi)
+        {
+            return false;
+        }
+        self.hovered_window = candidates.get(self.hover_level).copied();
+        self.hovered_window != previous
+    }
+
     fn close(&mut self) -> Vec<PlacedImage> {
         self.closed = true;
         std::mem::take(&mut self.preview)
@@ -355,6 +569,12 @@ impl OverlayEdit {
 
     pub fn set_selection(&mut self, selection: ScreenRect, monitor: u64) {
         self.editor = Some(Editor::new(selection));
+        self.hovered_window = None;
+        self.hover_monitor = None;
+        self.hover_pos = None;
+        self.hover_scope = None;
+        self.manual_hover = None;
+        self.hover_level = 0;
         self.redo_depth = 0;
         self.revision += 1;
         self.toolbar_monitor = monitor;
@@ -410,7 +630,7 @@ impl OverlayEdit {
     }
 
     fn history(&mut self, redo: bool) -> bool {
-        if self.busy.is_some() || self.drag.is_some() || self.text_at.is_some() {
+        if self.preparing || self.busy.is_some() || self.drag.is_some() || self.text_at.is_some() {
             return false;
         }
         let Some(editor) = self.editor.as_mut() else {
@@ -430,7 +650,7 @@ impl OverlayEdit {
     }
 
     pub fn begin_export(&mut self, request: u64) -> Option<Editor> {
-        if self.busy.is_some() || self.drag.is_some() || self.text_at.is_some() {
+        if self.preparing || self.busy.is_some() || self.drag.is_some() || self.text_at.is_some() {
             return None;
         }
         let editor = self.editor.clone()?;
@@ -464,6 +684,105 @@ pub(crate) fn contains(bounds: ScreenRect, pos: ScreenPoint) -> bool {
         && pos.y >= bounds.y
         && i64::from(pos.x) < right_edge(bounds)
         && i64::from(pos.y) < bottom_edge(bounds)
+}
+
+fn within_hover_margin(bounds: ScreenRect, point: ScreenPoint, dpi: u32) -> bool {
+    let margin = i64::from(drag_threshold_px(dpi));
+    i64::from(point.x) >= i64::from(bounds.x) - margin
+        && i64::from(point.y) >= i64::from(bounds.y) - margin
+        && i64::from(point.x) < right_edge(bounds) + margin
+        && i64::from(point.y) < bottom_edge(bounds) + margin
+}
+
+fn monitor_at(desktop: &ScreenSnapshot, pos: ScreenPoint) -> Option<ScreenMonitor> {
+    desktop
+        .frames()
+        .iter()
+        .map(|frame| frame.monitor())
+        .find(|monitor| contains(monitor.bounds, pos))
+}
+
+pub(crate) fn frontmost_window_at(
+    desktop: &ScreenSnapshot,
+    pos: ScreenPoint,
+) -> Option<DetectedWindow> {
+    desktop
+        .windows()
+        .iter()
+        .copied()
+        .find(|win| contains(win.bounds, pos))
+}
+
+fn nearby_rects(a: ScreenRect, b: ScreenRect) -> bool {
+    a.x.abs_diff(b.x) <= 4
+        && a.y.abs_diff(b.y) <= 4
+        && right_edge(a).abs_diff(right_edge(b)) <= 4
+        && bottom_edge(a).abs_diff(bottom_edge(b)) <= 4
+}
+
+fn substantial_pane(region: ScreenRect, window: ScreenRect) -> bool {
+    let area = u64::from(region.width) * u64::from(region.height);
+    let window_area = u64::from(window.width) * u64::from(window.height);
+    region.width >= window.width.div_ceil(4)
+        && region.height >= window.height.div_ceil(4)
+        && area >= window_area.div_ceil(8)
+}
+
+pub(crate) fn hover_candidates_at(
+    desktop: &ScreenSnapshot,
+    window_regions: &HashMap<u64, Vec<ScreenRect>>,
+    pos: ScreenPoint,
+) -> Vec<ScreenRect> {
+    let Some(monitor) = monitor_at(desktop, pos) else {
+        return Vec::new();
+    };
+    let Some(win) = frontmost_window_at(desktop, pos) else {
+        return vec![monitor.bounds];
+    };
+    let mut hits: Vec<_> = window_regions
+        .get(&win.id)
+        .into_iter()
+        .flatten()
+        .filter_map(|&region| intersection(win.bounds, region))
+        .filter(|&region| contains(region, pos) && !nearby_rects(region, win.bounds))
+        .collect();
+    hits.sort_unstable_by_key(|r| {
+        (
+            u64::from(r.width) * u64::from(r.height),
+            r.x,
+            r.y,
+            r.width,
+            r.height,
+        )
+    });
+    let mut candidates = Vec::new();
+    for hit in hits {
+        if !candidates.iter().any(|&region| nearby_rects(region, hit)) {
+            candidates.push(hit);
+        }
+    }
+    candidates.push(win.bounds);
+    if monitor.bounds != win.bounds {
+        candidates.push(monitor.bounds);
+    }
+    candidates
+}
+
+pub(crate) fn resolve_hover_rect(
+    candidates: &[ScreenRect],
+    level: usize,
+) -> Option<(ScreenRect, usize)> {
+    let level = level.min(candidates.len().checked_sub(1)?);
+    Some((candidates[level], level))
+}
+
+pub(crate) fn detect_window_at(desktop: &ScreenSnapshot, pos: ScreenPoint) -> Option<ScreenRect> {
+    let monitor = monitor_at(desktop, pos)?;
+    Some(frontmost_window_at(desktop, pos).map_or(monitor.bounds, |win| win.bounds))
+}
+
+pub(crate) fn drag_threshold_px(dpi: u32) -> i32 {
+    (4.0 * dpi as f32 / 96.0).round().max(4.0) as i32
 }
 
 fn relative(point: ScreenPoint, bounds: ScreenRect) -> ScreenPoint {
@@ -647,10 +966,10 @@ pub(crate) fn estimate_toolbar_dimensions(
     let bar_gap = TOOLBAR_BAR_GAP * rem_scale;
     let sep_w = 1.0;
 
-    // 13 icon buttons across 3 groups (6 + 2 + 5 -> 5 + 1 + 4 inner gaps), 2 separators,
+    // 14 icon buttons across 3 groups (6 + 2 + 6 -> 5 + 1 + 5 inner gaps), 2 separators,
     // 4 inter-group gaps and Toolbar horizontal padding (2 * 6*rs).
     let main_bar_width =
-        13.0 * icon_btn + 10.0 * group_gap + 2.0 * sep_w + 4.0 * bar_gap + 12.0 * rem_scale;
+        14.0 * icon_btn + 11.0 * group_gap + 2.0 * sep_w + 4.0 * bar_gap + 12.0 * rem_scale;
 
     // Text option buttons: 15px per CJK glyph + 16px padding + 6px metric slack.
     let text_btn = |chars: f32| (15.0 * chars + 22.0) * rem_scale;
@@ -695,9 +1014,12 @@ pub(crate) fn estimate_toolbar_dimensions(
 
 pub(crate) fn should_show_toolbar(drag_kind: Option<&DragKind>, inside_selection: bool) -> bool {
     match drag_kind {
-        None => true,
+        None
+        | Some(DragKind::NewSelection {
+            dragging: false, ..
+        }) => true,
         Some(
-            DragKind::NewSelection
+            DragKind::NewSelection { dragging: true, .. }
             | DragKind::ResizeSelection { .. }
             | DragKind::MoveSelection { .. },
         ) => false,
@@ -721,15 +1043,17 @@ pub(crate) struct OverlayView {
     monitor: ScreenMonitor,
     images: Vec<PlacedImage>,
     focus: FocusHandle,
-    input: Entity<InputState>,
+    input: Option<Entity<InputState>>,
+    first_paint: Option<(std::time::Instant, bool, Arc<std::sync::atomic::AtomicBool>)>,
     hover_cursor: CursorStyle,
+    displayed_hover: Option<(Option<DetectedWindow>, ScreenRect)>,
     toolbar_appear_gen: u64,
     toolbar_was_shown: bool,
     context_bar_anim_gen: u64,
     typing_anim_gen: u64,
     size_badge_anim_gen: u64,
     badge_was_visible: bool,
-    _input_events: Subscription,
+    _input_events: Option<Subscription>,
 }
 
 impl OverlayView {
@@ -744,13 +1068,6 @@ impl OverlayView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         window.set_window_title("Nianova 截图");
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入标注文字"));
-        let input_events = cx.subscribe_in(&input, window, |this, input, ev, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                let value = input.read(cx).value();
-                this.finish_text(Some(value.as_ref()), window, cx);
-            }
-        });
         let close_owner = Arc::clone(&owner);
         let id = session.id;
         window.on_window_should_close(cx, move |_, cx| {
@@ -758,8 +1075,13 @@ impl OverlayView {
             false
         });
         cx.on_release(|view: &mut Self, cx| {
-            for tile in &view.images {
-                cx.drop_image(Arc::clone(&tile.image), None);
+            tracing::debug!(
+                request = view.session.id,
+                tiles = view.images.len(),
+                "capture overlay images released"
+            );
+            for tile in view.images.drain(..) {
+                cx.drop_image(tile.image, None);
             }
         })
         .detach();
@@ -769,16 +1091,77 @@ impl OverlayView {
             monitor,
             images,
             focus,
-            input,
+            input: None,
+            first_paint: None,
             hover_cursor: CursorStyle::Crosshair,
+            displayed_hover: None,
             toolbar_appear_gen: 0,
             toolbar_was_shown: false,
             context_bar_anim_gen: 0,
             typing_anim_gen: 0,
             size_badge_anim_gen: 0,
             badge_was_visible: false,
-            _input_events: input_events,
+            _input_events: None,
         }
+    }
+
+    pub(crate) fn surface_shown(
+        &mut self,
+        start: std::time::Instant,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.first_paint = Some((
+            start,
+            focused,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
+        cx.notify();
+    }
+
+    fn probe_after_paint(&self, cursor: ScreenPoint, cx: &mut Context<Self>) {
+        let mut edit = self.session.edit.lock();
+        if edit.closed
+            || edit.preparing
+            || edit.drag.is_some()
+            || edit.editor.is_some()
+            || !self.session.runtime.is_active()
+        {
+            return;
+        }
+        let in_monitor = contains(self.monitor.bounds, cursor);
+        if !in_monitor && edit.hover_monitor != Some(self.monitor.id) {
+            return;
+        }
+        edit.hover_monitor = in_monitor.then_some(self.monitor.id);
+        edit.hover_pos = in_monitor.then_some(cursor);
+        let redraw = edit.update_hover(&self.session.desktop);
+        drop(edit);
+        if redraw {
+            self.owner.refresh_overlays(cx);
+        }
+        if in_monitor {
+            self.session
+                .ensure_window_regions_probed(&self.owner, cursor, cx);
+        }
+    }
+
+    fn text_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(input) = &self.input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入标注文字"));
+        self._input_events =
+            Some(
+                cx.subscribe_in(&input, window, |this, input, ev, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        let value = input.read(cx).value();
+                        this.finish_text(Some(value.as_ref()), window, cx);
+                    }
+                }),
+            );
+        self.input = Some(input.clone());
+        input
     }
 
     fn screen_point(&self, position: Point<Pixels>) -> ScreenPoint {
@@ -788,7 +1171,11 @@ impl OverlayView {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pos = self.screen_point(ev.position);
         let mut edit = self.session.edit.lock();
-        if edit.busy.is_some() || edit.text_at.is_some() || !self.session.runtime.is_active() {
+        if edit.preparing
+            || edit.busy.is_some()
+            || edit.text_at.is_some()
+            || !self.session.runtime.is_active()
+        {
             return;
         }
         let selection = edit.editor.as_ref().map(Editor::selection);
@@ -799,7 +1186,7 @@ impl OverlayView {
                 self.typing_anim_gen = self.typing_anim_gen.wrapping_add(1);
                 edit.toolbar_monitor = self.monitor.id;
                 drop(edit);
-                self.input.update(cx, |input, cx| {
+                self.text_input(window, cx).update(cx, |input, cx| {
                     input.set_value("", window, cx);
                     input.focus(window, cx);
                 });
@@ -825,7 +1212,36 @@ impl OverlayView {
                 }
                 None => {
                     self.hover_cursor = CursorStyle::Crosshair;
-                    DragKind::NewSelection
+                    let candidate = if selection.is_none() {
+                        let root = frontmost_window_at(&self.session.desktop, pos);
+                        let scope = Some((self.monitor.id, root));
+                        let can_commit = |bounds| {
+                            contains(bounds, pos)
+                                || (edit.manual_hover.is_none()
+                                    && within_hover_margin(bounds, pos, self.monitor.dpi))
+                        };
+                        let displayed = self
+                            .displayed_hover
+                            .filter(|&(displayed_root, bounds)| {
+                                displayed_root == root && can_commit(bounds)
+                            })
+                            .map(|(_, bounds)| bounds);
+                        let current = edit
+                            .hovered_window
+                            .filter(|&bounds| edit.hover_scope == scope && can_commit(bounds));
+                        edit.hover_pos = Some(pos);
+                        edit.hover_monitor = Some(self.monitor.id);
+                        displayed.or(current).or_else(|| {
+                            edit.update_hover(&self.session.desktop);
+                            edit.hovered_window
+                        })
+                    } else {
+                        None
+                    };
+                    DragKind::NewSelection {
+                        candidate,
+                        dragging: false,
+                    }
                 }
             }
         } else {
@@ -844,13 +1260,15 @@ impl OverlayView {
                 options: edit.options,
             }
         };
+        if !matches!(kind, DragKind::NewSelection { .. }) {
+            edit.feedback = None;
+        }
         edit.drag = Some(Drag {
             monitor: self.monitor.id,
             start: pos,
             end: pos,
             kind,
         });
-        edit.feedback = None;
         drop(edit);
         self.focus.focus(window, cx);
         self.notify_overlays(window, cx);
@@ -859,7 +1277,8 @@ impl OverlayView {
     fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pos = self.screen_point(event.position);
         let mut next_cursor = None;
-        let mut drag_redraw = false;
+        let mut redraw_overlays = false;
+        let mut probe = false;
         {
             let mut edit = self.session.edit.lock();
             if let Some(drag) = edit
@@ -869,37 +1288,75 @@ impl OverlayView {
             {
                 if event.pressed_button == Some(MouseButton::Left) {
                     if drag.end != pos {
-                        drag.update(pos);
-                        drag_redraw = true;
+                        drag.update(pos, self.monitor.dpi);
+                        redraw_overlays = !matches!(
+                            drag.kind,
+                            DragKind::NewSelection {
+                                dragging: false,
+                                ..
+                            }
+                        );
                     }
                     next_cursor = Some(match &drag.kind {
                         DragKind::MoveSelection { .. } => CursorStyle::ClosedHand,
                         DragKind::ResizeSelection { handle, .. } => handle_cursor(*handle),
-                        DragKind::NewSelection | DragKind::Annotate { .. } => {
+                        DragKind::NewSelection { .. } | DragKind::Annotate { .. } => {
                             CursorStyle::Crosshair
                         }
                     });
                 } else {
                     // Windows may release capture without a button-up event when another app takes it.
                     edit.drag = None;
-                    drag_redraw = true;
+                    redraw_overlays = true;
                 }
             }
             if next_cursor.is_none() {
                 let selection = edit.editor.as_ref().map(Editor::selection);
                 next_cursor = Some(idle_cursor(edit.tool, selection, pos, self.monitor.dpi));
             }
+            if edit.drag.is_none() && edit.editor.is_none() {
+                if contains(self.monitor.bounds, pos) {
+                    edit.hover_monitor = Some(self.monitor.id);
+                    edit.hover_pos = Some(pos);
+                    redraw_overlays |= edit.update_hover(&self.session.desktop);
+                    probe = true;
+                } else if edit.hover_monitor == Some(self.monitor.id) {
+                    edit.hover_monitor = None;
+                    edit.hover_pos = None;
+                    redraw_overlays |= edit.update_hover(&self.session.desktop);
+                }
+            }
+        }
+        if probe {
+            self.session
+                .ensure_window_regions_probed(&self.owner, pos, cx);
         }
         let mut cursor_changed = false;
         if let Some(cursor) = next_cursor.filter(|cursor| *cursor != self.hover_cursor) {
             self.hover_cursor = cursor;
             cursor_changed = true;
         }
-        if drag_redraw {
+        if redraw_overlays {
             self.notify_overlays(window, cx);
         } else if cursor_changed {
             window.refresh();
             cx.notify();
+        }
+    }
+
+    fn mouse_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut edit = self.session.edit.lock();
+        // An exit can arrive after the next overlay has already handled the pointer.
+        if edit.hover_monitor != Some(self.monitor.id) {
+            return;
+        }
+        edit.hover_monitor = None;
+        edit.hover_pos = None;
+        let was_hovering = edit.update_hover(&self.session.desktop);
+        let redraw = edit.drag.is_none() && edit.editor.is_none() && was_hovering;
+        drop(edit);
+        if redraw {
+            self.notify_overlays(window, cx);
         }
     }
 
@@ -916,20 +1373,24 @@ impl OverlayView {
             return;
         }
         let mut drag = edit.drag.take().expect("origin drag was just checked");
-        drag.update(self.screen_point(event.position));
+        drag.update(self.screen_point(event.position), self.monitor.dpi);
         let pos = drag.end;
         let changed = match &drag.kind {
-            DragKind::NewSelection => {
-                if let Some(selection) =
-                    selection_from_drag(&self.session.desktop, drag.start, drag.end)
-                {
-                    let toolbar_monitor = self
-                        .session
-                        .desktop
-                        .frames()
-                        .iter()
-                        .find(|frame| contains(frame.monitor().bounds, drag.end))
-                        .map_or(self.monitor.id, |frame| frame.monitor().id);
+            DragKind::NewSelection {
+                candidate,
+                dragging,
+            } => {
+                let (selection, anchor) = if *dragging {
+                    (
+                        selection_from_drag(&self.session.desktop, drag.start, pos),
+                        pos,
+                    )
+                } else {
+                    (*candidate, drag.start)
+                };
+                if let Some(selection) = selection {
+                    let toolbar_monitor = monitor_at(&self.session.desktop, anchor)
+                        .map_or(self.monitor.id, |monitor| monitor.id);
                     edit.set_selection(selection, toolbar_monitor);
                     true
                 } else {
@@ -958,6 +1419,12 @@ impl OverlayView {
                 .and_then(|editor| drag.annotation(editor.selection()))
                 .is_some_and(|annotation| edit.push_annotation(annotation)),
         };
+        if edit.editor.is_none() {
+            let monitor = monitor_at(&self.session.desktop, pos);
+            edit.hover_monitor = monitor.map(|monitor| monitor.id);
+            edit.hover_pos = monitor.map(|_| pos);
+            edit.update_hover(&self.session.desktop);
+        }
         let selection = edit.editor.as_ref().map(Editor::selection);
         let cursor = idle_cursor(edit.tool, selection, pos, self.monitor.dpi);
         self.hover_cursor = cursor;
@@ -993,10 +1460,46 @@ impl OverlayView {
                 self.owner.close_overlay(Some(self.session.id), cx);
             }
             cx.stop_propagation();
+        } else if key == "tab" && !text_active {
+            self.switch_hover_level(!modifiers.shift, window, cx);
         } else if !text_active && modifiers.control && matches!(key, "y" | "z") {
             self.history(key == "y" || modifiers.shift, window, cx);
             cx.stop_propagation();
         }
+    }
+
+    fn scroll_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let dy = match event.delta {
+            ScrollDelta::Lines(delta) | ScrollDelta::Pages(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+        };
+        match dy.partial_cmp(&0.0) {
+            Some(std::cmp::Ordering::Greater) => self.switch_hover_level(true, window, cx),
+            Some(std::cmp::Ordering::Less) => self.switch_hover_level(false, window, cx),
+            Some(std::cmp::Ordering::Equal) | None => {}
+        }
+    }
+
+    fn switch_hover_level(&self, outward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut edit = self.session.edit.lock();
+        if edit.closed || edit.drag.is_some() || edit.editor.is_some() {
+            return;
+        }
+        let candidates = edit.hover_candidates(&self.session.desktop);
+        if candidates.is_empty() {
+            return;
+        }
+        let level = if outward {
+            edit.hover_level.saturating_add(1)
+        } else {
+            edit.hover_level.saturating_sub(1)
+        };
+        let changed = edit.resolve_hover(&candidates, level);
+        drop(edit);
+        if changed {
+            self.notify_overlays(window, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1009,6 +1512,9 @@ impl OverlayView {
 
     fn set_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         let mut edit = self.session.edit.lock();
+        if edit.preparing {
+            return;
+        }
         let next_tool = if edit.tool == tool {
             Tool::Select
         } else {
@@ -1032,9 +1538,45 @@ impl OverlayView {
     ) {
         {
             let mut edit = self.session.edit.lock();
+            if edit.preparing {
+                return;
+            }
             update(&mut edit.options);
         }
         self.notify_overlays(window, cx);
+    }
+
+    fn start_long_capture(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = {
+            let edit = self.session.edit.lock();
+            if edit.preparing
+                || edit.closed
+                || edit.busy.is_some()
+                || edit.drag.is_some()
+                || edit.text_at.is_some()
+            {
+                return;
+            }
+            edit.editor.as_ref().map(Editor::selection)
+        };
+        let Some(selection) = selection else {
+            return;
+        };
+        let monitor = self
+            .session
+            .desktop
+            .frames()
+            .iter()
+            .map(|frame| frame.monitor())
+            .find(|monitor| intersection(selection, monitor.bounds) == Some(selection));
+        if let Some(monitor) = monitor {
+            self.owner
+                .start_long_capture(&self.session, monitor, selection, cx);
+        } else {
+            self.session.edit.lock().feedback =
+                Some("长截图仅支持单个显示器内的选区，请调整选区范围".into());
+            self.notify_overlays(window, cx);
+        }
     }
 
     fn notify_overlays(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1050,15 +1592,19 @@ impl Render for OverlayView {
         let monitor = self.monitor;
         let edit = self.session.edit.lock();
         let editor = edit.editor.as_ref();
-        let is_new_selection_drag = matches!(
+        let is_dragging_new_selection = matches!(
             edit.drag.as_ref().map(|drag| &drag.kind),
-            Some(DragKind::NewSelection)
+            Some(DragKind::NewSelection { dragging: true, .. })
         );
         let visible_selection = match edit.drag.as_ref().map(|drag| &drag.kind) {
-            Some(DragKind::NewSelection) => edit
+            Some(DragKind::NewSelection { dragging: true, .. }) => edit
                 .drag
                 .as_ref()
                 .and_then(|drag| selection_from_drag(&self.session.desktop, drag.start, drag.end)),
+            Some(DragKind::NewSelection {
+                candidate,
+                dragging: false,
+            }) => candidate.or_else(|| editor.map(Editor::selection)),
             Some(DragKind::ResizeSelection { initial, handle }) => edit
                 .drag
                 .as_ref()
@@ -1074,8 +1620,13 @@ impl Render for OverlayView {
                     drag.end.y.saturating_sub(drag.start.y),
                 )
             }),
-            _ => editor.map(Editor::selection),
+            _ => editor.map(Editor::selection).or(edit.hovered_window),
         };
+        self.displayed_hover = edit
+            .hover_scope
+            .filter(|(id, _)| *id == monitor.id && editor.is_none() && edit.drag.is_none())
+            .zip(visible_selection)
+            .map(|((_, root), bounds)| (root, bounds));
         let draft = edit.drag.as_ref().zip(editor).and_then(|(drag, editor)| {
             let selection = editor.selection();
             drag.annotation(selection)
@@ -1097,7 +1648,8 @@ impl Render for OverlayView {
             .and_then(|(_, origin)| editor.map(|e| (e.selection(), origin)));
         let tool = edit.tool;
         let typing = edit.text_at.is_some();
-        let show_handles = tool == Tool::Select && !typing && !is_new_selection_drag;
+        let show_handles =
+            editor.is_some() && tool == Tool::Select && !typing && !is_dragging_new_selection;
         let badge_monitor = visible_selection.and_then(|selection| {
             let top_left = ScreenPoint {
                 x: selection.x,
@@ -1145,7 +1697,7 @@ impl Render for OverlayView {
                         ToolbarState {
                             tool,
                             options,
-                            busy: edit.busy.is_some(),
+                            busy: edit.preparing || edit.busy.is_some(),
                             typing,
                             undo: !editor.annotations().is_empty(),
                             redo: edit.redo_depth > 0,
@@ -1178,10 +1730,16 @@ impl Render for OverlayView {
         let view = cx.entity().downgrade();
         let accent = cx.theme().primary;
         let surface = cx.theme().popover;
+        let pending_paint = self.first_paint.clone();
+        let request = self.session.id;
         let drawing = canvas(
             |_, _, _| (),
-            move |bounds, (), window, _| {
-                for image in images.iter().chain(&preview) {
+            move |bounds, (), window, cx| {
+                let mut frozen_painted = !images.is_empty();
+                for image in &images {
+                    frozen_painted &= paint_image(image, monitor, bounds, window);
+                }
+                for image in &preview {
                     paint_image(image, monitor, bounds, window);
                 }
                 if let Some((selection, ref annotation)) = draft {
@@ -1194,10 +1752,40 @@ impl Render for OverlayView {
                 if show_handles && let Some(selection) = visible_selection {
                     paint_selection_handles(selection, monitor, bounds, surface, accent, window);
                 }
+                if let Some((start, focused, recorded)) = &pending_paint
+                    && frozen_painted
+                    && !recorded.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::debug!(
+                        request,
+                        focused,
+                        elapsed_ms = start.elapsed().as_millis() as u64,
+                        "capture overlay painted"
+                    );
+                    let handle = window.window_handle();
+                    let view = view.clone();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            // Refresh GPUI's cached mouse position from the platform before
+                            // probing, including when the cursor moved while this screen opened.
+                            window.bounds_changed(cx);
+                            let mouse = window.mouse_position();
+                            let cursor =
+                                point_in_desktop(monitor, mouse.x.as_f32(), mouse.y.as_f32());
+                            let _ = view.update(cx, |this, cx| this.probe_after_paint(cursor, cx));
+                        });
+                    });
+                }
                 let motion = view.clone();
                 window.on_mouse_event(move |ev, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = motion.update(cx, |this, cx| this.mouse_move(ev, window, cx));
+                    }
+                });
+                let exit = view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        let _ = exit.update(cx, |this, cx| this.mouse_exit(window, cx));
                     }
                 });
                 window.on_mouse_event(move |ev, phase, window, cx| {
@@ -1217,6 +1805,7 @@ impl Render for OverlayView {
             .child(drawing)
             .cursor(self.hover_cursor)
             .children(size_badge)
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down));
         let toolbar = toolbar.map(|(state, placement)| self.toolbar(state, placement, cx));
         div()
@@ -1398,6 +1987,15 @@ impl OverlayView {
         )
         .disabled(mute)
         .on_click(cx.listener(|this, _, _, cx| this.owner.ocr_selection(cx)));
+        let long_capture_button = tool_icon_button(
+            "capture-long",
+            IconName::ChevronsDown,
+            "长截图（滚动截屏）",
+            false,
+            cx,
+        )
+        .disabled(mute)
+        .on_click(cx.listener(|this, _, window, cx| this.start_long_capture(window, cx)));
         let save_btn_size = TOOLBAR_ICON_BUTTON_SIZE * rem_scale;
         let save_button = Button::new("capture-save")
             .primary()
@@ -1428,6 +2026,7 @@ impl OverlayView {
             .label("导出操作")
             .with_size(Size::Medium)
             .gap(px(group_gap))
+            .content(long_capture_button)
             .content(pin_button)
             .content(ocr_button)
             .content(save_button)
@@ -1459,7 +2058,7 @@ impl OverlayView {
             .into_any_element();
 
         let context_bar = self.context_bar(state.tool, state.options, mute, cx);
-        let input_row = state.typing.then(|| {
+        let input_row = self.input.as_ref().filter(|_| state.typing).map(|input| {
             let confirm = Button::new("capture-confirm-text")
                 .primary()
                 .rounded(ButtonRounded::Size(px(tokens.button_radius)))
@@ -1469,8 +2068,10 @@ impl OverlayView {
                 .tooltip("确认标注文字")
                 .accessibility_label("确认标注文字")
                 .on_click(cx.listener(|this, _, window, cx| {
-                    let value = this.input.read(cx).value();
-                    this.finish_text(Some(value.as_ref()), window, cx);
+                    if let Some(input) = &this.input {
+                        let value = input.read(cx).value();
+                        this.finish_text(Some(value.as_ref()), window, cx);
+                    }
                 }));
             let cancel_text = Button::new("capture-cancel-text")
                 .ghost()
@@ -1495,7 +2096,7 @@ impl OverlayView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&self.input).h(px(32.0 * rem_scale))),
+                        .child(Input::new(input).h(px(32.0 * rem_scale))),
                 )
                 .child(confirm)
                 .child(cancel_text)
@@ -1824,19 +2425,21 @@ fn paint_image(
     monitor: ScreenMonitor,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-) {
+) -> bool {
     if !contains_overlap(image.bounds, monitor.bounds) {
-        return;
+        return false;
     }
     let destination = logical_bounds(image.bounds, monitor, bounds.origin);
-    let _ = window.paint_image(
-        destination,
-        destination,
-        Default::default(),
-        Arc::clone(&image.image),
-        0,
-        false,
-    );
+    window
+        .paint_image(
+            destination,
+            destination,
+            Default::default(),
+            Arc::clone(&image.image),
+            0,
+            false,
+        )
+        .is_ok()
 }
 
 fn contains_overlap(a: ScreenRect, b: ScreenRect) -> bool {
@@ -2096,6 +2699,978 @@ mod tests {
     };
     use crate::DEFAULT_ANNOTATION_COLOR;
 
+    fn test_rect(x: i32, y: i32, width: u32, height: u32) -> ScreenRect {
+        ScreenRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn display_image_tiles_keep_tail_colors_alpha_and_physical_offsets() {
+        let edge = super::TILE_EDGE as u32;
+        for (width, height) in [(edge + 7, 257), (13, edge + 3)] {
+            let bounds = test_rect(-42, 73, width, height);
+            let pixel = |x, y| {
+                [
+                    (3 * x + y) as u8,
+                    (x + 7 * y) as u8,
+                    (11 * x + 5 * y) as u8,
+                    (y + 13) as u8,
+                ]
+            };
+            let rgba = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
+            let tiles = super::display_images(bounds, rgba.as_raw()).unwrap();
+            assert_eq!(tiles.len(), 2);
+            let (dx, dy) = if width > edge { (edge, 0) } else { (0, edge) };
+            assert_eq!(
+                tiles[0].bounds,
+                test_rect(-42, 73, width.min(edge), height.min(edge))
+            );
+            assert_eq!(
+                tiles[1].bounds,
+                test_rect(-42 + dx as i32, 73 + dy as i32, width - dx, height - dy)
+            );
+            for tile in tiles {
+                let bytes = tile.image.as_bytes(0).unwrap();
+                assert_eq!(
+                    bytes.len(),
+                    tile.bounds.checked_capture_pixels().unwrap() * 4
+                );
+                for (index, bgra) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    let stride = tile.bounds.width as usize;
+                    let x = (tile.bounds.x - bounds.x) as u32 + (index % stride) as u32;
+                    let y = (tile.bounds.y - bounds.y) as u32 + (index / stride) as u32;
+                    let [r, g, b, a] = pixel(x, y);
+                    assert_eq!(*bgra, [b, g, r, a]);
+                }
+            }
+        }
+    }
+
+    fn window_detection_desktop() -> nianova_ext_sdk::ScreenSnapshot {
+        use nianova_ext_sdk::{DetectedWindow, ScreenFrame, ScreenMonitor, ScreenSnapshot};
+
+        let frames = [
+            (1, test_rect(-192, -64, 192, 160), 144),
+            (2, test_rect(0, -48, 192, 128), 96),
+        ]
+        .into_iter()
+        .map(|(id, bounds, dpi)| {
+            ScreenFrame::new(
+                ScreenMonitor { id, bounds, dpi },
+                vec![255; bounds.checked_capture_pixels().unwrap() * 4],
+            )
+            .unwrap()
+        })
+        .collect();
+        let windows = [
+            DetectedWindow::with_id(1, test_rect(-60, -30, 90, 60)),
+            DetectedWindow::with_id(2, test_rect(-120, -40, 200, 80)),
+        ];
+        ScreenSnapshot::with_windows(frames, ScreenPoint { x: -30, y: -12 }, windows.to_vec())
+            .unwrap()
+    }
+
+    #[test]
+    fn hover_defaults_to_document_and_retains_manual_nested_level() {
+        let desktop = window_detection_desktop();
+        let nested = test_rect(-48, -22, 24, 24);
+        let document = test_rect(-54, -26, 76, 51);
+        let window = test_rect(-60, -30, 90, 60);
+        let mut edit = OverlayEdit {
+            hover_pos: Some(ScreenPoint { x: -35, y: -12 }),
+            window_regions: [(1, vec![document, nested])].into_iter().collect(),
+            ..Default::default()
+        };
+        assert!(edit.update_hover(&desktop));
+        assert_eq!(edit.hovered_window, Some(document));
+        let levels = edit.hover_candidates(&desktop);
+        assert_eq!(&levels[..3], &[nested, document, window]);
+
+        assert!(edit.resolve_hover(&levels, edit.hover_level.saturating_sub(1)));
+        assert_eq!(edit.hovered_window, Some(nested));
+        assert!(!edit.update_hover(&desktop));
+        assert_eq!(edit.hovered_window, Some(nested));
+
+        assert!(edit.resolve_hover(&levels, edit.hover_level.saturating_add(1)));
+        assert_eq!(edit.hovered_window, Some(document));
+        assert!(edit.resolve_hover(&levels, edit.hover_level.saturating_add(1)));
+        assert_eq!(edit.hovered_window, Some(window));
+    }
+
+    #[test]
+    fn window_hover_uses_z_order_monitor_fallback_and_exclusive_edges() {
+        use super::detect_window_at;
+        let desktop = window_detection_desktop();
+        let window_at = |x, y| detect_window_at(&desktop, ScreenPoint { x, y });
+        let front = desktop.windows()[0].bounds;
+        let back = desktop.windows()[1].bounds;
+        assert_eq!(window_at(-30, -12), Some(front));
+        assert_eq!(window_at(20, -12), Some(front));
+        assert_eq!(window_at(29, 29), Some(front));
+        assert_eq!(window_at(30, 29), Some(back));
+        assert_eq!(window_at(29, 30), Some(back));
+        assert_eq!(
+            window_at(-140, -50),
+            Some(desktop.frames()[0].monitor().bounds)
+        );
+        assert_eq!(
+            window_at(140, 65),
+            Some(desktop.frames()[1].monitor().bounds)
+        );
+        assert_eq!(window_at(0, -49), None);
+        assert_eq!(window_at(192, 0), None);
+    }
+
+    #[test]
+    fn hover_candidates_use_only_the_front_window_and_clip_deduplicate_panes() {
+        use std::collections::HashMap;
+
+        use super::{frontmost_window_at, hover_candidates_at};
+
+        let desktop = window_detection_desktop();
+        let front = desktop.windows()[0];
+        let back = desktop.windows()[1];
+        let monitor = desktop.frames()[0].monitor().bounds;
+        let leaf = test_rect(-45, -24, 30, 32);
+        let parent = test_rect(-60, -28, 66, 48);
+        let back_pane = test_rect(-100, -20, 86, 35);
+        let regions = HashMap::from([
+            (
+                front.id,
+                vec![
+                    test_rect(-70, -28, 76, 48),
+                    front.bounds,
+                    test_rect(-42, -21, 31, 33),
+                    test_rect(-100, -20, 24, 30),
+                    test_rect(1, -20, 25, 30),
+                    leaf,
+                ],
+            ),
+            (back.id, vec![back_pane]),
+        ]);
+
+        let overlap = ScreenPoint { x: -30, y: -12 };
+        assert_eq!(frontmost_window_at(&desktop, overlap), Some(front));
+        assert_eq!(
+            hover_candidates_at(&desktop, &regions, overlap),
+            [leaf, parent, front.bounds, monitor],
+        );
+
+        let back_only = ScreenPoint { x: -80, y: -12 };
+        assert_eq!(frontmost_window_at(&desktop, back_only), Some(back));
+        assert_eq!(
+            hover_candidates_at(&desktop, &regions, back_only),
+            [back_pane, back.bounds, monitor],
+        );
+    }
+
+    #[test]
+    fn hover_candidates_fall_back_to_monitor_and_resolution_clamps_levels() {
+        use super::{frontmost_window_at, hover_candidates_at, resolve_hover_rect};
+
+        let desktop = window_detection_desktop();
+        let monitor = desktop.frames()[0].monitor().bounds;
+        let outside_windows = ScreenPoint { x: -140, y: -50 };
+        assert_eq!(frontmost_window_at(&desktop, outside_windows), None);
+        let fallback = hover_candidates_at(&desktop, &Default::default(), outside_windows);
+        assert_eq!(fallback, [monitor]);
+        assert_eq!(
+            resolve_hover_rect(&fallback, usize::MAX),
+            Some((monitor, 0))
+        );
+
+        let outside_desktop = ScreenPoint { x: 0, y: -49 };
+        let empty = hover_candidates_at(&desktop, &Default::default(), outside_desktop);
+        assert!(empty.is_empty());
+        assert_eq!(resolve_hover_rect(&empty, 0), None);
+
+        let front = desktop.windows()[0].bounds;
+        let panes = [test_rect(-45, -24, 30, 32), front, monitor];
+        assert_eq!(resolve_hover_rect(&panes, 1), Some((front, 1)));
+        assert_eq!(resolve_hover_rect(&panes, usize::MAX), Some((monitor, 2)));
+    }
+
+    #[test]
+    fn click_candidate_uses_dpi_threshold_and_drag_transition_is_sticky() {
+        use super::drag_threshold_px;
+
+        for (dpi, threshold) in [(72, 4), (96, 4), (120, 5), (144, 6), (192, 8)] {
+            assert_eq!(drag_threshold_px(dpi), threshold, "DPI {dpi}");
+            let candidate = Some(test_rect(-120, -60, 80, 50));
+            let start = ScreenPoint { x: -90, y: -50 };
+            for axis in [true, false] {
+                let mut drag = Drag {
+                    monitor: 1,
+                    start,
+                    end: start,
+                    kind: DragKind::NewSelection {
+                        candidate,
+                        dragging: false,
+                    },
+                };
+                let below = ScreenPoint {
+                    x: start.x + threshold - 1,
+                    y: start.y + threshold - 1,
+                };
+                drag.update(below, dpi);
+                assert_eq!(drag.end, below);
+                assert_eq!(
+                    drag.kind,
+                    DragKind::NewSelection {
+                        candidate,
+                        dragging: false
+                    }
+                );
+                assert!(should_show_toolbar(Some(&drag.kind), false));
+                let edge = ScreenPoint {
+                    x: start.x - if axis { threshold } else { 0 },
+                    y: start.y - if axis { 0 } else { threshold },
+                };
+                drag.update(edge, dpi);
+                assert_eq!(
+                    drag.kind,
+                    DragKind::NewSelection {
+                        candidate,
+                        dragging: true
+                    }
+                );
+                assert!(!should_show_toolbar(Some(&drag.kind), false));
+                drag.update(below, dpi);
+                assert_eq!(
+                    drag.kind,
+                    DragKind::NewSelection {
+                        candidate,
+                        dragging: true
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows GPUI graphics session for the hidden overlay window"]
+    fn native_hover_probes_once_and_commits_the_highlighted_level() {
+        use std::sync::mpsc::{Receiver, sync_channel};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use gpui_kit::{
+            AppContext as _, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
+            MouseUpEvent, ScrollDelta, ScrollEvent,
+        };
+        use nianova_ext_sdk::{HostScreenCapture, Result, ScreenSnapshot};
+        use nianova_ui_sdk::{
+            ExtensionUiContext, HostWindowActions, WindowAnchorRect, WindowSlotContext,
+        };
+
+        struct WindowActions;
+        impl HostWindowActions for WindowActions {
+            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+                None
+            }
+        }
+
+        struct Probe {
+            regions: Vec<ScreenRect>,
+            release: Mutex<Option<Receiver<()>>>,
+            calls: Mutex<Vec<(u64, ScreenRect)>>,
+        }
+        impl HostScreenCapture for Probe {
+            fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+                panic!("the overlay already has a desktop snapshot");
+            }
+
+            fn detect_window_regions(
+                &self,
+                id: u64,
+                bounds: ScreenRect,
+            ) -> Result<Vec<ScreenRect>> {
+                self.calls.lock().unwrap().push((id, bounds));
+                let release = self.release.lock().unwrap().take();
+                if let Some(release) = release {
+                    release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(self.regions.clone())
+            }
+        }
+
+        let leaf = test_rect(-45, -24, 27, 24);
+        let sibling = test_rect(-18, -24, 27, 24);
+        let parent = test_rect(-54, -28, 72, 50);
+        let (release, wait) = sync_channel(1);
+        let backend = Arc::new(Probe {
+            regions: vec![parent, leaf, sibling],
+            release: Mutex::new(Some(wait)),
+            calls: Mutex::new(Vec::new()),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, service) = crate::tests::active_capture_with_backend(&dir, backend.clone());
+        let runtime = service.runtime().unwrap();
+        let owner = crate::ui::CaptureWindows::new(service);
+        let storage = manager.ui_storage_for(crate::EXT_CAPTURE_ID).unwrap();
+        let ui =
+            ExtensionUiContext::new(crate::EXT_CAPTURE_ID, storage, None, None, Arc::new(|_| {}));
+        let context = WindowSlotContext::new(ui, Arc::new(WindowActions), false);
+        let desktop = window_detection_desktop();
+        let front = desktop.windows()[0];
+        let monitor = desktop.frames()[0].monitor();
+        let session = Arc::new(super::OverlaySession::new(
+            1,
+            Arc::new(desktop),
+            runtime,
+            context,
+        ));
+
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            let view_session = Arc::clone(&session);
+            let opened = cx.open_window(
+                gpui_kit::WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::OverlayView::new(
+                            owner,
+                            view_session,
+                            monitor,
+                            Vec::new(),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let opened = opened.await;
+                let position = |x| {
+                    point(
+                        px((x - monitor.bounds.x) as f32 / 1.5),
+                        px((-12 - monitor.bounds.y) as f32 / 1.5),
+                    )
+                };
+                let mouse = |x| MouseMoveEvent {
+                    position: position(x),
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                };
+                let highlight = || {
+                    let edit = session.edit.lock();
+                    (edit.hovered_window, edit.hover_level)
+                };
+                let handle = match opened {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        cx.update(|cx| cx.quit());
+                        panic!("opening the hidden overlay failed: {error}");
+                    }
+                };
+                let before = cx.update(|cx| {
+                    handle.update(cx, |view, window, cx| {
+                        for x in [-30, -28, -14] {
+                            view.mouse_move(&mouse(x), window, cx);
+                        }
+                        highlight()
+                    })
+                });
+                release.send(()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !session.edit.lock().window_regions.contains_key(&front.id)
+                    && Instant::now() < deadline
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                cx.update(|cx| {
+                    cx.quit();
+                    let check = |rect, level| assert_eq!(highlight(), (Some(rect), level));
+                    assert_eq!(before.unwrap(), (Some(front.bounds), 0));
+                    assert_eq!(*backend.calls.lock().unwrap(), [(front.id, front.bounds)]);
+                    assert_eq!(
+                        session.edit.lock().window_regions.get(&front.id),
+                        Some(&backend.regions)
+                    );
+                    check(parent, 1);
+
+                    handle
+                        .update(cx, |view, window, cx| {
+                            let key = |key| KeyDownEvent {
+                                keystroke: Keystroke::parse(key).unwrap(),
+                                is_held: false,
+                                prefer_character_input: false,
+                            };
+                            let wheel = |delta| ScrollEvent {
+                                position: position(-14),
+                                delta,
+                                modifiers: Default::default(),
+                                touch_phase: Default::default(),
+                                source: Default::default(),
+                            };
+
+                            view.key_down(&key("shift-tab"), window, cx);
+                            check(sibling, 0);
+                            view.key_down(&key("tab"), window, cx);
+                            check(parent, 1);
+                            view.mouse_move(&mouse(-13), window, cx);
+                            check(parent, 1);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Lines(point(0., 1.))),
+                                window,
+                                cx,
+                            );
+                            check(front.bounds, 2);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Pixels(point(px(0.), px(12.)))),
+                                window,
+                                cx,
+                            );
+                            check(monitor.bounds, 3);
+                            view.key_down(&key("tab"), window, cx);
+                            check(monitor.bounds, 3);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Lines(point(1., 0.))),
+                                window,
+                                cx,
+                            );
+                            check(monitor.bounds, 3);
+                            view.key_down(&key("shift-tab"), window, cx);
+                            check(front.bounds, 2);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Pages(point(0., -1.))),
+                                window,
+                                cx,
+                            );
+                            check(parent, 1);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Lines(point(0., -1.))),
+                                window,
+                                cx,
+                            );
+                            check(sibling, 0);
+                            view.scroll_wheel(
+                                &wheel(ScrollDelta::Lines(point(0., -1.))),
+                                window,
+                                cx,
+                            );
+                            check(sibling, 0);
+                            view.key_down(&key("tab"), window, cx);
+                            view.mouse_move(&mouse(-19), window, cx);
+                            check(parent, 1);
+                            view.key_down(&key("shift-tab"), window, cx);
+                            check(leaf, 0);
+                            view.key_down(&key("tab"), window, cx);
+                            check(parent, 1);
+                        })
+                        .unwrap();
+                    gpui_kit::AnyWindowHandle::from(handle)
+                        .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                        .unwrap();
+
+                    handle
+                        .update(cx, |view, window, cx| {
+                            assert_eq!(view.displayed_hover, Some((Some(front), parent)));
+                            let key = |key| KeyDownEvent {
+                                keystroke: Keystroke::parse(key).unwrap(),
+                                is_held: false,
+                                prefer_character_input: false,
+                            };
+                            // Change the internal candidate before the next paint.
+                            view.key_down(&key("tab"), window, cx);
+                            check(front.bounds, 2);
+                            view.mouse_down(
+                                &MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: position(-19),
+                                    modifiers: Default::default(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                },
+                                window,
+                                cx,
+                            );
+                            view.key_down(&key("tab"), window, cx);
+                            view.mouse_up(
+                                &MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: position(-16),
+                                    modifiers: Default::default(),
+                                    click_count: 1,
+                                },
+                                window,
+                                cx,
+                            );
+                            assert_eq!(session.edit.lock().editor().unwrap().selection(), parent);
+                            view.key_down(&key("tab"), window, cx);
+                            assert_eq!(session.edit.lock().editor().unwrap().selection(), parent);
+                            window.remove_window();
+                        })
+                        .unwrap();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a Windows GPUI graphics session for the hidden overlay window"]
+    fn native_overlay_click_then_drag_preserves_the_selection_contract() {
+        use gpui_kit::{
+            AppContext as _, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+        };
+        use nianova_ui_sdk::{
+            ExtensionUiContext, HostWindowActions, WindowAnchorRect, WindowSlotContext,
+        };
+        use std::sync::Arc;
+
+        struct WindowActions;
+        impl HostWindowActions for WindowActions {
+            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, service) = crate::tests::active_capture(&dir);
+        let runtime = service.runtime().unwrap();
+        let owner = crate::ui::CaptureWindows::new(service);
+        let storage = manager.ui_storage_for(crate::EXT_CAPTURE_ID).unwrap();
+        let ui =
+            ExtensionUiContext::new(crate::EXT_CAPTURE_ID, storage, None, None, Arc::new(|_| {}));
+        let context = WindowSlotContext::new(ui, Arc::new(WindowActions), false);
+        let desktop = window_detection_desktop();
+        let front = desktop.windows()[0].bounds;
+        let left = desktop.frames()[0].monitor();
+        let right = desktop.frames()[1].monitor();
+        let session = Arc::new(super::OverlaySession::new(
+            1,
+            Arc::new(desktop),
+            runtime,
+            context,
+        ));
+        assert_eq!(session.edit.lock().hovered_window, Some(front));
+        assert_eq!(session.edit.lock().hover_monitor, Some(left.id));
+
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            let view_session = Arc::clone(&session);
+            let opened = cx.open_window(
+                gpui_kit::WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| {
+                        super::OverlayView::new(owner, view_session, left, Vec::new(), window, cx)
+                    })
+                },
+            );
+            cx.spawn(async move |cx| {
+                let result = opened.await;
+                cx.update(|cx| {
+                    cx.quit();
+                    result
+                        .unwrap()
+                        .update(cx, |view, window, cx| {
+                            let position = |x, y| {
+                                point(
+                                    px((x - left.bounds.x) as f32 / 1.5),
+                                    px((y - left.bounds.y) as f32 / 1.5),
+                                )
+                            };
+                            let mut gesture = |start, end| {
+                                view.mouse_down(
+                                    &MouseDownEvent {
+                                        button: MouseButton::Left,
+                                        position: start,
+                                        modifiers: Default::default(),
+                                        click_count: 1,
+                                        first_mouse: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                view.mouse_move(
+                                    &MouseMoveEvent {
+                                        position: end,
+                                        pressed_button: Some(MouseButton::Left),
+                                        modifiers: Default::default(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                view.mouse_up(
+                                    &MouseUpEvent {
+                                        button: MouseButton::Left,
+                                        position: end,
+                                        modifiers: Default::default(),
+                                        click_count: 1,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            };
+                            let selection = || session.edit.lock().editor().unwrap().selection();
+                            gesture(position(-30, -12), position(-25, -10));
+                            assert_eq!(selection(), front);
+                            assert_eq!(session.edit.lock().toolbar_monitor, left.id);
+                            gesture(position(-100, -20), position(-99, -20));
+                            assert_eq!(selection(), front);
+                            gesture(position(-100, -20), position(20, 30));
+                            let manual = test_rect(-100, -20, 120, 50);
+                            assert_eq!(selection(), manual);
+                            assert_eq!(session.edit.lock().toolbar_monitor, right.id);
+
+                            gesture(position(-100, -20), position(-110, -25));
+                            assert_eq!(selection(), test_rect(-110, -25, 130, 55));
+                            gesture(position(-40, 0), position(-36, 6));
+                            assert_eq!(selection(), test_rect(-106, -19, 130, 55));
+                            window.remove_window();
+                        })
+                        .unwrap();
+                });
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a Windows GPUI graphics session for hidden capture windows"]
+    fn native_long_capture_rejects_cross_monitor_and_starts_single_monitor() {
+        use gpui_kit::{AnyWindowHandle, App, DisplayId, Task, Window};
+        use nianova_ext_sdk::{
+            CapturedRegionFrame, HostRegionCaptureSession, HostScreenCapture, NianovaError, Result,
+            ScreenMonitor, ScreenSnapshot,
+        };
+        use nianova_ui_sdk::{
+            CaptureBorder, ExtensionUiContext, HostWindowActions, RestoreCaptureWindows,
+            WindowAnchorRect, WindowSlotContext, WindowSlotFactory,
+        };
+        use std::sync::Arc;
+        use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+        use std::time::{Duration, Instant};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Handoff {
+            Control,
+            Border,
+            Hide,
+            Start,
+            Restore,
+        }
+
+        type Events = Arc<parking_lot::Mutex<Vec<Handoff>>>;
+        struct Backend {
+            desktop: ScreenSnapshot,
+            events: Events,
+            requests: parking_lot::Mutex<Vec<(u64, ScreenRect)>>,
+            frames: parking_lot::Mutex<Option<Receiver<CapturedRegionFrame>>>,
+        }
+        impl HostScreenCapture for Backend {
+            fn capture_desktop(&self) -> Result<ScreenSnapshot> {
+                Ok(self.desktop.clone())
+            }
+
+            fn start_region_session(
+                &self,
+                monitor: u64,
+                region: ScreenRect,
+            ) -> Result<Box<dyn HostRegionCaptureSession>> {
+                self.events.lock().push(Handoff::Start);
+                let mut requests = self.requests.lock();
+                requests.push((monitor, region));
+                if requests.len() <= 2 {
+                    return Err(NianovaError::Platform("test capture failure".into()));
+                }
+                Ok(Box::new(Session(self.frames.lock().take().unwrap())))
+            }
+        }
+
+        struct Session(Receiver<CapturedRegionFrame>);
+        impl HostRegionCaptureSession for Session {
+            fn grab_frame(&mut self) -> Result<CapturedRegionFrame> {
+                panic!("handoff should wait through the streaming entry point");
+            }
+
+            fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedRegionFrame>> {
+                match self.0.recv_timeout(timeout) {
+                    Ok(frame) => Ok(Some(frame)),
+                    Err(RecvTimeoutError::Timeout) => Ok(None),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        Err(NianovaError::Platform("test frame source closed".into()))
+                    }
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct WindowActions {
+            shown: parking_lot::Mutex<Vec<(AnyWindowHandle, ScreenMonitor)>>,
+            controls: parking_lot::Mutex<Vec<(AnyWindowHandle, ScreenMonitor, Option<ScreenRect>)>>,
+            click_through: parking_lot::Mutex<Vec<AnyWindowHandle>>,
+            events: Events,
+        }
+        impl HostWindowActions for WindowActions {
+            fn active_monitor_bounds(&self) -> Option<WindowAnchorRect> {
+                None
+            }
+
+            fn capture_display_id(&self, _: ScreenMonitor, cx: &App) -> Option<DisplayId> {
+                cx.displays().first().map(|display| display.id())
+            }
+
+            fn show_capture_surface(
+                &self,
+                window: AnyWindowHandle,
+                monitor: ScreenMonitor,
+                _: bool,
+                _: &mut App,
+            ) -> Task<Result<()>> {
+                self.shown.lock().push((window, monitor));
+                Task::ready(Ok(()))
+            }
+
+            fn show_long_capture_surface(
+                &self,
+                window: AnyWindowHandle,
+                monitor: ScreenMonitor,
+                region: Option<ScreenRect>,
+                _: &mut App,
+            ) -> Task<Result<()>> {
+                self.events.lock().push(Handoff::Control);
+                self.controls.lock().push((window, monitor, region));
+                Task::ready(Ok(()))
+            }
+
+            fn show_capture_border(
+                &self,
+                monitor: ScreenMonitor,
+                region: ScreenRect,
+            ) -> Result<Option<CaptureBorder>> {
+                let controls = self.controls.lock();
+                let (_, control, selected) = controls.last().unwrap();
+                assert_eq!(control.id, monitor.id);
+                assert_eq!(*selected, Some(region));
+                assert!(super::intersection(control.bounds, region).is_none());
+                self.events.lock().push(Handoff::Border);
+                Err(NianovaError::Platform("test outline unavailable".into()))
+            }
+
+            fn hide_capture_overlays(
+                &self,
+                overlays: Vec<AnyWindowHandle>,
+                control: AnyWindowHandle,
+                _: &mut App,
+            ) -> Task<Result<RestoreCaptureWindows>> {
+                let shown = self.shown.lock();
+                assert_eq!(shown.len(), 2);
+                assert_eq!(overlays.len(), shown.len());
+                assert!(shown.iter().all(|(handle, _)| overlays.contains(handle)));
+                assert_eq!(self.controls.lock().last().unwrap().0, control);
+                assert!(!overlays.contains(&control));
+                self.events.lock().push(Handoff::Hide);
+                let events = Arc::clone(&self.events);
+                Task::ready(Ok(Box::new(move |_| {
+                    events.lock().push(Handoff::Restore);
+                    Task::ready(())
+                })))
+            }
+
+            fn set_window_excluded_from_capture(&self, _: &Window, _: bool, _: &mut App) -> bool {
+                true
+            }
+
+            fn set_window_click_through(
+                &self,
+                window: &Window,
+                enabled: bool,
+                _: &mut App,
+            ) -> bool {
+                assert!(enabled);
+                self.click_through.lock().push(window.window_handle());
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = window_detection_desktop();
+        let left = desktop.frames()[0].monitor();
+        let actions = Arc::new(WindowActions::default());
+        let (send_frame, frames) = sync_channel(1);
+        let backend = Arc::new(Backend {
+            desktop,
+            events: Arc::clone(&actions.events),
+            requests: Default::default(),
+            frames: parking_lot::Mutex::new(Some(frames)),
+        });
+        let (manager, service) = crate::tests::active_capture_with_backend(&dir, backend.clone());
+        let owner = crate::ui::CaptureWindows::new(service);
+        let factory =
+            crate::ui::CaptureWindowFactory::new(crate::CMD_CAPTURE_START, Arc::clone(&owner));
+        let storage = manager.ui_storage_for(crate::EXT_CAPTURE_ID).unwrap();
+        let ui =
+            ExtensionUiContext::new(crate::EXT_CAPTURE_ID, storage, None, None, Arc::new(|_| {}));
+        let context = WindowSlotContext::new(ui, actions.clone(), false);
+        let across = test_rect(-10, 0, 24, 30);
+        let within = test_rect(-64, 0, 24, 30);
+
+        gpui_kit::application().run(move |cx| {
+            gpui_kit::init(cx);
+            factory.open_with_context(None, &context, cx).unwrap();
+            cx.spawn(async move |cx| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while actions.shown.lock().len() < 2 && Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                let (overlay, session) = cx.update(|cx| {
+                    let overlay = actions
+                        .shown
+                        .lock()
+                        .iter()
+                        .find(|(_, monitor)| monitor.id == left.id)
+                        .copied();
+                    let Some((overlay, _)) = overlay else {
+                        cx.quit();
+                        panic!("left overlay did not open");
+                    };
+                    let session = overlay
+                        .update(cx, |_, window, cx| {
+                            let root = gpui_kit::base::Root::read(window, cx);
+                            let view = root
+                                .view()
+                                .clone()
+                                .downcast::<super::OverlayView>()
+                                .ok()
+                                .unwrap();
+                            view.update(cx, |view, cx| {
+                                view.session.edit.lock().set_selection(across, left.id);
+                                view.start_long_capture(window, cx);
+                                {
+                                    let edit = view.session.edit.lock();
+                                    assert_eq!(edit.editor().unwrap().selection(), across);
+                                    assert!(edit.feedback.as_deref().is_some_and(|message| {
+                                        message.contains("仅支持单个显示器")
+                                    }));
+                                }
+                                assert!(actions.click_through.lock().is_empty());
+                                assert!(actions.events.lock().is_empty());
+                                assert!(backend.requests.lock().is_empty());
+                                view.session.edit.lock().set_selection(within, left.id);
+                                view.start_long_capture(window, cx);
+                                assert!(view.session.edit.lock().preparing);
+                                Arc::clone(&view.session)
+                            })
+                        })
+                        .unwrap();
+                    (overlay, session)
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while session.edit.lock().preparing && Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                cx.update(|cx| {
+                    assert_eq!(
+                        *actions.events.lock(),
+                        [
+                            Handoff::Control,
+                            Handoff::Border,
+                            Handoff::Hide,
+                            Handoff::Start,
+                            Handoff::Start,
+                            Handoff::Restore,
+                        ]
+                    );
+                    assert_eq!(*backend.requests.lock(), [(left.id, within); 2]);
+                    let failed_control = actions.controls.lock()[0].0;
+                    assert!(failed_control.update(cx, |_, _, _| ()).is_err());
+                    {
+                        let edit = session.edit.lock();
+                        assert!(!edit.closed && !edit.preparing);
+                        assert_eq!(edit.editor().unwrap().selection(), within);
+                        assert!(edit.feedback.as_deref().is_some_and(|text| {
+                            text.contains("test capture failure") && text.contains("可重试")
+                        }));
+                    }
+                    overlay
+                        .update(cx, |_, window, cx| {
+                            let view = gpui_kit::base::Root::read(window, cx)
+                                .view()
+                                .clone()
+                                .downcast::<super::OverlayView>()
+                                .ok()
+                                .unwrap();
+                            view.update(cx, |view, cx| view.start_long_capture(window, cx));
+                        })
+                        .unwrap();
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while backend.requests.lock().len() < 3 && Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                assert_eq!(*backend.requests.lock(), [(left.id, within); 3]);
+                {
+                    let edit = session.edit.lock();
+                    assert!(!edit.closed && edit.preparing);
+                    assert_eq!(edit.editor().unwrap().selection(), within);
+                }
+                let frame = CapturedRegionFrame::new(
+                    within,
+                    vec![255; within.checked_capture_pixels().unwrap() * 4],
+                )
+                .unwrap();
+                send_frame.send(frame).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !session.edit.lock().closed && Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                }
+                cx.update(|cx| {
+                    assert!(
+                        session.edit.lock().closed,
+                        "first clean frame must commit handoff"
+                    );
+                    assert!(overlay.update(cx, |_, _, _| ()).is_err());
+                    let control = actions.controls.lock()[1].0;
+                    assert!(control.update(cx, |_, _, _| ()).is_ok());
+                    assert!(actions.click_through.lock().is_empty());
+                    assert_eq!(
+                        *actions.events.lock(),
+                        [
+                            Handoff::Control,
+                            Handoff::Border,
+                            Handoff::Hide,
+                            Handoff::Start,
+                            Handoff::Start,
+                            Handoff::Restore,
+                            Handoff::Control,
+                            Handoff::Border,
+                            Handoff::Hide,
+                            Handoff::Start,
+                        ]
+                    );
+                    owner.close_long_capture(None, cx);
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    }
+
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<gpui_kit::Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
     }
@@ -2132,6 +3707,7 @@ mod tests {
     fn capture_icon_assets_embed_every_toolbar_icon() {
         assert_eq!(TOOLBAR_ICON_NAMES.len(), 14);
         assert!(TOOLBAR_ICON_NAMES.contains(&IconName::ScanText));
+        assert!(TOOLBAR_ICON_NAMES.contains(&IconName::ChevronsDown));
         let mut paths = BTreeSet::new();
         for icon_name in TOOLBAR_ICON_NAMES {
             let path = icon_name.path();
@@ -2245,7 +3821,10 @@ mod tests {
             height: 30,
         };
         for drag in [
-            DragKind::NewSelection,
+            DragKind::NewSelection {
+                candidate: None,
+                dragging: true,
+            },
             DragKind::ResizeSelection {
                 initial,
                 handle: SelectionHandle::BottomRight,
@@ -2305,21 +3884,15 @@ mod tests {
                         prev_w = w;
                         prev_h = h;
 
-                        // Main toolbar is 13 icon buttons (416*rs: groups of 6 + 2 + 5)
-                        // + 10 inner group gaps (40*rs) + 4 inter-item bar gaps (24*rs)
+                        // Main toolbar is 14 icon buttons (448*rs: groups of 6 + 2 + 6)
+                        // + 11 inner group gaps (44*rs) + 4 inter-item bar gaps (24*rs)
                         // + 2 separators (2px) + Toolbar px (12*rs).
-                        let main_bar_min_w = 492.0 * scale + 2.0;
+                        let main_bar_min_w = 528.0 * scale + 2.0;
                         assert!(
                             w >= main_bar_min_w + 8.0 * scale + 2.0 - 1e-3,
                             "outer estimate width {w} must fit main bar at scale {scale} for {tool:?}"
                         );
-                        // Only the Rect context bar (3 fill labels + 4 stroke dots + 1 separator
-                        // + 1 separator + 6 color dots) is wider than the 13-button main bar.
-                        let expected_content_w = match tool {
-                            Tool::Rect => 504.0 * scale + 2.0,
-                            _ => main_bar_min_w.max(if typing { 316.0 * scale } else { 0.0 }),
-                        };
-                        let expected_w = expected_content_w + 8.0 * scale + 2.0;
+                        let expected_w = main_bar_min_w + 8.0 * scale + 2.0;
                         assert!(
                             (w - expected_w).abs() < 1e-3,
                             "estimate width {w} vs expected {expected_w} for {tool:?} at scale {scale}"

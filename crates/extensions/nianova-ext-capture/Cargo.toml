@@ -17,6 +17,8 @@ png.workspace = true
 moxcms.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
+rayon.workspace = true
+tracing.workspace = true
 gpui-kit = { workspace = true, optional = true }
 nianova-ui-sdk = { workspace = true, optional = true }
 

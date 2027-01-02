@@ -12,8 +12,9 @@ pub mod storage;
 pub mod validation;
 
 pub use capture::{
-    HostFileExporter, HostScreenCapture, MAX_CAPTURE_PIXELS, ScreenFrame, ScreenMonitor,
-    ScreenPoint, ScreenRect, ScreenSnapshot,
+    CapturedRegionFrame, DetectedWindow, HostFileExporter, HostRegionCaptureSession,
+    HostScreenCapture, MAX_CAPTURE_PIXELS, ScreenFrame, ScreenMonitor, ScreenPoint, ScreenRect,
+    ScreenSnapshot, ScrollTargetStatus, WindowRegion, WindowRegionKind, WindowRegionStage,
 };
 pub use contributions::{
     ActionGroup, ChunkedTextSource, ClipboardPayload, ClipboardReadResult, ClipboardSubscription,
