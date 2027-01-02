@@ -655,3 +655,37 @@ impl NianovaExtension for WebSearchExtension {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_templates_encode_queries_with_or_without_placeholder() {
+        for template in ["https://example.com/?q={query}", "https://example.com/?q="] {
+            assert_eq!(
+                build_search_url(template, "a +中"),
+                "https://example.com/?q=a%20%2B%E4%B8%AD"
+            );
+        }
+        assert!(validate_engine_fields("g", "Example", "file:///example").is_err());
+    }
+
+    #[test]
+    fn configured_trigger_preserves_reserved_filters_and_paths() {
+        let engines = ["g", "ext", "c"].map(|prefix| SearchEnginePreset {
+            id: prefix.into(),
+            prefix: prefix.into(),
+            name: prefix.into(),
+            url_template: "https://example.com/?q={query}".into(),
+        });
+        for input in ["G: rust", "g:rust", "g：rust"] {
+            let (engine, keyword) = parse_prefixed_query(input, &engines).unwrap();
+            assert_eq!(engine.prefix, "g");
+            assert_eq!(keyword, "rust");
+        }
+        for input in ["ext:rs", r"C:\rust", "unsupported:rust"] {
+            assert!(parse_prefixed_query(input, &engines).is_none(), "{input}");
+        }
+    }
+}

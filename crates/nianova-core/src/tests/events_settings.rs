@@ -253,3 +253,33 @@ fn search_auto_clear_secs_serde_defaults_and_round_trip() {
         assert_eq!(null_back.search_auto_clear_secs, None);
     }
 }
+
+#[test]
+fn legacy_index_scope_uses_roots_unless_a_preset_is_explicit() {
+    let (_dir, storage) = open_test_storage();
+    let kv = storage.kv("core").unwrap();
+    for (value, expected) in [
+        (
+            serde_json::json!({"index_roots": [r"D:\Work"]}),
+            crate::IndexScopePreset::CustomOnly,
+        ),
+        (
+            serde_json::json!({"index_roots": []}),
+            crate::IndexScopePreset::SmartAllLocal,
+        ),
+    ] {
+        kv.set_json("app_settings", value).unwrap();
+        let loaded = AppSettings::load_optional(storage.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.index_scope_preset, expected);
+    }
+
+    let explicit = AppSettings {
+        index_scope_preset: crate::IndexScopePreset::UserOnly,
+        index_roots: vec![r"D:\Work".into()],
+        ..AppSettings::default()
+    };
+    explicit.save(storage.as_ref()).unwrap();
+    assert_eq!(AppSettings::load(storage.as_ref()).unwrap(), explicit);
+}

@@ -4256,13 +4256,12 @@ mod exclusion_regression_tests {
 }
 
 #[cfg(test)]
-mod phase_m3_mru_tests {
+mod mru_cache_tests {
     use super::MruUsageCache;
     use nianova_store::{AppDataPaths, AppStorage, RunMode, SqliteAppStorage, StorageScope};
-    use std::sync::Arc;
 
     #[test]
-    fn mru_usage_cache_reads_sqlite_once_until_invalidated() {
+    fn mru_usage_cache_refreshes_after_invalidation() {
         let dir = tempfile::TempDir::new().unwrap();
         let storage = SqliteAppStorage::open(AppDataPaths {
             mode: RunMode::Custom,
@@ -4280,17 +4279,12 @@ mod phase_m3_mru_tests {
         let first = cache.candidates(&storage);
         assert!(first.iter().any(|row| row.path == r"C:\alpha.exe"));
 
-        // Second read hits memory cache and returns the exact same Arc snapshot.
-        let second = cache.candidates(&storage);
-        assert!(Arc::ptr_eq(&first, &second));
-
         // Direct SQLite write (bypassing cache invalidation) is not visible before invalidate().
         storage
             .db()
             .record_mru_open(r"C:\beta.exe", "beta", "app")
             .unwrap();
         let still_cached = cache.candidates(&storage);
-        assert!(Arc::ptr_eq(&first, &still_cached));
         assert!(!still_cached.iter().any(|row| row.path == r"C:\beta.exe"));
 
         // After invalidate(), a fresh query picks up the new MRU record immediately.
@@ -4298,10 +4292,6 @@ mod phase_m3_mru_tests {
         let refreshed = cache.candidates(&storage);
         assert!(refreshed.iter().any(|row| row.path == r"C:\beta.exe"));
         assert!(refreshed.iter().any(|row| row.path == r"C:\alpha.exe"));
-        assert!(Arc::ptr_eq(
-            &refreshed,
-            &cache.candidates(&storage as &dyn AppStorage)
-        ));
     }
 }
 

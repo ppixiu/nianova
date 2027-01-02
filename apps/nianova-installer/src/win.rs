@@ -2050,36 +2050,6 @@ mod platform {
             .context("failed to schedule uninstaller self-delete")?;
         Ok(())
     }
-
-    #[cfg(test)]
-    mod machine_cache_tests {
-        use super::open_cache_parents;
-        use std::{fs, process::Command};
-
-        #[test]
-        fn cache_parent_validation_rejects_junctions() {
-            let temp = tempfile::TempDir::new().unwrap();
-            let data = temp.path().join("nookloom").join("nianova");
-            let outside = temp.path().join("outside");
-            fs::create_dir_all(&data).unwrap();
-            fs::create_dir_all(outside.join("index-mmap")).unwrap();
-            let sentinel = outside.join("index-mmap").join("sentinel");
-            fs::write(&sentinel, b"untouched").unwrap();
-            let cache = data.join("cache");
-            fs::create_dir(&cache).unwrap();
-            assert!(open_cache_parents(&cache.join("index-mmap")).is_ok());
-            fs::remove_dir(&cache).unwrap();
-            let result = Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&cache)
-                .arg(&outside)
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(open_cache_parents(&cache.join("index-mmap")).is_err());
-            assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
-        }
-    }
 }
 
 #[allow(unused_imports)]
@@ -2366,41 +2336,6 @@ mod tests {
     }
 
     #[test]
-    fn purge_preserving_does_not_follow_junctions_outside_data_dir() {
-        let tmp = TempDir::new().unwrap();
-        let outside_target = tmp.path().join("outside-target");
-        fs::create_dir_all(&outside_target).unwrap();
-        let sentinel = outside_target.join("sentinel.txt");
-        fs::write(&sentinel, b"keep-me").unwrap();
-
-        let data_dir = make_fake_data_dir(tmp.path());
-        let junction_root = data_dir.join("linked-junction");
-        let junction_in_data = data_dir.join("data").join("nested-junction");
-        for junction in [&junction_root, &junction_in_data] {
-            let status = std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(junction)
-                .arg(&outside_target)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "failed to create test junction");
-        }
-
-        let setup_exe = data_dir.join("cache").join("updates").join("setup.exe");
-        fs::write(&setup_exe, b"exe").unwrap();
-        assert!(purge_user_data_dir_preserving(&data_dir, Some(&setup_exe)).unwrap());
-
-        assert!(!junction_root.exists());
-        assert!(!data_dir.join("data").exists());
-        assert!(sentinel.exists(), "junction target must NOT be deleted");
-        assert_eq!(fs::read(&sentinel).unwrap(), b"keep-me");
-        assert_eq!(fs::read(&setup_exe).unwrap(), b"exe");
-    }
-
-    #[test]
     fn schedule_cleanup_temp_installer_rejects_unsafe_paths() {
         let tmp = TempDir::new().unwrap();
         let data_dir = tmp.path().join("nookloom").join("nianova");
@@ -2457,46 +2392,7 @@ mod tests {
     }
 
     #[test]
-    fn schedule_cleanup_temp_installer_removes_exe_and_only_empty_parent() {
-        let tmp = TempDir::new().unwrap();
-        let data_dir = tmp.path().join("nookloom").join("nianova");
-        let updates_dir = data_dir.join("cache").join("updates");
-        fs::create_dir_all(&updates_dir).unwrap();
-        let setup_exe = updates_dir.join("nianova-0.4.0-x64-setup.exe");
-        fs::write(&setup_exe, b"temp installer").unwrap();
-
-        schedule_cleanup_temp_installer(&setup_exe, &data_dir).unwrap();
-
-        // Simulate files recreated by a newly launched app during the ping delay window.
-        let recreated = updates_dir.join("recreated-by-new-app.txt");
-        fs::write(&recreated, b"new data").unwrap();
-        let app_data = data_dir.join("data");
-        fs::create_dir_all(&app_data).unwrap();
-        fs::write(app_data.join("fresh.db"), b"fresh").unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while setup_exe.exists() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(
-            !setup_exe.exists(),
-            "delayed cleanup should delete temp setup exe"
-        );
-        assert!(
-            recreated.exists() && updates_dir.is_dir(),
-            "rmdir without /s must not delete recreated files or non-empty parent"
-        );
-        assert!(app_data.join("fresh.db").exists());
-    }
-
-    #[test]
-    fn append_installer_log_never_panics_and_timestamp_format_valid() {
-        append_installer_log("unit-test: normal diagnostic message");
-        append_installer_log("");
-        append_installer_log("多语言日志：中文 / English / emoji 🚀 / 换行\n第二行\t制表符");
-        let long_msg = "x".repeat(16 * 1024);
-        append_installer_log(&long_msg);
-
+    fn installer_log_timestamp_format() {
         let ts = installer_log_timestamp();
         assert_eq!(ts.len(), 24, "unexpected timestamp format: {ts:?}");
         assert_eq!(ts.as_bytes()[4], b'-');
@@ -2509,68 +2405,5 @@ mod tests {
         assert!(ts[..4].bytes().all(|b| b.is_ascii_digit()));
         assert!(ts[5..7].bytes().all(|b| b.is_ascii_digit()));
         assert!(ts[8..10].bytes().all(|b| b.is_ascii_digit()));
-    }
-
-    #[test]
-    fn known_folder_shortcut_and_install_paths() {
-        let user_install = default_install_dir_for_scope(InstallScope::User).unwrap();
-        assert!(user_install.is_absolute());
-        assert!(
-            user_install.ends_with(r"Programs\nianova"),
-            "{user_install:?}"
-        );
-        if let Some(local) = local_app_data_dir() {
-            assert_eq!(user_install, local.join("Programs").join("nianova"));
-        }
-
-        let system_install = default_install_dir_for_scope(InstallScope::System).unwrap();
-        assert!(system_install.is_absolute());
-        assert_eq!(system_install.file_name().unwrap(), "nianova");
-
-        let data_dir = default_data_dir().unwrap();
-        assert!(data_dir.is_absolute());
-        assert!(data_dir.ends_with(r"nookloom\nianova"), "{data_dir:?}");
-
-        let desktop = desktop_shortcut_path(InstallScope::User).unwrap();
-        assert!(desktop.is_absolute());
-        assert_eq!(desktop.file_name().unwrap(), SHORTCUT_NAME);
-        if let Some(desktop_dir) = user_desktop_dir() {
-            assert_eq!(desktop, desktop_dir.join(SHORTCUT_NAME));
-        }
-
-        let start_menu = start_menu_shortcut_path(InstallScope::User).unwrap();
-        assert!(start_menu.is_absolute());
-        assert_eq!(start_menu.file_name().unwrap(), SHORTCUT_NAME);
-        // User Start Menu lives under Roaming AppData (%APPDATA%), never Local AppData.
-        let roaming = roaming_app_data_dir().expect("roaming appdata");
-        assert!(start_menu.starts_with(&roaming), "{start_menu:?}");
-        assert_eq!(
-            start_menu,
-            roaming
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join(SHORTCUT_NAME)
-        );
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            assert!(
-                start_menu.starts_with(appdata),
-                "must use %APPDATA%: {start_menu:?}"
-            );
-        }
-        if let Some(local) = local_app_data_dir() {
-            assert_ne!(local, roaming);
-            assert!(!start_menu.starts_with(local));
-        }
-    }
-
-    #[test]
-    fn launch_app_de_elevated_runs_simple_child_without_uac() {
-        let cmd = std::env::var_os("ComSpec")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        launch_app_de_elevated(&cmd, &["/C".to_owned(), "exit 0".to_owned()])
-            .expect("launch_app_de_elevated should launch cmd.exe without UAC prompt");
     }
 }

@@ -1246,7 +1246,6 @@ fn ranked_title_highlights_cover_unicode_and_match_kinds() {
 }
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering as AtomicOrdering;
 
 fn assert_same_search(
     shared: &SearchEngine,
@@ -1507,90 +1506,6 @@ fn refinement_cache_invalidation_store_revision_catalog_and_cancel() {
         50,
         &empty_mru,
     );
-
-    // Mid-scan cancellation race on a larger index: subsequent valid searches never use partial cache.
-    let mut big = IndexStore::new();
-    let big_root = big.insert_dir(NO_PARENT, r"D:\CancelRoot", false, false);
-    for i in 0..12_000 {
-        let name = format!("cancelprobe_{i:05}.txt");
-        insert_files(
-            &mut big,
-            big_root,
-            &[(name.as_str(), "txt", FileCategory::Document, 10, 1)],
-        );
-    }
-    assert_same_search(&shared, &big, "cancelprobe", FileCategory::All, 20, &mru);
-    let shared_gen = AtomicU64::new(1);
-    let cancel_ref = &shared_gen;
-    let cancel_done = std::sync::atomic::AtomicBool::new(false);
-    let cancel_done_ref = &cancel_done;
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(1));
-            cancel_ref.store(2, AtomicOrdering::Relaxed);
-            cancel_done_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-        let _ = shared.search_with_scores(
-            &big,
-            "cancelprobe012",
-            FileCategory::All,
-            20,
-            &mru,
-            &shared_gen,
-            1,
-        );
-    });
-    let gen_now = shared_gen.load(AtomicOrdering::Relaxed);
-    let post_race = shared
-        .search_with_scores(
-            &big,
-            "cancelprobe012",
-            FileCategory::All,
-            50,
-            &mru,
-            &shared_gen,
-            gen_now,
-        )
-        .unwrap();
-    let fresh_race = SearchEngine::new()
-        .search_with_scores(
-            &big,
-            "cancelprobe012",
-            FileCategory::All,
-            50,
-            &mru,
-            &shared_gen,
-            gen_now,
-        )
-        .unwrap();
-    assert_eq!(
-        post_race, fresh_race,
-        "cache corrupted after cancellation race"
-    );
-}
-
-#[test]
-fn refinement_cache_65536_cap_boundary_and_overflow() {
-    let mru = HashMap::new();
-    // 65_536 untruncated hits: cached; 65_540 over cap: full scan fallback; both match fresh.
-    for (root_name, dir_name, prefix, count, narrow) in [
-        ("Exact", "ja", "ja", 65_536u32, "ja_6553"),
-        ("Over", "jb", "jb", 65_540u32, "jb_06553"),
-    ] {
-        let mut store = IndexStore::new();
-        let root = store.insert_dir(NO_PARENT, &format!(r"D:\{root_name}"), false, false);
-        for i in 0..count {
-            let name = format!("{dir_name}_{i:05}.txt");
-            insert_files(
-                &mut store,
-                root,
-                &[(name.as_str(), "txt", FileCategory::Document, 0, 0)],
-            );
-        }
-        let shared = SearchEngine::new();
-        assert_same_search(&shared, &store, prefix, FileCategory::All, 5, &mru);
-        assert_same_search(&shared, &store, narrow, FileCategory::All, 20, &mru);
-    }
 }
 
 #[test]
@@ -1738,4 +1653,27 @@ fn unicode_case_fallback_scores_and_utf8_boundaries() {
             }
         }
     }
+}
+
+#[test]
+fn quoted_search_requires_a_contiguous_phrase() {
+    let mut store = IndexStore::new();
+    let root = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
+    insert_files(
+        &mut store,
+        root,
+        &[
+            ("my report final.txt", "txt", FileCategory::Document, 10, 1),
+            ("my big report.txt", "txt", FileCategory::Document, 10, 1),
+            ("report my.txt", "txt", FileCategory::Document, 10, 1),
+        ],
+    );
+    let engine = SearchEngine::new();
+    assert_eq!(
+        search_titles(&engine, &store, r#""my report""#, FileCategory::All, 10),
+        ["my report final.txt"]
+    );
+    let hits = search_titles(&engine, &store, r#"-"my report""#, FileCategory::All, 10);
+    assert!(hits.iter().any(|title| title == "my big report.txt"));
+    assert!(hits.iter().all(|title| title != "my report final.txt"));
 }

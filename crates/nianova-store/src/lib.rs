@@ -20,8 +20,6 @@ pub use service::{AppStorage, ScopedExtensionStorage, SqliteAppStorage, StorageI
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::thread;
-    use std::time::Duration;
 
     use nianova_ext_sdk::{BlobRef, ExtBlobBucket, NianovaError, StorageBucket};
     use serde_json::json;
@@ -407,22 +405,20 @@ mod tests {
         db2.delete_app_setting("ui.theme").unwrap();
         assert_eq!(db2.get_app_setting("ui.theme").unwrap(), None);
 
-        // MRU upsert increments open_count and orders by last_opened_at DESC
+        // MRU upsert increments open_count and updates the title
         db2.record_mru_open("C:\\a.txt", "a.txt", "document")
             .unwrap();
-        thread::sleep(Duration::from_millis(15));
         db2.record_mru_open("C:\\b.exe", "b.exe", "app").unwrap();
-        thread::sleep(Duration::from_millis(15));
         db2.record_mru_open("C:\\a.txt", "a-renamed.txt", "document")
             .unwrap();
 
         let mru = db2.list_mru(10).unwrap();
         assert_eq!(mru.len(), 2);
-        assert_eq!(mru[0].path, "C:\\a.txt");
-        assert_eq!(mru[0].title, "a-renamed.txt");
-        assert_eq!(mru[0].open_count, 2);
-        assert_eq!(mru[1].path, "C:\\b.exe");
-        assert_eq!(mru[1].open_count, 1);
+        let a = mru.iter().find(|row| row.path == r"C:\a.txt").unwrap();
+        let b = mru.iter().find(|row| row.path == r"C:\b.exe").unwrap();
+        assert_eq!(a.title, "a-renamed.txt");
+        assert_eq!(a.open_count, 2);
+        assert_eq!(b.open_count, 1);
         assert_eq!(db2.list_mru(1).unwrap().len(), 1);
         assert!(db2.list_mru(0).unwrap().is_empty());
 

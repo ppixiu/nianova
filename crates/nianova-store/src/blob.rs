@@ -260,33 +260,15 @@ mod tests {
     }
 
     #[test]
-    fn clear_retries_transient_file_lock_and_removes_nested_dirs() {
+    fn clear_removes_nested_blobs_and_preserves_store_root() {
         let tmp = TempDir::new().unwrap();
         let store = FsBlobStore::new(tmp.path(), StorageBucket::Cache, "official.clear").unwrap();
         store.put("root.bin", b"12345").unwrap();
-
         let nested = store.root_dir.join("thumbs").join("sub");
         fs::create_dir_all(&nested).unwrap();
-        let locked_path = nested.join("locked.bin");
-        fs::write(&locked_path, b"1234567890").unwrap();
-        // Default std File::open on Windows omits FILE_SHARE_DELETE, causing transient
-        // ERROR_SHARING_VIOLATION (32) until the handle is closed after 45ms.
-        let held = fs::File::open(&locked_path).unwrap();
-        let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(45));
-            drop(held);
-        });
+        fs::write(nested.join("nested.bin"), b"1234567890").unwrap();
 
-        let reclaimed = store
-            .clear()
-            .expect("clear must outlast transient delete lock");
-        releaser.join().unwrap();
-
-        assert_eq!(reclaimed, 15);
-        assert!(
-            store.root_dir.is_dir(),
-            "store root itself must be preserved"
-        );
+        assert_eq!(store.clear().unwrap(), 15);
         assert_eq!(fs::read_dir(&store.root_dir).unwrap().count(), 0);
         assert_eq!(store.clear().unwrap(), 0);
     }

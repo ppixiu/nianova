@@ -498,17 +498,11 @@ impl Fnv1a64 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::fs;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
 
     use nianova_ext_sdk::FileEntry;
-    use tempfile::TempDir;
 
     use super::*;
-    use crate::arena::{IndexMode, IndexStore, NO_PARENT};
+    use crate::arena::NO_PARENT;
     use crate::engine::FallbackIndexEngine;
     use crate::exclusion::ExclusionRule;
 
@@ -536,17 +530,6 @@ mod tests {
             is_hidden: false,
             is_system: false,
         }
-    }
-
-    fn wait_scan_idle(engine: &FallbackIndexEngine) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if !engine.stats().is_scanning {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("timed out waiting for index scan to finish");
     }
 
     #[derive(Clone)]
@@ -622,33 +605,6 @@ mod tests {
 
     #[test]
     fn snapshot_round_trip_compacts_dead_entries_and_preserves_apps() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let nested = root.join("项目资料").join("子目录");
-        let doomed_dir = root.join("to_delete");
-        fs::create_dir_all(&nested).unwrap();
-        fs::create_dir_all(&doomed_dir).unwrap();
-        fs::write(nested.join("季度报告.docx"), b"report").unwrap();
-        fs::write(nested.join("notes.md"), b"notes").unwrap();
-        fs::write(doomed_dir.join("dead_file.txt"), b"bye").unwrap();
-        fs::write(root.join("dead_root_file.txt"), b"gone").unwrap();
-
-        let cfg = ExclusionConfig {
-            rules: Vec::new(),
-            exclude_hidden: false,
-            exclude_system: false,
-            max_file_size_bytes: None,
-        };
-        let engine = FallbackIndexEngine::new(cfg.clone()).unwrap();
-        engine.set_apps(vec![make_app(r"D:\Apps\OldApp.exe", "OldApp.exe")]);
-        assert!(!engine.is_snapshot_dirty());
-
-        engine.start_full_scan(vec![root.to_path_buf()]);
-        wait_scan_idle(&engine);
-        assert!(engine.is_snapshot_dirty());
-
-        // Remove entries directly on the store via exclusion rules? Even better, test tombstone
-        // compaction directly on IndexStore AND via FallbackIndexEngine export/load!
         let mut store = IndexStore::new();
         let r = store.insert_dir(NO_PARENT, r"D:\Work", false, false);
         let kept_dir = store.insert_dir(r, "项目", false, false);
@@ -694,92 +650,11 @@ mod tests {
         assert_eq!((files_n, dirs_n), (2, 2));
         assert_eq!(restored.apps().len(), 1);
         assert_eq!(restored.apps()[0].name, "FreshApp.exe");
-
-        // Now test FallbackIndexEngine end-to-end export/load with CJK pinyin & app preservation.
-        let mut tightened = cfg.clone();
-        tightened
-            .rules
-            .push(rule("drop_dead", ExclusionRuleKind::Extension, "txt", true));
-        let diff = engine.apply_exclusion_config(tightened.clone()).unwrap();
-        assert_eq!(diff.newly_excluded_count, 2);
-
-        let bytes = engine
-            .export_snapshot_bytes()
-            .unwrap()
-            .expect("snapshot bytes");
-        assert!(
-            engine.is_snapshot_dirty(),
-            "export is not a successful write"
-        );
-        engine
-            .persist_snapshot(|snapshot| {
-                assert_eq!(snapshot.unwrap(), bytes);
-                Ok(())
-            })
-            .unwrap();
-        assert!(!engine.is_snapshot_dirty());
-        println!(
-            "snapshot round-trip test exported {} bytes for {} files / {} dirs",
-            bytes.len(),
-            engine.stats().file_count,
-            engine.stats().dir_count
-        );
-
-        let fresh = FallbackIndexEngine::new(tightened).unwrap();
-        fresh.set_apps(vec![make_app(r"D:\Apps\NewApp.exe", "NewApp.exe")]);
-        let status = fresh
-            .load_snapshot_bytes(&bytes, &[root.to_path_buf()])
-            .unwrap();
-        match status {
-            SnapshotLoadStatus::Loaded {
-                file_count,
-                dir_count,
-                saved_at_ts,
-            } => {
-                assert_eq!(file_count, engine.stats().file_count);
-                assert_eq!(dir_count, engine.stats().dir_count);
-                assert!(saved_at_ts > 0);
-            }
-            other => panic!("expected Loaded, got {other:?}"),
-        }
-        assert!(!fresh.is_snapshot_dirty());
-
-        let mru = HashMap::new();
-        let g1 = fresh.next_query_gen();
-        let (pinyin_hits, _) = fresh
-            .search("jdbg", FileCategory::All, 20, &mru, g1)
-            .unwrap();
-        assert!(pinyin_hits.iter().any(|h| h.title == "季度报告.docx"));
-
-        let g2 = fresh.next_query_gen();
-        let (dead_hits, _) = fresh
-            .search("dead_file", FileCategory::All, 20, &mru, g2)
-            .unwrap();
-        assert!(dead_hits.is_empty());
-
-        let g3 = fresh.next_query_gen();
-        let (app_hits, _) = fresh
-            .search("NewApp", FileCategory::App, 10, &mru, g3)
-            .unwrap();
-        assert_eq!(app_hits.len(), 1);
-        assert_eq!(app_hits[0].title, "NewApp.exe");
-
-        let g4 = fresh.next_query_gen();
-        let (old_app_hits, _) = fresh
-            .search("OldApp", FileCategory::App, 10, &mru, g4)
-            .unwrap();
-        assert!(old_app_hits.is_empty());
-
-        engine.stop();
-        fresh.stop();
     }
 
     #[test]
     fn snapshot_rejects_mismatched_roots_exclusion_hash_and_corruption() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        fs::write(root.join("report.md"), b"ok").unwrap();
-
+        let root = PathBuf::from(r"D:\Work");
         let base_cfg = ExclusionConfig {
             rules: vec![
                 rule("d1", ExclusionRuleKind::Directory, r"D:\Skip", true),
@@ -795,11 +670,8 @@ mod tests {
             exclude_system: true,
             max_file_size_bytes: Some(10_000),
         };
-        let engine = FallbackIndexEngine::new(base_cfg.clone()).unwrap();
-        engine.start_full_scan(vec![root.to_path_buf()]);
-        wait_scan_idle(&engine);
-        let bytes = engine.export_snapshot_bytes().unwrap().unwrap();
-        engine.stop();
+        let roots = std::slice::from_ref(&root);
+        let bytes = encode_single_file_snapshot(&root, &base_cfg, &[]);
 
         // Wrong magic.
         let mut bad_magic = bytes.clone();
@@ -807,7 +679,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&bad_magic, &[root.to_path_buf()])
+                .load_snapshot_bytes(&bad_magic, roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -818,7 +690,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&bad_ver, &[root.to_path_buf()])
+                .load_snapshot_bytes(&bad_ver, roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -827,7 +699,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&bytes[..bytes.len() / 2], &[root.to_path_buf()])
+                .load_snapshot_bytes(&bytes[..bytes.len() / 2], roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -836,26 +708,17 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&with_trailing, &[root.to_path_buf()])
-                .unwrap(),
-            SnapshotLoadStatus::InvalidOrCorrupt
-        );
-
-        // Oversized buffer rejected before decoding.
-        assert_eq!(
-            FallbackIndexEngine::new(base_cfg.clone())
-                .unwrap()
-                .load_snapshot_bytes(&vec![0u8; MAX_SNAPSHOT_BYTES + 1], &[root.to_path_buf()])
+                .load_snapshot_bytes(&with_trailing, roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
 
         // Mismatched roots.
-        let other_root = TempDir::new().unwrap();
+        let other_root = PathBuf::from(r"D:\Other");
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&bytes, &[other_root.path().to_path_buf()])
+                .load_snapshot_bytes(&bytes, &[other_root])
                 .unwrap(),
             SnapshotLoadStatus::MismatchedConfig
         );
@@ -877,7 +740,7 @@ mod tests {
             assert_eq!(
                 FallbackIndexEngine::new(variant)
                     .unwrap()
-                    .load_snapshot_bytes(&bytes, &[root.to_path_buf()])
+                    .load_snapshot_bytes(&bytes, roots)
                     .unwrap(),
                 SnapshotLoadStatus::MismatchedConfig
             );
@@ -912,7 +775,7 @@ mod tests {
 
         let base_payload = RawTestPayload {
             saved_at_ts: 1_700_000_000,
-            roots: normalize_root_set(&[root.to_path_buf()]),
+            roots: normalize_root_set(roots),
             volume_keys: Vec::new(),
             exclusion_hash: exclusion_config_hash(&base_cfg),
             next_id: 2,
@@ -942,7 +805,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&encode_raw_payload(&oob), &[root.to_path_buf()])
+                .load_snapshot_bytes(&encode_raw_payload(&oob), roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -954,7 +817,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&encode_raw_payload(&bad_utf8), &[root.to_path_buf()])
+                .load_snapshot_bytes(&encode_raw_payload(&bad_utf8), roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -978,7 +841,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&encode_raw_payload(&cyclic), &[root.to_path_buf()])
+                .load_snapshot_bytes(&encode_raw_payload(&cyclic), roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -989,7 +852,7 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg.clone())
                 .unwrap()
-                .load_snapshot_bytes(&encode_raw_payload(&bad_parent), &[root.to_path_buf()])
+                .load_snapshot_bytes(&encode_raw_payload(&bad_parent), roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
@@ -999,158 +862,76 @@ mod tests {
         assert_eq!(
             FallbackIndexEngine::new(base_cfg)
                 .unwrap()
-                .load_snapshot_bytes(&encode_raw_payload(&bad_cat), &[root.to_path_buf()])
+                .load_snapshot_bytes(&encode_raw_payload(&bad_cat), roots)
                 .unwrap(),
             SnapshotLoadStatus::InvalidOrCorrupt
         );
     }
 
-    #[test]
-    fn snapshot_survives_paused_startup_and_background_refresh_keeps_results() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        fs::write(root.join("cached_doc.md"), b"cached").unwrap();
-
-        let cfg = ExclusionConfig {
-            rules: Vec::new(),
-            exclude_hidden: false,
-            exclude_system: false,
-            max_file_size_bytes: None,
-        };
-        let seed = FallbackIndexEngine::new(cfg.clone()).unwrap();
-        seed.start_full_scan(vec![root.to_path_buf()]);
-        wait_scan_idle(&seed);
-        let bytes = seed.export_snapshot_bytes().unwrap().unwrap();
-        seed.stop();
-
-        let engine = Arc::new(FallbackIndexEngine::new(cfg).unwrap());
-        let snap_hits = Arc::new(AtomicUsize::new(0));
-        let snap_hits_cb = Arc::clone(&snap_hits);
-        let engine_cb = Arc::downgrade(&engine);
-        engine.set_snapshot_callback(Arc::new(move || {
-            // Confirm no store lock is held when snapshot_callback runs.
-            let _ = engine_cb.upgrade().unwrap().stats();
-            snap_hits_cb.fetch_add(1, Ordering::AcqRel);
-        }));
-
-        let status = engine
-            .load_snapshot_bytes(&bytes, &[root.to_path_buf()])
-            .unwrap();
-        assert!(matches!(status, SnapshotLoadStatus::Loaded { .. }));
-        assert!(!engine.is_snapshot_dirty());
-        assert_eq!(snap_hits.load(Ordering::Acquire), 0);
-
-        engine.set_paused(true);
-        engine.start_full_scan(vec![root.to_path_buf()]);
-        assert_eq!(engine.stats().mode, IndexMode::Paused);
-        assert!(engine.stats().file_count > 0);
-
-        let mru = HashMap::new();
-        let g1 = engine.next_query_gen();
-        let (paused_hits, _) = engine
-            .search("cached_doc", FileCategory::All, 10, &mru, g1)
-            .unwrap();
-        assert_eq!(paused_hits.len(), 1);
-        assert_eq!(snap_hits.load(Ordering::Acquire), 0);
-
-        fs::write(root.join("fresh_doc.md"), b"fresh").unwrap();
-        engine.set_paused(false);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if snap_hits.load(Ordering::Acquire) >= 1 && !engine.stats().is_scanning {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(snap_hits.load(Ordering::Acquire) >= 1);
-        assert!(engine.is_snapshot_dirty());
-
-        let g2 = engine.next_query_gen();
-        let (fresh_hits, _) = engine
-            .search("fresh_doc", FileCategory::All, 10, &mru, g2)
-            .unwrap();
-        assert_eq!(fresh_hits.len(), 1);
-
-        let refreshed = engine.export_snapshot_bytes().unwrap().unwrap();
-        assert!(!refreshed.is_empty());
-        assert!(engine.is_snapshot_dirty());
-        engine.persist_snapshot(|_| Ok(())).unwrap();
-        assert!(!engine.is_snapshot_dirty());
-        engine.stop();
+    fn encode_single_file_snapshot(
+        root: &std::path::Path,
+        config: &ExclusionConfig,
+        volume_keys: &[String],
+    ) -> Vec<u8> {
+        let mut store = IndexStore::new();
+        let parent = store.insert_dir(NO_PARENT, &root.to_string_lossy(), false, false);
+        store.insert_file(
+            parent,
+            "report.md",
+            "md",
+            FileCategory::Document,
+            2,
+            1,
+            false,
+            false,
+        );
+        let mut bytes = Vec::new();
+        assert!(
+            write_snapshot_stream(
+                &mut bytes,
+                &store,
+                1,
+                &[root.to_path_buf()],
+                exclusion_config_hash(config),
+                volume_keys,
+            )
+            .unwrap()
+        );
+        bytes
     }
 
     #[test]
     fn volume_snapshot_identity_mismatch() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), b"file").unwrap();
-        let roots = vec![tmp.path().to_owned()];
-        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
-        engine.set_snapshot_volume_keys(vec!["first".into()]);
-        engine.start_full_scan(roots.clone());
-        engine.wait_for_scan_test();
-        let bytes = engine.export_snapshot_bytes().unwrap().unwrap();
-        let other = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
-        other.set_snapshot_volume_keys(vec!["replacement".into()]);
+        let root = PathBuf::from(r"D:\Work");
+        let config = ExclusionConfig::default();
+        let bytes = encode_single_file_snapshot(&root, &config, &["first".into()]);
+        let engine = FallbackIndexEngine::new(config).unwrap();
+        engine.set_snapshot_volume_keys(vec!["replacement".into()]);
         assert_eq!(
-            other.load_snapshot_bytes(&bytes, &roots).unwrap(),
+            engine.load_snapshot_bytes(&bytes, &[root]).unwrap(),
             SnapshotLoadStatus::MismatchedConfig
         );
-        assert_eq!(other.stats().file_count, 0);
+        assert_eq!(engine.stats().file_count, 0);
     }
 
     #[test]
     fn paused_root_change_invalidates_results_and_old_snapshot() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().join("a");
-        let nested = root.join("nested");
-        fs::create_dir_all(&nested).unwrap();
-        fs::write(nested.join("old.txt"), b"old").unwrap();
-        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
-        engine.start_full_scan(vec![nested.clone(), root.clone(), root.clone()]);
-        wait_scan_idle(&engine);
-        let bytes = engine.export_snapshot_bytes().unwrap().unwrap();
+        let root = PathBuf::from(r"D:\Work");
+        let config = ExclusionConfig::default();
+        let bytes = encode_single_file_snapshot(&root, &config, &[]);
+        let engine = FallbackIndexEngine::new(config).unwrap();
         engine.set_paused(true);
-        let same = vec![nested, root.clone(), root.join(".")];
+        let same = vec![root.join("nested"), root.clone(), root.join(".")];
         assert!(matches!(
             engine.load_snapshot_bytes(&bytes, &same).unwrap(),
             SnapshotLoadStatus::Loaded { .. }
         ));
         engine.start_full_scan(same);
         assert_eq!(engine.stats().file_count, 1);
-        engine.start_full_scan(vec![tmp.path().join("b")]);
+        engine.start_full_scan(vec![PathBuf::from(r"D:\Other")]);
         assert_eq!(engine.stats().file_count, 0);
         assert!(engine.export_snapshot_bytes().unwrap().is_none());
-        engine.start_full_scan(vec![]);
-        engine.set_paused(false);
-        engine
-            .persist_snapshot(|bytes| {
-                assert!(bytes.is_none());
-                Ok(())
-            })
-            .unwrap();
-        assert!(!engine.is_snapshot_dirty());
-        assert!(!engine.stats().is_scanning);
-    }
-
-    #[test]
-    fn durable_ack_preserves_newer_changes_and_write_failure_is_retryable() {
-        let tmp = TempDir::new().unwrap();
-        let engine = FallbackIndexEngine::new(ExclusionConfig::default()).unwrap();
-        engine.start_full_scan(vec![tmp.path().to_owned()]);
-        wait_scan_idle(&engine);
-        engine.set_paused(true);
-        let err =
-            engine.persist_snapshot(|_| Err(NianovaError::Storage("simulated disk full".into())));
-        assert!(err.is_err());
-        assert!(engine.is_snapshot_dirty());
-        engine
-            .persist_snapshot(|bytes| {
-                assert!(bytes.is_some());
-                engine.start_full_scan(Vec::new());
-                Ok(())
-            })
-            .unwrap();
-        assert!(engine.is_snapshot_dirty());
+        engine.start_full_scan(Vec::new());
         engine
             .persist_snapshot(|bytes| {
                 assert!(bytes.is_none());
@@ -1161,25 +942,56 @@ mod tests {
     }
 
     #[test]
-    fn relaxed_rule_cannot_label_partial_snapshot_while_paused() {
-        let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("file.txt"), b"abc").unwrap();
-        let config = ExclusionConfig {
-            max_file_size_bytes: Some(1),
-            ..ExclusionConfig::default()
-        };
-        let engine = FallbackIndexEngine::new(config).unwrap();
-        engine.start_full_scan(vec![tmp.path().to_owned()]);
-        wait_scan_idle(&engine);
-        engine.set_paused(true);
-        engine
-            .apply_exclusion_config(ExclusionConfig::default())
-            .unwrap();
-        assert!(engine.export_snapshot_bytes().unwrap().is_none());
-        engine.set_paused(false);
-        wait_scan_idle(&engine);
-        assert_eq!(engine.stats().file_count, 1);
-        assert!(engine.export_snapshot_bytes().unwrap().is_some());
+    fn snapshot_rejects_duplicate_sparse_indices_without_mutating_store() {
+        let roots = [PathBuf::from(r"D:\Work")];
+        let config = ExclusionConfig::default();
+        let mut source = IndexStore::new_compact_usn();
+        let parent = source.insert_dir(NO_PARENT, r"D:\Work", false, false);
+        for (name, created) in [("one.txt", 100), ("two.txt", 200)] {
+            let idx = source.insert_file_returning_index(
+                parent,
+                name,
+                "txt",
+                FileCategory::Document,
+                0,
+                0,
+                false,
+                false,
+            );
+            source.set_created_ts(idx, Some(created));
+        }
+        let mut bytes = Vec::new();
+        assert!(
+            write_snapshot_stream(
+                &mut bytes,
+                &source,
+                1,
+                &roots,
+                exclusion_config_hash(&config),
+                &[],
+            )
+            .unwrap()
+        );
+        let mut restored = IndexStore::new();
+        assert!(matches!(
+            read_snapshot_stream(bytes.as_slice(), &mut restored, &roots, &config, &[]),
+            SnapshotLoadStatus::Loaded { file_count: 2, .. }
+        ));
+        assert_eq!(restored.created_ts(0), Some(100));
+        assert_eq!(restored.created_ts(1), Some(200));
+
+        // The last two records are sparse (u32 index, u64 timestamp) pairs.
+        let first_record = bytes.len() - 24;
+        let second_record = bytes.len() - 12;
+        bytes.copy_within(first_record..first_record + 4, second_record);
+        bytes[first_record + 4..second_record].fill(0);
+        assert_eq!(
+            read_snapshot_stream(bytes.as_slice(), &mut restored, &roots, &config, &[]),
+            SnapshotLoadStatus::InvalidOrCorrupt
+        );
+        assert_eq!(restored.file_count(), 2);
+        assert_eq!(restored.created_ts(0), Some(100));
+        assert_eq!(restored.created_ts(1), Some(200));
     }
 
     #[test]

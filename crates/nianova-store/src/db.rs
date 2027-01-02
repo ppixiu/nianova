@@ -464,14 +464,14 @@ fn db_err(err: rusqlite::Error) -> NianovaError {
 }
 
 #[cfg(test)]
-mod phase_m3_pragma_tests {
+mod connection_config_tests {
     use super::*;
     use tempfile::TempDir;
 
     #[test]
     fn db_open_sets_bounded_cache_size_and_file_temp_store() {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("phase_m3_pragmas.sqlite3");
+        let db_path = dir.path().join("settings.sqlite3");
         let handle = DbHandle::open(&db_path).unwrap();
         {
             let conn = handle.conn.lock();

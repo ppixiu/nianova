@@ -737,7 +737,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod phase_m1_flat_snapshot_tests {
+mod snapshot_parser_tests {
     use super::*;
 
     fn encode_usn_record(

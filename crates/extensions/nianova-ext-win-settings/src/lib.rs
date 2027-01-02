@@ -415,3 +415,36 @@ impl NianovaExtension for WinSettingsExtension {
         *self.launcher.write() = next;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nianova_ext_sdk::FileCategory;
+
+    #[test]
+    fn settings_search_ranks_chinese_aliases_and_pinyin() {
+        let provider = WinSettingsSearchProvider {
+            items: build_available_items(None),
+        };
+        for text in ["环境变量", "环境 变量", "hjbl"] {
+            let results = provider.query(&SearchQuery {
+                text: text.into(),
+                category: FileCategory::All,
+                limit: 20,
+            });
+            assert!(
+                results.iter().any(|item| item.title.contains("环境变量")),
+                "{text}"
+            );
+            assert!(
+                results
+                    .windows(2)
+                    .all(|pair| pair[0].score >= pair[1].score)
+            );
+            assert!(results.iter().all(|item| {
+                item.placement == Some(SearchResultPlacement::Ranked)
+                    && item.command_id.as_deref() == Some(CMD_WIN_SETTINGS_OPEN)
+            }));
+        }
+    }
+}

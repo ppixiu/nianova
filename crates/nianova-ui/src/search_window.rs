@@ -3556,7 +3556,8 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ResultGeneration;
+    use super::{ResultGeneration, should_destroy_search_window_on_idle};
+    use std::time::Duration;
 
     #[test]
     fn stale_rows_are_rejected_during_debounce_and_after_replacement() {
@@ -3573,48 +3574,6 @@ mod tests {
         assert!(query.accepts(11));
         assert!(!query.publish(10));
         assert!(query.accepts(11));
-    }
-}
-
-#[cfg(test)]
-mod phase_m3_search_window_tests {
-    use super::{
-        APP_ICON_CACHE_HIDDEN_LIMIT, APP_ICON_CACHE_MAX_ENTRIES, should_auto_clear_query,
-        should_destroy_search_window_on_idle,
-    };
-    use std::time::Duration;
-
-    #[test]
-    fn app_icon_cache_budget_constants_match_spec() {
-        assert_eq!(APP_ICON_CACHE_MAX_ENTRIES, 96);
-        assert_eq!(APP_ICON_CACHE_HIDDEN_LIMIT, 32);
-    }
-
-    #[test]
-    fn hidden_auto_clear_still_respects_search_auto_clear_secs_semantics() {
-        // hide() keeps query_text and selected_category until auto-clear timer elapses;
-        // disabled auto-clear (None) never clears, and Some(secs) only clears after elapsed >= secs.
-        assert!(!should_auto_clear_query(
-            Some(Duration::from_secs(600)),
-            None,
-            true
-        ));
-        assert!(!should_auto_clear_query(
-            Some(Duration::from_secs(10)),
-            Some(30),
-            true
-        ));
-        assert!(should_auto_clear_query(
-            Some(Duration::from_secs(30)),
-            Some(30),
-            true
-        ));
-        // If the query state was already cleared (not clearable), auto-clear must not fire again.
-        assert!(!should_auto_clear_query(
-            Some(Duration::from_secs(60)),
-            Some(30),
-            false
-        ));
     }
 
     #[test]

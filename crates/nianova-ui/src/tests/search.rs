@@ -1,5 +1,6 @@
+use crate::search_session::SearchRow;
 use crate::*;
-use nianova_ext_sdk::FileCategory;
+use nianova_ext_sdk::{FileCategory, SearchResultItem, SearchResultPlacement};
 
 #[test]
 fn effective_category_respects_quick_mode_and_preserves_full_mode() {
@@ -414,4 +415,183 @@ fn shell_launcher_honors_package_directory_exclusion() {
         &candidate(""),
         &matcher
     ));
+}
+
+fn provider_item(
+    id: &str,
+    title: &str,
+    score: i64,
+    placement: Option<SearchResultPlacement>,
+    legacy_top: bool,
+) -> SearchResultItem {
+    SearchResultItem {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        subtitle: String::new(),
+        kind_label: String::new(),
+        icon_key: None,
+        file_entry: None,
+        command_id: None,
+        payload: None,
+        score,
+        is_top_row: legacy_top,
+        source_name: "test".into(),
+        placement,
+        secondary_actions: Vec::new(),
+    }
+}
+
+fn ids(rows: &[SearchRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.item.id.as_str()).collect()
+}
+
+#[test]
+fn quick_results_truncation_preserves_all_bottom_rows() {
+    use crate::search_session::{assemble_quick_results, provider_row};
+
+    let top: Vec<SearchRow> = (0..5)
+        .map(|i| {
+            provider_row(
+                "q",
+                provider_item(
+                    &format!("t{i}"),
+                    "top",
+                    9000,
+                    Some(SearchResultPlacement::Top),
+                    false,
+                ),
+            )
+        })
+        .collect();
+    let ranked: Vec<SearchRow> = (0..60)
+        .map(|i| {
+            SearchRow::with_highlights(
+                provider_item(&format!("r{i:02}"), "ranked", 8000 - i, None, false),
+                Vec::new(),
+            )
+        })
+        .collect();
+    let bottom: Vec<SearchRow> = (0..3)
+        .map(|i| {
+            provider_row(
+                "q",
+                provider_item(
+                    &format!("b{i}"),
+                    "bottom",
+                    9000,
+                    Some(SearchResultPlacement::Bottom),
+                    false,
+                ),
+            )
+        })
+        .collect();
+
+    let out = assemble_quick_results(top.clone(), ranked, bottom.clone(), 50);
+    assert_eq!(out.len(), 50);
+    assert_eq!(&ids(&out[..5]), &ids(&top));
+    for (idx, row) in out.iter().enumerate().skip(5).take(42) {
+        assert_eq!(row.item.id, format!("r{:02}", idx - 5));
+    }
+    assert_eq!(
+        &ids(&out[47..]),
+        &["b0", "b1", "b2"],
+        "Bottom items must survive truncation intact"
+    );
+
+    // Even when bottom alone exceeds limit, bottom rows are never truncated away.
+    let extreme = assemble_quick_results(top, Vec::new(), bottom, 2);
+    assert_eq!(ids(&extreme), vec!["b0", "b1", "b2"]);
+}
+
+mod search_scope {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use nianova_core::{AppSettings, IndexScopePreset};
+    use nianova_platform::DefaultSearchLocations;
+
+    use crate::runtime::{effective_bound_roots_for_mode, resolve_search_scope_for_mode};
+
+    fn synthetic_locations() -> DefaultSearchLocations {
+        DefaultSearchLocations {
+            // Disjoint from drive roots and profile so expected sets have no parent-child pruning.
+            user_roots: vec![PathBuf::from(r"H:\UserA"), PathBuf::from(r"H:\UserB")],
+            user_profile: Some(PathBuf::from(r"C:\Users\tester")),
+            fixed_ntfs_drives: vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")],
+            fixed_data_drives: vec![PathBuf::from(r"D:\"), PathBuf::from(r"E:\")],
+            ..Default::default()
+        }
+    }
+
+    fn path_set(paths: impl IntoIterator<Item = PathBuf>) -> BTreeSet<String> {
+        paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+            .collect()
+    }
+
+    fn assert_scope_consistent(
+        settings: &AppSettings,
+        locations: &DefaultSearchLocations,
+        service_connected: bool,
+        expected: Vec<PathBuf>,
+    ) {
+        let scope = resolve_search_scope_for_mode(settings, locations, service_connected);
+        let expected_set = path_set(expected);
+        assert_eq!(
+            path_set(scope.file_roots.iter().cloned()),
+            expected_set,
+            "resolve_search_scope_for_mode preset={:?} connected={service_connected}",
+            settings.index_scope_preset
+        );
+
+        let mut settings_clone = settings.clone();
+        let bound =
+            effective_bound_roots_for_mode(&mut settings_clone, locations, &[], service_connected);
+        assert_eq!(
+            path_set(bound.into_iter().map(|b| b.configured_path)),
+            expected_set,
+            "effective_bound_roots_for_mode preset={:?} connected={service_connected}",
+            settings.index_scope_preset
+        );
+    }
+
+    #[test]
+    fn smart_all_local_scope_depends_on_service_connection() {
+        let locations = synthetic_locations();
+        let settings = AppSettings {
+            index_scope_preset: IndexScopePreset::SmartAllLocal,
+            index_roots: vec![r"F:\CustomRoot".to_string()],
+            ..AppSettings::default()
+        };
+
+        // Service connected: fixed NTFS drives + user roots + manual index_roots.
+        assert_scope_consistent(
+            &settings,
+            &locations,
+            true,
+            vec![
+                PathBuf::from(r"C:\"),
+                PathBuf::from(r"D:\"),
+                PathBuf::from(r"H:\UserA"),
+                PathBuf::from(r"H:\UserB"),
+                PathBuf::from(r"F:\CustomRoot"),
+            ],
+        );
+
+        // Service disconnected: user_profile + fixed_data_drives + user_roots + index_roots, never C:\ root.
+        assert_scope_consistent(
+            &settings,
+            &locations,
+            false,
+            vec![
+                PathBuf::from(r"C:\Users\tester"),
+                PathBuf::from(r"D:\"),
+                PathBuf::from(r"E:\"),
+                PathBuf::from(r"H:\UserA"),
+                PathBuf::from(r"H:\UserB"),
+                PathBuf::from(r"F:\CustomRoot"),
+            ],
+        );
+    }
 }

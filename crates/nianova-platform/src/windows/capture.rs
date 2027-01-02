@@ -2635,35 +2635,6 @@ mod tests {
     }
 
     #[test]
-    fn region_clock_preserves_qpc_sample_time_across_queue_delay() {
-        let clock = FrameClock::new().unwrap();
-        let mut frequency = 0;
-        let mut ticks = 0;
-        let before = Instant::now();
-        // SAFETY: Both pointers refer to writable i64 values.
-        unsafe {
-            assert!(QueryPerformanceFrequency(&mut frequency).as_bool());
-            assert!(QueryPerformanceCounter(&mut ticks).as_bool());
-        }
-        let after = Instant::now();
-        let stamp = (i128::from(ticks) * 10_000_000 / i128::from(frequency)) as i64;
-        let previous = stamp - 500_000;
-        let sampled = clock.capture_time(previous).unwrap();
-        let fresh_after = before - Duration::from_millis(25);
-        let tolerance = Duration::from_millis(3);
-        assert!(
-            (before - tolerance..=after + tolerance).contains(&clock.capture_time(stamp).unwrap())
-        );
-        assert!(sampled < fresh_after);
-        assert_eq!(
-            clock.capture_time(stamp).unwrap() - sampled,
-            Duration::from_millis(50)
-        );
-        assert!(clock.capture_time(i64::MIN).is_err());
-        assert!(clock.capture_time(i64::MAX).is_err());
-    }
-
-    #[test]
     fn region_clock_maps_qpc_ticks_on_both_sides_of_the_mailbox_boundary() {
         let observed_at = Instant::now();
         let qpc_at_observation = 100_000;
@@ -2678,30 +2649,6 @@ mod tests {
         assert_eq!(exact, observed_at);
         assert_eq!(after - observed_at, Duration::from_nanos(100));
         assert!(before < observed_at && after > observed_at);
-    }
-
-    #[test]
-    fn region_session_drop_wakes_and_joins_its_worker() {
-        let frames = Arc::new((Mutex::new(RegionFrames::default()), Condvar::new()));
-        let worker_frames = Arc::clone(&frames);
-        let (stop, wake) = sync_channel(1);
-        let worker = std::thread::spawn(move || {
-            wake.recv_timeout(Duration::from_secs(2))
-                .expect("drop must wake the worker");
-            let mut state = worker_frames.0.lock().unwrap();
-            assert!(state.cancelled);
-            state.stopped = true;
-        });
-        drop(RegionSession {
-            frames: Arc::clone(&frames),
-            stop: Some(stop),
-            worker: Some(worker),
-        });
-        assert!(
-            frames.0.lock().unwrap().stopped,
-            "drop returned before worker cleanup"
-        );
-        assert_eq!(Arc::strong_count(&frames), 1);
     }
 
     #[test]

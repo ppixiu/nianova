@@ -20,8 +20,6 @@ use nianova_index::{
     exclusion_config_from_dto, plan_root_change, rule_diff_to_dto,
 };
 use nianova_ipc::protocol::{RecommendationDto, SearchContextDto};
-#[cfg(test)]
-use nianova_ipc::read_frame;
 use nianova_ipc::{
     BoundRootDto, CategoryCountsDto, IndexModeDto, IndexRequest, IndexResponse, IndexStatusDto,
     IpcFrameError, PROTOCOL_VERSION, RuleDiffDto, SearchHitDto, VolumeBackendStatusDto,
@@ -143,10 +141,6 @@ struct IndexdState {
     usn_file_count: AtomicUsize,
     usn_dir_count: AtomicUsize,
     usn_last_updated_ts: AtomicI64,
-    #[cfg(test)]
-    rebuild_count: AtomicUsize,
-    #[cfg(test)]
-    rebuild_gate: Mutex<Option<RebuildGate>>,
     usn_workers: Mutex<HashMap<String, UsnWorker>>,
     usn_recovery_attempts: Mutex<HashMap<String, u8>>,
     app_catalog_paths: RwLock<HashSet<String>>,
@@ -207,10 +201,6 @@ impl IndexdState {
             usn_file_count: AtomicUsize::new(0),
             usn_dir_count: AtomicUsize::new(0),
             usn_last_updated_ts: AtomicI64::new(0),
-            #[cfg(test)]
-            rebuild_count: AtomicUsize::new(0),
-            #[cfg(test)]
-            rebuild_gate: Mutex::new(None),
             usn_workers: Mutex::new(HashMap::new()),
             usn_recovery_attempts: Mutex::new(HashMap::new()),
             app_catalog_paths: RwLock::new(HashSet::new()),
@@ -1231,13 +1221,6 @@ impl IndexdState {
             return;
         }
         self.note_activity();
-        #[cfg(test)]
-        self.rebuild_count.fetch_add(1, Ordering::AcqRel);
-
-        #[cfg(test)]
-        if let Some(gate) = self.rebuild_gate.lock().take() {
-            gate.block();
-        }
         let roots = self.roots.read().clone();
         let groups = split_roots_by_volume(&roots);
         let (needs_size, matcher) = {
@@ -2706,7 +2689,5 @@ fn now_unix_ts() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(test)]
-use tests::RebuildGate;
 #[cfg(test)]
 mod tests;

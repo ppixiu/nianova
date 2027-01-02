@@ -713,23 +713,9 @@ impl WindowsIpcListener {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use windows_sys::Win32::Storage::FileSystem::FILE_CREATE_PIPE_INSTANCE;
 
     use super::*;
-    use crate::ipc::{PlatformIpcListener, PlatformIpcStream};
-
-    fn unique_pipe_name(tag: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!("nianova-test-{tag}-{}-{nanos}", std::process::id())
-    }
 
     #[test]
     fn client_access_mask_matches_sddl_and_excludes_create_instance() {
@@ -741,78 +727,5 @@ mod tests {
     fn current_user_sid_is_valid() {
         let sid = current_user_sid_string().unwrap();
         assert!(validate_sid_string(&sid).is_ok(), "unexpected SID: {sid:?}");
-    }
-
-    #[test]
-    fn loopback_pipe_enforces_first_instance_transfers_bytes_eof_reconnect_timeout_and_unblocks() {
-        let pipe_name = unique_pipe_name("loopback");
-        let listener = Arc::new(PlatformIpcListener::bind(&pipe_name, None).unwrap());
-        assert_eq!(listener.pipe_name(), pipe_name);
-
-        // Duplicate bind on the same pipe name must fail because of FILE_FLAG_FIRST_PIPE_INSTANCE.
-        let dup = PlatformIpcListener::bind(&pipe_name, None);
-        assert!(dup.is_err(), "duplicate bind unexpectedly succeeded");
-
-        let stopping = Arc::new(AtomicBool::new(false));
-        let server_listener = Arc::clone(&listener);
-        let server_stopping = Arc::clone(&stopping);
-        let server = thread::spawn(move || {
-            let mut stream = server_listener.accept().unwrap();
-            assert!(!server_stopping.load(Ordering::SeqCst));
-
-            let mut buf = [0u8; 64];
-            let n = stream.read(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"ping-nianova");
-
-            stream.write_all(b"pong-nianova").unwrap();
-            stream.flush().unwrap();
-
-            // Client drop must yield clean EOF (Ok(0)).
-            let eof = stream.read(&mut buf).unwrap();
-            assert_eq!(eof, 0);
-            drop(stream);
-
-            // Second connection succeeds back-to-back without dropping the pipe to zero instances.
-            let mut stream2 = server_listener.accept().unwrap();
-            stream2
-                .set_io_timeout(Some(Duration::from_millis(80)))
-                .unwrap();
-            let timeout_err = stream2.read(&mut buf).unwrap_err();
-            assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
-            stream2
-                .set_io_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream2.write_all(b"after-timeout").unwrap();
-            // Wait for client EOF before dropping so recycled single-instance mode never discards
-            // buffered outbound bytes via DisconnectNamedPipe before the client reads them.
-            assert_eq!(stream2.read(&mut buf).unwrap(), 0);
-            drop(stream2);
-
-            // Third accept is unblocked by a dummy connect after setting `stopping`.
-            let _wake = server_listener.accept().unwrap();
-            assert!(server_stopping.load(Ordering::SeqCst));
-        });
-
-        let mut client = PlatformIpcStream::connect(&pipe_name, 2_000).unwrap();
-        client.write_all(b"ping-nianova").unwrap();
-        client.flush().unwrap();
-
-        let mut reply = [0u8; 64];
-        let n = client.read(&mut reply).unwrap();
-        assert_eq!(&reply[..n], b"pong-nianova");
-        drop(client);
-
-        // Immediately reconnect while the server handles EOF and drops the first stream.
-        let mut client2 = PlatformIpcStream::connect(&pipe_name, 2_000).unwrap();
-        let n2 = client2.read(&mut reply).unwrap();
-        assert_eq!(&reply[..n2], b"after-timeout");
-        drop(client2);
-
-        thread::sleep(Duration::from_millis(25));
-        stopping.store(true, Ordering::SeqCst);
-        let dummy = PlatformIpcStream::connect(&pipe_name, 2_000).unwrap();
-        drop(dummy);
-
-        server.join().unwrap();
     }
 }

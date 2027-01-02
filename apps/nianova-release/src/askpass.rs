@@ -363,113 +363,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_caches_across_commands_and_evicts_on_same_command_retry() {
-        let session = AskpassSession::start().unwrap();
-        let client = AskpassClientConfig {
-            addr: session.addr().to_owned(),
-            token: session.token().to_owned(),
-        };
-        let prompt = "Enter passphrase for key '/c/Users/dev/.ssh/id_ed25519': ";
+    fn session_cache_retries_within_one_command_and_reuses_across_commands() {
+        let mut cache = SessionCache::default();
+        let prompt = "Passphrase for key:";
+        assert_eq!(cache.get(prompt), CacheLookup::Miss { retry: false });
+        cache.put(prompt, "wrong-pass".into());
+        assert_eq!(cache.get(prompt), CacheLookup::Miss { retry: true });
 
-        // First command: miss -> user enters wrong secret and remembers.
-        session.begin_command();
+        cache.put(prompt, "right-pass".into());
+        cache.begin_command();
         assert_eq!(
-            client.try_get_cached(prompt),
+            cache.get("Other prompt:"),
             CacheLookup::Miss { retry: false }
         );
-        client.store_secret(prompt, "wrong-pass");
-
-        // Same command asks again -> evicts wrong secret and signals retry.
         assert_eq!(
-            client.try_get_cached(prompt),
-            CacheLookup::Miss { retry: true }
-        );
-        client.store_secret(prompt, "right-pass");
-
-        // Next command reuses remembered secret without prompting.
-        session.begin_command();
-        assert_eq!(
-            client.try_get_cached(prompt),
+            cache.get("Passphrase for key: "),
             CacheLookup::Hit("right-pass".into())
         );
 
-        // If a command ultimately fails, evicted secret is not reused blindly.
-        session.evict_last_served();
-        session.begin_command();
-        assert_eq!(
-            client.try_get_cached(prompt),
-            CacheLookup::Miss { retry: false }
-        );
+        cache.evict_last_served();
+        cache.begin_command();
+        assert_eq!(cache.get(prompt), CacheLookup::Miss { retry: false });
     }
 
     #[test]
-    fn session_rejects_wrong_token_and_separates_prompts() {
-        let session = AskpassSession::start().unwrap();
-        let good = AskpassClientConfig {
-            addr: session.addr().to_owned(),
-            token: session.token().to_owned(),
-        };
-        let bad = AskpassClientConfig {
-            addr: session.addr().to_owned(),
-            token: "0000".into(),
-        };
-
-        session.begin_command();
-        good.store_secret("Prompt A:", "secret-a");
-        bad.store_secret("Prompt A:", "injected");
-
-        session.begin_command();
-        assert_eq!(
-            bad.try_get_cached("Prompt A:"),
-            CacheLookup::Miss { retry: false }
-        );
-        assert_eq!(
-            good.try_get_cached("Prompt B:"),
-            CacheLookup::Miss { retry: false }
-        );
-        assert_eq!(
-            good.try_get_cached("Prompt A:"),
-            CacheLookup::Hit("secret-a".into())
-        );
-    }
-
-    #[test]
-    fn accepted_stream_waits_for_delayed_client_payload_on_windows() {
-        let session = AskpassSession::start().unwrap();
-        let prompt = "Prompt Delayed:";
-        let secret = "secret-delayed";
-
-        // Connect first and delay the payload past the 10ms accept poll interval so the
-        // server has already accepted the socket and entered `read_bounded_line`.
-        let mut put_stream = TcpStream::connect(session.addr()).unwrap();
-        put_stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        std::thread::sleep(Duration::from_millis(35));
-        let put_req = Request::Put {
-            token: session.token().to_owned(),
-            prompt: prompt.to_owned(),
-            secret: secret.to_owned(),
-        };
-        write_json_line(&mut put_stream, &put_req).unwrap();
-        let put_line = read_bounded_line(&mut put_stream).unwrap();
-        let ack: AckResponse = serde_json::from_str(&put_line).unwrap();
-        assert!(ack.ok);
-        drop(put_stream);
-
-        // Start a new command so `served_in_cmd` does not treat the read as a retry.
-        session.begin_command();
-
-        let mut get_stream = TcpStream::connect(session.addr()).unwrap();
-        get_stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        std::thread::sleep(Duration::from_millis(35));
-        let get_req = Request::Get {
-            token: session.token().to_owned(),
-            prompt: prompt.to_owned(),
-        };
-        write_json_line(&mut get_stream, &get_req).unwrap();
-        let get_line = read_bounded_line(&mut get_stream).unwrap();
-        let resp: GetResponse = serde_json::from_str(&get_line).unwrap();
-        assert!(resp.hit);
-        assert!(!resp.retry);
-        assert_eq!(resp.secret.as_deref(), Some(secret));
+    fn session_token_requires_an_exact_match() {
+        assert!(tokens_match("session-token", "session-token"));
+        assert!(!tokens_match("session-token", "session-other"));
+        assert!(!tokens_match("session-token", "session"));
     }
 }

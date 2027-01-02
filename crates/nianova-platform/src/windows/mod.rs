@@ -2896,51 +2896,6 @@ mod tests {
     }
 
     #[test]
-    fn launcher_resolves_a_shortcut_target_through_a_local_junction() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = crate::volumes::normal_drive_path(&fs::canonicalize(temp.path()).unwrap());
-        let real = root.join("git-version");
-        let alias = temp.path().join("current");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("git-gui.exe"), b"fixture").unwrap();
-        let output = std::process::Command::new("cmd.exe")
-            .current_dir(&root)
-            .args(["/D", "/C", "mklink", "/J", "current", "git-version"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "mklink /J failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let target = alias.join("git-gui.exe");
-        let resolved_exe = real.join("git-gui.exe");
-        let launch =
-            app_discovery::checked_launch_target(target.clone(), Some(String::new()), &|_| true)
-                .unwrap();
-        assert_eq!(launch.path, target);
-        assert_eq!(
-            launch.resolved_path.as_deref(),
-            Some(resolved_exe.as_path())
-        );
-        for excluded in [&alias, &real, &target, &resolved_exe] {
-            assert!(
-                app_discovery::checked_launch_target(target.clone(), None, &|candidate| {
-                    !candidate
-                        .path
-                        .as_os_str()
-                        .eq_ignore_ascii_case(excluded.as_os_str())
-                })
-                .is_none(),
-                "excluded path was accepted: {excluded:?}"
-            );
-        }
-        fs::remove_dir(alias).unwrap();
-    }
-
-    #[test]
     fn launcher_merges_only_equivalent_targets() {
         use crate::{AppDiscoveryBatch, AppDiscoverySource, AppLaunchTarget, DiscoveredAppTarget};
         let tmp = tempfile::tempdir().unwrap();

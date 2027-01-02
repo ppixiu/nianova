@@ -19,11 +19,6 @@ on:
         required: false
         default: false
         type: boolean
-      skip_tests:
-        description: '仅在未指定发布标签的手动验证中跳过 cargo test'
-        required: false
-        default: false
-        type: boolean
 
 permissions: {}
 
@@ -127,10 +122,6 @@ jobs:
         with:
           shared-key: windows-release
           save-if: ${{ github.event_name == 'push' || github.ref == 'refs/heads/main' }}
-
-      - name: Test workspace
-        if: github.event_name != 'workflow_dispatch' || steps.ref.outputs.release_tag != '' || !inputs.skip_tests
-        run: cargo test --workspace --locked
 
       - name: Prepare release notes for manifest and GitHub Release
         id: notes

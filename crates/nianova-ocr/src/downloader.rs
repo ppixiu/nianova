@@ -1214,3 +1214,100 @@ pub fn run_model_download_job_blocking(
         on_progress,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_download_url_official_allowlist_and_rejections() {
+        let loopback_urls = [
+            "http://127.0.0.1:12345/x",
+            "http://localhost:12345/x",
+            "http://[::1]:12345/x",
+        ];
+        // (allow_loopback_http, expected_ok, cases)
+        let table: [(bool, bool, &[&str]); 5] = [
+            (
+                false,
+                true,
+                &[
+                    "https://modelscope.cn/models/PaddlePaddle/x/resolve/master/inference.onnx",
+                    "https://www.modelscope.cn/models/x",
+                    "https://MODELSCOPE.CN./models/x",
+                    "https://huggingface.co/PaddlePaddle/x/resolve/abc/inference.onnx",
+                    "https://cdn-lfs.huggingface.co/repos/ab/cd",
+                    "https://hf.co/x/resolve/main/y",
+                    "https://github.com/microsoft/onnxruntime/releases/download/v1.24.4/a.zip",
+                    "https://objects.githubusercontent.com/github-production-release-asset/a",
+                    "https://release-assets.githubusercontent.com/github-production-release-asset/a",
+                    "https://modelscope.oss-cn-beijing.aliyuncs.com/models/a.zip",
+                    "https://modelscope.cn:443/a",
+                ],
+            ),
+            (
+                false,
+                false,
+                &[
+                    "http://modelscope.cn/models/x",
+                    "http://127.0.0.1:8080/x",
+                    "http://localhost:8080/x",
+                    "https://127.0.0.1/x",
+                    "https://evil.example.com/x",
+                    "https://modelscope.cn.evil.com/x",
+                    "https://fakehuggingface.co/x",
+                    "https://modelscope.cn:8443/x",
+                    "https://user:pass@modelscope.cn/x",
+                    "https://user@modelscope.cn/x",
+                    "ftp://modelscope.cn/x",
+                    "file:///C:/models/x",
+                    "data:application/octet-stream;base64,AAAA",
+                    "",
+                    "   ",
+                    "https://modelscope.cn/a\r\nX-Evil: 1",
+                    "not a url",
+                ],
+            ),
+            // Loopback HTTP opt-in opens loopback HTTP only, and only when explicitly enabled.
+            (true, true, &loopback_urls),
+            (false, false, &loopback_urls),
+            (
+                true,
+                false,
+                &[
+                    "http://192.0.2.10/x",
+                    "http://modelscope.cn/x",
+                    "http://user:pass@127.0.0.1:1234/x",
+                    "https://evil.example.com/x",
+                ],
+            ),
+        ];
+        for (allow_loopback, expected_ok, urls) in table {
+            for u in urls {
+                let res = validate_download_url(u, allow_loopback);
+                assert_eq!(
+                    res.is_ok(),
+                    expected_ok,
+                    "validate_download_url({u:?}, {allow_loopback}) mismatch: {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_paths_stay_inside_model_directory() {
+        let root = Path::new("model");
+        assert_eq!(
+            safe_join_relative(root, r"det\inference.onnx"),
+            Some(root.join("det").join("inference.onnx"))
+        );
+        for path in [
+            r"..\outside",
+            "det/../../outside",
+            r"C:\outside",
+            "/outside",
+        ] {
+            assert_eq!(safe_join_relative(root, path), None, "{path}");
+        }
+    }
+}

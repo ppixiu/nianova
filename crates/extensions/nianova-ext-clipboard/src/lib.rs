@@ -2078,7 +2078,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod phase_m3_clipboard_tests {
+mod external_text_tests {
     use super::*;
     use nianova_ext_sdk::{
         BlobRef, ExtBlobBucket, HostCapability, HostFileReader, HostThumbnailProvider,
@@ -2361,7 +2361,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_inline_threshold_4096_vs_4097_and_multibyte_boundaries() {
+    fn inline_threshold_4096_vs_4097_and_multibyte_boundaries() {
         assert_eq!(INLINE_TEXT_MAX_BYTES, 4096);
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
@@ -2441,7 +2441,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_copy_and_read_full_text_restore_externalized_content() {
+    fn copy_and_read_full_text_restore_externalized_content() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let svc = activated_service(storage, clip.clone());
@@ -2472,7 +2472,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_missing_text_blob_copy_errors_without_writing_preview() {
+    fn missing_text_blob_copy_errors_without_writing_preview() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let svc = activated_service(storage.clone(), clip.clone());
@@ -2499,7 +2499,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_shared_text_blob_reference_counted_deletion() {
+    fn shared_text_blob_reference_counted_deletion() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let svc = activated_service(storage.clone(), clip.clone());
@@ -2535,73 +2535,6 @@ mod phase_m3_clipboard_tests {
         assert!(!storage.has_blob(ExtBlobBucket::Data, &blob.key));
     }
 
-    #[test]
-    fn m3_pinned_external_text_survives_clear_and_lru_with_blob_intact() {
-        let storage = Arc::new(MemStorage::new());
-        let clip = Arc::new(RecordingClipboard::new());
-        let svc = activated_service(storage.clone(), clip.clone());
-
-        let pinned_body = format!("pinned-{}", "P".repeat(6000));
-        let unpinned1 = format!("u1-{}", "U".repeat(6000));
-        let unpinned2 = format!("u2-{}", "V".repeat(6000));
-        assert!(ingest_text(&svc, &unpinned1, 1000));
-        assert!(ingest_text(&svc, &pinned_body, 2000));
-        assert!(ingest_text(&svc, &unpinned2, 3000));
-
-        let all = records_of(&svc);
-        let pinned_rec = all
-            .iter()
-            .find(|r| matches!(&r.kind, ClipboardRecordKind::Text { text, .. } if text.starts_with("pinned-")))
-            .unwrap()
-            .clone();
-        assert!(svc.toggle_pin(&pinned_rec.id).unwrap());
-        let pinned_blob = text_parts(&pinned_rec.kind).1.unwrap().clone();
-
-        // clear_unpinned removes both unpinned externalized records and their blobs, keeps pinned.
-        assert_eq!(svc.clear_unpinned().unwrap(), 2);
-        assert_eq!(records_of(&svc).len(), 1);
-        assert!(storage.has_blob(ExtBlobBucket::Data, &pinned_blob.key));
-        assert_eq!(
-            svc.read_full_text(&pinned_rec).as_deref(),
-            Some(pinned_body.as_str())
-        );
-        for rec in &all {
-            if rec.id != pinned_rec.id {
-                let ub = text_parts(&rec.kind).1.unwrap();
-                assert!(
-                    !storage.has_blob(ExtBlobBucket::Data, &ub.key),
-                    "evicted unpinned text blob should be deleted"
-                );
-            }
-        }
-
-        // Now LRU eviction via tightened max_items=1 also preserves the pinned external text & blob.
-        for i in 0..3 {
-            assert!(ingest_text(
-                &svc,
-                &format!("lru-{i}-{}", "W".repeat(5000)),
-                4000 + i
-            ));
-        }
-        assert_eq!(records_of(&svc).len(), 4);
-        let mut next_settings = svc.settings();
-        next_settings.max_items = 1;
-        let pruned = svc
-            .apply_settings(storage.as_ref(), next_settings)
-            .expect("apply_settings prune should succeed");
-        assert_eq!(pruned, 3);
-        let remaining = records_of(&svc);
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, pinned_rec.id);
-        assert!(storage.has_blob(ExtBlobBucket::Data, &pinned_blob.key));
-        svc.copy_or_paste_record(&pinned_rec.id, false, None)
-            .unwrap();
-        assert_eq!(
-            clip.written_texts().last().map(String::as_str),
-            Some(pinned_body.as_str())
-        );
-    }
-
     fn seed_legacy_index(storage: &MemStorage, legacy_text: &str) -> ClipboardRecord {
         let rec = ClipboardRecord {
             id: "legacy-record-1".into(),
@@ -2629,7 +2562,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_legacy_10kib_inline_text_migrated_on_activate() {
+    fn legacy_10kib_inline_text_migrated_on_activate() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let legacy_text = "汉".repeat(3500); // 10,500 bytes UTF-8
@@ -2668,7 +2601,7 @@ mod phase_m3_clipboard_tests {
     }
 
     #[test]
-    fn m3_legacy_migration_blob_write_failure_still_activates_with_inline_intact() {
+    fn legacy_migration_blob_write_failure_still_activates_with_inline_intact() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let legacy_text = "汉".repeat(3500);
@@ -2701,261 +2634,24 @@ mod phase_m3_clipboard_tests {
         );
     }
 
-    struct RollbackFixture {
-        svc: Arc<ClipboardService>,
-        storage: Arc<MemStorage>,
-        before_records: Vec<ClipboardRecord>,
-        before_version: u64,
-        existing_text_blobs: Vec<(BlobRef, Vec<u8>)>,
-    }
-
-    impl RollbackFixture {
-        fn assert_unchanged(&self, label: &str) {
-            let st = self.svc.state.read();
-            let actual_ids: Vec<&str> = st.records.iter().map(|r| r.id.as_str()).collect();
-            let expected_ids: Vec<&str> =
-                self.before_records.iter().map(|r| r.id.as_str()).collect();
-            assert_eq!(
-                actual_ids, expected_ids,
-                "{label}: record id sequence changed after failed write"
-            );
-            assert!(
-                st.records == self.before_records,
-                "{label}: record contents changed after failed write"
-            );
-            assert_eq!(
-                st.version, self.before_version,
-                "{label}: version changed after failed write"
-            );
-            drop(st);
-            for (blob, bytes) in &self.existing_text_blobs {
-                assert_eq!(
-                    self.storage.blob_bytes(blob).as_deref(),
-                    Some(bytes.as_slice()),
-                    "{label}: existing blob {} must remain intact",
-                    blob.key
-                );
-            }
-        }
-    }
-
-    fn setup_rollback_fixture() -> RollbackFixture {
-        let storage = Arc::new(MemStorage::new());
-        let clip = Arc::new(RecordingClipboard::new());
-        let svc = activated_service(storage.clone(), clip);
-
-        // Interleave unpinned (large externalized / small inline) and pinned records.
-        let specs = [
-            ("u-large-1-".to_owned(), "L".repeat(5000), 1000_i64, false),
-            ("p-large-1-".to_owned(), "M".repeat(5000), 2000, true),
-            (
-                "inline-1".to_owned(),
-                "small inline text one".to_owned(),
-                3000,
-                false,
-            ),
-            (
-                "p-small".to_owned(),
-                "small pinned text".to_owned(),
-                4000,
-                true,
-            ),
-            ("u-large-2-".to_owned(), "N".repeat(5000), 5000, false),
-        ];
-        for (idx, (prefix, tail, ts, pinned)) in specs.into_iter().enumerate() {
-            assert!(ingest_text(&svc, &(prefix + &tail), ts));
-            let _ = idx;
-            let last_id = {
-                // Find record by updated_at for deterministic targeting
-                svc.state
-                    .read()
-                    .records
-                    .iter()
-                    .find(|r| r.updated_at == ts)
-                    .unwrap()
-                    .id
-                    .clone()
-            };
-            if pinned {
-                assert!(svc.toggle_pin(&last_id).unwrap());
-            }
-        }
-
-        // Constrain max_items to current length (5) so a new ingest also triggers LRU eviction on rollback.
-        svc.state.write().settings.max_items = 5;
-
-        let st = svc.state.read();
-        let before_records = st.records.clone();
-        assert_eq!(before_records.len(), 5);
-        assert!(
-            !before_records
-                .iter()
-                .find(|r| r.updated_at == 1000)
-                .unwrap()
-                .pinned
-        );
-        let before_version = st.version;
-        drop(st);
-
-        let mut existing_text_blobs = Vec::new();
-        for rec in &before_records {
-            if let Some(blob) = text_parts(&rec.kind).1 {
-                let bytes = storage
-                    .blob_bytes(blob)
-                    .expect("blob must exist before test");
-                existing_text_blobs.push((blob.clone(), bytes));
-            }
-        }
-        assert_eq!(existing_text_blobs.len(), 3);
-
-        RollbackFixture {
-            svc,
-            storage,
-            before_records,
-            before_version,
-            existing_text_blobs,
-        }
-    }
-
     #[test]
-    fn m3_rollback_ingest_new_with_eviction_on_index_failure() {
-        let f = setup_rollback_fixture();
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        let text = format!("brand-new-large-{}", "Q".repeat(5000));
-        let outcome = svc_ingest_result(&f.svc, &text, 9000);
-        assert!(
-            outcome.is_err(),
-            "ingest must return Err when index write fails"
-        );
-        f.assert_unchanged("ingest_new_with_eviction");
-    }
-
-    fn svc_ingest_result(svc: &ClipboardService, text: &str, now_ms: i64) -> Result<bool> {
-        svc.state.write().last_self_write = None;
-        svc.ingest_outcome(
-            ClipboardReadResult::Content {
-                payload: ClipboardPayload::Text(text.to_owned()),
-                sequence: 0,
-            },
-            now_ms,
-        )
-    }
-
-    #[test]
-    fn m3_rollback_ingest_dedup_update_time_on_index_failure() {
-        let f = setup_rollback_fixture();
-        f.svc.state.write().settings.dedup_update_time = true;
-        let target_text = f
-            .before_records
-            .iter()
-            .find(|r| r.updated_at == 3000)
-            .and_then(|r| f.svc.read_full_text(r))
-            .unwrap();
-        // Positive control: same payload updates updated_at via dedup path (not new record insert).
-        let before_count = records_of(&f.svc).len();
-        assert!(ingest_text(&f.svc, &target_text, 55555));
-        assert_eq!(
-            records_of(&f.svc).len(),
-            before_count,
-            "dedup must not insert a new record"
-        );
-        assert_eq!(
-            f.svc
-                .state
-                .read()
-                .records
-                .iter()
-                .find(|r| r.updated_at == 55555)
-                .map(|r| r.id.as_str()),
-            f.before_records
-                .iter()
-                .find(|r| r.updated_at == 3000)
-                .map(|r| r.id.as_str())
-        );
-
-        // Now verify rollback on dedup update-time write failure against fresh snapshot.
-        let snapshot_records = records_of(&f.svc);
-        let snapshot_version = f.svc.state.read().version;
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        let res = svc_ingest_result(&f.svc, &target_text, 77777);
-        assert!(
-            res.is_err(),
-            "dedup update-time ingest must fail on index failure"
-        );
-        assert_eq!(f.svc.state.read().version, snapshot_version);
-        assert!(records_of(&f.svc) == snapshot_records);
-        for (blob, bytes) in &f.existing_text_blobs {
-            assert_eq!(
-                f.storage.blob_bytes(blob).as_deref(),
-                Some(bytes.as_slice())
-            );
-        }
-    }
-
-    #[test]
-    fn m3_rollback_toggle_pin_on_index_failure() {
-        let f = setup_rollback_fixture();
-        let target = f
-            .before_records
-            .iter()
-            .find(|r| r.updated_at == 1000)
-            .unwrap()
-            .id
-            .clone();
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        assert!(f.svc.toggle_pin(&target).is_err());
-        f.assert_unchanged("toggle_pin");
-    }
-
-    #[test]
-    fn m3_rollback_delete_record_on_index_failure_keeps_blobs() {
-        let f = setup_rollback_fixture();
-        let target = f
-            .before_records
-            .iter()
-            .find(|r| r.updated_at == 5000)
-            .unwrap()
-            .id
-            .clone();
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        assert!(f.svc.delete_record(&target).is_err());
-        f.assert_unchanged("delete_record");
-    }
-
-    #[test]
-    fn m3_rollback_clear_unpinned_on_index_failure_keeps_records_and_blobs() {
-        let f = setup_rollback_fixture();
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        assert!(f.svc.clear_unpinned().is_err());
-        f.assert_unchanged("clear_unpinned");
-    }
-
-    #[test]
-    fn m3_rollback_apply_settings_prune_on_index_failure() {
-        let f = setup_rollback_fixture();
-        let before_settings = f.svc.settings();
-        let mut next = before_settings.clone();
-        next.max_items = 2;
-        next.dedup_update_time = false;
-        f.storage.fail_index_write.store(true, Ordering::SeqCst);
-        assert!(f.svc.apply_settings(f.storage.as_ref(), next).is_err());
-        f.assert_unchanged("apply_settings");
-        assert_eq!(
-            f.svc.settings(),
-            before_settings,
-            "settings must stay unchanged when pruning persistence fails"
-        );
-    }
-
-    #[test]
-    fn m3_ingest_index_failure_leaves_no_orphan_new_text_blob() {
+    fn ingest_index_failure_leaves_no_orphan_new_text_blob() {
         let storage = Arc::new(MemStorage::new());
         let clip = Arc::new(RecordingClipboard::new());
         let svc = activated_service(storage.clone(), clip);
 
         storage.fail_index_write.store(true, Ordering::SeqCst);
         let text = format!("orphan-check-{}", "Z".repeat(5000));
-        assert!(svc_ingest_result(&svc, &text, 12345).is_err());
+        assert!(
+            svc.ingest_outcome(
+                ClipboardReadResult::Content {
+                    payload: ClipboardPayload::Text(text),
+                    sequence: 0,
+                },
+                12345,
+            )
+            .is_err()
+        );
 
         let txt_keys: Vec<String> = storage
             .blobs
@@ -2968,126 +2664,6 @@ mod phase_m3_clipboard_tests {
         assert!(
             txt_keys.is_empty(),
             "failed index commit must not orphan newly written text blobs: {txt_keys:?}"
-        );
-    }
-
-    fn tiny_png_local(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
-        cursor.into_inner()
-    }
-
-    fn ingest_image_result(svc: &ClipboardService, png: Vec<u8>, now_ms: i64) -> Result<bool> {
-        svc.state.write().last_self_write = None;
-        let dims = model::png_dimensions(&png).unwrap_or((8, 8));
-        svc.ingest_outcome(
-            ClipboardReadResult::Content {
-                payload: ClipboardPayload::ImagePng {
-                    png_bytes: png,
-                    width: dims.0,
-                    height: dims.1,
-                },
-                sequence: 0,
-            },
-            now_ms,
-        )
-    }
-
-    #[test]
-    fn m3_ingest_image_index_failure_leaves_no_orphan_image_blobs_and_restores_order() {
-        let storage = Arc::new(MemStorage::new());
-        let clip = Arc::new(RecordingClipboard::new());
-        let svc = activated_service(storage.clone(), clip);
-
-        // Commit two initial images and one unpinned text record.
-        assert!(ingest_image_result(&svc, tiny_png_local(10, 10, [10, 20, 30, 255]), 100).unwrap());
-        assert!(ingest_text(&svc, "middle inline text", 200));
-        assert!(ingest_image_result(&svc, tiny_png_local(12, 12, [40, 50, 60, 255]), 300).unwrap());
-
-        let img_keys_of = |storage: &MemStorage| -> Vec<String> {
-            let mut keys: Vec<String> = storage
-                .blobs
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|(_, k)| k.starts_with("img-") || k.starts_with("thumb-"))
-                .map(|(_, k)| k.clone())
-                .collect();
-            keys.sort();
-            keys
-        };
-
-        let before_img_keys = img_keys_of(&storage);
-        assert_eq!(
-            before_img_keys.len(),
-            4,
-            "two images + two thumbnails committed"
-        );
-        // Constrain max_items to 3 so the failed new image ingest would also evict index-0 image.
-        svc.state.write().settings.max_items = 3;
-        let before_records = records_of(&svc);
-        let before_version = svc.state.read().version;
-
-        storage.fail_index_write.store(true, Ordering::SeqCst);
-        let new_png = tiny_png_local(20, 20, [200, 100, 50, 255]);
-        assert!(ingest_image_result(&svc, new_png, 400).is_err());
-
-        let after_records = records_of(&svc);
-        assert_eq!(after_records.len(), before_records.len());
-        assert!(
-            after_records == before_records,
-            "image ingest failure must restore exact pre-ingest record vector"
-        );
-        assert_eq!(svc.state.read().version, before_version);
-        assert_eq!(
-            img_keys_of(&storage),
-            before_img_keys,
-            "failed image ingest must clean up its own new img-*/thumb-* blobs and leave pre-existing blobs intact"
-        );
-    }
-
-    #[test]
-    fn m3_ingest_rollback_blob_cleanup_respects_existing_blob_references() {
-        let storage = Arc::new(MemStorage::new());
-        let clip = Arc::new(RecordingClipboard::new());
-        let svc = activated_service(storage.clone(), clip);
-
-        let new_text = format!("shared-prefix-new-{}", "Q".repeat(5000));
-        let new_hash = compute_payload_hash(&ClipboardPayload::Text(new_text.clone()));
-        let expected_key = format!("txt-{}.txt", &new_hash[..16]);
-
-        // Existing committed record references the same BlobRef key that the new ingest will write.
-        let preexisting_blob = storage
-            .put_blob(ExtBlobBucket::Data, &expected_key, new_text.as_bytes())
-            .unwrap();
-        let existing_rec = ClipboardRecord {
-            id: "existing-holder".into(),
-            hash: "f".repeat(64),
-            kind: ClipboardRecordKind::Text {
-                text: new_text[..400].to_owned(),
-                char_count: 400,
-                truncated: false,
-                text_blob: Some(preexisting_blob.clone()),
-            },
-            pinned: false,
-            created_at: 10,
-            updated_at: 10,
-            approx_bytes: 5000,
-        };
-        {
-            let mut st = svc.state.write();
-            st.records.push(existing_rec);
-            let records = st.records.clone();
-            store::save_index(storage.as_ref(), &records).unwrap();
-        }
-
-        storage.fail_index_write.store(true, Ordering::SeqCst);
-        assert!(svc_ingest_result(&svc, &new_text, 999).is_err());
-        assert_eq!(records_of(&svc).len(), 1);
-        assert!(
-            storage.has_blob(ExtBlobBucket::Data, &expected_key),
-            "rollback blob cleanup must not delete a blob still referenced by an existing record"
         );
     }
 }

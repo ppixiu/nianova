@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::time::{Duration, Instant};
 
 use nianova_ext_sdk::{FileCategory, FileEntry};
 use nianova_platform::{UsnJournalCursor, UsnRecordEvent, UsnSnapshot, UsnVolumeEntry};
@@ -40,22 +39,6 @@ fn make_entry(path: &str, name: &str, parent_dir: &str, ext: &str, is_dir: bool)
         size_bytes: 1024,
         modified_ts: 1_700_000_000,
         is_dir,
-        is_hidden: false,
-        is_system: false,
-    }
-}
-
-fn make_app(path: &str, name: &str) -> FileEntry {
-    FileEntry {
-        id: 0,
-        name: name.into(),
-        path: path.into(),
-        parent_dir: r"D:\Apps".into(),
-        extension: "exe".into(),
-        category: FileCategory::App,
-        size_bytes: 512,
-        modified_ts: 1_700_000_000,
-        is_dir: false,
         is_hidden: false,
         is_system: false,
     }
@@ -139,9 +122,6 @@ mod engine;
 mod incremental;
 mod ipc;
 mod launcher;
-mod phase_b;
-mod phase_m2;
-mod phase_m4;
 mod rules;
 mod search;
 mod usn;

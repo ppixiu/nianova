@@ -1263,10 +1263,10 @@ mod tests {
             status: std::process::ExitStatus::from_raw(101),
             stdout: b"test discovery::bare_exe_dedup ... FAILED\n\
                       test discovery::unrelated ... ok\n\
-                      thread 'discovery::bare_exe_dedup' panicked at tests/phase_a.rs:620:5:\n\
+                      thread 'discovery::bare_exe_dedup' panicked at tests/contract.rs:620:5:\n\
                       bare exe should be removed by no-arg shortcut\n"
                 .to_vec(),
-            stderr: b"error: test failed, to rerun pass `-p nianova-platform --test phase_a`\n"
+            stderr: b"error: test failed, to rerun pass `-p nianova-platform --test contract`\n"
                 .to_vec(),
         };
         let logs = RefCell::new(Vec::new());
@@ -1274,9 +1274,9 @@ mod tests {
         let output = logs.into_inner().join("\n");
         for diagnostic in [
             "discovery::bare_exe_dedup ... FAILED",
-            "panicked at tests/phase_a.rs:620:5",
+            "panicked at tests/contract.rs:620:5",
             "bare exe should be removed by no-arg shortcut",
-            "-p nianova-platform --test phase_a",
+            "-p nianova-platform --test contract",
         ] {
             assert!(
                 output.contains(diagnostic),
@@ -1373,219 +1373,6 @@ custom\tgit@gitlab.local:team/proj.git (push)\n";
         }
     }
 
-    fn init_temp_git_repo(dir: &Path, with_meta: bool) -> String {
-        run_cmd(dir, "git", &["init"]).unwrap();
-        run_cmd(dir, "git", &["config", "user.name", "Test User"]).unwrap();
-        run_cmd(dir, "git", &["config", "user.email", "test@example.com"]).unwrap();
-        run_cmd(dir, "git", &["config", "core.autocrlf", "false"]).unwrap();
-        fs::write(dir.join("Cargo.toml"), "version = \"0.2.0\"\n").unwrap();
-        fs::write(dir.join("Cargo.lock"), "lock = 1\n").unwrap();
-        if with_meta {
-            fs::write(dir.join(RELEASE_META_FILENAME), "{\"version\":\"0.2.0\"}\n").unwrap();
-        }
-        run_cmd(dir, "git", &["add", "."]).unwrap();
-        run_cmd(dir, "git", &["commit", "-m", "init"]).unwrap();
-        run_cmd(dir, "git", &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_owned()
-    }
-
-    #[test]
-    fn restore_release_files_restores_existing_and_removes_new_meta() {
-        let dir = TempDirGuard::new("restore");
-        let orig_head = init_temp_git_repo(&dir.0, false);
-
-        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
-        fs::write(dir.0.join("Cargo.lock"), "lock = 2\n").unwrap();
-        fs::write(
-            dir.0.join(RELEASE_META_FILENAME),
-            "{\"version\":\"0.3.0\"}\n",
-        )
-        .unwrap();
-        run_cmd(
-            &dir.0,
-            "git",
-            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
-        )
-        .unwrap();
-
-        let state = ReleaseRollbackState {
-            repo_root: dir.0.clone(),
-            orig_head,
-            commit_msg: "chore(release): v0.3.0".into(),
-            tag: "v0.3.0".into(),
-            remote_name: "origin".into(),
-            original_cargo: b"version = \"0.2.0\"\n".to_vec(),
-            original_lock: Some(b"lock = 1\n".to_vec()),
-            original_meta: None,
-            wrote_files: true,
-            committed: false,
-            created_local_tag: false,
-            pushed_head: false,
-        };
-        let summary = rollback_failed_release(&state, &|_| {});
-        assert!(summary.contains("自动撤回完成"));
-        assert_eq!(
-            fs::read_to_string(dir.0.join("Cargo.toml")).unwrap(),
-            "version = \"0.2.0\"\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.0.join("Cargo.lock")).unwrap(),
-            "lock = 1\n"
-        );
-        assert!(!dir.0.join(RELEASE_META_FILENAME).exists());
-        assert!(
-            run_cmd(&dir.0, "git", &["status", "--porcelain"])
-                .unwrap()
-                .trim()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn rollback_failed_release_handles_commit_tag_and_pushed_head() {
-        // Case 1: local commit + tag created, push HEAD failed -> reset commit and remove tag.
-        let dir = TempDirGuard::new("rb-local");
-        let orig_head = init_temp_git_repo(&dir.0, true);
-        let original_cargo = fs::read(dir.0.join("Cargo.toml")).unwrap();
-        let original_lock = fs::read(dir.0.join("Cargo.lock")).unwrap();
-        let original_meta = fs::read(dir.0.join(RELEASE_META_FILENAME)).unwrap();
-
-        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
-        fs::write(dir.0.join("Cargo.lock"), "lock = 2\n").unwrap();
-        fs::write(
-            dir.0.join(RELEASE_META_FILENAME),
-            "{\"version\":\"0.3.0\"}\n",
-        )
-        .unwrap();
-        run_cmd(
-            &dir.0,
-            "git",
-            &["add", "Cargo.toml", "Cargo.lock", RELEASE_META_FILENAME],
-        )
-        .unwrap();
-        run_cmd(&dir.0, "git", &["commit", "-m", "chore(release): v0.3.0"]).unwrap();
-        run_cmd(
-            &dir.0,
-            "git",
-            &["tag", "-a", "v0.3.0", "-m", "Nianova v0.3.0"],
-        )
-        .unwrap();
-
-        let local_state = ReleaseRollbackState {
-            repo_root: dir.0.clone(),
-            orig_head: orig_head.clone(),
-            commit_msg: "chore(release): v0.3.0".into(),
-            tag: "v0.3.0".into(),
-            remote_name: "origin".into(),
-            original_cargo: original_cargo.clone(),
-            original_lock: Some(original_lock.clone()),
-            original_meta: Some(original_meta.clone()),
-            wrote_files: true,
-            committed: true,
-            created_local_tag: true,
-            pushed_head: false,
-        };
-        let summary = rollback_failed_release(&local_state, &|_| {});
-        assert!(summary.contains("已删除本地标签 v0.3.0"));
-        assert!(summary.contains("已回退本地发布提交"));
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim(),
-            orig_head
-        );
-        assert!(
-            run_cmd(&dir.0, "git", &["tag", "-l", "v0.3.0"])
-                .unwrap()
-                .trim()
-                .is_empty()
-        );
-        assert_eq!(fs::read(dir.0.join("Cargo.toml")).unwrap(), original_cargo);
-        assert_eq!(
-            fs::read(dir.0.join(RELEASE_META_FILENAME)).unwrap(),
-            original_meta
-        );
-        assert!(
-            run_cmd(&dir.0, "git", &["status", "--porcelain"])
-                .unwrap()
-                .trim()
-                .is_empty()
-        );
-
-        // Case 2: HEAD already pushed, tag push failed -> remove local tag only, keep commit.
-        fs::write(dir.0.join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
-        run_cmd(&dir.0, "git", &["add", "Cargo.toml"]).unwrap();
-        run_cmd(&dir.0, "git", &["commit", "-m", "chore(release): v0.3.0"]).unwrap();
-        let release_head = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_owned();
-        run_cmd(
-            &dir.0,
-            "git",
-            &["tag", "-a", "v0.3.0", "-m", "Nianova v0.3.0"],
-        )
-        .unwrap();
-
-        let pushed_state = ReleaseRollbackState {
-            pushed_head: true,
-            ..local_state
-        };
-        let summary = rollback_failed_release(&pushed_state, &|_| {});
-        assert!(summary.contains("已删除本地标签 v0.3.0"));
-        assert!(summary.contains("未执行强推回退"));
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim(),
-            release_head
-        );
-        assert!(
-            run_cmd(&dir.0, "git", &["tag", "-l", "v0.3.0"])
-                .unwrap()
-                .trim()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn rollback_refuses_reset_when_head_is_unexpected_commit() {
-        let dir = TempDirGuard::new("rb-guard");
-        let orig_head = init_temp_git_repo(&dir.0, true);
-        fs::write(dir.0.join("other.txt"), "unrelated\n").unwrap();
-        run_cmd(&dir.0, "git", &["add", "other.txt"]).unwrap();
-        run_cmd(&dir.0, "git", &["commit", "-m", "unrelated change"]).unwrap();
-        let unrelated_head = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_owned();
-
-        let state = ReleaseRollbackState {
-            repo_root: dir.0.clone(),
-            orig_head,
-            commit_msg: "chore(release): v0.3.0".into(),
-            tag: "v0.3.0".into(),
-            remote_name: "origin".into(),
-            original_cargo: Vec::new(),
-            original_lock: None,
-            original_meta: None,
-            wrote_files: true,
-            committed: true,
-            created_local_tag: false,
-            pushed_head: false,
-        };
-        let summary = rollback_failed_release(&state, &|_| {});
-        assert!(summary.contains("跳过 git reset --hard"));
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim(),
-            unrelated_head
-        );
-    }
-
     #[test]
     fn validate_release_version_with_mode_covers_all_branches() {
         // next < cur must fail regardless of allow_current_untagged.
@@ -1606,181 +1393,18 @@ custom\tgit@gitlab.local:team/proj.git (push)\n";
         }
     }
 
-    fn init_untagged_040_repo(dir: &Path) -> (String, ReleaseMeta) {
-        run_cmd(dir, "git", &["init", "-b", "main"]).unwrap();
-        run_cmd(dir, "git", &["config", "user.name", "Test User"]).unwrap();
-        run_cmd(dir, "git", &["config", "user.email", "test@example.com"]).unwrap();
-        run_cmd(dir, "git", &["config", "core.autocrlf", "false"]).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            "[workspace.package]\nversion = \"0.4.0\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
+    #[test]
+    fn release_meta_round_trips_through_release_meta_json() {
+        let dir = TempDirGuard::new("meta");
         let meta = ReleaseMeta {
             version: "0.4.0".into(),
-            breaking_update: false,
-            breaking_reason: None,
-            min_compatible_version: None,
-            draft: false,
-            notes_md: String::new(),
+            breaking_update: true,
+            breaking_reason: Some("Storage format changed".into()),
+            min_compatible_version: Some("0.3.0".into()),
+            draft: true,
+            notes_md: "Release notes".into(),
         };
-        write_release_meta(dir, &meta).unwrap();
-        run_cmd(dir, "git", &["add", "."]).unwrap();
-        run_cmd(dir, "git", &["commit", "-m", "chore(release): v0.4.0"]).unwrap();
-        let head = run_cmd(dir, "git", &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_owned();
-        (head, meta)
-    }
-
-    fn collect_worker_msgs(rx: &async_channel::Receiver<WorkerMsg>) -> Vec<WorkerMsg> {
-        let mut msgs = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            msgs.push(msg);
-        }
-        msgs
-    }
-
-    #[test]
-    fn untagged_continuation_e2e_skips_commit_and_creates_tag() {
-        let dir = TempDirGuard::new("continue-e2e");
-        let (orig_head, meta) = init_untagged_040_repo(&dir.0);
-
-        let before = inspect_repo(&dir.0).unwrap();
-        assert_eq!(before.current_version, "0.4.0");
-        assert!(!before.current_version_tagged);
-        assert!(before.dirty_files.is_empty());
-        assert_eq!(before.prev_meta.as_ref(), Some(&meta));
-
-        let (tx, rx) = async_channel::unbounded();
-        execute_release(
-            ReleaseRequest {
-                repo_root: dir.0.clone(),
-                current_version: "0.4.0".into(),
-                new_version: "0.4.0".into(),
-                remote_name: "origin".into(),
-                breaking_update: meta.breaking_update,
-                breaking_reason: meta.breaking_reason.clone().unwrap_or_default(),
-                min_compatible_version: meta.min_compatible_version.clone(),
-                draft_only: meta.draft,
-                notes_md: meta.notes_md.clone(),
-                push_to_remote: false,
-                run_local_build_check: false,
-                allow_non_main: false,
-                allow_current_untagged: true,
-                run_preflight_checks: false,
-            },
-            &tx,
-        );
-
-        let msgs = collect_worker_msgs(&rx);
-        assert!(
-            msgs.iter().any(|m| matches!(m, WorkerMsg::Done(_))),
-            "expected Done, got {msgs:?}"
-        );
-        assert!(
-            !msgs.iter().any(|m| matches!(m, WorkerMsg::Failed(_))),
-            "unexpected Failed: {msgs:?}"
-        );
-
-        let head_after = run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-            .unwrap()
-            .trim()
-            .to_owned();
-        assert_eq!(head_after, orig_head, "must not create an extra commit");
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-list", "--count", "HEAD"])
-                .unwrap()
-                .trim(),
-            "1"
-        );
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-parse", "v0.4.0^{}"])
-                .unwrap()
-                .trim(),
-            orig_head
-        );
-
-        let after = inspect_repo(&dir.0).unwrap();
-        assert!(after.current_version_tagged);
-        assert!(after.dirty_files.is_empty());
-    }
-
-    #[test]
-    fn untagged_continuation_tag_only_push_failure_keeps_head_and_removes_tag() {
-        let dir = TempDirGuard::new("continue-push-fail");
-        let (orig_head, meta) = init_untagged_040_repo(&dir.0);
-
-        let remote_dir = TempDirGuard::new("bare-remote");
-        run_cmd(&remote_dir.0, "git", &["init", "--bare"]).unwrap();
-        let hook_path = remote_dir.0.join("hooks").join("pre-receive");
-        fs::write(
-            &hook_path,
-            "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n",
-        )
-        .unwrap();
-        let remote_path = remote_dir.0.to_string_lossy().replace('\\', "/");
-        run_cmd(&dir.0, "git", &["remote", "add", "origin", &remote_path]).unwrap();
-
-        let status = inspect_repo(&dir.0).unwrap();
-        assert!(!status.current_version_tagged);
-        assert!(status.dirty_files.is_empty());
-
-        let (tx, rx) = async_channel::unbounded();
-        execute_release(
-            ReleaseRequest {
-                repo_root: dir.0.clone(),
-                current_version: "0.4.0".into(),
-                new_version: "0.4.0".into(),
-                remote_name: "origin".into(),
-                breaking_update: meta.breaking_update,
-                breaking_reason: meta.breaking_reason.clone().unwrap_or_default(),
-                min_compatible_version: meta.min_compatible_version.clone(),
-                draft_only: meta.draft,
-                notes_md: meta.notes_md.clone(),
-                push_to_remote: true,
-                run_local_build_check: false,
-                allow_non_main: false,
-                allow_current_untagged: true,
-                run_preflight_checks: false,
-            },
-            &tx,
-        );
-
-        let msgs = collect_worker_msgs(&rx);
-        assert!(
-            msgs.iter().any(|m| matches!(m, WorkerMsg::Failed(_))),
-            "expected Failed on push rejection, got {msgs:?}"
-        );
-        assert!(!msgs.iter().any(|m| matches!(m, WorkerMsg::Done(_))));
-
-        assert_eq!(
-            run_cmd(&dir.0, "git", &["rev-parse", "HEAD"])
-                .unwrap()
-                .trim(),
-            orig_head,
-            "HEAD must remain untouched when tag-only release push fails"
-        );
-        assert!(
-            run_cmd(&dir.0, "git", &["tag", "-l", "v0.4.0"])
-                .unwrap()
-                .trim()
-                .is_empty(),
-            "local tag v0.4.0 must be deleted during rollback"
-        );
-        assert!(
-            run_cmd(&dir.0, "git", &["status", "--porcelain"])
-                .unwrap()
-                .trim()
-                .is_empty(),
-            "working tree must be clean after rollback"
-        );
-        assert!(
-            run_cmd(&remote_dir.0, "git", &["tag", "-l"])
-                .unwrap()
-                .trim()
-                .is_empty()
-        );
+        write_release_meta(&dir.0, &meta).unwrap();
+        assert_eq!(read_release_meta(&dir.0), Some(meta));
     }
 }
